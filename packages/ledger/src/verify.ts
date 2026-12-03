@@ -152,3 +152,44 @@ export function verifyAuditChains(entries: readonly AuditEntry[]): ChainVerifica
   }
   return { ok: problems.length === 0, journalsChecked: entries.length, problems };
 }
+
+export interface ReopenWindow {
+  module: string;
+  reopenedAt: string;
+  /** Undefined while the period is still open. */
+  closedAgainAt?: string | undefined;
+  journals: PostedJournal[];
+}
+
+/**
+ * Everything posted into a period while it was reopened (CLS-2): one window
+ * per reopening, from the audit entry that reopened it to the one that
+ * closed it again, with the journals recorded in between.
+ */
+export function postingsWhileReopened(
+  journals: readonly PostedJournal[], audit: readonly AuditEntry[], entityId: Id, periodId: Id,
+): ReopenWindow[] {
+  const status = (v: unknown) => (v as { status?: string } | undefined)?.status;
+  const events = audit
+    .filter((a) => a.targetType === "periodStatus" && a.targetId.startsWith(`${entityId}/${periodId}/`))
+    .sort((a, b) => a.sequenceNo - b.sequenceNo);
+  const windows: ReopenWindow[] = [];
+  const open = new Map<string, ReopenWindow>();
+  for (const e of events) {
+    const module = e.targetId.split("/")[2]!;
+    if (status(e.oldValue) === "closed" && status(e.newValue) !== "closed") {
+      const w: ReopenWindow = { module, reopenedAt: e.recordedAt, journals: [] };
+      windows.push(w);
+      open.set(module, w);
+    } else if (status(e.newValue) === "closed" && open.has(module)) {
+      open.get(module)!.closedAgainAt = e.recordedAt;
+      open.delete(module);
+    }
+  }
+  for (const w of windows) {
+    w.journals = journals.filter((j) =>
+      j.entityId === entityId && j.periodId === periodId && (w.module === "gl" || j.module === w.module)
+      && j.recordedAt >= w.reopenedAt && (w.closedAgainAt === undefined || j.recordedAt < w.closedAgainAt));
+  }
+  return windows;
+}

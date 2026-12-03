@@ -3,7 +3,7 @@
 // (CTL-6, LED-13, CLS-1, LED-14).
 
 import { afterAll, describe, expect, it } from "vitest";
-import { verifyAuditChains, type CommandResult, type DraftJournal, type PostingResult, type SetupCommand } from "@flexy/ledger";
+import { postingsWhileReopened, verifyAuditChains, type CommandResult, type DraftJournal, type PostingResult, type SetupCommand } from "@flexy/ledger";
 import { DATABASE_URL, newOrg, scratchDatabase, type Org } from "./support";
 
 function codes(r: CommandResult | PostingResult): string[] {
@@ -114,6 +114,50 @@ if (!DATABASE_URL) {
         "select (select count(*) from fiscal_period where org_id = $1)::int as periods, (select count(*) from entity where org_id = $1)::int as entities",
         [o.orgId]);
       expect(rows[0]).toEqual({ periods: 13, entities: 2 });
+    });
+
+    it("reopens a closed period only through its lock holder, and reports what posted meanwhile (CLS-2)", async () => {
+      const o = await newOrg(db.pool);
+      const as = (principalId: string, key: string, command: SetupCommand) => o.commands.execute({ key, principalId, command });
+      await cmd(o, "roles", { type: "principal.setRoles", principalId: o.ids.controller!, roles: ["close_periods"] });
+      const target = { entityId: o.ids.us!, periodId: o.ids.dec!, module: "gl" };
+      expect((await as(o.ids.controller!, "close", { type: "period.setStatus", ...target, status: "closed" })).status).toBe("done");
+      expect(codes(await cmd(o, "reopen", { type: "period.setStatus", ...target, status: "open" }))).toEqual(["LOCK_HOLDER_APPROVAL_REQUIRED"]);
+
+      const requestId = "0193b000-0000-7000-8000-000000000001";
+      expect((await cmd(o, "ask", { type: "period.requestReopen", requestId, ...target, status: "open", reason: "Late invoice" })).status).toBe("done");
+      expect((await as(o.ids.controller!, "approve", { type: "period.decideReopen", requestId, decision: "approve" })).status).toBe("done");
+      expect((await post(o, "late", simple(o, 4321n))).status).toBe("posted");
+      expect((await as(o.ids.controller!, "close-again", { type: "period.setStatus", ...target, status: "closed" })).status).toBe("done");
+
+      const { rows } = await db.pool.query("select state, decided_by from reopen_request where id = $1", [requestId]);
+      expect(rows[0]).toEqual({ state: "approved", decided_by: o.ids.controller });
+      let error = "";
+      try {
+        await db.pool.query("update reopen_request set state = 'rejected' where id = $1", [requestId]);
+      } catch (e) {
+        error = (e as Error).message;
+      }
+      expect(error).toMatch(/APPEND_ONLY/);
+
+      const reader = await o.store.reader();
+      const windows = postingsWhileReopened(reader.allJournals(), await o.store.loadAuditEntries(), o.ids.us!, o.ids.dec!);
+      expect(windows.map((w) => w.journals.map((j) => j.lines[0]!.functionalAmount))).toEqual([[4321n]]);
+      expect(verifyAuditChains(await o.store.loadAuditEntries()).ok).toBe(true);
+    });
+
+    it("stores a 4-4-5 calendar with a 53-week year", async () => {
+      const o = await newOrg(db.pool);
+      const calendarId = "0193b000-0000-7000-8000-000000000002";
+      expect((await cmd(o, "cal", { type: "calendar.create", calendar: { id: calendarId, name: "Retail", kind: "4-4-5", startMonth: 1 },
+        weekYears: [{ fiscalYear: 2026, start: "2025-12-28", weeks: 53 }] })).status).toBe("done");
+      const { rows } = await db.pool.query(
+        "select period_number, start_date::text, end_date::text, kind from fiscal_period where calendar_id = $1 order by period_number", [calendarId]);
+      expect(rows).toHaveLength(13);
+      expect(rows[11]).toEqual({ period_number: 12, start_date: "2026-11-22", end_date: "2027-01-02", kind: "normal" }); // 5 weeks + the 53rd
+      expect(rows[12]!.kind).toBe("adjustment");
+      const kind = await db.pool.query("select kind from fiscal_calendar where id = $1", [calendarId]);
+      expect(kind.rows[0]!.kind).toBe("4-4-5");
     });
 
     it("refuses an UPDATE of an audit entry", async () => {

@@ -108,8 +108,8 @@ describe("period commands (CLS-1)", () => {
     expect((await engine.submit(post("k2", [simple(100n, { entityId: UK })]))).status).toBe("posted");
     const entry = store.allAuditEntries()[0]!;
     expect(entry.scopeEntityId).toBe(US);
-    expect(entry.oldValue).toEqual({ status: "open" });
-    expect(entry.newValue).toEqual({ status: "closed" });
+    expect(entry.oldValue).toEqual({ status: "open", lockHolderId: undefined });
+    expect(entry.newValue).toEqual({ status: "closed", lockHolderId: MICHAEL });
   });
 
   it("closes the general ledger last, and reopens no module under it", async () => {
