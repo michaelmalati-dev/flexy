@@ -31,6 +31,8 @@ insert into dimension_set (id, org_id) values (encode(sha256(''::bytea), 'hex'),
 insert into tax_code (org_id, code, name) values (:org, 'OUT_OF_SCOPE', 'Out of scope');
 insert into posting (id, org_id, key_scope, request_key, request_hash, principal_id, result)
   values (:post, :org, 'natural', 'test-1', repeat('a', 64), :who, '{}');
+-- A journal and its lines are written in one transaction (0013 seals it at commit).
+begin;
 insert into journal (id, org_id, posting_id, entity_id, book_layer_id, sequence_no, effective_date,
                      period_id, recorded_at, journal_type, module, source_type, posted_by,
                      functional_currency, reporting_currency, prev_hash, hash)
@@ -44,6 +46,7 @@ insert into journal_line (id, journal_id, line_no, org_id, entity_id, book_layer
    encode(sha256(''::bytea), 'hex'), 'USD', 2, 10000, 2, 10000, 2, 10000, 'OUT_OF_SCOPE'),
   (gen_random_uuid(), :jnl, 2, :org, :ent, :lay, :per, '2026-12-03', :sales,
    encode(sha256(''::bytea), 'hex'), 'USD', 2, -10000, 2, -10000, 2, -10000, 'OUT_OF_SCOPE');
+commit;
 
 -- 1. Posted journals and lines can't be updated, deleted or truncated (LED-2).
 do $$
