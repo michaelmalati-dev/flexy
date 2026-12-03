@@ -1,4 +1,4 @@
-import type { Id, InMemoryLedgerStore, LedgerSetup, OpenItem, PostedJournal, Settlement, TaxEntry } from "@flexy/ledger";
+import type { Id, InMemoryLedgerStore, LedgerSetup, OpenItem, PostedJournal, Settlement, TaxEntry, TaxReturn } from "@flexy/ledger";
 import type { DocumentRecord, DocumentStatus, DocumentVersion } from "./model";
 
 /** An open item with what was owed and what is still open, worked out from the ledger lines that name it. */
@@ -51,6 +51,14 @@ export interface DocumentStore {
   settlementsFor(itemId: Id): Promise<Settlement[]>;
   /** The tax entries a document's postings wrote, oldest first. */
   taxEntriesFor(documentId: Id): Promise<TaxEntry[]>;
+  /** Every tax entry of an entity, by tax date. */
+  taxEntriesForEntity(entityId: Id): Promise<TaxEntry[]>;
+  /** Entries already in a filed return, and entries in a paid one. */
+  filedTaxEntryIds(entityId: Id): Promise<Set<Id>>;
+  paidTaxEntryIds(entityId: Id): Promise<Set<Id>>;
+  loadTaxReturn(id: Id): Promise<TaxReturn | undefined>;
+  /** An account's net balance in the entity's own currency, debit positive. */
+  accountBalance(entityId: Id, accountId: Id): Promise<bigint>;
 }
 
 type StaticPart = Omit<DocumentRecord, "status" | "currentVersion" | "number" | "journalIds" | "eventCount">;
@@ -112,6 +120,20 @@ export class InMemoryDocumentStore implements DocumentStore {
   async loadSettlement(id: Id) { return this.ledger.settlement(id); }
 
   async taxEntriesFor(documentId: Id) { return this.ledger.allTaxEntries().filter((e) => e.documentId === documentId); }
+  async taxEntriesForEntity(entityId: Id) {
+    return this.ledger.allTaxEntries().filter((e) => e.entityId === entityId).sort((a, b) => (a.taxDate < b.taxDate ? -1 : a.taxDate > b.taxDate ? 1 : 0));
+  }
+  async filedTaxEntryIds(entityId: Id) {
+    return new Set(this.ledger.allTaxReturns().filter((r) => r.entityId === entityId).flatMap((r) => r.entryIds));
+  }
+  async paidTaxEntryIds(entityId: Id) {
+    return new Set(this.ledger.allTaxReturns().filter((r) => r.entityId === entityId && r.status === "paid").flatMap((r) => r.entryIds));
+  }
+  async loadTaxReturn(id: Id) { return this.ledger.taxReturn(id); }
+  async accountBalance(entityId: Id, accountId: Id) {
+    return this.ledger.balanceRows().filter((r) => r.entityId === entityId && r.accountId === accountId)
+      .reduce((t, r) => t + r.functionalDebit - r.functionalCredit, 0n);
+  }
 
   async settlementsFor(itemId: Id) {
     return this.ledger.allSettlements().filter((x) => x.debitItemId === itemId || x.creditItemId === itemId);

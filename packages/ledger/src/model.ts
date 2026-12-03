@@ -403,6 +403,35 @@ export interface TaxEntry extends Omit<TaxEntryDraft, "journal"> {
   journalId?: Id | undefined;
 }
 
+/**
+ * A tax return for one entity and one or more authorities over a period
+ * (LED-16). Filing stores the figures as filed and locks its entries: an
+ * entry belongs to one return, once, and a filed return never reopens.
+ * Later changes join the next return as adjustments.
+ */
+export interface TaxReturn {
+  id: Id;
+  entityId: Id;
+  authorities: readonly string[];
+  from: IsoDate;
+  to: IsoDate;
+  status: "filed" | "paid";
+  /** Entries dated in the period, and earlier entries it takes as adjustments. */
+  entryIds: readonly Id[];
+  /** The figures as filed, in the entity's currency: tax owed less tax recoverable. */
+  amountDue: bigint;
+  figures: Readonly<Record<string, string>>;
+  filedBy: Id;
+  filedOn: IsoDate;
+  reference?: string | undefined;
+  remittancePostingId?: Id | undefined;
+}
+
+/** File a return, or record that its remittance was released, in a posting's commit. */
+export type TaxReturnEvent =
+  | { action: "file"; taxReturn: TaxReturn }
+  | { action: "remit"; returnId: Id };
+
 export interface DraftJournal {
   entityId: Id;
   /** Defaults to the organization's base layer. */
@@ -437,6 +466,8 @@ export interface PostingRequest {
   settlements?: readonly SettlementDraft[] | undefined;
   /** Tax sub-ledger rows written in the same commit (LED-16). */
   taxEntries?: readonly TaxEntryDraft[] | undefined;
+  /** A tax return filed, or paid, in the same commit. */
+  taxReturn?: TaxReturnEvent | undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -567,7 +598,8 @@ export type ErrorCode =
   | "JOURNAL_UNKNOWN" | "JOURNAL_ALREADY_REVERSED"
   | "NOT_AUTHORIZED" | "AI_PROPOSE_ONLY" | "SELF_APPROVAL" | "PROPOSAL_NOT_WAITING"
   | "SUBLEDGER_RECORD_MISSING" | "SUBLEDGER_RECORD_UNEXPECTED" | "SUBLEDGER_MISMATCH" | "DOCUMENT_STALE"
-  | "SETTLEMENT_INVALID" | "SETTLEMENT_EXCEEDS_OPEN" | "SETTLEMENT_UNBALANCED" | "SETTLEMENT_RELEASE_INVALID" | "TAX_ENTRY_MISMATCH";
+  | "SETTLEMENT_INVALID" | "SETTLEMENT_EXCEEDS_OPEN" | "SETTLEMENT_UNBALANCED" | "SETTLEMENT_RELEASE_INVALID" | "TAX_ENTRY_MISMATCH"
+  | "TAX_ENTRY_FILED" | "TAX_RETURN_INVALID";
 
 export interface LedgerError {
   code: ErrorCode;

@@ -1,5 +1,5 @@
 import type {
-  Account, AuditEntry, Book, DocumentState, ItemBalance, OpenItem, Settlement, TaxCode, TaxEntry, BookLayer, Currency, Dimension, DimensionValue, Entity, FiscalCalendar, FiscalPeriod, Id, IsoDate,
+  Account, AuditEntry, Book, DocumentState, ItemBalance, OpenItem, Settlement, TaxCode, TaxEntry, TaxReturn, BookLayer, Currency, Dimension, DimensionValue, Entity, FiscalCalendar, FiscalPeriod, Id, IsoDate,
   Item, Organization, Party, PeriodStatus, PostedJournal, PostingRecord, Principal, Proposal, Rate, ReopenRequest, SetupChange,
 } from "./model";
 
@@ -88,6 +88,9 @@ export interface CommitPlan {
   documentIds?: readonly Id[] | undefined;
   /** Open items the commit's lines name. */
   openItemIds?: readonly Id[] | undefined;
+  /** Tax entries and returns the commit files or pays, loaded under the locks. */
+  taxEntryIds?: readonly Id[] | undefined;
+  taxReturnIds?: readonly Id[] | undefined;
   /** Settlements the commit releases, loaded under the locks. */
   settlementIds?: readonly Id[] | undefined;
   /** Number sequences the commit may draw from, per locked document's entity. */
@@ -128,6 +131,12 @@ export interface CommitTx extends LedgerSetup {
   isReleased(settlementId: Id): boolean;
   addSettlement(settlement: Settlement): void;
   addTaxEntry(entry: TaxEntry): void;
+  /** The return an entry was filed in, if any. */
+  filedIn(entryId: Id): Id | undefined;
+  taxEntryExists(entryId: Id): boolean;
+  taxReturn(id: Id): TaxReturn | undefined;
+  addTaxReturn(r: TaxReturn): void;
+  markTaxReturnPaid(id: Id, postingId: Id): void;
 }
 
 export interface LedgerStore {

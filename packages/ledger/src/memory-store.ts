@@ -1,6 +1,6 @@
 import { ZERO_HASH } from "./canonical";
 import type {
-  Account, AuditEntry, Book, DocumentState, ItemBalance, OpenItem, Settlement, TaxCode, TaxEntry, BookLayer, Currency, Dimension, DimensionValue, Entity, FiscalCalendar, FiscalPeriod, Id, IsoDate,
+  Account, AuditEntry, Book, DocumentState, ItemBalance, OpenItem, Settlement, TaxCode, TaxEntry, TaxReturn, BookLayer, Currency, Dimension, DimensionValue, Entity, FiscalCalendar, FiscalPeriod, Id, IsoDate,
   Item, Organization, Party, PeriodStatus, PostedJournal, PostingRecord, Principal, Proposal, Rate, ReopenRequest, SetupChange,
 } from "./model";
 import type { BalanceRow, ChainHead, CommitPlan, CommitTx, LedgerSetup, LedgerStore } from "./store";
@@ -29,6 +29,8 @@ export class InMemoryLedgerStore implements LedgerStore {
   private readonly rates: Rate[] = [];
   private readonly taxCodes = new Map<string, TaxCode>();
   private readonly taxEntryList: TaxEntry[] = [];
+  private readonly taxReturns = new Map<Id, TaxReturn>();
+  private readonly filed = new Map<Id, Id>();
   /** Every code an account has ever had → that account (LED-13). */
   private readonly codes = new Map<string, Id>();
   private baseLayer: Id | undefined;
@@ -155,6 +157,10 @@ export class InMemoryLedgerStore implements LedgerStore {
   taxCodeExists(code: string): boolean { return this.taxCodes.has(code); }
   taxCode(code: string): TaxCode | undefined { return this.taxCodes.get(code); }
   allTaxEntries(): readonly TaxEntry[] { return this.taxEntryList; }
+  allTaxReturns(): readonly TaxReturn[] { return [...this.taxReturns.values()]; }
+  filedIn(entryId: Id): Id | undefined { return this.filed.get(entryId); }
+  taxEntryExists(entryId: Id): boolean { return this.taxEntryList.some((e) => e.id === entryId); }
+  taxReturn(id: Id): TaxReturn | undefined { return this.taxReturns.get(id); }
   codeOwner(code: string): Id | undefined { return this.codes.get(code); }
   periodStatuses(entityId: Id, periodId: Id, layerId: Id): readonly { module: string; status: PeriodStatus }[] {
     const prefix = `${entityId}|${periodId}|`;
@@ -256,6 +262,7 @@ export class InMemoryLedgerStore implements LedgerStore {
       totals: new Map<Id, ItemBalance>(),
       versions: new Map<string, unknown>(),
       taxEntries: [] as TaxEntry[],
+      returns: new Map<Id, TaxReturn>(),
     };
     const bump = (id: Id, tx: bigint, functional: bigint) => {
       const t = staged.totals.get(id) ?? store.itemBalance(id);
@@ -315,6 +322,22 @@ export class InMemoryLedgerStore implements LedgerStore {
         if (staged.taxEntries.some((x) => x.id === entry.id) || store.taxEntryList.some((x) => x.id === entry.id)) throw new Error(`Unique violation: tax entry ${entry.id}`);
         staged.taxEntries.push(deepFreeze(structuredClone(entry)));
       },
+      filedIn(entryId: Id) {
+        for (const r of staged.returns.values()) if (r.entryIds.includes(entryId)) return r.id;
+        return store.filed.get(entryId);
+      },
+      taxEntryExists(entryId: Id) { return staged.taxEntries.some((e) => e.id === entryId) || store.taxEntryExists(entryId); },
+      taxReturn(id: Id) { return staged.returns.get(id) ?? store.taxReturns.get(id); },
+      addTaxReturn(r: TaxReturn) {
+        if (this.taxReturn(r.id)) throw new Error(`Unique violation: tax return ${r.id}`);
+        for (const e of r.entryIds) if (this.filedIn(e)) throw new Error(`Unique violation: tax entry ${e} already filed`);
+        staged.returns.set(r.id, structuredClone(r));
+      },
+      markTaxReturnPaid(id: Id, postingId: Id) {
+        const r = this.taxReturn(id);
+        if (!r || r.status !== "filed") throw new Error("Unique violation: return already paid");
+        staged.returns.set(id, { ...structuredClone(r), status: "paid", remittancePostingId: postingId });
+      },
       saveDocumentVersion(id: Id, version: number, payload: unknown) {
         const k = `${id}#${version}`;
         if (staged.versions.has(k) || store.docVersions.has(k)) throw new Error(`Unique violation: document version ${k}`);
@@ -373,6 +396,10 @@ export class InMemoryLedgerStore implements LedgerStore {
     for (const [k, v] of staged.totals) this.itemTotals.set(k, v);
     for (const [k, v] of staged.versions) this.docVersions.set(k, v);
     for (const e of staged.taxEntries) this.taxEntryList.push(e);
+    for (const [id, r] of staged.returns) {
+      this.taxReturns.set(id, r);
+      for (const e of r.entryIds) this.filed.set(e, id);
+    }
     return result;
   }
 
