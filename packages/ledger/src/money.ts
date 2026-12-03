@@ -52,3 +52,21 @@ export function sum(values: Iterable<bigint>): bigint {
 export function abs(v: bigint): bigint {
   return v < 0n ? -v : v;
 }
+
+/**
+ * The shortest form of an exact decimal: no trailing fractional zeros and no
+ * bare point. "0.835000000000" and "0.8350" both become "0.835", so a rate
+ * read back from a numeric column hashes the same as the rate that was used.
+ */
+export function normalizeDecimal(text: string): string {
+  const d = parseDecimal(text);
+  let { digits, scale } = d;
+  while (scale > 0 && digits % 10n === 0n) {
+    digits /= 10n;
+    scale--;
+  }
+  const neg = digits < 0n;
+  const s = (neg ? -digits : digits).toString().padStart(scale + 1, "0");
+  const body = scale === 0 ? s : `${s.slice(0, s.length - scale)}.${s.slice(s.length - scale)}`;
+  return neg ? `-${body}` : body;
+}

@@ -52,9 +52,24 @@ export interface ChainHead {
   hash: string;
 }
 
-/** Writes allowed inside one commit. Everything here is append-only. */
+/** What a commit will touch, so a database store can lock and prefetch it. */
+export interface CommitPlan {
+  /** Entity chains to lock, taken in ID order. */
+  entityIds: readonly Id[];
+  /** Request keys the commit checks or inserts. */
+  keys: readonly { keyScope: string; key: string }[];
+  /** Journals the commit reads, such as the targets of reversals. */
+  journalIds: readonly Id[];
+}
+
+/**
+ * Reads and writes inside one commit. Reads are synchronous: the store has
+ * locked and loaded everything in the plan before the work runs, and setup
+ * reads come from a snapshot taken under the locks. Writes are append-only.
+ */
 export interface CommitTx extends LedgerSetup {
   findPosting(keyScope: string, key: string): PostingRecord | undefined;
+  findProposalByKey(keyScope: string, key: string): Proposal | undefined;
   chainHead(entityId: Id): ChainHead;
   isReversed(journalId: Id): boolean;
   journal(id: Id): PostedJournal | undefined;
@@ -64,16 +79,21 @@ export interface CommitTx extends LedgerSetup {
   saveProposal(proposal: Proposal): void;
 }
 
-export interface LedgerStore extends LedgerSetup {
-  findPosting(keyScope: string, key: string): PostingRecord | undefined;
-  findProposalByKey(keyScope: string, key: string): Proposal | undefined;
-  proposal(id: Id): Proposal | undefined;
-  journal(id: Id): PostedJournal | undefined;
-  isReversed(journalId: Id): boolean;
+export interface LedgerStore {
+  /** A consistent snapshot of the organization's setup. */
+  setup(): Promise<LedgerSetup>;
+  loadPosting(keyScope: string, key: string): Promise<PostingRecord | undefined>;
+  /** A waiting or posted proposal for this key. */
+  loadProposalByKey(keyScope: string, key: string): Promise<Proposal | undefined>;
+  loadProposal(id: Id): Promise<Proposal | undefined>;
+  loadJournal(id: Id): Promise<PostedJournal | undefined>;
+  loadIsReversed(journalId: Id): Promise<boolean>;
   /**
    * Runs `work` as one transaction: the organization lock in shared mode,
-   * then every entity chain it touches, held to the end (LED-14). If `work`
-   * throws, nothing it wrote is kept.
+   * then every entity chain in the plan, held to the end (LED-14). If `work`
+   * throws, nothing it wrote is kept. A duplicate request key or a second
+   * reversal of one journal throws an Error whose message starts with
+   * "Unique violation".
    */
-  commit<T>(entityIds: readonly Id[], work: (tx: CommitTx) => T): Promise<T>;
+  commit<T>(plan: CommitPlan, work: (tx: CommitTx) => T): Promise<T>;
 }

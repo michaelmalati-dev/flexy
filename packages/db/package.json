@@ -1,0 +1,17 @@
+{
+  "name": "@flexy/db",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "SQL migrations and the Postgres store for the posting engine. Plain Postgres only.",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@flexy/ledger": "workspace:*",
+    "pg": "^8.16.0"
+  },
+  "devDependencies": {
+    "@types/pg": "^8.15.0"
+  }
+}
