@@ -1,0 +1,10 @@
+{
+  "name": "@flexy/ledger",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "The ledger kernel: posting engine, invariants and hash chain. Plain TypeScript, no framework, no database calls inside rules.",
+  "exports": {
+    ".": "./src/index.ts"
+  }
+}

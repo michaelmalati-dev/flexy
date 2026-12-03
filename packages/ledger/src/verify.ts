@@ -1,0 +1,130 @@
+// Read-only checks and reports over the stored ledger. The checker reads only
+// what was stored, so it proves the invariants independently of the engine.
+
+import { ZERO_HASH } from "./canonical";
+import { journalHash } from "./engine";
+import type { Id, PostedJournal } from "./model";
+import { sum } from "./money";
+import type { BalanceRow } from "./store";
+
+export interface LedgerReader {
+  allJournals(): readonly PostedJournal[];
+  balanceRows(): readonly BalanceRow[];
+  dimensionSet(id: string): Readonly<Record<Id, Id>> | undefined;
+}
+
+export interface ChainVerification {
+  ok: boolean;
+  journalsChecked: number;
+  problems: { entityId: Id; sequenceNo: number; problem: string }[];
+}
+
+/**
+ * Recomputes every entity's hash chain from the stored journals (LED-2):
+ * gapless sequence numbers, each journal linking to the one before, and each
+ * stored hash matching its content.
+ */
+export function verifyChains(journals: readonly PostedJournal[]): ChainVerification {
+  const problems: ChainVerification["problems"] = [];
+  const byEntity = new Map<Id, PostedJournal[]>();
+  for (const j of journals) byEntity.set(j.entityId, [...(byEntity.get(j.entityId) ?? []), j]);
+  for (const [entityId, list] of byEntity) {
+    list.sort((a, b) => a.sequenceNo - b.sequenceNo);
+    let prev = ZERO_HASH;
+    list.forEach((j, i) => {
+      const at = (problem: string) => problems.push({ entityId, sequenceNo: j.sequenceNo, problem });
+      if (j.sequenceNo !== i + 1) at(`sequence gap: expected ${i + 1}`);
+      if (j.prevHash !== prev) at("does not link to the previous journal");
+      const { hash, ...rest } = j;
+      if (journalHash(rest) !== hash) at("content does not match its hash");
+      prev = j.hash;
+    });
+  }
+  return { ok: problems.length === 0, journalsChecked: journals.length, problems };
+}
+
+/**
+ * The nightly checker for the M1 invariants: 1 (balanced), 2 (one entity,
+ * layer, date and period per journal), 3 (balancing dimensions), 4 and 5
+ * (append-only, gapless, chained), 6 (integers only) and 11 (cache agrees).
+ */
+export function checkInvariants(reader: LedgerReader, balancingDimensionIds: readonly Id[] = []): string[] {
+  const failures: string[] = [];
+  const journals = reader.allJournals();
+
+  for (const j of journals) {
+    if (sum(j.lines.map((l) => l.functionalAmount)) !== 0n) failures.push(`journal ${j.id} unbalanced in functional`);
+    if (sum(j.lines.map((l) => l.reportingAmount)) !== 0n) failures.push(`journal ${j.id} unbalanced in reporting`);
+    for (const l of j.lines) {
+      for (const v of [l.txAmount, l.functionalAmount, l.reportingAmount]) {
+        if (typeof v !== "bigint") failures.push(`journal ${j.id} line ${l.lineNo} has a non-integer amount`);
+      }
+    }
+    if (j.type !== "migration") {
+      for (const dimId of balancingDimensionIds) {
+        const byValue = new Map<Id, bigint>();
+        for (const l of j.lines) {
+          const v = l.dimensions[dimId];
+          if (v !== undefined) byValue.set(v, (byValue.get(v) ?? 0n) + l.functionalAmount);
+        }
+        if ([...byValue.values()].some((x) => x !== 0n)) failures.push(`journal ${j.id} unbalanced by ${dimId}`);
+      }
+    }
+  }
+
+  const chain = verifyChains(journals);
+  for (const p of chain.problems) failures.push(`chain ${p.entityId} #${p.sequenceNo}: ${p.problem}`);
+
+  // Cache equals the sum of lines.
+  const expected = new Map<string, bigint[]>();
+  for (const j of journals) {
+    for (const l of j.lines) {
+      const key = [j.entityId, j.layerId, l.accountId, l.dimensionSetId, l.txCurrency, l.unit ?? "", j.periodId].join("|");
+      const e = expected.get(key) ?? [0n, 0n, 0n, 0n, 0n];
+      expected.set(key, [e[0]! + l.txAmount, e[1]! + l.functionalAmount, e[2]! + l.reportingAmount, e[3]! + (l.quantity ?? 0n), e[4]! + 1n]);
+    }
+  }
+  const rows = reader.balanceRows();
+  if (rows.length !== expected.size) failures.push(`cache has ${rows.length} rows, lines imply ${expected.size}`);
+  for (const r of rows) {
+    const key = [r.entityId, r.layerId, r.accountId, r.dimensionSetId, r.txCurrency, r.unit, r.periodId].join("|");
+    const e = expected.get(key);
+    const got = [r.txDebit - r.txCredit, r.functionalDebit - r.functionalCredit, r.reportingDebit - r.reportingCredit, r.quantity, BigInt(r.lineCount)];
+    if (!e || e.some((v, i) => v !== got[i])) failures.push(`cache row ${key} disagrees with the lines`);
+  }
+  return failures;
+}
+
+export interface TrialBalanceRow {
+  accountId: Id;
+  debit: bigint;
+  credit: bigint;
+}
+
+export interface TrialBalanceQuery {
+  entityIds?: readonly Id[] | undefined;
+  layerIds?: readonly Id[] | undefined;
+  periodIds?: readonly Id[] | undefined;
+  /** Dimension ID → value ID. Only lines carrying every pair are included. */
+  dimensions?: Readonly<Record<Id, Id>> | undefined;
+  amount?: "functional" | "reporting" | undefined;
+}
+
+/** Trial balance by entity, period, layer and dimension, read from the cache (LED-14). */
+export function trialBalance(reader: LedgerReader, q: TrialBalanceQuery = {}): TrialBalanceRow[] {
+  const net = new Map<Id, bigint>();
+  for (const r of reader.balanceRows()) {
+    if (q.entityIds && !q.entityIds.includes(r.entityId)) continue;
+    if (q.layerIds && !q.layerIds.includes(r.layerId)) continue;
+    if (q.periodIds && !q.periodIds.includes(r.periodId)) continue;
+    if (q.dimensions) {
+      const set = reader.dimensionSet(r.dimensionSetId) ?? {};
+      if (Object.entries(q.dimensions).some(([d, v]) => set[d] !== v)) continue;
+    }
+    const v = q.amount === "reporting" ? r.reportingDebit - r.reportingCredit : r.functionalDebit - r.functionalCredit;
+    net.set(r.accountId, (net.get(r.accountId) ?? 0n) + v);
+  }
+  return [...net.entries()]
+    .filter(([, v]) => v !== 0n)
+    .map(([accountId, v]) => ({ accountId, debit: v > 0n ? v : 0n, credit: v < 0n ? -v : 0n }));
+}

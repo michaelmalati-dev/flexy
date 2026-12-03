@@ -1,0 +1,15 @@
+# Netlify config for the demo (see docs/BUILD_PLAN.md, "Decisions already made").
+# apps/web and apps/api don't exist yet; they arrive with the first screens.
+# Until then a deploy publishes the placeholder page in apps/placeholder.
+
+[build]
+  command = "corepack enable && pnpm install --frozen-lockfile=false && pnpm typecheck && pnpm test"
+  publish = "apps/placeholder"
+
+[build.environment]
+  NODE_VERSION = "22"
+
+# Migrations on deploy: packages/db/scripts/migrate.sh applies every file in
+# packages/db/migrations in order against $DATABASE_URL and records each in
+# schema_migrations. It is wired into the build once the Netlify Database is
+# provisioned and DATABASE_URL is set for deploy contexts.
