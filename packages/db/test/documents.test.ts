@@ -3,7 +3,7 @@
 
 import { randomUUID } from "node:crypto";
 import { afterAll, describe, expect, it } from "vitest";
-import type { SetupCommand } from "@flexy/ledger";
+import { checkInvariants, verifyChains, type SetupCommand } from "@flexy/ledger";
 import { DocumentService } from "@flexy/documents";
 import { PgDocumentStore, allocateNumber } from "../src";
 import { DATABASE_URL, newOrg, scratchDatabase, type Org } from "./support";
@@ -48,7 +48,7 @@ if (!DATABASE_URL) {
       const o = await newOrg(db.pool);
       await withParties(o);
       const docs = new PgDocumentStore(db.pool, o.orgId);
-      const service = new DocumentService(docs);
+      const service = new DocumentService(docs, o.engine);
       const header = { entityId: o.ids.us!, partyId: ids.acme, documentDate: "2026-12-03" };
       const v1 = await service.saveDraft({ kind: "invoice", direction: "sales", principalId: o.ids.michael!, header, lines: [{ itemId: ids.consult, quantity: "3" }, { itemId: ids.widget, quantity: "2.5" }] });
       if (v1.status !== "saved") throw new Error(JSON.stringify(v1));
@@ -72,7 +72,7 @@ if (!DATABASE_URL) {
       const o = await newOrg(db.pool);
       await withParties(o);
       const docs = new PgDocumentStore(db.pool, o.orgId);
-      const service = new DocumentService(docs);
+      const service = new DocumentService(docs, o.engine);
       const d = await service.saveDraft({ kind: "invoice", direction: "purchase", principalId: o.ids.michael!, header: { entityId: o.ids.us!, partyId: ids.paperco, documentDate: "2026-12-03" }, lines: [{ description: "Paper", quantity: "1", unitPrice: "20" }] });
       if (d.status !== "saved") throw new Error(JSON.stringify(d));
       expect((await service.deleteDraft(d.documentId, 1)).status).toBe("saved");
@@ -95,6 +95,56 @@ if (!DATABASE_URL) {
       expect(rows).toEqual([{ org_id: a.orgId, name: "Acme Corp" }]);
       const audit = await db.pool.query("select count(*)::int as n from audit_log where org_id = $1 and request_key = 'steal'", [b.orgId]);
       expect(audit.rows[0]!.n).toBe(0);
+    });
+
+    it("approves in one commit: journal, number and open item together; once under concurrency", async () => {
+      const o = await newOrg(db.pool);
+      await withParties(o);
+      const docs = new PgDocumentStore(db.pool, o.orgId);
+      const service = new DocumentService(docs, o.engine);
+      const header = { entityId: o.ids.us!, partyId: ids.acme, documentDate: "2026-12-03" };
+      const d = await service.saveDraft({ kind: "invoice", direction: "sales", principalId: o.ids.michael!, header, lines: [{ itemId: ids.consult, quantity: "3" }] });
+      if (d.status !== "saved") throw new Error(JSON.stringify(d));
+
+      const [a, b] = await Promise.all([service.approve(d.documentId, 1, o.ids.michael!), service.approve(d.documentId, 1, o.ids.michael!)]);
+      expect([a, b].map((r) => (r.status === "saved" ? r.record.number : r.status))).toEqual(["INV-000001", "INV-000001"]);
+      const record = (await docs.loadDocument(d.documentId))!;
+      expect(record).toMatchObject({ status: "approved", number: "INV-000001", eventCount: 1 });
+      const j = (await docs.loadJournal(record.journalIds[0]!))!;
+      expect(j.lines.map((l) => [l.accountId, l.functionalAmount, l.subledgerKind ?? null])).toEqual([
+        [o.ids.receivables, 37500n, "receivables"], [o.ids.software, -37500n, null],
+      ]);
+      expect((await service.settlementState(d.documentId))!.items.map((i) => [i.original, i.open])).toEqual([[37500n, 37500n]]);
+
+      const u = await service.unapprove(d.documentId, 1, o.ids.michael!);
+      expect(u.status === "saved" && u.record).toMatchObject({ status: "draft", number: "INV-000001", eventCount: 2 });
+      expect((await docs.openItemsFor(d.documentId)).map((i) => i.open)).toEqual([0n]);
+      const again = await service.approve(d.documentId, 1, o.ids.michael!);
+      expect(again.status === "saved" && again.record.number).toBe("INV-000001");
+      const next = await service.saveDraft({ kind: "invoice", direction: "sales", principalId: o.ids.michael!, header, lines: [{ itemId: ids.consult, quantity: "1" }] });
+      const n2 = next.status === "saved" ? await service.approve(next.documentId, 1, o.ids.michael!) : next;
+      expect(n2.status === "saved" && n2.record.number).toBe("INV-000002");
+
+      const reader = await o.store.reader();
+      const setup = await o.store.setup();
+      expect(checkInvariants(Object.assign(reader, { account: (id: string) => setup.account(id) }))).toEqual([]);
+      expect(verifyChains(reader.allJournals()).ok).toBe(true);
+      const { rows } = await db.pool.query(
+        `select sum(l.functional_amount)::text as ledger,
+                (select sum(x.functional_amount)::text from journal_line x where x.org_id = $1 and x.subledger_record_id is not null) as items
+           from journal_line l where l.org_id = $1 and l.account_id = $2`, [o.orgId, o.ids.receivables]);
+      expect(rows[0]).toEqual({ ledger: "50000", items: "50000" });
+    });
+
+    it("refuses at the database a control-account line that names no item", async () => {
+      const o = await newOrg(db.pool);
+      const { rows } = await db.pool.query("select prosrc from pg_proc where proname = 'check_subledger_line'");
+      expect(rows).toHaveLength(1);
+      const r = await o.engine.submit({ mode: "post", key: "raw", principalId: o.ids.michael!, source: { type: "import" }, journals: [{
+        entityId: o.ids.us!, effectiveDate: "2026-12-03", lines: [
+          { accountId: o.ids.receivables!, amount: 100n, currency: "USD", taxCode: "OUT_OF_SCOPE" },
+          { accountId: o.ids.software!, amount: -100n, currency: "USD", taxCode: "OUT_OF_SCOPE" }] }] });
+      expect(r.status === "refused" && r.errors.map((e) => e.code)).toEqual(["SUBLEDGER_RECORD_MISSING"]);
     });
 
     it("numbers gaplessly under concurrency, and a rollback leaves no gap", async () => {

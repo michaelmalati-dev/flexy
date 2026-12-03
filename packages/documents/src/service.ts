@@ -2,13 +2,17 @@
 // version; numbers wait for approval; every field the system fills says where
 // its value came from. Approval, posting and open items arrive in slice 2.
 
-import { parseDecimal, pow10, roundDiv, uuidv7, type Id, type LedgerSetup, type Party, type PartyRole } from "@flexy/ledger";
+import {
+  parseDecimal, pow10, reversalDraft, roundDiv, sha256Hex, uuidv7,
+  type DraftLine, type Id, type LedgerError, type LedgerSetup, type OpenItem, type Party, type PartyRole,
+  type PostingEngine, type PostingResult,
+} from "@flexy/ledger";
 import {
   DOCUMENT_TYPES,
   type DocumentError, type DocumentHeader, type DocumentLine, type DocumentRecord, type DocumentResult,
-  type DocumentVersion, type FieldSource, type SaveDraftRequest,
+  type DocumentVersion, type FieldSource, type SaveDraftRequest, type SettlementState,
 } from "./model";
-import type { DocumentStore } from "./store";
+import type { DocumentStore, OpenItemBalance } from "./store";
 
 export interface DocumentServiceOptions {
   now?: () => string;
@@ -17,7 +21,7 @@ export interface DocumentServiceOptions {
 export class DocumentService {
   private readonly now: () => string;
 
-  constructor(private readonly store: DocumentStore, options: DocumentServiceOptions = {}) {
+  constructor(private readonly store: DocumentStore, private readonly engine: PostingEngine, options: DocumentServiceOptions = {}) {
     this.now = options.now ?? (() => new Date().toISOString());
   }
 
@@ -52,7 +56,8 @@ export class DocumentService {
       ? { ...existing, currentVersion: existing.currentVersion + 1 }
       : {
         id, kind: req.kind, direction: req.direction, entityId: req.header.entityId, status: "draft",
-        currentVersion: 1, flags: { sent: false, disputed: false, onHold: false }, createdBy: req.principalId, createdAt: at,
+        currentVersion: 1, journalIds: [], eventCount: 0, flags: { sent: false, disputed: false, onHold: false },
+        createdBy: req.principalId, createdAt: at,
       };
     const version: DocumentVersion = {
       documentId: id, version: record.currentVersion, header: built.header, lines: built.lines,
@@ -84,6 +89,102 @@ export class DocumentService {
     return this.move(documentId, version, "draft", "deleted", "NOT_A_DRAFT", "Only a draft can be deleted");
   }
 
+  // -------------------------------------------------------------------------
+  // Posting: approve, unapprove, void (slice 2)
+  // -------------------------------------------------------------------------
+
+  /**
+   * Approves a draft or submitted document. One commit posts its journal,
+   * issues its number and opens what is owed (invariant 12). Quotes and
+   * purchase orders post nothing to the actual ledger; they take a number.
+   * An AI agent's approval becomes a proposal, like any posting (AI-4).
+   */
+  async approve(documentId: Id, version: number, principalId: Id): Promise<DocumentResult> {
+    const r = await this.store.loadDocument(documentId);
+    if (!r) return refused({ code: "DOCUMENT_UNKNOWN", message: "No such document" });
+    if (r.status !== "draft" && r.status !== "submitted") return refused({ code: "NOT_A_DRAFT", message: `This document is already ${r.status}` });
+    if (r.currentVersion !== version) return refused({ code: "VERSION_STALE", message: "The document changed since you opened it" });
+    const v = (await this.store.loadVersion(documentId, version))!;
+    const s = await this.store.setup();
+    const type = DOCUMENT_TYPES[r.kind][r.direction]!;
+
+    const plan = postingPlan(s, r, v);
+    if ("errors" in plan) return { status: "refused", errors: plan.errors };
+
+    const result = await this.engine.submit({
+      mode: "post", key: `doc:${documentId}:${r.eventCount}:approve`, keyScope: "natural", principalId,
+      source: { type: `document.${r.kind}.${r.direction}`, id: documentId, version },
+      module: r.direction === "sales" ? "receivables" : "payables",
+      journals: plan.lines.length ? [{ entityId: r.entityId, effectiveDate: v.header.documentDate, description: plan.description, lines: plan.lines }] : [],
+      documentEvent: {
+        documentId, expect: { status: r.status, version, eventCount: r.eventCount }, status: "approved",
+        number: { key: type.prefix, prefix: type.prefix }, openItems: plan.openItems,
+      },
+    });
+    return this.afterPosting(documentId, result, plan.lineMap);
+  }
+
+  /** Approved → draft. Reverses the journal and keeps the number; refused once anything is settled. */
+  async unapprove(documentId: Id, version: number, principalId: Id): Promise<DocumentResult> {
+    return this.reverse(documentId, version, principalId, "draft", "unapprove");
+  }
+
+  /** Approved → voided, for good. Reverses the journal and keeps the number. */
+  async void(documentId: Id, version: number, principalId: Id): Promise<DocumentResult> {
+    return this.reverse(documentId, version, principalId, "voided", "void");
+  }
+
+  /** The settlement dial, worked out from the open item and never typed (DOC-3). */
+  async settlementState(documentId: Id): Promise<{ state: SettlementState; items: OpenItemBalance[] } | undefined> {
+    const r = await this.store.loadDocument(documentId);
+    if (!r || r.status !== "approved") return undefined;
+    const items = await this.store.openItemsFor(documentId);
+    const original = items.reduce((t, i) => t + abs(i.original), 0n);
+    const open = items.reduce((t, i) => t + abs(i.open), 0n);
+    return { state: open === 0n && original > 0n ? "paid" : open < original ? "part_paid" : "unpaid", items };
+  }
+
+  private async reverse(documentId: Id, version: number, principalId: Id, to: "draft" | "voided", event: string): Promise<DocumentResult> {
+    const r = await this.store.loadDocument(documentId);
+    if (!r) return refused({ code: "DOCUMENT_UNKNOWN", message: "No such document" });
+    if (r.status !== "approved") return refused({ code: "NOT_APPROVED", message: `Only an approved document can be ${event === "void" ? "voided" : "unapproved"}; this one is ${r.status}` });
+    if (r.currentVersion !== version) return refused({ code: "VERSION_STALE", message: "The document changed since you opened it" });
+    const items = await this.store.openItemsFor(documentId);
+    if (event === "unapprove" && items.some((i) => i.open !== i.original)) {
+      return refused({ code: "SETTLED", message: "Something is settled against this document; release it first, or void the document" });
+    }
+    const journals = [];
+    for (const id of r.journalIds) {
+      const j = await this.store.loadJournal(id);
+      if (j) journals.push(reversalDraft(j));
+    }
+    const result = await this.engine.submit({
+      mode: "post", key: `doc:${documentId}:${r.eventCount}:${event}`, keyScope: "natural", principalId,
+      source: { type: `document.${r.kind}.${r.direction}`, id: documentId, version },
+      module: r.direction === "sales" ? "receivables" : "payables",
+      journals,
+      documentEvent: { documentId, expect: { status: "approved", version, eventCount: r.eventCount }, status: to },
+    });
+    return this.afterPosting(documentId, result, (n) => n);
+  }
+
+  private async afterPosting(documentId: Id, result: PostingResult, lineMap: (journalLine: number) => number | undefined): Promise<DocumentResult> {
+    if (result.status === "refused") {
+      return {
+        status: "refused",
+        errors: result.errors.map((e: LedgerError) => ({
+          code: e.code, message: e.message, field: e.field,
+          line: e.line === undefined ? undefined : lineMap(e.line),
+        })),
+      };
+    }
+    if (result.status === "proposed") return { status: "proposed", documentId, proposalId: result.proposalId };
+    if (result.status === "valid") return refused({ code: "POSTING_REFUSED", message: "Nothing was posted" });
+    const record = (await this.store.loadDocument(documentId))!;
+    const current = (await this.store.loadVersion(documentId, record.currentVersion))!;
+    return { status: "saved", documentId, version: record.currentVersion, record, current };
+  }
+
   private async move(
     id: Id, version: number, from: DocumentRecord["status"], to: DocumentRecord["status"],
     code: DocumentError["code"], message: string,
@@ -101,6 +202,78 @@ export class DocumentService {
     const current = (await this.store.loadVersion(id, version))!;
     return { status: "saved", documentId: id, version, record: { ...r, status: to }, current };
   }
+}
+
+// ---------------------------------------------------------------------------
+// Posting rules (design: "What each document posts")
+// ---------------------------------------------------------------------------
+
+/** Tax codes that compute no tax. Codes with rates arrive with the tax slice (LED-15). */
+const NO_TAX = new Set(["OUT_OF_SCOPE", "EXEMPT"]);
+
+interface Plan {
+  lines: DraftLine[];
+  openItems: OpenItem[];
+  description: string;
+  /** Journal line number → document line number, for errors. */
+  lineMap: (journalLine: number) => number | undefined;
+}
+
+/**
+ * Builds the journal a document posts on approval. Invoices and supplier
+ * credits debit the control account; bills, credit notes and expense claims
+ * credit it. Every control line names the open item it opens.
+ */
+function postingPlan(s: LedgerSetup, r: DocumentRecord, v: DocumentVersion): Plan | { errors: DocumentError[] } {
+  const errors: DocumentError[] = [];
+  const label = DOCUMENT_TYPES[r.kind][r.direction]!.label;
+  if (r.kind === "quote" || r.kind === "order") {
+    // A promise: approval issues the number and posts nothing (purchase-order commitments come later).
+    return { lines: [], openItems: [], description: label, lineMap: () => undefined };
+  }
+  const party = v.header.partyId ? s.party(v.header.partyId) : undefined;
+  if (!party) errors.push({ code: "PARTY_REQUIRED", message: `A ${label.toLowerCase()} needs a ${r.direction === "sales" ? "customer" : r.kind === "expense_claim" ? "employee" : "supplier"}`, field: "partyId" });
+  const wanted = r.direction === "sales" ? "customer" : r.kind === "expense_claim" ? "employee" : "supplier";
+  const role = party?.roles.find((x) => x.role === wanted);
+  if (party && !role) errors.push({ code: "PARTY_ROLE_MISSING", message: `${party.name} isn't set up as a ${wanted}`, field: "partyId" });
+  if (v.lines.length === 0 || v.subtotal === 0n) errors.push({ code: "DOCUMENT_EMPTY", message: "Add at least one line with an amount" });
+  for (const l of v.lines) {
+    if (!l.accountId) errors.push({ code: "ACCOUNT_REQUIRED", message: "Choose an account or an item", line: l.lineNo, field: "accountId" });
+    if (l.taxCode && !NO_TAX.has(l.taxCode)) {
+      errors.push({ code: "TAX_NOT_READY", message: `Tax code ${l.taxCode} computes tax, which arrives with the tax slice`, line: l.lineNo, field: "taxCode" });
+    }
+  }
+  if (errors.length || !party || !role) return { errors };
+
+  const control = s.account(role.controlAccountId)!;
+  // Receivable-side documents debit the control account; payable-side ones credit it.
+  const debitsControl = (r.kind === "invoice" && r.direction === "sales") || (r.kind === "credit_note" && r.direction === "purchase");
+  const sign = debitsControl ? 1n : -1n;
+  const item: OpenItem = {
+    // Derived from the document and event, so a retried approval is the same request and replays.
+    id: derivedUuid(`open-item:${r.id}:${r.eventCount}`), entityId: r.entityId, partyId: party.id, controlAccountId: control.id, subledger: control.controlSubledger!,
+    currency: v.header.currency, documentId: r.id, dueDate: v.header.dueDate, openedOn: v.header.documentDate,
+  };
+  const lines: DraftLine[] = [
+    { accountId: control.id, amount: sign * v.subtotal, currency: v.header.currency, partyId: party.id, subledgerRecordId: item.id, taxCode: "OUT_OF_SCOPE" },
+    ...v.lines.map((l): DraftLine => ({
+      accountId: l.accountId!, amount: -sign * l.amount, currency: v.header.currency, dimensions: l.dimensions,
+      taxCode: l.taxCode, description: l.description || undefined,
+    })),
+  ];
+  return {
+    lines, openItems: [item], description: `${label} · ${party.name}`,
+    lineMap: (n) => (n <= 1 ? undefined : n - 1),
+  };
+}
+
+function abs(x: bigint): bigint { return x < 0n ? -x : x; }
+
+/** A stable UUID-shaped ID from a name (version 8, the custom variant). */
+function derivedUuid(name: string): string {
+  const h = sha256Hex(name);
+  const variant = ((parseInt(h[16]!, 16) & 0x3) | 0x8).toString(16);
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-8${h.slice(13, 16)}-${variant}${h.slice(17, 20)}-${h.slice(20, 32)}`;
 }
 
 /** The display number for a sequence value, such as INV-000042. */

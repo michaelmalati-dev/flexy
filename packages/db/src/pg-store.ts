@@ -14,7 +14,7 @@
 
 import {
   InMemoryLedgerStore, normalizeDecimal,
-  type AuditEntry, type BalanceRow, type ChainHead, type CommitPlan, type CommitTx, type Id, type LedgerReader,
+  type AuditEntry, type BalanceRow, type ChainHead, type CommitPlan, type CommitTx, type DocumentState, type Id, type LedgerReader, type OpenItem,
   type LedgerSetup, type LedgerStore, type PostedJournal, type PostedLine, type PostingRecord,
   type PartyRole, type Proposal, type Rate, type SetupChange,
 } from "@flexy/ledger";
@@ -147,6 +147,32 @@ export class PgLedgerStore implements LedgerStore {
       }
       const journals = new Map((await loadJournals(client, this.orgId, plan.journalIds)).map((j) => [j.id, j]));
       const reversed = await reversedAmong(client, this.orgId, plan.journalIds);
+      // Documents the commit moves, locked, and the number sequences they draw from (invariant 12).
+      const documents = new Map<Id, DocumentState>();
+      if (plan.documentIds?.length) {
+        const { rows } = await client.query(
+          `select id, entity_id, status, current_version, number, to_json(journal_ids) as journal_ids, event_count
+             from document where org_id = $1 and id = any($2::uuid[]) order by id for update`, [this.orgId, plan.documentIds]);
+        for (const r of rows) {
+          documents.set(str(r.id), {
+            id: str(r.id), entityId: str(r.entity_id), status: str(r.status), version: Number(r.current_version),
+            number: opt(r.number), journalIds: (r.journal_ids as string[] | null) ?? [], eventCount: Number(r.event_count),
+          });
+        }
+      }
+      const sequences = new Map<string, { entityId: Id; key: string; value: number; start: number }>();
+      for (const entityId of [...new Set([...documents.values()].map((d) => d.entityId))].sort()) {
+        for (const key of [...(plan.numberKeys ?? [])].sort()) {
+          await client.query(
+            "insert into number_sequence (org_id, entity_id, key) values ($1, $2, $3) on conflict (entity_id, key) do nothing",
+            [this.orgId, entityId, key]);
+          const { rows } = await client.query(
+            "select last_value from number_sequence where entity_id = $1 and key = $2 for update", [entityId, key]);
+          const value = Number(rows[0]!.last_value);
+          sequences.set(`${entityId}\u0000${key}`, { entityId, key, value, start: value });
+        }
+      }
+      const openItems = new Map((await loadOpenItems(client, this.orgId, plan.openItemIds ?? [])).map((i) => [i.id, i]));
       const commands = new Map<string, AuditEntry>();
       if (plan.commandKey) {
         const [prior] = await loadAudit(client, this.orgId, "and key_scope = $2 and request_key = $3",
@@ -162,6 +188,8 @@ export class PgLedgerStore implements LedgerStore {
         proposals: [] as Proposal[],
         audit: [] as AuditEntry[],
         setup: [] as SetupChange[],
+        documents: new Map<Id, DocumentState>(),
+        openItems: [] as OpenItem[],
       };
       const tx: CommitTx = Object.assign(Object.create(setup) as LedgerSetup, {
         findPosting: (keyScope: string, key: string) => postings.get(keyOf(keyScope, key)),
@@ -207,6 +235,24 @@ export class PgLedgerStore implements LedgerStore {
           writes.audit.push(a);
         },
         applySetup: (change: SetupChange) => { writes.setup.push(change); },
+        documentState: (id: Id) => documents.get(id),
+        setDocumentState: (state: DocumentState) => {
+          if (!documents.has(state.id)) throw new Error("That document was not locked for this commit");
+          documents.set(state.id, state);
+          writes.documents.set(state.id, state);
+        },
+        allocateNumber: (entityId: Id, key: string) => {
+          const seq = sequences.get(`${entityId}\u0000${key}`);
+          if (!seq) throw new Error("That number sequence was not locked for this commit");
+          seq.value += 1;
+          return seq.value;
+        },
+        openItem: (id: Id) => openItems.get(id),
+        addOpenItem: (item: OpenItem) => {
+          if (openItems.has(item.id)) throw new Error("Unique violation: open item already exists");
+          openItems.set(item.id, item);
+          writes.openItems.push(item);
+        },
       });
 
       const result = work(tx);
@@ -218,7 +264,26 @@ export class PgLedgerStore implements LedgerStore {
         await client.query("insert into journal_text (digest, org_id, salt, body) values ($1, $2, $3, $4)",
           [t.digest, this.orgId, t.salt, t.body]);
       }
+      // Open items go before the lines that name them.
+      for (const i of writes.openItems) {
+        await client.query(
+          `insert into open_item (id, org_id, entity_id, party_id, control_account_id, subledger, currency, document_id, due_date, opened_on)
+           values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+          [i.id, this.orgId, i.entityId, i.partyId, i.controlAccountId, i.subledger, i.currency, i.documentId ?? null,
+           i.dueDate ?? null, i.openedOn]);
+      }
       for (const j of writes.journals) await insertJournal(client, this.orgId, j);
+      for (const seq of sequences.values()) {
+        if (seq.value !== seq.start) {
+          await client.query("update number_sequence set last_value = $3 where entity_id = $1 and key = $2",
+            [seq.entityId, seq.key, seq.value]);
+        }
+      }
+      for (const d of writes.documents.values()) {
+        await client.query(
+          `update document set status = $3, number = $4, journal_ids = $5::uuid[], event_count = $6
+            where org_id = $1 and id = $2`, [this.orgId, d.id, d.status, d.number ?? null, [...d.journalIds], d.eventCount]);
+      }
       for (const [entityId, h] of heads) {
         await client.query("update entity_chain set last_sequence_no = $2, last_hash = $3 where entity_id = $1",
           [entityId, h.sequenceNo, h.hash]);
@@ -463,7 +528,7 @@ async function loadDimensionSets(c: SqlClient, ids: readonly string[]): Promise<
   return sets;
 }
 
-async function loadJournals(c: SqlClient, orgId: Id, ids: readonly Id[]): Promise<PostedJournal[]> {
+export async function loadJournals(c: SqlClient, orgId: Id, ids: readonly Id[]): Promise<PostedJournal[]> {
   if (ids.length === 0) return [];
   const { rows: heads } = await c.query(
     `select id, posting_id, entity_id, book_layer_id, sequence_no, effective_date::text, period_id,
@@ -477,7 +542,8 @@ async function loadJournals(c: SqlClient, orgId: Id, ids: readonly Id[]): Promis
             functional_rate::text, functional_rate_type, functional_rate_source, functional_rate_date::text,
             functional_scale, functional_amount,
             reporting_rate::text, reporting_rate_type, reporting_rate_source, reporting_rate_date::text,
-            reporting_scale, reporting_amount, tax_code, quantity, quantity_scale, unit, description_digest, engine_line
+            reporting_scale, reporting_amount, tax_code, quantity, quantity_scale, unit, description_digest, engine_line,
+            subledger_kind, subledger_record_id
        from journal_line where org_id = $1 and journal_id = any($2::uuid[]) order by journal_id, line_no`, [orgId, ids]);
   const sets = await loadDimensionSets(c, lineRows.map((r) => str(r.dimension_set_id)));
   const byJournal = new Map<Id, PostedLine[]>();
@@ -497,6 +563,7 @@ async function loadJournals(c: SqlClient, orgId: Id, ids: readonly Id[]): Promis
       quantityScale: r.quantity_scale === null ? undefined : Number(r.quantity_scale),
       unit: opt(r.unit), descriptionDigest: opt(r.description_digest),
       engineLine: opt(r.engine_line) as PostedLine["engineLine"],
+      subledgerKind: opt(r.subledger_kind), subledgerRecordId: opt(r.subledger_record_id),
     };
     byJournal.set(str(r.journal_id), [...(byJournal.get(str(r.journal_id)) ?? []), line]);
   }
@@ -515,6 +582,23 @@ async function loadJournals(c: SqlClient, orgId: Id, ids: readonly Id[]): Promis
     lines: byJournal.get(str(h.id)) ?? [],
   }]));
   return ids.flatMap((id) => (byId.has(id) ? [byId.get(id)!] : []));
+}
+
+/** Open items by ID. */
+export async function loadOpenItems(c: SqlClient, orgId: Id, ids: readonly Id[]): Promise<OpenItem[]> {
+  if (!ids.length) return [];
+  const { rows } = await c.query(
+    `select id, entity_id, party_id, control_account_id, subledger, currency, document_id, due_date::text, opened_on::text
+       from open_item where org_id = $1 and id = any($2::uuid[])`, [orgId, ids]);
+  return rows.map(toOpenItem);
+}
+
+export function toOpenItem(r: Record<string, unknown>): OpenItem {
+  return {
+    id: str(r.id), entityId: str(r.entity_id), partyId: str(r.party_id), controlAccountId: str(r.control_account_id),
+    subledger: str(r.subledger), currency: str(r.currency).trim(), documentId: opt(r.document_id),
+    dueDate: opt(r.due_date), openedOn: str(r.opened_on),
+  };
 }
 
 async function insertJournal(c: SqlClient, orgId: Id, j: PostedJournal): Promise<void> {
@@ -544,9 +628,9 @@ async function insertJournal(c: SqlClient, orgId: Id, j: PostedJournal): Promise
                                  functional_scale, functional_amount,
                                  reporting_rate, reporting_rate_type, reporting_rate_source, reporting_rate_date,
                                  reporting_scale, reporting_amount, tax_code, quantity, quantity_scale, unit,
-                                 description_digest, engine_line)
+                                 description_digest, engine_line, subledger_kind, subledger_record_id)
        values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20,
-               $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32)`,
+               $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34)`,
       [l.id, j.id, l.lineNo, orgId, j.entityId, j.layerId, j.periodId, j.effectiveDate, l.accountId, l.dimensionSetId,
        l.partyId ?? null, l.txCurrency, l.txScale, String(l.txAmount),
        l.functionalRate?.rate ?? null, l.functionalRate?.type ?? null, l.functionalRate?.source ?? null, l.functionalRate?.date ?? null,
@@ -554,7 +638,7 @@ async function insertJournal(c: SqlClient, orgId: Id, j: PostedJournal): Promise
        l.reportingRate?.rate ?? null, l.reportingRate?.type ?? null, l.reportingRate?.source ?? null, l.reportingRate?.date ?? null,
        l.reportingScale, String(l.reportingAmount), l.taxCode,
        l.quantity === undefined ? null : String(l.quantity), l.quantityScale ?? null, l.unit ?? null,
-       l.descriptionDigest ?? null, l.engineLine ?? null]);
+       l.descriptionDigest ?? null, l.engineLine ?? null, l.subledgerKind ?? null, l.subledgerRecordId ?? null]);
   }
 }
 

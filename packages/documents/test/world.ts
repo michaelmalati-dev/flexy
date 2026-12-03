@@ -1,0 +1,48 @@
+// Shared setup for the documents tests: the ledger fixture company plus a
+// payables account, four parties and two items, all made by audited commands.
+
+import { CommandEngine, PostingEngine, type SetupCommand } from "@flexy/ledger";
+import { DocumentService, InMemoryDocumentStore, type Direction, type DocumentKind, type SaveDraftRequest } from "../src";
+import { A, DEPT, MICHAEL, SALES_DEPT, US, setup } from "../../ledger/test/fixtures";
+
+export const AP = "acct-2000";
+export const ACME = "party-acme", PAPERCO = "party-paperco", BOTH = "party-both", ANN = "party-ann";
+export const CONSULT = "item-consult", WIDGET = "item-widget";
+
+export async function world() {
+  const { store } = setup();
+  const commands = new CommandEngine(store);
+  let n = 0;
+  const cmd = (command: SetupCommand) => commands.execute({ key: `c${n++}`, principalId: MICHAEL, command });
+  const must = async (command: SetupCommand) => {
+    const r = await cmd(command);
+    if (r.status !== "done") throw new Error(`${command.type}: ${JSON.stringify(r)}`);
+  };
+  await must({ type: "account.create", account: { id: AP, code: "2000", name: "Accounts payable", type: "liability", statistical: false, activeFrom: "2020-01-01", dimensionRules: {}, controlSubledger: "payables" } });
+  await must({ type: "party.create", party: { id: ACME, name: "Acme Corp", email: "ap@acme.example", roles: [
+    { role: "customer", controlAccountId: A.receivables, termsDays: 30, defaultDimensions: { [DEPT]: SALES_DEPT } },
+  ] } });
+  await must({ type: "party.create", party: { id: PAPERCO, name: "PaperCo", taxId: "12-3456789", roles: [
+    { role: "supplier", controlAccountId: AP, termsDays: 15, defaultAccountId: A.supplies, defaultTaxCode: "EXEMPT" },
+  ] } });
+  await must({ type: "party.create", party: { id: BOTH, name: "Northwind", roles: [
+    { role: "customer", controlAccountId: A.receivables, termsDays: 10 },
+    { role: "supplier", controlAccountId: AP, termsDays: 45 },
+  ] } });
+  await must({ type: "party.create", party: { id: ANN, name: "Ann Lee", roles: [{ role: "employee", controlAccountId: AP, termsDays: 0 }] } });
+  await must({ type: "item.create", item: { id: CONSULT, code: "CONSULT", name: "Consulting hour", unit: "hour", salePrice: "125.00", currency: "USD", incomeAccountId: A.software, salesTaxCode: "OUT_OF_SCOPE", tracked: false } });
+  await must({ type: "item.create", item: { id: WIDGET, code: "WIDGET", name: "Widget", unit: "each", salePrice: "0.125", purchasePrice: "0.08", currency: "USD", incomeAccountId: A.software, expenseAccountId: A.supplies, tracked: true } });
+
+  const docs = new InMemoryDocumentStore(store);
+  const engine = new PostingEngine(store);
+  const service = new DocumentService(docs, engine, { now: () => "2026-12-03T20:00:00.000Z" });
+  const draft = (kind: DocumentKind, direction: Direction, extra: Partial<SaveDraftRequest> = {}) =>
+    service.saveDraft({
+      kind, direction, principalId: MICHAEL,
+      header: { entityId: US, partyId: direction === "sales" ? ACME : kind === "expense_claim" ? ANN : PAPERCO, documentDate: "2026-12-03" },
+      lines: direction === "sales" ? [{ itemId: CONSULT, quantity: "3" }] : [{ accountId: A.supplies, description: "Paper", quantity: "3", unitPrice: "125.00" }],
+      ...extra,
+    });
+  return { store, cmd, docs, service, draft, engine };
+}
+

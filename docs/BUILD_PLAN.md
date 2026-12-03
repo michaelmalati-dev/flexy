@@ -33,7 +33,7 @@ Still open (don't build around a guess): businesses that fit no pack, AI posting
 | Language | TypeScript everywhere (strict mode) | One language for engine, API and UI |
 | Monorepo | pnpm workspaces | Engine stays separate from web and API |
 | Ledger engine | `packages/ledger`: plain TypeScript, no framework, no database calls inside rules | Testable in isolation; the same engine serves UI, API, imports and AI |
-| Database access | `packages/db`: Drizzle ORM schema plus hand-written SQL migrations | Portable between Netlify Database and Supabase |
+| Database access | `packages/db`: hand-written SQL migrations and a plain-SQL store behind the engine's store interface, using `pg` (no ORM; Drizzle dropped Dec 3) | Portable between Netlify Database and Supabase |
 | API | `apps/api`: Netlify Functions at first (HTTP + JSON), moved to a long-running service with Supabase | Long batch jobs (imports, month-end) will outgrow function time limits |
 | Web | `apps/web`: React with Vite, styled to match the mockups (Inter, indigo #4F46E5, the sidebar and top bar shown there) | Matches the approved designs |
 | Tests | Vitest, plus property tests (fast-check) for the engine | Every journal must balance under random input |

@@ -1,5 +1,5 @@
 import type {
-  Account, AuditEntry, Book, BookLayer, Currency, Dimension, DimensionValue, Entity, FiscalCalendar, FiscalPeriod, Id, IsoDate,
+  Account, AuditEntry, Book, DocumentState, OpenItem, BookLayer, Currency, Dimension, DimensionValue, Entity, FiscalCalendar, FiscalPeriod, Id, IsoDate,
   Item, Organization, Party, PeriodStatus, PostedJournal, PostingRecord, Principal, Proposal, Rate, ReopenRequest, SetupChange,
 } from "./model";
 
@@ -82,6 +82,12 @@ export interface CommitPlan {
   auditScopes?: readonly (Id | null)[] | undefined;
   /** A command's key, loaded under the locks for replay. */
   commandKey?: { keyScope: string; key: string } | undefined;
+  /** Documents the commit moves, locked for the commit (invariant 12). */
+  documentIds?: readonly Id[] | undefined;
+  /** Open items the commit's lines name. */
+  openItemIds?: readonly Id[] | undefined;
+  /** Number sequences the commit may draw from, per locked document's entity. */
+  numberKeys?: readonly string[] | undefined;
 }
 
 /**
@@ -103,6 +109,12 @@ export interface CommitTx extends LedgerSetup {
   auditHead(scopeEntityId: Id | undefined): ChainHead;
   appendAudit(entry: AuditEntry): void;
   applySetup(change: SetupChange): void;
+  documentState(id: Id): DocumentState | undefined;
+  setDocumentState(state: DocumentState): void;
+  /** The next number in a gapless sequence per entity and key, inside this commit. */
+  allocateNumber(entityId: Id, key: string): number;
+  openItem(id: Id): OpenItem | undefined;
+  addOpenItem(item: OpenItem): void;
 }
 
 export interface LedgerStore {
