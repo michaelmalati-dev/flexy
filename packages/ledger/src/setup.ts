@@ -1,5 +1,5 @@
 import { sha256Hex } from "./canonical";
-import type { FiscalPeriod, Id, IsoDate } from "./model";
+import type { CalendarKind, FiscalPeriod, Id, IsoDate, WeekYear } from "./model";
 
 /**
  * A dimension set's ID is the SHA-256 of its sorted "dimensionId=valueId"
@@ -63,4 +63,40 @@ export function buildMonthlyCalendar(calendarId: Id, fiscalYear: number, startMo
 
 export function isActiveOn(date: IsoDate, from: IsoDate, to?: IsoDate): boolean {
   return date >= from && (to === undefined || date <= to);
+}
+
+const WEEK_PATTERNS: Record<Exclude<CalendarKind, "monthly">, number[]> = {
+  "4-4-5": [4, 4, 5, 4, 4, 5, 4, 4, 5, 4, 4, 5],
+  "4-5-4": [4, 5, 4, 4, 5, 4, 4, 5, 4, 4, 5, 4],
+  "5-4-4": [5, 4, 4, 5, 4, 4, 5, 4, 4, 5, 4, 4],
+  "13x4": [4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4],
+};
+
+/**
+ * A week-based fiscal year: periods of whole weeks in the calendar's pattern,
+ * with a 53rd week added to the last period, then an adjustment period that
+ * shares the year-end date (CLS-1).
+ */
+export function buildWeekCalendar(calendarId: Id, kind: Exclude<CalendarKind, "monthly">, year: WeekYear): FiscalPeriod[] {
+  const weeks = [...WEEK_PATTERNS[kind]];
+  if (year.weeks === 53) weeks[weeks.length - 1]! += 1;
+  const periods: FiscalPeriod[] = [];
+  let start = year.start;
+  weeks.forEach((w, i) => {
+    const end = shift(start, w * 7 - 1);
+    periods.push({ id: `${calendarId}:${year.fiscalYear}:${i + 1}`, calendarId, fiscalYear: year.fiscalYear, number: i + 1, kind: "normal", start, end });
+    start = shift(end, 1);
+  });
+  const yearEnd = periods.at(-1)!.end;
+  periods.push({
+    id: `${calendarId}:${year.fiscalYear}:${weeks.length + 1}`, calendarId, fiscalYear: year.fiscalYear,
+    number: weeks.length + 1, kind: "adjustment", start: yearEnd, end: yearEnd,
+  });
+  return periods;
+}
+
+function shift(date: IsoDate, days: number): IsoDate {
+  const d = new Date(`${date}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
 }

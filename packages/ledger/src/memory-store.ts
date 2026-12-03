@@ -1,7 +1,7 @@
 import { ZERO_HASH } from "./canonical";
 import type {
   Account, AuditEntry, Book, BookLayer, Currency, Dimension, DimensionValue, Entity, FiscalCalendar, FiscalPeriod, Id, IsoDate,
-  Organization, PeriodStatus, PostedJournal, PostingRecord, Principal, Proposal, Rate, SetupChange,
+  Organization, PeriodStatus, PostedJournal, PostingRecord, Principal, Proposal, Rate, ReopenRequest, SetupChange,
 } from "./model";
 import type { BalanceRow, ChainHead, CommitPlan, CommitTx, LedgerSetup, LedgerStore } from "./store";
 
@@ -22,6 +22,8 @@ export class InMemoryLedgerStore implements LedgerStore {
   private readonly calendars = new Map<Id, FiscalCalendar>();
   private readonly periodsById = new Map<Id, FiscalPeriod>();
   private readonly statuses = new Map<string, PeriodStatus>();
+  private readonly lockHolders = new Map<string, Id>();
+  private readonly reopenRequests = new Map<Id, ReopenRequest>();
   private readonly rates: Rate[] = [];
   private readonly taxCodes = new Set<string>();
   /** Every code an account has ever had → that account (LED-13). */
@@ -71,10 +73,14 @@ export class InMemoryLedgerStore implements LedgerStore {
   addDimensionValue(v: DimensionValue): this { this.dimValues.set(v.id, v); return this; }
   addCalendar(c: FiscalCalendar): this { this.calendars.set(c.id, c); return this; }
   addPeriods(ps: readonly FiscalPeriod[]): this { for (const p of ps) this.periodsById.set(p.id, p); return this; }
-  setPeriodStatus(entityId: Id, periodId: Id, status: PeriodStatus, module = "gl", layerId?: Id): this {
-    this.statuses.set(statusKey(entityId, periodId, module, layerId ?? this.baseLayerId()), status);
+  setPeriodStatus(entityId: Id, periodId: Id, status: PeriodStatus, module = "gl", layerId?: Id, lockHolderId?: Id): this {
+    const key = statusKey(entityId, periodId, module, layerId ?? this.baseLayerId());
+    this.statuses.set(key, status);
+    if (lockHolderId) this.lockHolders.set(key, lockHolderId);
+    else this.lockHolders.delete(key);
     return this;
   }
+  addReopenRequest(r: ReopenRequest): this { this.reopenRequests.set(r.id, r); return this; }
   addRate(r: Rate): this { this.rates.push(r); return this; }
   addTaxCode(code: string): this { this.taxCodes.add(code); return this; }
 
@@ -114,6 +120,10 @@ export class InMemoryLedgerStore implements LedgerStore {
   periodStatus(entityId: Id, periodId: Id, module: string, layerId: Id): PeriodStatus {
     return this.statuses.get(statusKey(entityId, periodId, module, layerId)) ?? "not_yet_open";
   }
+  periodLockHolder(entityId: Id, periodId: Id, module: string, layerId: Id): Id | undefined {
+    return this.lockHolders.get(statusKey(entityId, periodId, module, layerId));
+  }
+  reopenRequest(id: Id): ReopenRequest | undefined { return this.reopenRequests.get(id); }
   rate(from: string, to: string, date: IsoDate): Rate | undefined {
     let best: Rate | undefined;
     for (const r of this.rates) {
@@ -277,7 +287,8 @@ export class InMemoryLedgerStore implements LedgerStore {
       case "accountCode": this.codes.set(c.code, c.accountId); break;
       case "dimension": this.dims.set(c.dimension.id, c.dimension); break;
       case "dimensionValue": this.dimValues.set(c.value.id, c.value); break;
-      case "periodStatus": this.statuses.set(statusKey(c.entityId, c.periodId, c.module, c.layerId), c.status); break;
+      case "periodStatus": this.setPeriodStatus(c.entityId, c.periodId, c.status, c.module, c.layerId, c.lockHolderId); break;
+      case "reopenRequest": this.addReopenRequest(c.request); break;
       case "rate": this.rates.push(c.rate); break;
       case "taxCode": this.taxCodes.add(c.code); break;
       case "calendar": this.addCalendar(c.calendar); break;

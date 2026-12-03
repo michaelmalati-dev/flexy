@@ -99,12 +99,37 @@ export interface DimensionValue {
   version: number;
 }
 
+export type CalendarKind = "monthly" | "4-4-5" | "4-5-4" | "5-4-4" | "13x4";
+
 export interface FiscalCalendar {
   id: Id;
   name: string;
-  kind: "monthly";
-  /** 1 = the fiscal year is the calendar year; 7 = it starts in July. */
+  kind: CalendarKind;
+  /** Monthly calendars: 1 = the fiscal year is the calendar year; 7 = it starts in July. */
   startMonth: number;
+}
+
+/** A week-based fiscal year: where it starts and whether it has 52 or 53 weeks. */
+export interface WeekYear {
+  fiscalYear: number;
+  start: IsoDate;
+  weeks: 52 | 53;
+}
+
+/** A request to reopen a closed period, waiting on the period's lock holder (CLS-2). */
+export interface ReopenRequest {
+  id: Id;
+  entityId: Id;
+  periodId: Id;
+  module: string;
+  layerId: Id;
+  /** The status the period returns to. */
+  status: "open" | "soft_closed";
+  reason: string;
+  requestedBy: Id;
+  lockHolderId: Id;
+  state: "waiting" | "approved" | "rejected";
+  decidedBy?: Id | undefined;
 }
 
 export interface FiscalPeriod {
@@ -332,12 +357,21 @@ export type SetupCommand =
   | { type: "dimension.create"; dimension: Dimension }
   | { type: "dimensionValue.create"; value: Omit<DimensionValue, "version"> }
   | { type: "dimensionValue.update"; valueId: Id; changes: Partial<Pick<DimensionValue, "name" | "activeTo" | "acceptsPostings">> }
-  | { type: "period.setStatus"; entityId: Id; periodId: Id; module: string; layerId?: Id | undefined; status: PeriodStatus }
+  /**
+   * Closing records a lock holder: the closer, or the person named (such as
+   * the client's accountant). Only the lock holder can reopen a closed period.
+   */
+  | { type: "period.setStatus"; entityId: Id; periodId: Id; module: string; layerId?: Id | undefined; status: PeriodStatus; lockHolderId?: Id | undefined }
+  /** Anyone else asks the lock holder to reopen (CLS-2). */
+  | { type: "period.requestReopen"; requestId: Id; entityId: Id; periodId: Id; module: string; layerId?: Id | undefined; status: "open" | "soft_closed"; reason: string }
+  | { type: "period.decideReopen"; requestId: Id; decision: "approve" | "reject" }
   | { type: "rate.add"; rate: Rate }
   | { type: "taxCode.create"; code: string; name: string }
   /** Monthly calendars in M1; 4-4-5 and 13-period calendars come later. */
-  | { type: "calendar.create"; calendar: FiscalCalendar; fiscalYears: readonly number[] }
-  | { type: "calendar.addYear"; calendarId: Id; fiscalYear: number }
+  /** Monthly calendars take fiscalYears; week-based calendars take weekYears. */
+  | { type: "calendar.create"; calendar: FiscalCalendar; fiscalYears?: readonly number[] | undefined; weekYears?: readonly WeekYear[] | undefined }
+  /** Week-based years default to starting the day after the last year ends, with 52 weeks. */
+  | { type: "calendar.addYear"; calendarId: Id; fiscalYear: number; start?: IsoDate | undefined; weeks?: 52 | 53 | undefined }
   | { type: "entity.create"; entity: Entity }
   | { type: "layer.create"; layer: BookLayer }
   | { type: "book.create"; book: Book }
@@ -357,7 +391,8 @@ export type SetupChange =
   | { kind: "accountCode"; code: string; accountId: Id; validFrom: IsoDate; validTo?: IsoDate | undefined }
   | { kind: "dimension"; dimension: Dimension }
   | { kind: "dimensionValue"; value: DimensionValue }
-  | { kind: "periodStatus"; entityId: Id; periodId: Id; module: string; layerId: Id; status: PeriodStatus }
+  | { kind: "periodStatus"; entityId: Id; periodId: Id; module: string; layerId: Id; status: PeriodStatus; lockHolderId?: Id | undefined }
+  | { kind: "reopenRequest"; request: ReopenRequest }
   | { kind: "rate"; rate: Rate }
   | { kind: "taxCode"; code: string; name: string }
   | { kind: "calendar"; calendar: FiscalCalendar }
@@ -394,7 +429,9 @@ export type CommandErrorCode =
   | "DIMENSION_VALUE_EXISTS" | "BALANCING_ACCOUNTS_MISSING" | "ENTITY_UNKNOWN" | "LAYER_UNKNOWN"
   | "PERIOD_NOT_FOUND" | "GL_CLOSES_LAST" | "MODULE_UNDER_CLOSED_GL" | "RATE_EXISTS" | "RATE_INVALID"
   | "TAX_CODE_EXISTS" | "CALENDAR_EXISTS" | "CALENDAR_UNKNOWN" | "PERIODS_EXIST" | "ENTITY_EXISTS"
-  | "LAYER_EXISTS" | "LAYER_KIND_UNSUPPORTED" | "BOOK_EXISTS" | "PRINCIPAL_EXISTS" | "PRINCIPAL_UNKNOWN_OWNER" | "LAST_ADMIN";
+  | "LAYER_EXISTS" | "LAYER_KIND_UNSUPPORTED" | "BOOK_EXISTS" | "PRINCIPAL_EXISTS" | "PRINCIPAL_UNKNOWN_OWNER" | "LAST_ADMIN"
+  | "LOCK_HOLDER_APPROVAL_REQUIRED" | "NOT_LOCK_HOLDER" | "PERIOD_NOT_CLOSED" | "REOPEN_REQUEST_EXISTS"
+  | "REOPEN_REQUEST_UNKNOWN" | "REOPEN_NOT_WAITING" | "SELF_APPROVAL" | "CALENDAR_INVALID";
 
 export interface CommandError {
   code: CommandErrorCode;

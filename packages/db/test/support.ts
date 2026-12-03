@@ -19,9 +19,19 @@ export async function scratchDatabase(): Promise<{ pool: SqlPool; drop: () => Pr
   await admin.query(`create database ${name}`);
   const url = DATABASE_URL.replace(/\/[^/]*$/, `/${name}`);
   const pool = new pg.Pool({ connectionString: url, max: 20 }) as unknown as SqlPool & { end(): Promise<void> };
+  // Test files run in parallel, each migrating its own scratch database. The
+  // migrations also create a server-wide role, so take turns: two files
+  // creating flexy_app at the same moment would collide.
   const dir = join(here, "..", "migrations");
-  for (const file of readdirSync(dir).filter((f) => f.endsWith(".sql")).sort()) {
-    await pool.query(readFileSync(join(dir, file), "utf8"));
+  const lock = await admin.connect();
+  try {
+    await lock.query("select pg_advisory_lock(hashtextextended('flexy:test-migrations', 0))");
+    for (const file of readdirSync(dir).filter((f) => f.endsWith(".sql")).sort()) {
+      await pool.query(readFileSync(join(dir, file), "utf8"));
+    }
+  } finally {
+    await lock.query("select pg_advisory_unlock(hashtextextended('flexy:test-migrations', 0))");
+    lock.release();
   }
   return {
     pool,

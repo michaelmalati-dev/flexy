@@ -6,15 +6,15 @@
 
 import { canonicalJson, hashOf, sha256Hex, uuidv7 } from "./canonical";
 import type {
-  Account, AuditEntry, FiscalCalendar, FiscalPeriod, CommandError, CommandRequest, CommandResult, Id, PeriodStatus, Principal,
+  Account, AuditEntry, FiscalCalendar, FiscalPeriod, ReopenRequest, CommandError, CommandRequest, CommandResult, Id, PeriodStatus, Principal,
   SetupChange, SetupCommand,
 } from "./model";
 import { parseDecimal } from "./money";
-import { buildMonthlyCalendar } from "./setup";
+import { buildMonthlyCalendar, buildWeekCalendar } from "./setup";
 import type { CommitPlan, CommitTx, LedgerSetup, LedgerStore } from "./store";
 
 /** Who may change setup in M1. Full permission keys arrive with M3 (CTL-1). */
-const ROLE_FOR: Record<SetupCommand["type"], string> = {
+const ROLE_FOR: Record<SetupCommand["type"], string | null> = {
   "account.create": "manage_chart",
   "account.update": "manage_chart",
   "account.changeCode": "manage_chart",
@@ -22,6 +22,9 @@ const ROLE_FOR: Record<SetupCommand["type"], string> = {
   "dimensionValue.create": "manage_chart",
   "dimensionValue.update": "manage_chart",
   "period.setStatus": "close_periods",
+  "period.requestReopen": "close_periods",
+  // The lock holder decides by identity, whatever their roles: often an outside accountant.
+  "period.decideReopen": null,
   "rate.add": "manage_rates",
   "taxCode.create": "manage_chart",
   "calendar.create": "manage_organization",
@@ -68,11 +71,11 @@ export class CommandEngine {
     if (auth.length > 0) return { status: "refused", errors: auth };
 
     // ---- 7. Decide, before taking locks: refuse early what can't pass ------
-    const early = decide(setup, request.command);
+    const early = decide(setup, request.command, principal.id);
     if ("errors" in early) return { status: "refused", errors: early.errors };
 
     // ---- 8. Commit -------------------------------------------------------
-    const scope = auditScope(request.command);
+    const scope = auditScope(request.command, setup);
     const plan: CommitPlan = {
       entityIds: scope ? [scope] : [],
       keys: [],
@@ -86,7 +89,7 @@ export class CommandEngine {
         const again = tx.findCommand(keyScope, request.key);
         if (again) return replayOf(again, requestHash);
         // Decide again under the locks: setup may have changed since.
-        const d = decide(tx, request.command);
+        const d = decide(tx, request.command, principal.id);
         if ("errors" in d) return { status: "refused", errors: d.errors } as const;
         for (const c of d.changes) tx.applySetup(c);
         const entry = this.auditEntry(tx, scope, principal.id, request, keyScope, requestHash, d);
@@ -141,8 +144,11 @@ function replayOf(prior: AuditEntry, requestHash: string): CommandResult {
 }
 
 /** Period status sits on the entity's chain; everything else on the organization's. */
-function auditScope(c: SetupCommand): Id | undefined {
-  return c.type === "period.setStatus" ? c.entityId : undefined;
+function auditScope(c: SetupCommand, s: LedgerSetup): Id | undefined {
+  if (c.type === "period.setStatus" || c.type === "period.requestReopen") return c.entityId;
+  // A decision changes the period's status, so it takes that entity's lock and chain.
+  if (c.type === "period.decideReopen") return s.reopenRequest(c.requestId)?.entityId;
+  return undefined;
 }
 
 function authorize(principal: Principal, c: SetupCommand): CommandError[] {
@@ -152,7 +158,7 @@ function authorize(principal: Principal, c: SetupCommand): CommandError[] {
   }
   const role = ROLE_FOR[c.type];
   const isAdmin = principal.roles.includes("admin");
-  if (!principal.roles.includes(role) && !isAdmin) {
+  if (role !== null && !principal.roles.includes(role) && !isAdmin) {
     return [{ code: "NOT_AUTHORIZED", message: `Changing this needs the ${role} role` }];
   }
   // Only an admin can make another admin.
@@ -164,7 +170,7 @@ function authorize(principal: Principal, c: SetupCommand): CommandError[] {
 }
 
 /** Checks a command against setup and works out the rows it writes. */
-function decide(s: LedgerSetup, c: SetupCommand): Decision | { errors: CommandError[] } {
+function decide(s: LedgerSetup, c: SetupCommand, actorId: Id): Decision | { errors: CommandError[] } {
   const errors: CommandError[] = [];
   const fail = (code: CommandError["code"], message: string, field?: string) => errors.push({ code, message, field });
 
@@ -255,24 +261,61 @@ function decide(s: LedgerSetup, c: SetupCommand): Decision | { errors: CommandEr
         return { errors: [{ code: "PERIOD_NOT_FOUND", message: "That period isn't on this entity's calendar", field: "periodId" }] };
       }
       const old = s.periodStatus(c.entityId, c.periodId, c.module, layerId);
-      // The general ledger closes last, and no module reopens under a closed general ledger (CLS-1).
-      const others = s.periodStatuses(c.entityId, c.periodId, layerId).filter((x) => x.module !== c.module);
-      if (c.module === "gl") {
-        const stillOpen = others.filter((x) => rank(x.status) < rank(c.status) && x.status !== "not_yet_open");
-        if (rank(c.status) >= rank("soft_closed") && stillOpen.length > 0) {
-          fail("GL_CLOSES_LAST", `Close ${stillOpen.map((x) => x.module).join(", ")} first; the general ledger closes last`, "status");
-        }
-      } else {
-        const gl = s.periodStatus(c.entityId, c.periodId, "gl", layerId);
-        if (rank(gl) > rank(c.status) && gl !== "not_yet_open") {
-          fail("MODULE_UNDER_CLOSED_GL", `The general ledger is ${gl.replace("_", "-")} for this period; reopen it first`, "status");
-        }
+      checkCloseOrder(s, c.entityId, c.periodId, c.module, layerId, c.status, fail);
+
+      // Reopening a closed period needs its lock holder (CLS-2).
+      const holder = s.periodLockHolder(c.entityId, c.periodId, c.module, layerId);
+      if (old === "closed" && c.status !== "closed" && holder && holder !== actorId) {
+        fail("LOCK_HOLDER_APPROVAL_REQUIRED", "Only the lock holder can reopen this period; send them a reopen request", "status");
+      }
+      const lockHolderId = c.status === "closed" ? (c.lockHolderId ?? actorId) : undefined;
+      if (lockHolderId && s.principal(lockHolderId)?.kind !== "person") {
+        fail("PRINCIPAL_UNKNOWN", "The lock holder must be a person", "lockHolderId");
       }
       if (errors.length) return { errors };
       return {
-        changes: [{ kind: "periodStatus", entityId: c.entityId, periodId: c.periodId, module: c.module, layerId, status: c.status }],
-        targetType: "periodStatus", targetId: `${c.entityId}/${c.periodId}/${c.module}/${layerId}`,
-        oldValue: { status: old }, newValue: { status: c.status },
+        changes: [{ kind: "periodStatus", entityId: c.entityId, periodId: c.periodId, module: c.module, layerId, status: c.status, lockHolderId }],
+        targetType: "periodStatus", targetId: statusTarget(c.entityId, c.periodId, c.module, layerId),
+        oldValue: { status: old, lockHolderId: holder }, newValue: { status: c.status, lockHolderId },
+      };
+    }
+
+    case "period.requestReopen": {
+      const layerId = c.layerId ?? s.baseLayerId();
+      if (s.reopenRequest(c.requestId)) return { errors: [{ code: "REOPEN_REQUEST_EXISTS", message: "A request with this ID exists", field: "requestId" }] };
+      const status = s.periodStatus(c.entityId, c.periodId, c.module, layerId);
+      const holder = s.periodLockHolder(c.entityId, c.periodId, c.module, layerId);
+      if (status !== "closed" || !holder) {
+        return { errors: [{ code: "PERIOD_NOT_CLOSED", message: "Only a closed period with a lock holder can be asked to reopen", field: "periodId" }] };
+      }
+      const request: ReopenRequest = {
+        id: c.requestId, entityId: c.entityId, periodId: c.periodId, module: c.module, layerId,
+        status: c.status, reason: c.reason, requestedBy: actorId, lockHolderId: holder, state: "waiting",
+      };
+      return { changes: [{ kind: "reopenRequest", request }], targetType: "reopenRequest", targetId: request.id, newValue: request };
+    }
+
+    case "period.decideReopen": {
+      const r = s.reopenRequest(c.requestId);
+      if (!r) return { errors: [{ code: "REOPEN_REQUEST_UNKNOWN", message: "No such reopen request", field: "requestId" }] };
+      if (r.state !== "waiting") return { errors: [{ code: "REOPEN_NOT_WAITING", message: `This request was already ${r.state}`, field: "requestId" }] };
+      if (actorId !== r.lockHolderId) return { errors: [{ code: "NOT_LOCK_HOLDER", message: "Only the period's lock holder decides this request" }] };
+      if (actorId === r.requestedBy) return { errors: [{ code: "SELF_APPROVAL", message: "The lock holder can reopen directly instead of approving their own request" }] };
+      const decided: ReopenRequest = { ...r, state: c.decision === "approve" ? "approved" : "rejected", decidedBy: actorId };
+      if (c.decision === "reject") {
+        return { changes: [{ kind: "reopenRequest", request: decided }], targetType: "reopenRequest", targetId: r.id, oldValue: { state: "waiting" }, newValue: { state: "rejected" } };
+      }
+      const current = s.periodStatus(r.entityId, r.periodId, r.module, r.layerId);
+      if (current !== "closed") return { errors: [{ code: "PERIOD_NOT_CLOSED", message: "The period is no longer closed", field: "requestId" }] };
+      checkCloseOrder(s, r.entityId, r.periodId, r.module, r.layerId, r.status, fail);
+      if (errors.length) return { errors };
+      return {
+        changes: [
+          { kind: "periodStatus", entityId: r.entityId, periodId: r.periodId, module: r.module, layerId: r.layerId, status: r.status },
+          { kind: "reopenRequest", request: decided },
+        ],
+        targetType: "periodStatus", targetId: statusTarget(r.entityId, r.periodId, r.module, r.layerId),
+        oldValue: { status: "closed", lockHolderId: r.lockHolderId }, newValue: { status: r.status, reopenRequestId: r.id },
       };
     }
 
@@ -292,25 +335,50 @@ function decide(s: LedgerSetup, c: SetupCommand): Decision | { errors: CommandEr
     case "calendar.create": {
       const cal = c.calendar;
       if (s.calendar(cal.id)) return { errors: [{ code: "CALENDAR_EXISTS", message: "A calendar with this ID exists", field: "id" }] };
-      if (!(cal.startMonth >= 1 && cal.startMonth <= 12)) fail("PERIOD_NOT_FOUND", "The start month is 1 to 12", "startMonth");
+      if (!(cal.startMonth >= 1 && cal.startMonth <= 12)) fail("CALENDAR_INVALID", "The start month is 1 to 12", "startMonth");
+      let periods: FiscalPeriod[] = [];
+      if (cal.kind === "monthly") {
+        if (!c.fiscalYears?.length || c.weekYears?.length) fail("CALENDAR_INVALID", "A monthly calendar takes fiscalYears", "fiscalYears");
+        periods = (c.fiscalYears ?? []).flatMap((fy) => periodsFor(cal, { fiscalYear: fy }));
+      } else {
+        if (!c.weekYears?.length || c.fiscalYears?.length) fail("CALENDAR_INVALID", "A week-based calendar takes weekYears: each year's start date and 52 or 53 weeks", "weekYears");
+        const years = [...(c.weekYears ?? [])].sort((a, b) => a.fiscalYear - b.fiscalYear);
+        for (let i = 0; i < years.length; i++) {
+          const y = years[i]!;
+          if (y.weeks !== 52 && y.weeks !== 53) fail("CALENDAR_INVALID", "A week-based year has 52 or 53 weeks", "weekYears");
+          const prev = years[i - 1];
+          if (prev && y.start !== addDays(prev.start, prev.weeks * 7)) {
+            fail("CALENDAR_INVALID", `Fiscal year ${y.fiscalYear} must start the day after ${prev.fiscalYear} ends`, "weekYears");
+          }
+        }
+        if (!errors.length) periods = years.flatMap((y) => periodsFor(cal, y));
+      }
       if (errors.length) return { errors };
-      const periods = c.fiscalYears.flatMap((fy) => periodsFor(cal, fy));
       return {
         changes: [{ kind: "calendar", calendar: cal }, ...periods.map((period) => ({ kind: "period" as const, period }))],
-        targetType: "calendar", targetId: cal.id, newValue: { calendar: cal, fiscalYears: c.fiscalYears },
+        targetType: "calendar", targetId: cal.id, newValue: { calendar: cal, fiscalYears: c.fiscalYears, weekYears: c.weekYears },
       };
     }
 
     case "calendar.addYear": {
       const cal = s.calendar(c.calendarId);
       if (!cal) return { errors: [{ code: "CALENDAR_UNKNOWN", message: "No such calendar", field: "calendarId" }] };
-      if (s.periods(cal.id).some((p) => p.fiscalYear === c.fiscalYear)) {
+      const existing = s.periods(cal.id);
+      if (existing.some((p) => p.fiscalYear === c.fiscalYear)) {
         return { errors: [{ code: "PERIODS_EXIST", message: `Fiscal year ${c.fiscalYear} already has periods`, field: "fiscalYear" }] };
       }
-      const periods = periodsFor(cal, c.fiscalYear);
+      let year: { fiscalYear: number; start?: string; weeks?: 52 | 53 } = { fiscalYear: c.fiscalYear };
+      if (cal.kind !== "monthly") {
+        const lastEnd = existing.filter((p) => p.kind === "normal").map((p) => p.end).sort().at(-1);
+        const start = c.start ?? (lastEnd ? addDays(lastEnd, 1) : undefined);
+        if (!start) return { errors: [{ code: "CALENDAR_INVALID", message: "Give the year's start date", field: "start" }] };
+        if (lastEnd && start <= lastEnd) return { errors: [{ code: "CALENDAR_INVALID", message: "The year overlaps existing periods", field: "start" }] };
+        year = { fiscalYear: c.fiscalYear, start, weeks: c.weeks ?? 52 };
+      }
+      const periods = periodsFor(cal, year);
       return {
         changes: periods.map((period) => ({ kind: "period" as const, period })),
-        targetType: "calendar", targetId: cal.id, newValue: { fiscalYear: c.fiscalYear, periods: periods.length },
+        targetType: "calendar", targetId: cal.id, newValue: { ...year, periods: periods.length },
       };
     }
 
@@ -375,11 +443,41 @@ function decide(s: LedgerSetup, c: SetupCommand): Decision | { errors: CommandEr
   }
 }
 
-/** A year of monthly periods with IDs derived from the calendar, year and number, so a retry builds the same rows. */
-function periodsFor(cal: FiscalCalendar, fiscalYear: number): FiscalPeriod[] {
-  return buildMonthlyCalendar(cal.id, fiscalYear, cal.startMonth).map((p) => ({
-    ...p, id: uuidFromHex(sha256Hex(`${cal.id}:${fiscalYear}:${p.number}`)),
-  }));
+/** A year of periods with IDs derived from the calendar, year and number, so a retry builds the same rows. */
+function periodsFor(cal: FiscalCalendar, year: { fiscalYear: number; start?: string | undefined; weeks?: 52 | 53 | undefined }): FiscalPeriod[] {
+  const built = cal.kind === "monthly"
+    ? buildMonthlyCalendar(cal.id, year.fiscalYear, cal.startMonth)
+    : buildWeekCalendar(cal.id, cal.kind, { fiscalYear: year.fiscalYear, start: year.start!, weeks: year.weeks ?? 52 });
+  return built.map((p) => ({ ...p, id: uuidFromHex(sha256Hex(`${cal.id}:${year.fiscalYear}:${p.number}`)) }));
+}
+
+function statusTarget(entityId: Id, periodId: Id, module: string, layerId: Id): string {
+  return `${entityId}/${periodId}/${module}/${layerId}`;
+}
+
+/** The general ledger closes last, and no module reopens under a closed general ledger (CLS-1). */
+function checkCloseOrder(
+  s: LedgerSetup, entityId: Id, periodId: Id, module: string, layerId: Id, status: PeriodStatus,
+  fail: (code: CommandError["code"], message: string, field?: string) => void,
+): void {
+  const others = s.periodStatuses(entityId, periodId, layerId).filter((x) => x.module !== module);
+  if (module === "gl") {
+    const stillOpen = others.filter((x) => rank(x.status) < rank(status) && x.status !== "not_yet_open");
+    if (rank(status) >= rank("soft_closed") && stillOpen.length > 0) {
+      fail("GL_CLOSES_LAST", `Close ${stillOpen.map((x) => x.module).join(", ")} first; the general ledger closes last`, "status");
+    }
+  } else {
+    const gl = s.periodStatus(entityId, periodId, "gl", layerId);
+    if (rank(gl) > rank(status) && gl !== "not_yet_open") {
+      fail("MODULE_UNDER_CLOSED_GL", `The general ledger is ${gl.replace("_", "-")} for this period; reopen it first`, "status");
+    }
+  }
+}
+
+function addDays(date: string, days: number): string {
+  const d = new Date(`${date}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
 }
 
 function uuidFromHex(hex: string): string {
