@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Flexy ledger demo</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap">
+<style>
+/* VOICE: a working accounting app, calm and exact, the way the approved mockups look.
+   IDEA: the product itself: sidebar, top bar, a journal entry grid you can actually post.
+   PICTURE: the live entry grid and ledger tables are the picture.
+   COLOUR and TYPE: white and slate with indigo #4F46E5 as the one accent; Inter throughout.
+   LAYOUT: fixed sidebar over 900px, stacked top nav below; cards in one column, max 1180px. */
+:root{color-scheme:light dark;--bg:light-dark(#f6f7fb,#0e1117);--card:light-dark(#fff,#161a23);--ink:light-dark(#111827,#e7e9ee);--mute:light-dark(#5b6271,#9aa2b2);
+  --line:light-dark(#e5e7ee,#262b37);--ind:#4F46E5;--ind2:light-dark(#eef0ff,#22234a);--good:light-dark(#047857,#34d399);--bad:light-dark(#b42318,#f87171);--warn:light-dark(#92400e,#fbbf24)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 Inter,system-ui,sans-serif;overflow-x:clip}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<style>
+.app{display:grid;grid-template-columns:232px minmax(0,1fr);min-height:100vh}
+.side{background:light-dark(#111827,#0a0c12);color:#d1d5db;padding:20px 14px;display:flex;flex-direction:column;gap:4px;position:sticky;top:0;height:100vh}
+.brand{display:flex;align-items:center;gap:10px;color:#fff;font-weight:700;font-size:18px;padding:4px 10px 18px}
+.brand i{width:28px;height:28px;border-radius:8px;background:var(--ind);display:grid;place-items:center;font-style:normal;font-size:15px}
+.side button{all:unset;cursor:pointer;padding:10px 12px;border-radius:8px;font-weight:500;min-height:24px}
+.side button:hover{background:#1f2937}.side button[aria-current=true]{background:var(--ind);color:#fff}
+.side button:focus-visible{outline:2px solid #a5b4fc}
+.side .foot{margin-top:auto;font-size:12px;color:#9ca3af;padding:10px}
+.top{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:12px max(3vw,16px);background:var(--card);border-bottom:1px solid var(--line);position:sticky;top:0;z-index:2}
+.top .org{font-weight:600}.top .org small{color:var(--mute);font-weight:400;margin-left:8px}
+.top label{display:flex;align-items:center;gap:8px;color:var(--mute);font-size:14px;white-space:nowrap}
+main{padding:24px max(3vw,16px) 64px;max-width:1180px;width:100%;display:flex;flex-direction:column;gap:18px}
+@media (max-width:900px){.app{grid-template-columns:1fr}.side{position:static;height:auto;flex-direction:row;flex-wrap:wrap;padding:10px}.brand{padding:4px 8px}.side .foot{display:none}.top{position:static;flex-wrap:wrap}}
+</style>
+<style>
+.head h1{margin:0;font-size:28px;line-height:1.15;letter-spacing:-.01em}.sub{color:var(--mute);margin:4px 0 0;font-size:14px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:18px 20px}
+.card h2{margin:0 0 4px;font-size:17px}.count{color:var(--mute);font-weight:500;font-size:14px;margin-left:6px}
+.fields{display:flex;flex-wrap:wrap;gap:12px;margin:12px 0}.fields label{display:flex;flex-direction:column;gap:4px;font-size:13px;color:var(--mute);font-weight:500}.fields .grow{flex:1 1 220px}
+input,select{font:inherit;font-size:16px;color:var(--ink);background:var(--card);border:1px solid var(--line);border-radius:8px;padding:9px 10px;min-height:44px;width:100%}
+input:focus-visible,select:focus-visible,button:focus-visible{outline:2px solid var(--ind);outline-offset:1px}
+table{width:100%;border-collapse:collapse;font-size:14px}th{font-size:12px;color:var(--mute);font-weight:600;text-align:left;padding:8px 10px;border-bottom:1px solid var(--line);white-space:nowrap}
+td{padding:9px 10px;border-bottom:1px solid var(--line);vertical-align:middle}.n{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+.grid td{padding:6px 6px}.grid td:first-child{min-width:220px}.grid td:nth-child(2){min-width:140px}.grid td:nth-child(3),.grid td:nth-child(4){width:150px}.grid input{text-align:right}
+tfoot td{font-weight:600;border-bottom:0}.good{color:var(--good)}.bad{color:var(--bad)}.muted{color:var(--mute)}
+.scroll{overflow-x:auto}.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px}.nowrap{white-space:nowrap}small{color:var(--mute)}
+.list .row{cursor:pointer}.list .row:hover{background:var(--ind2)}.detail td{background:light-dark(#fafbff,#12151d)}
+.inner{margin:4px 0}.inner td,.inner th{padding:6px 8px}.hash{font-family:ui-monospace,monospace;font-size:12px;color:var(--mute);overflow-wrap:anywhere;margin:8px 0 0}
+.pill{display:inline-block;font-size:12px;font-weight:600;padding:2px 8px;border-radius:999px;background:var(--ind2);color:var(--ind);white-space:nowrap}
+.pill.rev{background:light-dark(#fff4e5,#3a2a10);color:var(--warn)}.pill.muted{background:transparent;border:1px solid var(--line);color:var(--mute)}
+.st-open{background:light-dark(#e7f7ef,#0f2a20);color:var(--good)}.st-closed{background:light-dark(#fde8e8,#2d1414);color:var(--bad)}.st-soft_closed{background:light-dark(#fff4e5,#3a2a10);color:var(--warn)}.st-not_yet_open{background:transparent;border:1px solid var(--line);color:var(--mute)}
+button{font:inherit;font-weight:600;font-size:14px;border-radius:8px;padding:10px 14px;min-height:44px;cursor:pointer;border:1px solid transparent}
+.primary{background:var(--ind);color:#fff}.primary:hover{background:#4338ca}.ghost{background:transparent;border-color:var(--line);color:var(--ink)}.ghost:hover{border-color:var(--ind);color:var(--ind)}
+.danger:hover{border-color:var(--bad);color:var(--bad)}.link{background:none;color:var(--ind);text-decoration:underline;padding-inline:4px}
+.icon{background:none;color:var(--mute);font-size:20px;min-width:44px;padding:0}.icon:disabled{opacity:.3;cursor:default}
+.actions,.acts{display:flex;flex-wrap:wrap;gap:8px;margin-top:14px}.acts{margin:0}
+.notice{border-radius:12px;padding:14px 18px;border:1px solid}.notice p{margin:4px 0 0}.notice ul{margin:8px 0 0;padding-left:20px}.notice code{font-size:12px;color:var(--mute)}
+.notice.ok{border-color:light-dark(#a7e3c6,#1f5c43);background:light-dark(#effbf4,#0f2a20)}.notice.err{border-color:light-dark(#f5b5b0,#6b2420);background:light-dark(#fff3f2,#2d1414)}.notice.warn{border-color:light-dark(#f5d08a,#6b4a10);background:light-dark(#fffaf0,#2a2010)}
+.preview{margin-top:14px;padding:12px 14px;border:1px dashed var(--ind);border-radius:10px}
+.tb .bar{width:28%}.tb .bar span{display:block;height:8px;border-radius:4px}.tb .bar .d{background:var(--ind)}.tb .bar .c{background:light-dark(#a5b4fc,#6366f1)}
+.verify.ok{border-color:var(--good)}.verify.bad{border-color:var(--bad)}.checks{margin:14px 0 0;padding-left:20px}.verify.ok .checks{color:var(--good)}.verify.bad .checks{color:var(--bad)}
+@media (max-width:600px){.head h1{font-size:24px}.tb .bar{display:none}.grid td:first-child{min-width:180px}}
+</style>
+<div class="app">
+  <nav class="side" aria-label="Main">
+    <div class="brand"><i aria-hidden="true">F</i>Flexy</div>
+    <button data-nav="journals" aria-current="true">Journals</button>
+    <button data-nav="trial">Trial balance</button>
+    <button data-nav="periods">Periods</button>
+    <button data-nav="audit">Audit trail</button>
+    <div class="foot">The real posting engine from the repo, running in your browser. Changes stay in this tab.</div>
+  </nav>
+  <div>
+    <header class="top">
+      <div class="org">Flexy Demo Co<small>Sample company · Fiscal year = calendar year</small></div>
+      <label>Acting as
+        <select id="user" aria-label="Acting as">
+          <option value="u-sam">Sam Lee, Bookkeeper</option>
+          <option value="u-dana">Dana Ortiz, Controller</option>
+          <option value="u-michael">Michael Malati, Owner</option>
+          <option value="u-ai">Coding assistant (AI agent)</option>
+        </select>
+      </label>
+    </header>
+    <main id="main"><p class="sub">Starting the ledger engine and building the sample company…</p></main>
+  </div>
+</div>
+<script>/*BUNDLE*/</script>
+</body>
+</html>
