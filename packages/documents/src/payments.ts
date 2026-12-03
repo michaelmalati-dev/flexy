@@ -16,7 +16,7 @@ import type { DocumentStore, OpenItemBalance } from "./store";
 
 export interface PaymentServiceOptions {
   /** Where realized currency differences post, unless a request names another account. */
-  realizedFxAccountId?: Id;
+  realizedFxAccountId?: Id | undefined;
 }
 
 export interface Application {
@@ -103,7 +103,7 @@ export type MoneyResult =
   | { status: "proposed"; proposalId: Id }
   | { status: "refused"; errors: DocumentError[] };
 
-interface Working {
+export interface Working {
   item: OpenItem;
   tx: bigint;
   functional: bigint;
@@ -347,7 +347,7 @@ function share(w: Working, a: bigint): bigint {
  * the realized currency difference, which posts to the target's item.
  * Updates both working balances, and appends the difference journal.
  */
-function pair(
+export function pair(
   s: LedgerSetup, options: PaymentServiceOptions, target: Working, source: Working, a: bigint, type: SettlementType,
   date: IsoDate, seed: string, journals: DraftJournal[],
 ): { settlement: SettlementDraft } | { error: DocumentError } {
@@ -433,7 +433,7 @@ function moduleOf(item: OpenItem): string {
   return item.subledger === "receivables" ? "receivables" : "payables";
 }
 
-function laterOf(...dates: IsoDate[]): IsoDate {
+export function laterOf(...dates: IsoDate[]): IsoDate {
   return dates.reduce((a, b) => (b > a ? b : a));
 }
 

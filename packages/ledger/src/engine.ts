@@ -220,7 +220,8 @@ export class PostingEngine {
         const recheck = recheckUnderLock(tx, snapshot);
         // The document must still be where the request found it (invariant 12).
         const doc = ev ? tx.documentState(ev.documentId) : undefined;
-        if (ev && (!doc || doc.status !== ev.expect.status || doc.version !== ev.expect.version || doc.eventCount !== ev.expect.eventCount)) {
+        if (ev && (!doc || doc.status !== ev.expect.status || doc.version !== ev.expect.version || doc.eventCount !== ev.expect.eventCount
+          || (ev.version && ev.version.number !== doc.version + 1))) {
           recheck.push({ code: "DOCUMENT_STALE", message: "The document changed while this was being posted; open it again" });
         }
         // Every control line names a record of the subledger that owns the account (invariant 10).
@@ -272,7 +273,9 @@ export class PostingEngine {
         let number: string | undefined;
         if (ev && doc) {
           number = doc.number ?? (ev.number ? `${ev.number.prefix}-${String(tx.allocateNumber(doc.entityId, ev.number.key)).padStart(6, "0")}` : undefined);
-          tx.setDocumentState({ ...doc, status: ev.status, number, journalIds, eventCount: doc.eventCount + 1 });
+          if (ev.version) tx.saveDocumentVersion(doc.id, ev.version.number, ev.version.payload);
+          const own = ev.documentJournals ? ev.documentJournals.map((i) => journalIds[i]!).filter(Boolean) : journalIds;
+          tx.setDocumentState({ ...doc, status: ev.status, number, journalIds: own, eventCount: doc.eventCount + 1, version: ev.version?.number ?? doc.version });
         }
         return { status: "posted", postingId, journalIds, token, replay: false, number } as const;
       });

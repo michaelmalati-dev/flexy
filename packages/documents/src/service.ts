@@ -13,16 +13,72 @@ import {
   type DocumentVersion, type FieldSource, type SaveDraftRequest, type SettlementState,
 } from "./model";
 import type { DocumentStore, OpenItemBalance } from "./store";
+import { prepareCorrection, type CorrectionKind } from "./corrections";
 
 export interface DocumentServiceOptions {
   now?: () => string;
+  /** Where currency differences post when a correction applies settlements again. */
+  realizedFxAccountId?: Id | undefined;
 }
 
 export class DocumentService {
   private readonly now: () => string;
 
-  constructor(private readonly store: DocumentStore, private readonly engine: PostingEngine, options: DocumentServiceOptions = {}) {
+  constructor(private readonly store: DocumentStore, private readonly engine: PostingEngine, private readonly options: DocumentServiceOptions = {}) {
     this.now = options.now ?? (() => new Date().toISOString());
+  }
+
+  /**
+   * Fixes a posted document by editing it (LED-2, "Changing a posted
+   * document"). Words post nothing. Anything else posts a reversal and a
+   * replacement sharing a correction ID, saves the new version, and moves
+   * settlements by what changed, all in one commit.
+   */
+  async correct(req: SaveDraftRequest): Promise<DocumentResult> {
+    const c = await this.prepareCorrection(req);
+    if ("result" in c) return c.result;
+    if (!c.request) {
+      // Words only: a new version, nothing posts.
+      try {
+        await this.store.saveVersion({ ...c.record, currentVersion: c.next.version }, c.next, c.record.currentVersion);
+      } catch (e) {
+        if (e instanceof Error && e.message.startsWith("Stale version")) return refused({ code: "VERSION_STALE", message: "The document changed since you opened it" });
+        throw e;
+      }
+      const record = (await this.store.loadDocument(c.record.id))!;
+      return { status: "saved", documentId: record.id, version: record.currentVersion, record, current: c.next };
+    }
+    return this.afterPosting(c.record.id, await this.engine.submit(c.request), c.lineMap);
+  }
+
+  /** What a correction will do, in plain words, before anything is saved. Exactly what will post. */
+  async previewCorrection(req: SaveDraftRequest): Promise<CorrectionPreview | { status: "refused"; errors: DocumentError[] }> {
+    const c = await this.prepareCorrection(req);
+    if ("result" in c) return c.result.status === "refused" ? c.result : { status: "refused", errors: [] };
+    if (!c.request) return { status: "preview", kind: c.kind, changes: [], sentences: ["Nothing posts. A new version of the document is saved."] };
+    const r = await this.engine.submit({ ...c.request, mode: "validate" });
+    if (r.status === "refused") return { status: "refused", errors: r.errors.map((e) => ({ code: e.code, message: e.message, field: e.field })) };
+    if (r.status !== "valid") return { status: "refused", errors: [] };
+    const s = await this.store.setup();
+    const totals = new Map<Id, bigint>();
+    for (const j of r.snapshot.journals) for (const l of j.lines) {
+      if (s.account(l.accountId)?.controlSubledger) continue;
+      totals.set(l.accountId, (totals.get(l.accountId) ?? 0n) + l.functionalAmount);
+    }
+    const changes = [...totals].filter(([, v]) => v !== 0n).map(([accountId, functional]) => ({ accountId, functional }));
+    const fc = s.entity(c.record.entityId)!.functionalCurrency;
+    const sentences = changes.map(({ accountId, functional }) => {
+      const a = s.account(accountId)!;
+      const up = a.type === "asset" || a.type === "expense" ? functional > 0n : functional < 0n;
+      return `${a.name} ${up ? "up" : "down"} ${formatMinor(functional < 0n ? -functional : functional)} ${fc}.`;
+    });
+    sentences.push(...c.releaseSentences);
+    if (!sentences.length) sentences.push("Only the coding moves; totals and payments stay as they are.");
+    return { status: "preview", kind: c.kind, changes, sentences };
+  }
+
+  private async prepareCorrection(req: SaveDraftRequest) {
+    return prepareCorrection(this.store, req, this.now(), this.options.realizedFxAccountId);
   }
 
   /** Creates a draft, or saves a new version of one. */
@@ -134,12 +190,22 @@ export class DocumentService {
     return this.reverse(documentId, version, principalId, "voided", "void");
   }
 
-  /** The settlement dial, worked out from the open item and never typed (DOC-3). */
+  /**
+   * The settlement dial, worked out from the open item and never typed (DOC-3).
+   * Only the item the document's current journal names counts: after a change
+   * of party, the old item was closed by the correction, not paid.
+   */
   async settlementState(documentId: Id): Promise<{ state: SettlementState; items: OpenItemBalance[] } | undefined> {
     const r = await this.store.loadDocument(documentId);
     if (!r || r.status !== "approved") return undefined;
-    const items = await this.store.openItemsFor(documentId);
-    const original = items.reduce((t, i) => t + abs(i.original), 0n);
+    const owed = new Map<Id, bigint>();
+    for (const id of r.journalIds) {
+      for (const l of (await this.store.loadJournal(id))?.lines ?? []) {
+        if (l.subledgerRecordId) owed.set(l.subledgerRecordId, (owed.get(l.subledgerRecordId) ?? 0n) + l.txAmount);
+      }
+    }
+    const items = (await this.store.openItemsFor(documentId)).filter((i) => owed.has(i.item.id));
+    const original = [...owed.values()].reduce((t, v) => t + abs(v), 0n);
     const open = items.reduce((t, i) => t + abs(i.open), 0n);
     return { state: open === 0n && original > 0n ? "paid" : open < original ? "part_paid" : "unpaid", items };
   }
@@ -168,14 +234,16 @@ export class DocumentService {
     return this.afterPosting(documentId, result, (n) => n);
   }
 
-  private async afterPosting(documentId: Id, result: PostingResult, lineMap: (journalLine: number) => number | undefined): Promise<DocumentResult> {
+  /** @internal */
+  async afterPosting(documentId: Id, result: PostingResult, lineMap: (journalLine: number) => number | undefined): Promise<DocumentResult> {
     if (result.status === "refused") {
       return {
         status: "refused",
+        // A rule broken by several journals of one posting, such as a closed period, is said once.
         errors: result.errors.map((e: LedgerError) => ({
           code: e.code, message: e.message, field: e.field,
           line: e.line === undefined ? undefined : lineMap(e.line),
-        })),
+        })).filter((e, i, all) => all.findIndex((x) => x.code === e.code && x.message === e.message && x.line === e.line && x.field === e.field) === i),
       };
     }
     if (result.status === "proposed") return { status: "proposed", documentId, proposalId: result.proposalId };
@@ -211,7 +279,7 @@ export class DocumentService {
 /** Tax codes that compute no tax. Codes with rates arrive with the tax slice (LED-15). */
 const NO_TAX = new Set(["OUT_OF_SCOPE", "EXEMPT"]);
 
-interface Plan {
+export interface Plan {
   lines: DraftLine[];
   openItems: OpenItem[];
   description: string;
@@ -224,7 +292,7 @@ interface Plan {
  * credits debit the control account; bills, credit notes and expense claims
  * credit it. Every control line names the open item it opens.
  */
-function postingPlan(s: LedgerSetup, r: DocumentRecord, v: DocumentVersion): Plan | { errors: DocumentError[] } {
+export function postingPlan(s: LedgerSetup, r: DocumentRecord, v: DocumentVersion): Plan | { errors: DocumentError[] } {
   const errors: DocumentError[] = [];
   const label = DOCUMENT_TYPES[r.kind][r.direction]!.label;
   if (r.kind === "quote" || r.kind === "order") {
@@ -276,6 +344,20 @@ export function derivedUuid(name: string): string {
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-8${h.slice(13, 16)}-${variant}${h.slice(17, 20)}-${h.slice(20, 32)}`;
 }
 
+export interface CorrectionPreview {
+  status: "preview";
+  kind: CorrectionKind;
+  /** Net change per account in home currency, control accounts left out. */
+  changes: { accountId: Id; functional: bigint }[];
+  /** What the person reads before saving, such as "Repairs down 100.00 USD." */
+  sentences: string[];
+}
+
+function formatMinor(v: bigint, scale = 2): string {
+  const d = 10n ** BigInt(scale);
+  return `${(v / d).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",")}.${(v % d).toString().padStart(scale, "0")}`;
+}
+
 /** The display number for a sequence value, such as INV-000042. */
 export function formatNumber(prefix: string, n: number): string {
   return `${prefix}-${String(n).padStart(6, "0")}`;
@@ -285,7 +367,7 @@ export function formatNumber(prefix: string, n: number): string {
 // Building a version: defaults first, then exact amounts
 // ---------------------------------------------------------------------------
 
-function build(s: LedgerSetup, req: SaveDraftRequest): { header: DocumentHeader; lines: DocumentLine[]; errors: DocumentError[] } {
+export function build(s: LedgerSetup, req: SaveDraftRequest): { header: DocumentHeader; lines: DocumentLine[]; errors: DocumentError[] } {
   const errors: DocumentError[] = [];
   const fail = (e: DocumentError) => errors.push(e);
   const h = req.header;

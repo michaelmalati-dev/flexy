@@ -193,6 +193,43 @@ if (!DATABASE_URL) {
       }
     });
 
+    it("posts worked example 5 on Postgres: the version, reversal, replacement and released excess commit together", async () => {
+      const o = await newOrg(db.pool);
+      await withParties(o);
+      const docs = new PgDocumentStore(db.pool, o.orgId);
+      const service = new DocumentService(docs, o.engine);
+      const payments = new PaymentService(docs, o.engine);
+      const header = { entityId: o.ids.us!, partyId: ids.paperco, documentDate: "2026-12-03" };
+      const lines = [{ accountId: o.ids.supplies!, description: "Repairs", quantity: "1", unitPrice: "1000.00" }];
+      const d = await service.saveDraft({ kind: "invoice", direction: "purchase", principalId: o.ids.michael!, header, lines });
+      if (d.status !== "saved") throw new Error(JSON.stringify(d));
+      expect((await service.approve(d.documentId, 1, o.ids.michael!)).status).toBe("saved");
+      const item = (await docs.openItemsFor(d.documentId))[0]!.item.id;
+      const pay = await payments.record({ key: "pay", principalId: o.ids.michael!, entityId: o.ids.us!, partyId: ids.paperco, role: "supplier", direction: "out",
+        date: "2026-12-05", currency: "USD", amount: "1000.00", via: { accountId: o.ids.cash! }, applications: [{ itemId: item, amount: "1000.00" }] });
+      if (pay.status !== "posted") throw new Error(JSON.stringify(pay));
+
+      const change = { documentId: d.documentId, expectedVersion: 1, kind: "invoice" as const, direction: "purchase" as const, principalId: o.ids.michael!, header,
+        lines: [{ ...lines[0]!, unitPrice: "900.00" }] };
+      const preview = await service.previewCorrection(change);
+      expect(preview.status === "preview" && preview.sentences[1]).toBe("100.00 USD of the 2026-12-05 payment becomes a credit with PaperCo.");
+      const [a, b] = await Promise.all([service.correct(change), service.correct(change)]);
+      expect([a.status, b.status]).toContain("saved");
+      const record = (await docs.loadDocument(d.documentId))!;
+      expect(record).toMatchObject({ status: "approved", number: "BILL-000001", currentVersion: 2, eventCount: 2 });
+      expect((await docs.loadVersion(d.documentId, 2))!.subtotal).toBe(90000n);
+      expect((await docs.loadJournal(record.journalIds[0]!))!.lines.map((l) => [l.accountId, l.functionalAmount])).toEqual([[ids.ap, -90000n], [o.ids.supplies, 90000n]]);
+      const balances = await docs.openItems({ ids: [item, pay.itemIds[0]!] });
+      expect(balances.map((x) => x.open)).toEqual([0n, 10000n]);
+      const { rows } = await db.pool.query("select count(*)::int as n from journal where org_id = $1 and journal_type = 'reversal'", [o.orgId]);
+      expect(rows[0]!.n).toBe(1);
+
+      const reader = await o.store.reader();
+      const setup = await o.store.setup();
+      expect(checkInvariants(Object.assign(reader, { account: (id: string) => setup.account(id) }))).toEqual([]);
+      expect(verifyChains(reader.allJournals()).ok).toBe(true);
+    });
+
     it("refuses at the database a control-account line that names no item", async () => {
       const o = await newOrg(db.pool);
       const { rows } = await db.pool.query("select prosrc from pg_proc where proname = 'check_subledger_line'");

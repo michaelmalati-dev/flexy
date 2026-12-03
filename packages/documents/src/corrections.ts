@@ -1,0 +1,214 @@
+// Changing a posted document (documents design, "Changing a posted
+// document"; engine design, "Corrections"; LED-2). Nothing posted is edited.
+// A correction is a reversal and a replacement sharing a correction ID, the
+// new document version, and any settlement moves, in one commit.
+//
+//   Words (memo, reference, due date)  nothing posts; a new version
+//   Coding (account, item, dimensions) both journals name the same item; payments stay applied
+//   Amount                             same item; settlements stay up to the new amount,
+//                                      newest give way first, the excess becomes a credit
+//   Date                               same item; settlements are released and applied
+//                                      again, so currency differences are worked out afresh
+//   Party or currency                  a new item; every settlement is released, and the
+//                                      money stays with the old party as a credit
+
+import {
+  convert, reversalDraft,
+  type DraftJournal, type Id, type LedgerSetup, type OpenItem, type PostingRequest, type Settlement, type SettlementDraft,
+} from "@flexy/ledger";
+import type { DocumentError, DocumentRecord, DocumentResult, DocumentVersion, SaveDraftRequest } from "./model";
+import { DOCUMENT_TYPES } from "./model";
+import { laterOf, pair, type Working } from "./payments";
+import { build, derivedUuid, postingPlan } from "./service";
+import type { DocumentStore } from "./store";
+
+export type CorrectionKind = "words" | "coding" | "amount" | "date" | "party";
+
+export type PreparedCorrection =
+  | { result: DocumentResult }
+  | {
+    record: DocumentRecord;
+    next: DocumentVersion;
+    kind: CorrectionKind;
+    /** Absent when nothing posts. */
+    request?: PostingRequest;
+    lineMap: (journalLine: number) => number | undefined;
+    releaseSentences: string[];
+  };
+
+const refused = (e: DocumentError): { result: DocumentResult } => ({ result: { status: "refused", errors: [e] } });
+
+export async function prepareCorrection(
+  store: DocumentStore, req: SaveDraftRequest, at: string, realizedFxAccountId: Id | undefined,
+): Promise<PreparedCorrection> {
+  if (!req.documentId) return refused({ code: "DOCUMENT_UNKNOWN", message: "Name the document to correct", field: "documentId" });
+  const record = await store.loadDocument(req.documentId);
+  if (!record) return refused({ code: "DOCUMENT_UNKNOWN", message: "No such document", field: "documentId" });
+  if (record.status !== "approved") return refused({ code: "NOT_APPROVED", message: `Only an approved document is corrected; this one is ${record.status}` });
+  if (record.kind !== req.kind || record.direction !== req.direction) {
+    return refused({ code: "DOCUMENT_CHANGED_TYPE", message: "A document keeps its type and direction" });
+  }
+  if (record.entityId !== req.header.entityId) {
+    return refused({ code: "ENTITY_CHANGE", message: "A document can't move to another entity; void it and enter it again there", field: "entityId" });
+  }
+  if (req.expectedVersion !== record.currentVersion) {
+    return refused({ code: "VERSION_STALE", message: "Someone changed this document since you opened it; reopen it to see their changes" });
+  }
+  const s = await store.setup();
+  const old = (await store.loadVersion(record.id, record.currentVersion))!;
+  const built = build(s, req);
+  if (built.errors.length) return { result: { status: "refused", errors: built.errors } };
+  const next: DocumentVersion = {
+    documentId: record.id, version: record.currentVersion + 1, header: built.header, lines: built.lines,
+    subtotal: built.lines.reduce((t, l) => t + l.amount, 0n), savedBy: req.principalId, savedAt: at,
+  };
+  const kind = classify(old, next);
+  const nothingPosts = kind === "words" || record.kind === "quote" || record.kind === "order";
+  if (nothingPosts) return { record, next, kind: "words", lineMap: () => undefined, releaseSentences: [] };
+
+  const plan = postingPlan(s, record, next);
+  if ("errors" in plan) return { result: { status: "refused", errors: plan.errors } };
+  const [oldBalance] = await store.openItemsFor(record.id).then((items) => items.filter((i) => i.open !== 0n || i.original !== 0n).slice(-1));
+  if (!oldBalance) return refused({ code: "DOCUMENT_UNKNOWN", message: "This document has no open item to correct" });
+  const oldItem = oldBalance.item;
+
+  // The replacement names the same item unless the party or currency changes.
+  const newItem: OpenItem | undefined = kind === "party" ? plan.openItems[0] : undefined;
+  const replacement = plan.lines.map((l) => (l.subledgerRecordId ? { ...l, subledgerRecordId: newItem ? newItem.id : oldItem.id } : l));
+  const date = next.header.documentDate;
+  const journals: DraftJournal[] = [];
+  for (const id of record.journalIds) {
+    const j = await store.loadJournal(id);
+    if (j) journals.push(reversalDraft(j));
+  }
+  const replacementIndex = journals.length;
+  journals.push({ entityId: record.entityId, effectiveDate: date, description: plan.description, lines: replacement });
+
+  // Working balances after the reversal and the replacement.
+  const entity = s.entity(record.entityId)!;
+  const target: Working = { item: oldItem, tx: oldBalance.open, functional: oldBalance.openFunctional };
+  for (const id of record.journalIds) {
+    for (const l of (await store.loadJournal(id))?.lines ?? []) {
+      if (l.subledgerRecordId === oldItem.id) { target.tx -= l.txAmount; target.functional -= l.functionalAmount; }
+    }
+  }
+  const control = replacement.find((l) => l.subledgerRecordId)!;
+  const controlFunctional = functionalOf(s, control.amount, next.header.currency, entity.functionalCurrency, date);
+  if (controlFunctional === undefined) return refused({ code: "RATE_MISSING", message: `No ${next.header.currency}→${entity.functionalCurrency} rate on or before ${date}` });
+  if (!newItem) { target.tx += control.amount; target.functional += controlFunctional; }
+
+  // Settlements on the old item, oldest first, and what gives way.
+  const all = await store.settlementsFor(oldItem.id);
+  const releasedIds = new Set(all.flatMap((x) => (x.releasesSettlementId ? [x.releasesSettlementId] : [])));
+  const active = all.filter((x) => !x.releasesSettlementId && !releasedIds.has(x.id));
+  const newOwed = control.amount < 0n ? -control.amount : control.amount;
+  let toRelease: Settlement[] = [];
+  const reapply: { st: Settlement; amount: bigint }[] = [];
+  if (kind === "party") {
+    toRelease = active;
+  } else if (kind === "date") {
+    toRelease = active;
+    let room = newOwed;
+    for (const st of active) {
+      const a = st.amount < room ? st.amount : room;
+      if (a > 0n) reapply.push({ st, amount: a });
+      room -= a;
+    }
+  } else if (kind === "amount") {
+    let settled = active.reduce((t, x) => t + x.amount, 0n);
+    for (const st of [...active].reverse()) {
+      if (settled <= newOwed) break;
+      toRelease.push(st);
+      settled -= st.amount;
+      const keep = newOwed - settled;
+      if (keep > 0n) { reapply.push({ st, amount: keep < st.amount ? keep : st.amount }); settled += keep < st.amount ? keep : st.amount; }
+    }
+  }
+
+  // Counterpart items (the money, discounts and credits), with their balances.
+  const others = new Map<Id, Working>();
+  const ids = [...new Set(toRelease.map((x) => (x.debitItemId === oldItem.id ? x.creditItemId : x.debitItemId)))];
+  for (const b of ids.length ? await store.openItems({ ids }) : []) others.set(b.item.id, { item: b.item, tx: b.open, functional: b.openFunctional });
+
+  const settlements: SettlementDraft[] = [];
+  const releasedBy = new Map<Id, bigint>();
+  for (const st of toRelease) {
+    settlements.push({
+      id: derivedUuid(`release:${st.id}`), entityId: st.entityId, type: st.type, debitItemId: st.debitItemId, creditItemId: st.creditItemId,
+      amount: -st.amount, functionalAmount: -st.functionalAmount, date: laterOf(date, st.date), releasesSettlementId: st.id,
+    });
+    const other = others.get(st.debitItemId === oldItem.id ? st.creditItemId : st.debitItemId)!;
+    // A release moves the amounts back onto both items.
+    const [d, c] = st.debitItemId === oldItem.id ? [target, other] : [other, target];
+    d.tx += st.amount; d.functional += st.functionalAmount;
+    c.tx -= st.amount; c.functional -= st.functionalAmount;
+    if (st.differenceJournalId) {
+      const dj = await store.loadJournal(st.differenceJournalId);
+      if (dj) {
+        journals.push(reversalDraft(dj, laterOf(date, dj.effectiveDate)));
+        for (const l of dj.lines) if (l.subledgerRecordId === oldItem.id) target.functional -= l.functionalAmount;
+      }
+    }
+    releasedBy.set(other.item.id, (releasedBy.get(other.item.id) ?? 0n) + st.amount);
+  }
+  for (const [i, { st, amount }] of reapply.entries()) {
+    const other = others.get(st.debitItemId === oldItem.id ? st.creditItemId : st.debitItemId)!;
+    const r = pair(s, { realizedFxAccountId }, target, other, amount, st.type, laterOf(date, other.item.openedOn),
+      `correction:${record.id}:${record.eventCount}:${i}`, journals);
+    if ("error" in r) return { result: { status: "refused", errors: [r.error] } };
+    settlements.push(r.settlement);
+    releasedBy.set(other.item.id, (releasedBy.get(other.item.id) ?? 0n) - amount);
+  }
+
+  const party = s.party(oldItem.partyId)?.name ?? "the party";
+  const releaseSentences = [...releasedBy].filter(([, a]) => a > 0n).map(([id, a]) => {
+    const it = others.get(id)!.item;
+    const what = it.kind === "discount" ? "the discount" : it.kind === "write_off" ? "the write-off" : `the ${it.openedOn} ${it.kind ?? "payment"}`;
+    const becomes = it.kind === "discount" || it.kind === "write_off" ? "is released" : `becomes a credit with ${party}`;
+    return `${formatMinor(a)} ${it.currency} of ${what} ${becomes}.`;
+  });
+  if (kind !== "party") {
+    const owes = target.tx < 0n ? -target.tx : target.tx;
+    releaseSentences.push(owes === 0n ? `Nothing will be left open on ${record.number}.` : `${formatMinor(owes)} ${next.header.currency} will be left open on ${record.number}.`);
+  }
+
+  const type = DOCUMENT_TYPES[record.kind][record.direction]!;
+  const request: PostingRequest = {
+    mode: "post", key: `doc:${record.id}:${record.eventCount}:correct`, keyScope: "natural", principalId: req.principalId,
+    source: { type: `document.${record.kind}.${record.direction}`, id: record.id, version: next.version },
+    module: record.direction === "sales" ? "receivables" : "payables",
+    correctionId: derivedUuid(`correction:${record.id}:${record.eventCount}`),
+    journals, settlements,
+    documentEvent: {
+      documentId: record.id, expect: { status: "approved", version: record.currentVersion, eventCount: record.eventCount },
+      status: "approved", number: { key: type.prefix, prefix: type.prefix }, openItems: newItem ? [newItem] : [],
+      version: { number: next.version, payload: next }, documentJournals: [replacementIndex],
+    },
+  };
+  // Engine line numbers count within each journal; only the replacement's map to document lines.
+  return { record, next, kind, request, lineMap: plan.lineMap, releaseSentences };
+}
+
+/** Which of the four kinds of change this is; the strongest wins. */
+function classify(old: DocumentVersion, next: DocumentVersion): CorrectionKind {
+  const a = old.header, b = next.header;
+  if (a.partyId !== b.partyId || a.currency !== b.currency) return "party";
+  if (a.documentDate !== b.documentDate) return "date";
+  if (old.subtotal !== next.subtotal) return "amount";
+  const coding = (v: DocumentVersion) => JSON.stringify(v.lines.map((l) => [l.accountId, l.itemId, l.amount, l.taxCode, l.dimensions]),
+    (_, x) => (typeof x === "bigint" ? String(x) : x));
+  return coding(old) === coding(next) ? "words" : "coding";
+}
+
+function functionalOf(s: LedgerSetup, amount: bigint, currency: string, fc: string, date: string): bigint | undefined {
+  if (currency === fc) return amount;
+  const r = s.rate(currency, fc, date);
+  const from = s.currency(currency)?.minorScale ?? 2;
+  const to = s.currency(fc)?.minorScale ?? 2;
+  return r ? convert(amount, from, r.rate, to) : undefined;
+}
+
+function formatMinor(v: bigint, scale = 2): string {
+  const d = 10n ** BigInt(scale);
+  return `${(v / d).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",")}.${(v % d).toString().padStart(scale, "0")}`;
+}
