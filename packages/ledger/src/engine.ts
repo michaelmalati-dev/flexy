@@ -7,7 +7,7 @@
 
 import { canonicalJson, hashOf, randomSalt, sha256Hex, uuidv7 } from "./canonical";
 import type {
-  DraftJournal, DraftLine, Id, ItemBalance, JournalType, LedgerError, ErrorCode, OpenItem, SettlementDraft, PostedJournal, PostedLine, PostingRequest,
+  DraftJournal, DraftLine, Id, ItemBalance, JournalType, LedgerError, ErrorCode, OpenItem, SettlementDraft, TaxEntryDraft, PostedJournal, PostedLine, PostingRequest,
   PostingResult, Principal, Proposal, Rate, Snapshot, SnapshotJournal, SnapshotLine,
 } from "./model";
 import { abs, convert, normalizeDecimal, sum } from "./money";
@@ -236,6 +236,7 @@ export class PostingEngine {
           }
         }));
         recheck.push(...checkSettlements(tx, snapshot, settlements, opened));
+        recheck.push(...checkTaxEntries(snapshot, request.taxEntries ?? []));
         if (recheck.length > 0) return { status: "refused", errors: recheck } as const;
 
         const postingId = uuidv7();
@@ -267,6 +268,9 @@ export class PostingEngine {
         // Open items go in before the settlements that pair them.
         for (const item of newItems) tx.addOpenItem(item);
         // The journals are appended above, so item balances already include their lines.
+        for (const { journal, ...e } of request.taxEntries ?? []) {
+          tx.addTaxEntry({ ...e, postingId, journalId: journal === undefined ? undefined : journalIds[journal] });
+        }
         for (const { differenceJournal, ...st } of settlements) {
           tx.addSettlement({ ...st, postingId, recordedAt, differenceJournalId: differenceJournal === undefined ? undefined : journalIds[differenceJournal] });
         }
@@ -693,6 +697,22 @@ function checkSettlements(
       errors.push({ code: "SETTLEMENT_UNBALANCED", message: `Item ${id} would be settled with ${b.functional} of home-currency value left; post the currency difference`, field: "settlements" });
     }
   }
+  return errors;
+}
+
+/** Each tax entry names the tax line it records, and agrees with it (LED-16). */
+function checkTaxEntries(snapshot: Snapshot, entries: readonly TaxEntryDraft[]): LedgerError[] {
+  const errors: LedgerError[] = [];
+  entries.forEach((e, i) => {
+    if (e.journal === undefined) {
+      if (e.tax !== 0n) errors.push({ code: "TAX_ENTRY_MISMATCH", message: "A tax entry with tax must name its tax line", field: `taxEntries.${i}` });
+      return;
+    }
+    const line = snapshot.journals[e.journal]?.lines.find((l) => l.lineNo === e.lineNo);
+    if (!line || line.txAmount !== e.tax || line.taxCode !== e.taxCode) {
+      errors.push({ code: "TAX_ENTRY_MISMATCH", message: "A tax entry must match the tax line it records", field: `taxEntries.${i}` });
+    }
+  });
   return errors;
 }
 

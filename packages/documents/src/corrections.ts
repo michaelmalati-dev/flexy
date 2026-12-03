@@ -14,12 +14,13 @@
 
 import {
   convert, reversalDraft,
-  type DraftJournal, type Id, type LedgerSetup, type OpenItem, type PostingRequest, type Settlement, type SettlementDraft,
+  type DraftJournal, type Id, type LedgerSetup, type OpenItem, type PostingRequest, type Settlement, type SettlementDraft, type TaxEntryDraft,
 } from "@flexy/ledger";
 import type { DocumentError, DocumentRecord, DocumentResult, DocumentVersion, SaveDraftRequest } from "./model";
 import { DOCUMENT_TYPES } from "./model";
 import { laterOf, pair, type Working } from "./payments";
-import { build, derivedUuid, postingPlan } from "./service";
+import { asDraft, build, derivedUuid, postingPlan } from "./service";
+import { reversingEntries } from "./tax";
 import type { DocumentStore } from "./store";
 
 export type CorrectionKind = "words" | "coding" | "amount" | "date" | "party";
@@ -77,11 +78,17 @@ export async function prepareCorrection(
   const replacement = plan.lines.map((l) => (l.subledgerRecordId ? { ...l, subledgerRecordId: newItem ? newItem.id : oldItem.id } : l));
   const date = next.header.documentDate;
   const journals: DraftJournal[] = [];
+  const taxEntries: TaxEntryDraft[] = [];
+  const priorEntries = await store.taxEntriesFor(record.id);
   for (const id of record.journalIds) {
     const j = await store.loadJournal(id);
-    if (j) journals.push(reversalDraft(j));
+    if (!j) continue;
+    taxEntries.push(...reversingEntries(priorEntries.filter((e) => e.journalId === id).map(asDraft), journals.length, `${record.id}:${record.eventCount}:correct`)
+      .map((e) => ({ ...e, id: derivedUuid(e.id) })));
+    journals.push(reversalDraft(j));
   }
   const replacementIndex = journals.length;
+  taxEntries.push(...plan.taxEntries.map((e) => ({ ...e, journal: e.lineNo === undefined ? undefined : replacementIndex })));
   journals.push({ entityId: record.entityId, effectiveDate: date, description: plan.description, lines: replacement });
 
   // Working balances after the reversal and the replacement.
@@ -178,7 +185,7 @@ export async function prepareCorrection(
     source: { type: `document.${record.kind}.${record.direction}`, id: record.id, version: next.version },
     module: record.direction === "sales" ? "receivables" : "payables",
     correctionId: derivedUuid(`correction:${record.id}:${record.eventCount}`),
-    journals, settlements,
+    journals, settlements, taxEntries,
     documentEvent: {
       documentId: record.id, expect: { status: "approved", version: record.currentVersion, eventCount: record.eventCount },
       status: "approved", number: { key: type.prefix, prefix: type.prefix }, openItems: newItem ? [newItem] : [],

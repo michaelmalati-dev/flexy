@@ -14,7 +14,7 @@
 
 import {
   InMemoryLedgerStore, normalizeDecimal,
-  type AuditEntry, type BalanceRow, type ChainHead, type CommitPlan, type CommitTx, type DocumentState, type Id, type ItemBalance, type LedgerReader, type OpenItem, type Settlement,
+  type AuditEntry, type BalanceRow, type ChainHead, type CommitPlan, type CommitTx, type DocumentState, type Id, type ItemBalance, type LedgerReader, type OpenItem, type Settlement, type TaxCode, type TaxEntry,
   type LedgerSetup, type LedgerStore, type PostedJournal, type PostedLine, type PostingRecord,
   type PartyRole, type Proposal, type Rate, type SetupChange,
 } from "@flexy/ledger";
@@ -198,6 +198,7 @@ export class PgLedgerStore implements LedgerStore {
         versions: [] as { documentId: Id; version: number; payload: unknown }[],
         openItems: [] as OpenItem[],
         settlements: [] as Settlement[],
+        taxEntries: [] as TaxEntry[],
       };
       const tx: CommitTx = Object.assign(Object.create(setup) as LedgerSetup, {
         findPosting: (keyScope: string, key: string) => postings.get(keyOf(keyScope, key)),
@@ -271,6 +272,7 @@ export class PgLedgerStore implements LedgerStore {
         },
         settlement: (id: Id) => settlements.get(id),
         isReleased: (id: Id) => released.has(id),
+        addTaxEntry: (e: TaxEntry) => { writes.taxEntries.push(e); },
         addSettlement: (st: Settlement) => {
           if (settlements.has(st.id)) throw new Error("Unique violation: settlement already exists");
           if (st.releasesSettlementId) {
@@ -301,6 +303,15 @@ export class PgLedgerStore implements LedgerStore {
            i.dueDate ?? null, i.openedOn, i.kind ?? null, i.reference ?? null]);
       }
       for (const j of writes.journals) await insertJournal(client, this.orgId, j);
+      for (const e of writes.taxEntries) {
+        await client.query(
+          `insert into tax_entry (id, org_id, entity_id, document_id, posting_id, journal_id, line_no, tax_code, component_id, authority,
+                                  direction, kind, rate, currency, base, tax, non_recoverable, tax_date, boxes)
+           values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19::jsonb)`,
+          [e.id, this.orgId, e.entityId, e.documentId ?? null, e.postingId, e.journalId ?? null, e.journalId ? e.lineNo ?? null : null, e.taxCode,
+           e.componentId ?? null, e.authority ?? null, e.direction, e.kind, e.rate ?? null, e.currency, String(e.base), String(e.tax),
+           e.nonRecoverable === undefined ? null : String(e.nonRecoverable), e.taxDate, e.boxes ? toJson(e.boxes) : null]);
+      }
       // Settlements after the journals their currency differences point to.
       for (const st of writes.settlements) {
         await client.query(
@@ -460,7 +471,9 @@ export async function loadSetup(c: SqlClient, orgId: Id): Promise<InMemoryLedger
       rate: normalizeDecimal(str(r.rate)), source: str(r.source),
     });
   }
-  for (const r of await q("select code from tax_code where org_id = $1")) s.addTaxCode(str(r.code));
+  for (const r of await q("select code, name, kind, components::text as components, version from tax_code where org_id = $1")) {
+    s.addTaxCode(str(r.code), { name: str(r.name), kind: str(r.kind) as TaxCode["kind"], components: fromJson(str(r.components)), version: Number(r.version) });
+  }
   for (const r of await q("select code, account_id from account_code_history where org_id = $1")) {
     s.reserveCode(str(r.code), str(r.account_id));
   }
@@ -670,6 +683,20 @@ export async function loadItemBalances(c: SqlClient, orgId: Id, ids: readonly Id
   return out;
 }
 
+export async function loadTaxEntries(c: SqlClient, orgId: Id, where: string, params: unknown[]): Promise<TaxEntry[]> {
+  const { rows } = await c.query(
+    `select id, entity_id, document_id, posting_id, journal_id, line_no, tax_code, component_id, authority, direction, kind,
+            rate::text as rate, currency, base, tax, non_recoverable, tax_date::text, boxes::text as boxes
+       from tax_entry where org_id = $1 ${where} order by tax_date, id`, [orgId, ...params]);
+  return rows.map((r): TaxEntry => ({
+    id: str(r.id), entityId: str(r.entity_id), documentId: opt(r.document_id), postingId: str(r.posting_id), journalId: opt(r.journal_id),
+    lineNo: r.line_no === null ? undefined : Number(r.line_no), taxCode: str(r.tax_code), componentId: opt(r.component_id), authority: opt(r.authority),
+    direction: r.direction as TaxEntry["direction"], kind: r.kind as TaxEntry["kind"], rate: r.rate === null ? undefined : normalizeDecimal(str(r.rate)),
+    currency: str(r.currency).trim(), base: big(r.base), tax: big(r.tax), nonRecoverable: r.non_recoverable === null ? undefined : big(r.non_recoverable),
+    taxDate: str(r.tax_date), boxes: r.boxes === null ? undefined : fromJson(str(r.boxes)),
+  }));
+}
+
 export async function loadSettlements(c: SqlClient, orgId: Id, where: string, params: unknown[]): Promise<Settlement[]> {
   const { rows } = await c.query(
     `select id, entity_id, type, debit_item_id, credit_item_id, amount, functional_amount, settlement_date::text,
@@ -839,9 +866,14 @@ async function applySetup(c: SqlClient, orgId: Id, change: SetupChange): Promise
          values ($1, $2, $3, $4, $5, $6, $7)`,
         [orgId, change.rate.from, change.rate.to, change.rate.date, change.rate.type, change.rate.rate, change.rate.source]);
       return;
-    case "taxCode":
-      await c.query("insert into tax_code (org_id, code, name) values ($1, $2, $3)", [orgId, change.code, change.name]);
+    case "taxCode": {
+      const t = change.taxCode;
+      await c.query(
+        `insert into tax_code (org_id, code, name, kind, components, version) values ($1, $2, $3, $4, $5::jsonb, $6)
+         on conflict (org_id, code) do update set name = excluded.name, kind = excluded.kind, components = excluded.components, version = excluded.version`,
+        [orgId, change.code, change.name, t?.kind ?? (change.code === "EXEMPT" ? "exempt" : "out_of_scope"), toJson(t?.components ?? []), t?.version ?? 1]);
       return;
+    }
     case "calendar":
       await c.query("insert into fiscal_calendar (id, org_id, name, kind, start_month) values ($1, $2, $3, $4, $5)",
         [change.calendar.id, orgId, change.calendar.name, change.calendar.kind, change.calendar.startMonth]);

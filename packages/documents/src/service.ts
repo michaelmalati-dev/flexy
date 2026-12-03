@@ -5,7 +5,7 @@
 import {
   parseDecimal, pow10, reversalDraft, roundDiv, sha256Hex, uuidv7,
   type DraftLine, type Id, type LedgerError, type LedgerSetup, type OpenItem, type Party, type PartyRole,
-  type PostingEngine, type PostingResult,
+  type PostingEngine, type PostingResult, type TaxEntry, type TaxEntryDraft,
 } from "@flexy/ledger";
 import {
   DOCUMENT_TYPES,
@@ -14,6 +14,13 @@ import {
 } from "./model";
 import type { DocumentStore, OpenItemBalance } from "./store";
 import { prepareCorrection, type CorrectionKind } from "./corrections";
+import { reversingEntries, taxLines } from "./tax";
+
+/** A stored tax entry as a draft again, for reversing it. */
+export function asDraft(e: TaxEntry): TaxEntryDraft {
+  const { postingId: _p, journalId: _j, ...rest } = e;
+  return rest;
+}
 
 export interface DocumentServiceOptions {
   now?: () => string;
@@ -172,6 +179,7 @@ export class DocumentService {
       source: { type: `document.${r.kind}.${r.direction}`, id: documentId, version },
       module: r.direction === "sales" ? "receivables" : "payables",
       journals: plan.lines.length ? [{ entityId: r.entityId, effectiveDate: v.header.documentDate, description: plan.description, lines: plan.lines }] : [],
+      taxEntries: plan.taxEntries.map((e) => ({ ...e, journal: e.lineNo === undefined ? undefined : 0 })),
       documentEvent: {
         documentId, expect: { status: r.status, version, eventCount: r.eventCount }, status: "approved",
         number: { key: type.prefix, prefix: type.prefix }, openItems: plan.openItems,
@@ -220,15 +228,19 @@ export class DocumentService {
       return refused({ code: "SETTLED", message: "Something is settled against this document; release it first, or void the document" });
     }
     const journals = [];
+    const taxEntries: TaxEntryDraft[] = [];
     for (const id of r.journalIds) {
       const j = await this.store.loadJournal(id);
-      if (j) journals.push(reversalDraft(j));
+      if (!j) continue;
+      const own = (await this.store.taxEntriesFor(r.id)).filter((e) => e.journalId === id);
+      taxEntries.push(...reversingEntries(own.map(asDraft), journals.length, `${r.id}:${r.eventCount}:${event}`).map((e) => ({ ...e, id: derivedUuid(e.id) })));
+      journals.push(reversalDraft(j));
     }
     const result = await this.engine.submit({
       mode: "post", key: `doc:${documentId}:${r.eventCount}:${event}`, keyScope: "natural", principalId,
       source: { type: `document.${r.kind}.${r.direction}`, id: documentId, version },
       module: r.direction === "sales" ? "receivables" : "payables",
-      journals,
+      journals, taxEntries,
       documentEvent: { documentId, expect: { status: "approved", version, eventCount: r.eventCount }, status: to },
     });
     return this.afterPosting(documentId, result, (n) => n);
@@ -276,12 +288,12 @@ export class DocumentService {
 // Posting rules (design: "What each document posts")
 // ---------------------------------------------------------------------------
 
-/** Tax codes that compute no tax. Codes with rates arrive with the tax slice (LED-15). */
-const NO_TAX = new Set(["OUT_OF_SCOPE", "EXEMPT"]);
 
 export interface Plan {
   lines: DraftLine[];
   openItems: OpenItem[];
+  /** Tax entries for the journal these lines make; the caller sets `journal`. */
+  taxEntries: TaxEntryDraft[];
   description: string;
   /** Journal line number → document line number, for errors. */
   lineMap: (journalLine: number) => number | undefined;
@@ -297,7 +309,7 @@ export function postingPlan(s: LedgerSetup, r: DocumentRecord, v: DocumentVersio
   const label = DOCUMENT_TYPES[r.kind][r.direction]!.label;
   if (r.kind === "quote" || r.kind === "order") {
     // A promise: approval issues the number and posts nothing (purchase-order commitments come later).
-    return { lines: [], openItems: [], description: label, lineMap: () => undefined };
+    return { lines: [], openItems: [], taxEntries: [], description: label, lineMap: () => undefined };
   }
   const party = v.header.partyId ? s.party(v.header.partyId) : undefined;
   if (!party) errors.push({ code: "PARTY_REQUIRED", message: `A ${label.toLowerCase()} needs a ${r.direction === "sales" ? "customer" : r.kind === "expense_claim" ? "employee" : "supplier"}`, field: "partyId" });
@@ -307,9 +319,6 @@ export function postingPlan(s: LedgerSetup, r: DocumentRecord, v: DocumentVersio
   if (v.lines.length === 0 || v.subtotal === 0n) errors.push({ code: "DOCUMENT_EMPTY", message: "Add at least one line with an amount" });
   for (const l of v.lines) {
     if (!l.accountId) errors.push({ code: "ACCOUNT_REQUIRED", message: "Choose an account or an item", line: l.lineNo, field: "accountId" });
-    if (l.taxCode && !NO_TAX.has(l.taxCode)) {
-      errors.push({ code: "TAX_NOT_READY", message: `Tax code ${l.taxCode} computes tax, which arrives with the tax slice`, line: l.lineNo, field: "taxCode" });
-    }
   }
   if (errors.length || !party || !role) return { errors };
 
@@ -322,16 +331,17 @@ export function postingPlan(s: LedgerSetup, r: DocumentRecord, v: DocumentVersio
     id: derivedUuid(`open-item:${r.id}:${r.eventCount}`), entityId: r.entityId, partyId: party.id, controlAccountId: control.id, subledger: control.controlSubledger!,
     currency: v.header.currency, documentId: r.id, dueDate: v.header.dueDate, openedOn: v.header.documentDate,
   };
+  const taxed = taxLines(s, v, r.direction, sign, `${r.id}:${r.eventCount}`, r.id);
+  if (taxed.errors.length) return { errors: taxed.errors };
   const lines: DraftLine[] = [
-    { accountId: control.id, amount: sign * v.subtotal, currency: v.header.currency, partyId: party.id, subledgerRecordId: item.id, taxCode: "OUT_OF_SCOPE" },
-    ...v.lines.map((l): DraftLine => ({
-      accountId: l.accountId!, amount: -sign * l.amount, currency: v.header.currency, dimensions: l.dimensions,
-      taxCode: l.taxCode, description: l.description || undefined,
-    })),
+    { accountId: control.id, amount: taxed.control, currency: v.header.currency, partyId: party.id, subledgerRecordId: item.id, taxCode: "OUT_OF_SCOPE" },
+    ...taxed.lines,
   ];
+  if (taxed.control === 0n) return { errors: [{ code: "DOCUMENT_EMPTY", message: "Add at least one line with an amount" }] };
+  const taxEntries = taxed.entries.map((e) => ({ ...e, id: derivedUuid(e.id) }));
   return {
-    lines, openItems: [item], description: `${label} · ${party.name}`,
-    lineMap: (n) => (n <= 1 ? undefined : n - 1),
+    lines, openItems: [item], taxEntries, description: `${label} · ${party.name}`,
+    lineMap: (n) => (n <= 1 || n > v.lines.length + 1 ? undefined : n - 1),
   };
 }
 

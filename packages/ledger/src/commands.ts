@@ -7,7 +7,7 @@
 import { canonicalJson, hashOf, sha256Hex, uuidv7 } from "./canonical";
 import type {
   Account, AuditEntry, FiscalCalendar, FiscalPeriod, ReopenRequest, CommandError, CommandRequest, CommandResult, Id, PeriodStatus, Principal,
-  SetupChange, SetupCommand,
+  SetupChange, SetupCommand, TaxCode, TaxComponent,
 } from "./model";
 import { parseDecimal } from "./money";
 import { buildMonthlyCalendar, buildWeekCalendar } from "./setup";
@@ -27,6 +27,7 @@ const ROLE_FOR: Record<SetupCommand["type"], string | null> = {
   "period.decideReopen": null,
   "rate.add": "manage_rates",
   "taxCode.create": "manage_chart",
+  "taxCode.addRate": "manage_chart",
   "calendar.create": "manage_organization",
   "calendar.addYear": "manage_organization",
   "entity.create": "manage_organization",
@@ -513,7 +514,32 @@ function decide(s: LedgerSetup, c: SetupCommand, actorId: Id): Decision | { erro
 
     case "taxCode.create": {
       if (s.taxCodeExists(c.code)) return { errors: [{ code: "TAX_CODE_EXISTS", message: `Tax code ${c.code} exists`, field: "code" }] };
-      return { changes: [{ kind: "taxCode", code: c.code, name: c.name }], targetType: "taxCode", targetId: c.code, newValue: { code: c.code, name: c.name } };
+      const kind = c.kind ?? (c.code === "EXEMPT" ? "exempt" : "out_of_scope");
+      const components = c.components ?? [];
+      const errors = checkComponents(s, kind, components);
+      if (errors.length) return { errors };
+      const taxCode: TaxCode = { code: c.code, name: c.name, kind, components, version: 1 };
+      return { changes: [{ kind: "taxCode", code: c.code, name: c.name, taxCode }], targetType: "taxCode", targetId: c.code, newValue: taxCode };
+    }
+
+    case "taxCode.addRate": {
+      const old = s.taxCode(c.code);
+      if (!old) return { errors: [{ code: "TAX_CODE_UNKNOWN", message: `Unknown tax code ${c.code}`, field: "code" }] };
+      const comp = old.components.find((x) => x.id === c.componentId);
+      if (!comp) return { errors: [{ code: "TAX_COMPONENT_UNKNOWN", message: "No such component in this tax code", field: "componentId" }] };
+      const last = comp.rates.at(-1);
+      if (last && c.from <= last.from) {
+        return { errors: [{ code: "TAX_RATE_DATE", message: `Rates are never edited; add one dated after ${last.from}`, field: "from" }] };
+      }
+      if (!isFraction(c.rate)) return { errors: [{ code: "TAX_RATE_INVALID", message: "A rate is a decimal fraction, such as 0.0625", field: "rate" }] };
+      const taxCode: TaxCode = {
+        ...old, version: old.version + 1,
+        components: old.components.map((x) => (x.id === comp.id ? { ...x, rates: [...x.rates, { from: c.from, rate: c.rate }] } : x)),
+      };
+      return {
+        changes: [{ kind: "taxCode", code: c.code, name: old.name, taxCode }], targetType: "taxCode", targetId: c.code,
+        oldValue: { componentId: comp.id, rates: comp.rates }, newValue: { componentId: comp.id, from: c.from, rate: c.rate },
+      };
     }
   }
 }
@@ -583,6 +609,38 @@ function checkAccountRefs(
 const RANK: Record<PeriodStatus, number> = { not_yet_open: 0, open: 1, soft_closed: 2, closed: 3 };
 function rank(s: PeriodStatus): number {
   return RANK[s];
+}
+
+/** A decimal fraction from 0 to 1, such as "0.0625". */
+function isFraction(text: string): boolean {
+  try {
+    const d = parseDecimal(text);
+    return d.digits >= 0n && d.digits <= 10n ** BigInt(d.scale);
+  } catch { return false; }
+}
+
+function checkComponents(s: LedgerSetup, kind: TaxCode["kind"], components: readonly TaxComponent[]): CommandError[] {
+  const errors: CommandError[] = [];
+  const fail = (message: string) => errors.push({ code: "TAX_CODE_INVALID", message, field: "components" });
+  if ((kind === "taxable" || kind === "self_assessed") && components.length === 0) fail("A taxable code needs at least one component");
+  if ((kind === "zero_rated" || kind === "exempt" || kind === "out_of_scope") && components.length > 0) fail(`A ${kind.replace("_", "-")} code charges no tax, so it has no components`);
+  const ids = new Set<string>();
+  for (const x of components) {
+    if (!x.id || ids.has(x.id)) fail("Each component needs its own ID");
+    ids.add(x.id);
+    const a = s.account(x.accountId);
+    if (!a) fail(`Component ${x.name}: unknown account`);
+    else if (a.controlSubledger) fail(`Component ${x.name}: tax posts to a tax account, not a control account`);
+    if (!x.rates.length) fail(`Component ${x.name}: give at least one dated rate`);
+    let prev = "";
+    for (const r of x.rates) {
+      if (!isFraction(r.rate)) fail(`Component ${x.name}: a rate is a decimal fraction, such as 0.0625`);
+      if (r.from <= prev) fail(`Component ${x.name}: rates are listed oldest first, one per date`);
+      prev = r.from;
+    }
+    if (x.recoverable !== undefined && !isFraction(x.recoverable)) fail(`Component ${x.name}: the recoverable share is from 0 to 1`);
+  }
+  return errors;
 }
 
 function pick<T extends object>(o: T, keys: string[]): Partial<T> {

@@ -3,13 +3,13 @@
 // document loses cleanly. Numbers come from a locked sequence row, so they
 // stay gapless under concurrency.
 
-import type { Id, LedgerSetup, PostedJournal, Settlement } from "@flexy/ledger";
+import type { Id, LedgerSetup, PostedJournal, Settlement, TaxEntry } from "@flexy/ledger";
 import type {
   DocumentRecord, DocumentStatus, DocumentStore, DocumentVersion, OpenItemBalance, OpenItemFilter,
 } from "@flexy/documents";
 import { fromJson, toJson } from "./json";
 import {
-  OPEN_ITEM_COLUMNS, loadItemBalances, loadJournals, loadSettlements, loadSetup, toOpenItem, type SqlClient, type SqlPool,
+  OPEN_ITEM_COLUMNS, loadItemBalances, loadJournals, loadSettlements, loadSetup, loadTaxEntries, toOpenItem, type SqlClient, type SqlPool,
 } from "./pg-store";
 
 type Row = Record<string, unknown>;
@@ -120,6 +120,10 @@ export class PgDocumentStore implements DocumentStore {
 
   loadSettlement(id: Id): Promise<Settlement | undefined> {
     return this.tx(async (c) => (await loadSettlements(c, this.orgId, "and id = $2", [id]))[0], true);
+  }
+
+  taxEntriesFor(documentId: Id): Promise<TaxEntry[]> {
+    return this.tx((c) => loadTaxEntries(c, this.orgId, "and document_id = $2", [documentId]), true);
   }
 
   settlementsFor(itemId: Id): Promise<Settlement[]> {

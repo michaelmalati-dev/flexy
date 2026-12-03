@@ -1,5 +1,5 @@
 import type {
-  Account, AuditEntry, Book, DocumentState, ItemBalance, OpenItem, Settlement, BookLayer, Currency, Dimension, DimensionValue, Entity, FiscalCalendar, FiscalPeriod, Id, IsoDate,
+  Account, AuditEntry, Book, DocumentState, ItemBalance, OpenItem, Settlement, TaxCode, TaxEntry, BookLayer, Currency, Dimension, DimensionValue, Entity, FiscalCalendar, FiscalPeriod, Id, IsoDate,
   Item, Organization, Party, PeriodStatus, PostedJournal, PostingRecord, Principal, Proposal, Rate, ReopenRequest, SetupChange,
 } from "./model";
 
@@ -38,6 +38,8 @@ export interface LedgerSetup {
   /** The latest rate on or before the date. */
   rate(from: string, to: string, date: IsoDate): Rate | undefined;
   taxCodeExists(code: string): boolean;
+  /** A tax code with its components and dated rates. */
+  taxCode(code: string): TaxCode | undefined;
   /** The account that holds or ever held this code (LED-13); codes are never reused. */
   codeOwner(code: string): Id | undefined;
   /** Every module status recorded for one entity, period and layer. */
@@ -125,6 +127,7 @@ export interface CommitTx extends LedgerSetup {
   /** Whether a release already names this settlement. */
   isReleased(settlementId: Id): boolean;
   addSettlement(settlement: Settlement): void;
+  addTaxEntry(entry: TaxEntry): void;
 }
 
 export interface LedgerStore {

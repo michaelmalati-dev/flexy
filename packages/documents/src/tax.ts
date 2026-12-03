@@ -1,0 +1,199 @@
+// Tax on documents (LED-15, LED-16; documents design, "Tax on documents";
+// engine design, "Tax on every line"). Tax is worked out per document and
+// component, then spread to the lines, so the document shows exactly the tax
+// the journal posts. Each component makes a tax entry in the same commit.
+//
+//   Sales, taxable       base lines, one tax line per component, control = base + tax
+//   Purchase, taxable    the recoverable share to the tax account; the rest joins
+//                        the cost of the lines; control = base + tax
+//   Self-assessed        the buyer owes it: output to the tax account, input
+//                        recovered or added to cost; control = base only
+//   Zero-rated, exempt   base lines, and an entry with no tax that still reports
+//   Out of scope         base lines, no entry
+
+import {
+  parseDecimal, pow10, roundDiv,
+  type DraftLine, type Id, type IsoDate, type LedgerSetup, type TaxCode, type TaxComponent, type TaxEntryDraft,
+} from "@flexy/ledger";
+import type { DocumentError, DocumentVersion } from "./model";
+
+const SCALE = 12;
+const ONE = pow10(SCALE);
+
+export interface TaxResult {
+  /** One base line per document line, in order, then one tax line per component. */
+  lines: DraftLine[];
+  /** The amount the control account takes, signed as posted. */
+  control: bigint;
+  /** Tax entries. lineNo counts from 1 within `lines`; the caller offsets it and sets the journal. */
+  entries: TaxEntryDraft[];
+  /** Tax charged on the document, the total a person sees. */
+  taxTotal: bigint;
+  errors: DocumentError[];
+}
+
+/**
+ * The lines a document posts, with tax. `sign` is the control account's
+ * sign: +1 when it debits receivables or payables, -1 when it credits them.
+ */
+export function taxLines(
+  s: LedgerSetup, v: DocumentVersion, direction: "sales" | "purchase", sign: 1n | -1n, seed: string, documentId?: Id,
+): TaxResult {
+  const errors: DocumentError[] = [];
+  const currency = v.header.currency;
+  const date = v.header.documentDate;
+  const mode = v.header.taxMode;
+  const lines: DraftLine[] = v.lines.map((l) => ({
+    accountId: l.accountId!, amount: -sign * l.amount, currency, dimensions: l.dimensions,
+    taxCode: mode === "none" ? "OUT_OF_SCOPE" : l.taxCode ?? "OUT_OF_SCOPE", description: l.description || undefined,
+  }));
+  const taxLines: DraftLine[] = [];
+  const pending: (Omit<TaxEntryDraft, "lineNo"> & { taxLine?: number | undefined })[] = [];
+  let control = 0n;
+  let taxTotal = 0n;
+
+  // Group the lines by tax code: tax is worked out per document and component.
+  const groups = new Map<string, number[]>();
+  v.lines.forEach((l, i) => {
+    const code = mode === "none" ? "OUT_OF_SCOPE" : l.taxCode ?? "OUT_OF_SCOPE";
+    groups.set(code, [...(groups.get(code) ?? []), i]);
+  });
+
+  for (const [code, idx] of groups) {
+    const tc = s.taxCode(code);
+    if (!tc) {
+      for (const i of idx) errors.push({ code: "TAX_CODE_UNKNOWN", message: `Unknown tax code ${code}`, line: v.lines[i]!.lineNo, field: "taxCode" });
+      continue;
+    }
+    const gross = idx.reduce((t, i) => t + v.lines[i]!.amount, 0n);
+    const charges = tc.kind === "taxable" || tc.kind === "self_assessed";
+    if (tc.kind === "self_assessed" && direction === "sales") {
+      errors.push({ code: "TAX_CODE_INVALID", message: `${tc.name} is self-assessed by a buyer; it can't go on a sale`, line: v.lines[idx[0]!]!.lineNo, field: "taxCode" });
+      continue;
+    }
+    if (!charges) {
+      control += gross;
+      if (tc.kind !== "out_of_scope") {
+        pending.push({
+          id: entryId(seed, code, "", "base"), entityId: v.header.entityId, documentId, taxCode: code, direction: direction === "sales" ? "sales" : "purchase",
+          kind: tc.kind, currency, base: -sign * gross, tax: 0n, taxDate: date,
+        });
+      }
+      continue;
+    }
+
+    // The rate in force on the tax date, per component.
+    const rates: { c: TaxComponent; rate: string; r: bigint }[] = [];
+    for (const c of tc.components) {
+      const rate = rateOn(c, date);
+      if (rate === undefined) {
+        errors.push({ code: "TAX_RATE_MISSING", message: `${tc.name}: ${c.name} has no rate on ${date}`, line: v.lines[idx[0]!]!.lineNo, field: "taxCode" });
+        continue;
+      }
+      rates.push({ c, rate, r: scaled(rate) });
+    }
+    if (rates.length !== tc.components.length) continue;
+
+    // Inclusive prices hold the tax already: split the total so base + tax = what was typed.
+    const inclusive = mode === "inclusive" && tc.kind === "taxable";
+    const sumR = rates.reduce((t, x) => t + x.r, 0n);
+    const base = inclusive ? roundDiv(gross * ONE, ONE + sumR) : gross;
+    const taxes = rates.map((x) => roundDiv(base * x.r, ONE));
+    if (inclusive && taxes.length) taxes[taxes.length - 1]! += gross - base - taxes.reduce((t, x) => t + x, 0n);
+    const lineBases = inclusive ? allocate(base, idx.map((i) => v.lines[i]!.amount)) : idx.map((i) => v.lines[i]!.amount);
+    idx.forEach((i, k) => { lines[i]!.amount = -sign * lineBases[k]!; });
+
+    rates.forEach(({ c, rate }, k) => {
+      const tax = taxes[k]!;
+      const recoverable = direction === "purchase" ? roundDiv(tax * scaled(c.recoverable ?? "1"), ONE) : tax;
+      const nonRecoverable = tax - recoverable;
+      // Tax nobody can recover joins the cost of the lines it was charged on.
+      if (nonRecoverable !== 0n) {
+        allocate(nonRecoverable, lineBases).forEach((share, n) => { lines[idx[n]!]!.amount += -sign * share; });
+      }
+      const common = { entityId: v.header.entityId, documentId, taxCode: code, componentId: c.id, authority: c.authority, kind: tc.kind, rate, currency, taxDate: date, boxes: c.boxes };
+      if (tc.kind === "taxable") {
+        taxTotal += tax;
+        const at = recoverable !== 0n ? taxLines.push({ accountId: c.accountId, amount: -sign * recoverable, currency, taxCode: code, description: c.name }) - 1 : undefined;
+        pending.push({
+          ...common, id: entryId(seed, code, c.id, direction), direction: direction === "sales" ? "sales" : "purchase",
+          base: -sign * base, tax: -sign * recoverable, nonRecoverable: nonRecoverable || undefined, taxLine: at,
+        });
+      } else {
+        // Self-assessed: the output is owed to the authority; the input is recovered or joins cost.
+        const out = taxLines.push({ accountId: c.accountId, amount: sign * tax, currency, taxCode: code, description: `${c.name} (owed)` }) - 1;
+        pending.push({ ...common, id: entryId(seed, code, c.id, "output"), direction: "self_assessed_output", base: -sign * base, tax: sign * tax, taxLine: out });
+        const input = recoverable !== 0n ? taxLines.push({ accountId: c.accountId, amount: -sign * recoverable, currency, taxCode: code, description: `${c.name} (recovered)` }) - 1 : undefined;
+        pending.push({
+          ...common, id: entryId(seed, code, c.id, "input"), direction: "self_assessed_input", base: -sign * base, tax: -sign * recoverable,
+          nonRecoverable: nonRecoverable || undefined, taxLine: input,
+        });
+      }
+    });
+    control += base + (tc.kind === "taxable" ? taxes.reduce((t, x) => t + x, 0n) : 0n);
+  }
+
+  // Line numbers: the caller puts the control line first, then these base lines, then the tax lines.
+  const entries = pending.map(({ taxLine, ...e }): TaxEntryDraft => ({
+    ...e, lineNo: taxLine === undefined ? undefined : 1 + lines.length + taxLine + 1,
+  }));
+  return { lines: [...lines, ...taxLines], control: sign * control, entries, taxTotal, errors };
+}
+
+/** The rate in force on a date: the latest dated on or before it. */
+export function rateOn(c: TaxComponent, date: IsoDate): string | undefined {
+  let found: string | undefined;
+  for (const r of c.rates) if (r.from <= date) found = r.rate;
+  return found;
+}
+
+/** Splits a total across weights so the parts add up exactly (largest remainder). */
+export function allocate(total: bigint, weights: readonly bigint[]): bigint[] {
+  const sum = weights.reduce((t, w) => t + w, 0n);
+  if (sum === 0n) return weights.map((_, i) => (i === weights.length - 1 ? total : 0n));
+  const parts = weights.map((w) => (total * w) / sum);
+  let left = total - parts.reduce((t, p) => t + p, 0n);
+  const order = weights.map((w, i) => ({ i, rem: abs((total * w) % sum) })).sort((a, b) => (b.rem > a.rem ? 1 : b.rem < a.rem ? -1 : a.i - b.i));
+  const step = left < 0n ? -1n : 1n;
+  for (const { i } of order) {
+    if (left === 0n) break;
+    parts[i]! += step;
+    left -= step;
+  }
+  return parts;
+}
+
+/** Tax entries that undo earlier ones, for a reversal journal at `journal` (same line numbers). */
+export function reversingEntries(entries: readonly TaxEntryDraft[], journal: number, seed: string): TaxEntryDraft[] {
+  return entries.map((e) => ({
+    ...e, id: entryId(seed, e.taxCode, e.componentId ?? "", `${e.direction}:${e.id}`), base: -e.base, tax: -e.tax,
+    nonRecoverable: e.nonRecoverable === undefined ? undefined : -e.nonRecoverable, journal: e.lineNo === undefined ? undefined : journal,
+  }));
+}
+
+/** Tax setup a document line can use, for the screen. */
+export function describeTaxCode(tc: TaxCode, date: IsoDate): string {
+  const parts = tc.components.map((c) => `${c.name} ${pct(rateOn(c, date))}`);
+  return parts.length ? `${tc.name}: ${parts.join(" + ")}` : tc.name;
+}
+
+function pct(rate: string | undefined): string {
+  if (rate === undefined) return "no rate";
+  const d = parseDecimal(rate);
+  const p = d.digits * 100n;
+  const scale = d.scale;
+  const whole = p / pow10(scale);
+  const frac = (p % pow10(scale)).toString().padStart(scale, "0").replace(/0+$/, "");
+  return `${whole}${frac ? `.${frac}` : ""}%`;
+}
+
+function scaled(rate: string): bigint {
+  const d = parseDecimal(rate);
+  return d.digits * pow10(SCALE - d.scale);
+}
+
+function entryId(seed: string, code: string, component: string, what: string): string {
+  return `${seed}:tax:${code}:${component}:${what}`;
+}
+
+function abs(x: bigint): bigint { return x < 0n ? -x : x; }
