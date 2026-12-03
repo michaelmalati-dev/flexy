@@ -1,0 +1,13 @@
+{
+  "name": "@flexy/demo",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "A one-page demo of the ledger engine running in the browser.",
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0"
+  }
+}
