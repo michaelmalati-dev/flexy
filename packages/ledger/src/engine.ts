@@ -290,8 +290,12 @@ export class PostingEngine {
         for (const { journal, ...e } of request.taxEntries ?? []) {
           tx.addTaxEntry({ ...e, postingId, journalId: journal === undefined ? undefined : journalIds[journal] });
         }
-        for (const { differenceJournal, ...st } of settlements) {
-          tx.addSettlement({ ...st, postingId, recordedAt, differenceJournalId: differenceJournal === undefined ? undefined : journalIds[differenceJournal] });
+        for (const { differenceJournal, taxJournal, ...st } of settlements) {
+          tx.addSettlement({
+            ...st, postingId, recordedAt,
+            differenceJournalId: differenceJournal === undefined ? undefined : journalIds[differenceJournal],
+            taxJournalId: taxJournal === undefined ? undefined : journalIds[taxJournal],
+          });
         }
         let number: string | undefined;
         if (ev && doc) {

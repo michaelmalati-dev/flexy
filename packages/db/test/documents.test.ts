@@ -360,6 +360,39 @@ if (!DATABASE_URL) {
       expect(rows[0]!.n).toBe(2);
     });
 
+    it("makes tax due on payment on Postgres, and moves it back when the payment is released", async () => {
+      const o = await newOrg(db.pool);
+      await withParties(o);
+      const vat = randomUUID(), pending = randomUUID();
+      const run = async (key: string, command: SetupCommand) => {
+        const r = await o.commands.execute({ key, principalId: o.ids.michael!, command });
+        if (r.status !== "done") throw new Error(JSON.stringify(r));
+      };
+      for (const [id, code] of [[vat, "2200"], [pending, "2201"]] as const) {
+        await run(`acct-${code}`, { type: "account.create", account: { id, code, name: `Tax ${code}`, type: "liability", statistical: false, activeFrom: "2020-01-01", dimensionRules: {} } });
+      }
+      await run("tc", { type: "taxCode.create", code: "VAT_CASH", name: "VAT, cash accounting", kind: "taxable", components: [
+        { id: "vat", name: "VAT", authority: "HMRC", accountId: vat, dueOn: "payment", notYetDueAccountId: pending, rates: [{ from: "2026-01-01", rate: "0.2" }] }] });
+      const docs = new PgDocumentStore(db.pool, o.orgId);
+      const service = new DocumentService(docs, o.engine);
+      const payments = new PaymentService(docs, o.engine);
+      const d = await service.saveDraft({ kind: "invoice", direction: "sales", principalId: o.ids.michael!, header: { entityId: o.ids.us!, partyId: ids.acme, documentDate: "2026-12-02" }, lines: [{ accountId: o.ids.software!, description: "Work", quantity: "1", unitPrice: "1000.00", taxCode: "VAT_CASH" }] });
+      if (d.status !== "saved") throw new Error(JSON.stringify(d));
+      await service.approve(d.documentId, 1, o.ids.michael!);
+      const item = (await docs.openItemsFor(d.documentId))[0]!.item.id;
+      const p = await payments.record({ key: "p", principalId: o.ids.michael!, entityId: o.ids.us!, partyId: ids.acme, role: "customer", direction: "in", date: "2026-12-10", currency: "USD", amount: "400.00", via: { accountId: o.ids.cash! }, applications: [{ itemId: item, amount: "400.00" }] });
+      if (p.status !== "posted") throw new Error(JSON.stringify(p));
+      expect([await docs.accountBalance(o.ids.us!, pending), await docs.accountBalance(o.ids.us!, vat)]).toEqual([-13333n, -6667n]);
+      expect((await docs.loadSettlement(p.settlementIds[0]!))!.taxJournalId).toBeDefined();
+      const r = await payments.release({ key: "r", principalId: o.ids.michael!, settlementId: p.settlementIds[0]!, date: "2026-12-12" });
+      expect(r.status).toBe("posted");
+      expect([await docs.accountBalance(o.ids.us!, pending), await docs.accountBalance(o.ids.us!, vat)]).toEqual([-20000n, 0n]);
+      expect((await docs.taxEntriesFor(d.documentId)).filter((e) => e.notYetDue).length).toBe(3);
+      const reader = await o.store.reader();
+      const setup = await o.store.setup();
+      expect(checkInvariants(Object.assign(reader, { account: (id: string) => setup.account(id) }))).toEqual([]);
+    });
+
     it("refuses at the database a control-account line that names no item", async () => {
       const o = await newOrg(db.pool);
       const { rows } = await db.pool.query("select prosrc from pg_proc where proname = 'check_subledger_line'");

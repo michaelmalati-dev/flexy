@@ -6,12 +6,13 @@
 // reverses what the first one posted.
 
 import {
-  abs, convert, normalizeDecimal, parseDecimal, pow10, reversalDraft, roundDiv,
+  abs, convert, normalizeDecimal, parseDecimal, pow10, roundDiv,
   type DraftJournal, type DraftLine, type Id, type IsoDate, type LedgerError, type LedgerSetup, type OpenItem,
-  type PostingEngine, type PostingRequest, type PostingResult, type SettlementDraft, type SettlementType,
+  type PostingEngine, type PostingRequest, type PostingResult, type SettlementDraft, type SettlementType, type TaxEntryDraft,
 } from "@flexy/ledger";
 import type { DocumentError } from "./model";
 import { derivedUuid } from "./service";
+import { cancelTaxDue, moveTaxDue, undoSettlementPostings } from "./tax-due";
 import type { DocumentStore, OpenItemBalance } from "./store";
 
 export interface PaymentServiceOptions {
@@ -254,6 +255,7 @@ export class PaymentService {
 
     // Applications: settle each picked item, with its discount, in this commit.
     const settlements: SettlementDraft[] = [];
+    const taxEntries: TaxEntryDraft[] = [];
     const apps = req.applications ?? [];
     const targets = await this.workingItems(apps.map((a) => a.itemId));
     for (const [i, app] of apps.entries()) {
@@ -261,8 +263,10 @@ export class PaymentService {
       if (!target) return refusedOne("ITEM_UNKNOWN", "That invoice or bill has nothing open", `applications.${i}.itemId`);
       const a = toMinor(app.amount, currency.minorScale);
       if (a === undefined || a <= 0n) return refusedOne("AMOUNT_INVALID", "Enter a positive amount to apply", `applications.${i}.amount`);
+      const openBefore = target.tx;
       const r = pair(s, this.options, target, money, a, "cash", req.date, `${moneyItem.id}:${i}`, journals);
       if ("error" in r) return { status: "refused", errors: [{ ...r.error, field: `applications.${i}` }] };
+      r.settlement.taxJournal = await moveTaxDue(this.store, s, target, a, openBefore, "cash", r.settlement.date, r.settlement.id, journals, taxEntries);
       settlements.push(r.settlement);
       if (app.discount !== undefined) {
         const d = toMinor(app.discount, currency.minorScale);
@@ -279,7 +283,7 @@ export class PaymentService {
       mode: "post", key: req.key, principalId: req.principalId,
       source: { type: `money.${req.direction}`, id: moneyItem.id },
       module: control.controlSubledger === "receivables" || control.controlSubledger?.startsWith("customer_") ? "receivables" : "payables",
-      journals, openItems: items, settlements,
+      journals, openItems: items, settlements, taxEntries,
     }, items.map((x) => x.id), settlements.map((x) => x.id));
   }
 
@@ -336,11 +340,14 @@ export class PaymentService {
       differenceAccountId = await this.documentLineAccount(target.item);
       if (!differenceAccountId) return refusedOne("ACCOUNT_REQUIRED", "The document has no income or expense line to adjust", "targetItemId");
     }
+    const openBefore = target.tx;
     const p = pair(s, this.options, target, source, a, "deposit", date, `${moved.id}:apply`, journals, differenceAccountId);
     if ("error" in p) return { status: "refused", errors: [p.error] };
+    const taxEntries: TaxEntryDraft[] = [];
+    p.settlement.taxJournal = await moveTaxDue(this.store, s, target, a, openBefore, "deposit", date, p.settlement.id, journals, taxEntries);
     return this.submit({
       mode: "post", key: req.key, principalId: req.principalId, source: { type: "settlement.deposit", id: dep.item.id },
-      module: moduleOf(target.item), journals, openItems: [moved], settlements: [p.settlement],
+      module: moduleOf(target.item), journals, openItems: [moved], settlements: [p.settlement], taxEntries,
     }, [moved.id], [p.settlement.id]);
   }
 
@@ -372,11 +379,14 @@ export class PaymentService {
     if (a === undefined || a <= 0n) return refusedOne("AMOUNT_INVALID", "Enter a positive amount to apply", "amount");
     const journals: DraftJournal[] = [];
     const date = laterOf(req.date, target.item.openedOn, source.item.openedOn);
+    const openBefore = target.tx;
     const r = pair(s, this.options, target, source, a, req.type ?? "cash", date, `apply:${req.principalId}:${req.key}`, journals);
     if ("error" in r) return { status: "refused", errors: [r.error] };
+    const taxEntries: TaxEntryDraft[] = [];
+    r.settlement.taxJournal = await moveTaxDue(this.store, s, target, a, openBefore, req.type ?? "cash", date, r.settlement.id, journals, taxEntries);
     return this.submit({
       mode: "post", key: req.key, principalId: req.principalId, source: { type: "settlement", id: r.settlement.id },
-      module: moduleOf(target.item), journals, settlements: [r.settlement],
+      module: moduleOf(target.item), journals, settlements: [r.settlement], taxEntries,
     }, [], [r.settlement.id]);
   }
 
@@ -390,12 +400,18 @@ export class PaymentService {
     const a = toMinor(req.amount, s.currency(target.item.currency)?.minorScale ?? 2);
     if (a === undefined || a <= 0n) return refusedOne("AMOUNT_INVALID", "Enter a positive amount", "amount");
     const journals: DraftJournal[] = [];
-    const adj = adjustment(s, this.options, target, a, req.accountId, req.type, laterOf(req.date, target.item.openedOn),
-      `${req.type}:${req.principalId}:${req.key}`, journals, req.reason);
+    const taxEntries: TaxEntryDraft[] = [];
+    const date = laterOf(req.date, target.item.openedOn);
+    const openBefore = target.tx;
+    const adj = adjustment(s, this.options, target, a, req.accountId, req.type, date, `${req.type}:${req.principalId}:${req.key}`, journals, req.reason);
     if ("error" in adj) return { status: "refused", errors: [adj.error] };
+    // A write-off reverses the written-off share of tax not yet due: it never falls due (review finding 12).
+    if (req.type === "write_off") {
+      await cancelTaxDue(this.store, s, target, a, openBefore, date, `${adj.settlement.id}:cancel`, journals, taxEntries, req.accountId);
+    }
     return this.submit({
       mode: "post", key: req.key, principalId: req.principalId, source: { type: `settlement.${req.type}`, id: adj.settlement.id },
-      module: moduleOf(target.item), journals, openItems: [adj.item], settlements: [adj.settlement],
+      module: moduleOf(target.item), journals, openItems: [adj.item], settlements: [adj.settlement], taxEntries,
     }, [adj.item.id], [adj.settlement.id]);
   }
 
@@ -407,10 +423,8 @@ export class PaymentService {
     const st = await this.store.loadSettlement(req.settlementId);
     if (!st || st.releasesSettlementId) return refusedOne("SETTLEMENT_UNKNOWN", "No such settlement", "settlementId");
     const journals: DraftJournal[] = [];
-    if (st.differenceJournalId) {
-      const j = await this.store.loadJournal(st.differenceJournalId);
-      if (j) journals.push(reversalDraft(j, laterOf(req.date, j.effectiveDate)));
-    }
+    const taxEntries: TaxEntryDraft[] = [];
+    await undoSettlementPostings(this.store, st, req.date, journals, taxEntries);
     const release: SettlementDraft = {
       id: derivedUuid(`release:${st.id}`), entityId: st.entityId, type: st.type, debitItemId: st.debitItemId, creditItemId: st.creditItemId,
       amount: -st.amount, functionalAmount: -st.functionalAmount, date: laterOf(req.date, st.date), releasesSettlementId: st.id,
@@ -418,7 +432,7 @@ export class PaymentService {
     const [item] = await this.store.openItems({ ids: [st.debitItemId] });
     return this.submit({
       mode: "post", key: req.key, principalId: req.principalId, source: { type: "settlement.release", id: st.id },
-      module: item ? moduleOf(item.item) : "gl", journals, settlements: [release],
+      module: item ? moduleOf(item.item) : "gl", journals, settlements: [release], taxEntries,
     }, [], [release.id]);
   }
 
@@ -520,11 +534,8 @@ export class PaymentService {
       id: derivedUuid(`release:${st.id}`), entityId: st.entityId, type: st.type, debitItemId: st.debitItemId, creditItemId: st.creditItemId,
       amount: -st.amount, functionalAmount: -st.functionalAmount, date: laterOf(req.date, st.date), releasesSettlementId: st.id,
     }));
-    for (const st of active) {
-      if (!st.differenceJournalId) continue;
-      const j = await this.store.loadJournal(st.differenceJournalId);
-      if (j) journals.push(reversalDraft(j, laterOf(req.date, j.effectiveDate)));
-    }
+    const taxEntries: TaxEntryDraft[] = [];
+    for (const st of active) await undoSettlementPostings(this.store, st, req.date, journals, taxEntries);
     // What the receipt took off receivables goes back on, against the processor's in-transit account.
     const original = (await this.store.openItems({ ids: [receipt.item.id] }))[0]!.original;
     const amount = -original;
@@ -551,7 +562,7 @@ export class PaymentService {
     }
     return this.submit({
       mode: "post", key: req.key, principalId: req.principalId, source: { type: "money.chargeback", id: receipt.item.id },
-      module: moduleOf(receipt.item), journals, openItems: items, settlements,
+      module: moduleOf(receipt.item), journals, openItems: items, settlements, taxEntries,
     }, items.map((x) => x.id), settlements.map((x) => x.id));
   }
 
@@ -603,16 +614,19 @@ export class PaymentService {
     }
     const sources = new Map<Id, Working>([[arItem.id, { item: arItem, tx: -ar, functional: -functional }], [apItem.id, { item: apItem, tx: ar, functional }]]);
     const settlements: SettlementDraft[] = [];
+    const taxEntries: TaxEntryDraft[] = [];
     for (const [i, r] of rows.entries()) {
       const a = toMinor(r.amount, s.currency(base.currency)?.minorScale ?? 2)!;
       const source = sources.get(r.sign === 1n ? arItem.id : apItem.id)!;
+      const openBefore = r.w!.tx;
       const p = pair(s, this.options, r.w!, source, a, "netting", laterOf(req.date, r.w!.item.openedOn), `${arItem.id}:${i}`, journals);
       if ("error" in p) return { status: "refused", errors: [{ ...p.error, field: `items.${i}` }] };
+      p.settlement.taxJournal = await moveTaxDue(this.store, s, r.w!, a, openBefore, "netting", p.settlement.date, p.settlement.id, journals, taxEntries);
       settlements.push(p.settlement);
     }
     return this.submit({
       mode: "post", key: req.key, principalId: req.principalId, source: { type: "netting", id: arItem.id }, module: "receivables",
-      journals, openItems: [arItem, apItem], settlements,
+      journals, openItems: [arItem, apItem], settlements, taxEntries,
     }, [arItem.id, apItem.id], settlements.map((x) => x.id));
   }
 
