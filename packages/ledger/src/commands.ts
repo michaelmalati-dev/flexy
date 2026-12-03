@@ -6,10 +6,11 @@
 
 import { canonicalJson, hashOf, sha256Hex, uuidv7 } from "./canonical";
 import type {
-  Account, AuditEntry, CommandError, CommandRequest, CommandResult, Id, PeriodStatus, Principal,
+  Account, AuditEntry, FiscalCalendar, FiscalPeriod, CommandError, CommandRequest, CommandResult, Id, PeriodStatus, Principal,
   SetupChange, SetupCommand,
 } from "./model";
 import { parseDecimal } from "./money";
+import { buildMonthlyCalendar } from "./setup";
 import type { CommitPlan, CommitTx, LedgerSetup, LedgerStore } from "./store";
 
 /** Who may change setup in M1. Full permission keys arrive with M3 (CTL-1). */
@@ -23,6 +24,13 @@ const ROLE_FOR: Record<SetupCommand["type"], string> = {
   "period.setStatus": "close_periods",
   "rate.add": "manage_rates",
   "taxCode.create": "manage_chart",
+  "calendar.create": "manage_organization",
+  "calendar.addYear": "manage_organization",
+  "entity.create": "manage_organization",
+  "layer.create": "manage_organization",
+  "book.create": "manage_organization",
+  "principal.create": "manage_access",
+  "principal.setRoles": "manage_access",
 };
 
 export interface CommandEngineOptions {
@@ -143,8 +151,14 @@ function authorize(principal: Principal, c: SetupCommand): CommandError[] {
     return [{ code: "AI_PROPOSE_ONLY", message: "AI agents can't change setup directly" }];
   }
   const role = ROLE_FOR[c.type];
-  if (!principal.roles.includes(role) && !principal.roles.includes("admin")) {
+  const isAdmin = principal.roles.includes("admin");
+  if (!principal.roles.includes(role) && !isAdmin) {
     return [{ code: "NOT_AUTHORIZED", message: `Changing this needs the ${role} role` }];
+  }
+  // Only an admin can make another admin.
+  const grants = c.type === "principal.create" ? c.principal.roles : c.type === "principal.setRoles" ? c.roles : [];
+  if (grants.includes("admin") && !isAdmin) {
+    return [{ code: "NOT_AUTHORIZED", message: "Only an admin can grant the admin role" }];
   }
   return [];
 }
@@ -275,11 +289,101 @@ function decide(s: LedgerSetup, c: SetupCommand): Decision | { errors: CommandEr
       return { changes: [{ kind: "rate", rate: r }], targetType: "rate", targetId: `${r.from}/${r.to}/${r.date}/${r.type}`, newValue: r };
     }
 
+    case "calendar.create": {
+      const cal = c.calendar;
+      if (s.calendar(cal.id)) return { errors: [{ code: "CALENDAR_EXISTS", message: "A calendar with this ID exists", field: "id" }] };
+      if (!(cal.startMonth >= 1 && cal.startMonth <= 12)) fail("PERIOD_NOT_FOUND", "The start month is 1 to 12", "startMonth");
+      if (errors.length) return { errors };
+      const periods = c.fiscalYears.flatMap((fy) => periodsFor(cal, fy));
+      return {
+        changes: [{ kind: "calendar", calendar: cal }, ...periods.map((period) => ({ kind: "period" as const, period }))],
+        targetType: "calendar", targetId: cal.id, newValue: { calendar: cal, fiscalYears: c.fiscalYears },
+      };
+    }
+
+    case "calendar.addYear": {
+      const cal = s.calendar(c.calendarId);
+      if (!cal) return { errors: [{ code: "CALENDAR_UNKNOWN", message: "No such calendar", field: "calendarId" }] };
+      if (s.periods(cal.id).some((p) => p.fiscalYear === c.fiscalYear)) {
+        return { errors: [{ code: "PERIODS_EXIST", message: `Fiscal year ${c.fiscalYear} already has periods`, field: "fiscalYear" }] };
+      }
+      const periods = periodsFor(cal, c.fiscalYear);
+      return {
+        changes: periods.map((period) => ({ kind: "period" as const, period })),
+        targetType: "calendar", targetId: cal.id, newValue: { fiscalYear: c.fiscalYear, periods: periods.length },
+      };
+    }
+
+    case "entity.create": {
+      const e = c.entity;
+      if (s.entity(e.id) || s.entities().some((x) => x.code === e.code)) fail("ENTITY_EXISTS", `Entity ${e.code} exists`, "code");
+      if (!s.currency(e.functionalCurrency)) fail("CURRENCY_UNKNOWN", `Unknown currency ${e.functionalCurrency}`, "functionalCurrency");
+      if (!s.calendar(e.calendarId)) fail("CALENDAR_UNKNOWN", "No such calendar", "calendarId");
+      if (!s.account(e.roundingAccountId)) fail("ACCOUNT_UNKNOWN", "The rounding account doesn't exist", "roundingAccountId");
+      if (errors.length) return { errors };
+      return { changes: [{ kind: "entity", entity: e }], targetType: "entity", targetId: e.id, newValue: e };
+    }
+
+    case "layer.create": {
+      const l = c.layer;
+      if (s.layer(l.id) || s.layers().some((x) => x.code === l.code)) fail("LAYER_EXISTS", `Layer ${l.code} exists`, "code");
+      // Translation layers belong to consolidation (M6); an organization has one base layer.
+      if (l.kind === "translation") fail("LAYER_KIND_UNSUPPORTED", "Translation layers arrive with consolidation", "kind");
+      if (l.kind === "base" && s.layers().some((x) => x.kind === "base")) fail("LAYER_KIND_UNSUPPORTED", "The organization already has its base layer", "kind");
+      if (errors.length) return { errors };
+      return { changes: [{ kind: "layer", layer: l }], targetType: "layer", targetId: l.id, newValue: l };
+    }
+
+    case "book.create": {
+      const b = c.book;
+      if (s.book(b.id) || s.books().some((x) => x.code === b.code)) fail("BOOK_EXISTS", `Book ${b.code} exists`, "code");
+      for (const id of b.layerIds) if (!s.layer(id)) fail("LAYER_UNKNOWN", "A book names an unknown layer", "layerIds");
+      if (errors.length) return { errors };
+      return { changes: [{ kind: "book", book: b }], targetType: "book", targetId: b.id, newValue: b };
+    }
+
+    case "principal.create": {
+      const p = c.principal;
+      if (s.principal(p.id)) fail("PRINCIPAL_EXISTS", "A principal with this ID exists", "id");
+      // An AI agent has a human owner (AI-6).
+      const owner = p.ownerPrincipalId ? s.principal(p.ownerPrincipalId) : undefined;
+      if (p.kind === "ai_agent" && (!owner || owner.kind !== "person")) {
+        fail("PRINCIPAL_UNKNOWN_OWNER", "An AI agent needs an existing person as its owner", "ownerPrincipalId");
+      }
+      if (errors.length) return { errors };
+      return { changes: [{ kind: "principal", principal: p }], targetType: "principal", targetId: p.id, newValue: p };
+    }
+
+    case "principal.setRoles": {
+      const old = s.principal(c.principalId);
+      if (!old) return { errors: [{ code: "PRINCIPAL_UNKNOWN", message: "No such principal", field: "principalId" }] };
+      const admins = s.principals().filter((p) => p.kind === "person" && p.roles.includes("admin"));
+      if (old.roles.includes("admin") && !c.roles.includes("admin") && admins.length <= 1) {
+        return { errors: [{ code: "LAST_ADMIN", message: "An organization keeps at least one admin", field: "roles" }] };
+      }
+      const principal = { ...old, roles: [...c.roles] };
+      return {
+        changes: [{ kind: "principal", principal }], targetType: "principal", targetId: old.id,
+        oldValue: { roles: old.roles }, newValue: { roles: principal.roles },
+      };
+    }
+
     case "taxCode.create": {
       if (s.taxCodeExists(c.code)) return { errors: [{ code: "TAX_CODE_EXISTS", message: `Tax code ${c.code} exists`, field: "code" }] };
       return { changes: [{ kind: "taxCode", code: c.code, name: c.name }], targetType: "taxCode", targetId: c.code, newValue: { code: c.code, name: c.name } };
     }
   }
+}
+
+/** A year of monthly periods with IDs derived from the calendar, year and number, so a retry builds the same rows. */
+function periodsFor(cal: FiscalCalendar, fiscalYear: number): FiscalPeriod[] {
+  return buildMonthlyCalendar(cal.id, fiscalYear, cal.startMonth).map((p) => ({
+    ...p, id: uuidFromHex(sha256Hex(`${cal.id}:${fiscalYear}:${p.number}`)),
+  }));
+}
+
+function uuidFromHex(hex: string): string {
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
 }
 
 function checkAccountRefs(

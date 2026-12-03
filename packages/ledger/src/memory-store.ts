@@ -1,6 +1,6 @@
 import { ZERO_HASH } from "./canonical";
 import type {
-  Account, AuditEntry, Book, BookLayer, Currency, Dimension, DimensionValue, Entity, FiscalPeriod, Id, IsoDate,
+  Account, AuditEntry, Book, BookLayer, Currency, Dimension, DimensionValue, Entity, FiscalCalendar, FiscalPeriod, Id, IsoDate,
   Organization, PeriodStatus, PostedJournal, PostingRecord, Principal, Proposal, Rate, SetupChange,
 } from "./model";
 import type { BalanceRow, ChainHead, CommitPlan, CommitTx, LedgerSetup, LedgerStore } from "./store";
@@ -12,13 +12,14 @@ import type { BalanceRow, ChainHead, CommitPlan, CommitTx, LedgerSetup, LedgerSt
  */
 export class InMemoryLedgerStore implements LedgerStore {
   private readonly currencies = new Map<string, Currency>();
-  private readonly principals = new Map<Id, Principal>();
-  private readonly entities = new Map<Id, Entity>();
-  private readonly layers = new Map<Id, BookLayer>();
-  private readonly books = new Map<Id, Book>();
+  private readonly principalMap = new Map<Id, Principal>();
+  private readonly entityMap = new Map<Id, Entity>();
+  private readonly layerMap = new Map<Id, BookLayer>();
+  private readonly bookMap = new Map<Id, Book>();
   private readonly accounts = new Map<Id, Account>();
   private readonly dims = new Map<Id, Dimension>();
   private readonly dimValues = new Map<Id, DimensionValue>();
+  private readonly calendars = new Map<Id, FiscalCalendar>();
   private readonly periodsById = new Map<Id, FiscalPeriod>();
   private readonly statuses = new Map<string, PeriodStatus>();
   private readonly rates: Rate[] = [];
@@ -45,14 +46,14 @@ export class InMemoryLedgerStore implements LedgerStore {
   // ---- direct setup writes, for building fixtures. Live changes go through CommandEngine. ----
 
   addCurrency(c: Currency): this { this.currencies.set(c.code, c); return this; }
-  addPrincipal(p: Principal): this { this.principals.set(p.id, p); return this; }
-  addEntity(e: Entity): this { this.entities.set(e.id, e); return this; }
+  addPrincipal(p: Principal): this { this.principalMap.set(p.id, p); return this; }
+  addEntity(e: Entity): this { this.entityMap.set(e.id, e); return this; }
   addLayer(l: BookLayer): this {
-    this.layers.set(l.id, l);
+    this.layerMap.set(l.id, l);
     if (l.kind === "base" && !this.baseLayer) this.baseLayer = l.id;
     return this;
   }
-  addBook(b: Book): this { this.books.set(b.id, b); return this; }
+  addBook(b: Book): this { this.bookMap.set(b.id, b); return this; }
   addAccount(a: Account): this {
     this.accounts.set(a.id, a);
     if (!this.codes.has(a.code)) this.codes.set(a.code, a.id);
@@ -68,6 +69,7 @@ export class InMemoryLedgerStore implements LedgerStore {
   }
   addDimension(d: Dimension): this { this.dims.set(d.id, d); return this; }
   addDimensionValue(v: DimensionValue): this { this.dimValues.set(v.id, v); return this; }
+  addCalendar(c: FiscalCalendar): this { this.calendars.set(c.id, c); return this; }
   addPeriods(ps: readonly FiscalPeriod[]): this { for (const p of ps) this.periodsById.set(p.id, p); return this; }
   setPeriodStatus(entityId: Id, periodId: Id, status: PeriodStatus, module = "gl", layerId?: Id): this {
     this.statuses.set(statusKey(entityId, periodId, module, layerId ?? this.baseLayerId()), status);
@@ -80,14 +82,23 @@ export class InMemoryLedgerStore implements LedgerStore {
 
   organization(): Organization { return this.org; }
   currency(code: string): Currency | undefined { return this.currencies.get(code); }
-  principal(id: Id): Principal | undefined { return this.principals.get(id); }
-  entity(id: Id): Entity | undefined { return this.entities.get(id); }
-  layer(id: Id): BookLayer | undefined { return this.layers.get(id); }
+  principal(id: Id): Principal | undefined { return this.principalMap.get(id); }
+  principals(): readonly Principal[] { return [...this.principalMap.values()]; }
+  entity(id: Id): Entity | undefined { return this.entityMap.get(id); }
+  entities(): readonly Entity[] { return [...this.entityMap.values()]; }
+  calendar(id: Id): FiscalCalendar | undefined {
+    // Calendars built straight from periods (test fixtures) read as monthly, starting in January.
+    return this.calendars.get(id)
+      ?? (this.periods(id).length > 0 ? { id, name: id, kind: "monthly", startMonth: 1 } : undefined);
+  }
+  layer(id: Id): BookLayer | undefined { return this.layerMap.get(id); }
+  layers(): readonly BookLayer[] { return [...this.layerMap.values()]; }
   baseLayerId(): Id {
     if (!this.baseLayer) throw new Error("No base layer");
     return this.baseLayer;
   }
-  book(id: Id): Book | undefined { return this.books.get(id); }
+  book(id: Id): Book | undefined { return this.bookMap.get(id); }
+  books(): readonly Book[] { return [...this.bookMap.values()]; }
   account(id: Id): Account | undefined { return this.accounts.get(id); }
   accountHasChildren(id: Id): boolean {
     for (const a of this.accounts.values()) if (a.parentId === id) return true;
@@ -269,6 +280,12 @@ export class InMemoryLedgerStore implements LedgerStore {
       case "periodStatus": this.statuses.set(statusKey(c.entityId, c.periodId, c.module, c.layerId), c.status); break;
       case "rate": this.rates.push(c.rate); break;
       case "taxCode": this.taxCodes.add(c.code); break;
+      case "calendar": this.addCalendar(c.calendar); break;
+      case "period": this.addPeriods([c.period]); break;
+      case "entity": this.addEntity(c.entity); break;
+      case "layer": this.addLayer(c.layer); break;
+      case "book": this.addBook(c.book); break;
+      case "principal": this.addPrincipal(c.principal); break;
     }
   }
 }

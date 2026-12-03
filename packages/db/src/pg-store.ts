@@ -281,6 +281,9 @@ export async function loadSetup(c: SqlClient, orgId: Id): Promise<InMemoryLedger
   for (const r of await q("select id, kind, name, owner_principal_id, to_json(roles) as roles from principal where org_id = $1")) {
     s.addPrincipal({ id: str(r.id), kind: r.kind as never, name: str(r.name), ownerPrincipalId: opt(r.owner_principal_id), roles: r.roles as string[] });
   }
+  for (const r of await q("select id, name, kind, start_month from fiscal_calendar where org_id = $1")) {
+    s.addCalendar({ id: str(r.id), name: str(r.name), kind: "monthly", startMonth: Number(r.start_month) });
+  }
   for (const r of await q("select id, code, kind from book_layer where org_id = $1 order by kind = 'base' desc, code")) {
     s.addLayer({ id: str(r.id), code: str(r.code), kind: r.kind as never });
   }
@@ -622,6 +625,44 @@ async function applySetup(c: SqlClient, orgId: Id, change: SetupChange): Promise
     case "taxCode":
       await c.query("insert into tax_code (org_id, code, name) values ($1, $2, $3)", [orgId, change.code, change.name]);
       return;
+    case "calendar":
+      await c.query("insert into fiscal_calendar (id, org_id, name, kind, start_month) values ($1, $2, $3, $4, $5)",
+        [change.calendar.id, orgId, change.calendar.name, change.calendar.kind, change.calendar.startMonth]);
+      return;
+    case "period": {
+      const p = change.period;
+      await c.query(
+        `insert into fiscal_period (id, org_id, calendar_id, fiscal_year, period_number, kind, start_date, end_date)
+         values ($1, $2, $3, $4, $5, $6, $7, $8)`,
+        [p.id, orgId, p.calendarId, p.fiscalYear, p.number, p.kind, p.start, p.end]);
+      return;
+    }
+    case "entity": {
+      const e = change.entity;
+      await c.query(
+        `insert into entity (id, org_id, code, name, kind, functional_currency, fiscal_calendar_id, rounding_account_id)
+         values ($1, $2, $3, $4, $5, $6, $7, $8)`,
+        [e.id, orgId, e.code, e.name, e.kind, e.functionalCurrency, e.calendarId, e.roundingAccountId]);
+      return;
+    }
+    case "layer":
+      await c.query("insert into book_layer (id, org_id, code, kind) values ($1, $2, $3, $4)",
+        [change.layer.id, orgId, change.layer.code, change.layer.kind]);
+      return;
+    case "book":
+      await c.query("insert into book (id, org_id, code, name) values ($1, $2, $3, $3)", [change.book.id, orgId, change.book.code]);
+      for (const layerId of change.book.layerIds) {
+        await c.query("insert into book_layer_member (book_id, layer_id) values ($1, $2)", [change.book.id, layerId]);
+      }
+      return;
+    case "principal": {
+      const p = change.principal;
+      await c.query(
+        `insert into principal (id, org_id, kind, name, owner_principal_id, roles) values ($1, $2, $3, $4, $5, $6::text[])
+         on conflict (id) do update set name = excluded.name, roles = excluded.roles`,
+        [p.id, orgId, p.kind, p.name, p.ownerPrincipalId ?? null, [...p.roles]]);
+      return;
+    }
   }
 }
 

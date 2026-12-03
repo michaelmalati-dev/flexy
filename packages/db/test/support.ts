@@ -6,8 +6,8 @@ import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
-import { buildMonthlyCalendar, CommandEngine, PostingEngine } from "@flexy/ledger";
-import { PgLedgerStore, type SqlPool } from "../src";
+import { CommandEngine, PostingEngine, type Account, type SetupCommand } from "@flexy/ledger";
+import { createOrganization, type PgLedgerStore, type SqlPool } from "../src";
 
 const here = dirname(fileURLToPath(import.meta.url));
 export const DATABASE_URL = process.env.DATABASE_URL;
@@ -45,78 +45,77 @@ export interface Org {
   orgId: string;
   store: PgLedgerStore;
   engine: PostingEngine;
+  commands: CommandEngine;
   ids: Record<string, string>;
   closePeriod(entity: "US" | "UK", period: "nov" | "dec"): Promise<void>;
-  commands: CommandEngine;
 }
 
-/** One organization with two entities, a chart, a department dimension, December open. */
+/**
+ * One organization with two entities, a chart, a department dimension and
+ * December open, built the way a real one is: createOrganization, then
+ * audited commands only. No setup row is inserted directly.
+ */
 export async function newOrg(pool: SqlPool): Promise<Org> {
   const id = () => randomUUID();
+  const created = await createOrganization(pool, { name: "Test Org", reportingCurrency: "USD", owner: { name: "Michael" } });
+  const { store, orgId } = created;
+  const commands = new CommandEngine(store);
   const ids: Record<string, string> = {
-    org: id(), michael: id(), controller: id(), bot: id(), cal: id(), base: id(), us: id(), uk: id(),
+    org: orgId, michael: created.ownerId, base: created.baseLayerId,
+    controller: id(), bot: id(), cal: id(), us: id(), uk: id(),
     cash: id(), eurBank: id(), receivables: id(), supplies: id(), software: id(), rent: id(), rounding: id(), locked: id(),
     dept: id(), sales: id(), ops: id(),
   };
-  const periods = buildMonthlyCalendar("x", 2026).map((p) => ({ ...p, id: id() }));
-  ids.nov = periods[10]!.id;
-  ids.dec = periods[11]!.id;
-  ids.adj = periods[12]!.id;
+  let n = 0;
+  const run = async (command: SetupCommand) => {
+    const r = await commands.execute({ key: `setup-${n++}`, principalId: ids.michael!, command });
+    if (r.status !== "done") throw new Error(`Setup command ${command.type} failed: ${JSON.stringify(r)}`);
+  };
+  const account = (aid: string, code: string, name: string, type: Account["type"], extra: Partial<Account> = {}): SetupCommand => ({
+    type: "account.create",
+    account: { id: aid, code, name, type, statistical: false, activeFrom: "2020-01-01", dimensionRules: {}, ...extra },
+  });
 
-  const q = (sql: string, values: unknown[]) => pool.query(sql, values);
-  await q("insert into organization (id, name, reporting_currency) values ($1, 'Test Org', 'USD')", [ids.org]);
-  await q(`insert into principal (id, org_id, kind, name, owner_principal_id, roles) values
-           ($1, $4, 'person', 'Michael', null, '{soft_close,admin}'),
-           ($2, $4, 'person', 'Controller', null, '{}'),
-           ($3, $4, 'ai_agent', 'Categorizer', $1, '{}')`, [ids.michael, ids.controller, ids.bot, ids.org]);
-  await q("insert into fiscal_calendar (id, org_id, name, kind) values ($1, $2, 'Calendar', 'monthly')", [ids.cal, ids.org]);
-  for (const p of periods) {
-    await q(`insert into fiscal_period (id, org_id, calendar_id, fiscal_year, period_number, kind, start_date, end_date)
-             values ($1, $2, $3, $4, $5, $6, $7, $8)`, [p.id, ids.org, ids.cal, p.fiscalYear, p.number, p.kind, p.start, p.end]);
-  }
-  await q("insert into book_layer (id, org_id, code, kind) values ($1, $2, 'BASE', 'base')", [ids.base, ids.org]);
-  await q(`insert into entity (id, org_id, code, name, functional_currency, fiscal_calendar_id) values
-           ($1, $3, 'US', 'US Co', 'USD', $4), ($2, $3, 'UK', 'UK Ltd', 'GBP', $4)`, [ids.us, ids.uk, ids.org, ids.cal]);
-  const accounts: [string, string, string, string, string | null, string | null][] = [
-    [ids.cash!, "1000", "Cash", "asset", null, null],
-    [ids.eurBank!, "1010", "Euro bank", "asset", null, "EUR"],
-    [ids.receivables!, "1100", "Accounts receivable", "asset", "receivables", null],
-    [ids.supplies!, "6200", "Office supplies", "expense", null, null],
-    [ids.software!, "6300", "Software", "expense", null, null],
-    [ids.rent!, "6100", "Rent", "expense", null, null],
-    [ids.rounding!, "7999", "Currency rounding", "expense", null, null],
-    [ids.locked!, "8100", "Locked", "expense", null, null],
-  ];
-  for (const [aid, code, name, type, control, ccy] of accounts) {
-    await q(`insert into account (id, org_id, code, name, account_type, control_subledger, fixed_currency)
-             values ($1, $2, $3, $4, $5, $6, $7)`, [aid, ids.org, code, name, type, control, ccy]);
-    await q("insert into account_code_history (org_id, code, account_id, valid_from) values ($1, $2, $3, '2026-01-01')",
-      [ids.org, code, aid]);
-  }
-  await q("update account set locked_from = '2026-12-01' where id = $1", [ids.locked]);
-  await q("update entity set rounding_account_id = $1 where org_id = $2", [ids.rounding, ids.org]);
-  await q("insert into dimension (id, org_id, code, name) values ($1, $2, 'DEPT', 'Department')", [ids.dept, ids.org]);
-  await q(`insert into dimension_value (id, org_id, dimension_id, code, name) values
-           ($1, $3, $4, 'SALES', 'Sales'), ($2, $3, $4, 'OPS', 'Operations')`, [ids.sales, ids.ops, ids.org, ids.dept]);
-  await q("insert into account_dimension_rule (account_id, dimension_id, rule) values ($1, $2, 'required')", [ids.rent, ids.dept]);
-  for (const e of [ids.us, ids.uk]) {
-    await q(`insert into period_status (org_id, entity_id, period_id, module, book_layer_id, status) values
-             ($1, $2, $3, 'gl', $6, 'closed'), ($1, $2, $4, 'gl', $6, 'open'), ($1, $2, $5, 'gl', $6, 'open')`,
-      [ids.org, e, ids.nov, ids.dec, ids.adj, ids.base]);
-  }
-  await q(`insert into currency_rate (org_id, from_currency, to_currency, rate_date, rate_type, rate, source) values
-           ($1, 'EUR', 'GBP', '2026-12-01', 'daily', 0.8350, 'test'),
-           ($1, 'EUR', 'GBP', '2026-12-15', 'daily', 0.8333, 'test'),
-           ($1, 'EUR', 'USD', '2026-12-01', 'daily', 1.0599, 'test'),
-           ($1, 'GBP', 'USD', '2026-12-01', 'daily', 1.2700, 'test')`, [ids.org]);
-  await q("insert into tax_code (org_id, code, name) values ($1, 'OUT_OF_SCOPE', 'Out of scope')", [ids.org]);
+  await run({ type: "principal.setRoles", principalId: ids.michael!, roles: ["admin", "soft_close"] });
+  await run({ type: "principal.create", principal: { id: ids.controller!, kind: "person", name: "Controller", roles: [] } });
+  await run({ type: "principal.create", principal: { id: ids.bot!, kind: "ai_agent", name: "Categorizer", ownerPrincipalId: ids.michael!, roles: [] } });
+  await run({ type: "calendar.create", calendar: { id: ids.cal!, name: "Calendar year", kind: "monthly", startMonth: 1 }, fiscalYears: [2026] });
+  await run({ type: "dimension.create", dimension: { id: ids.dept!, code: "DEPT", name: "Department", balancing: false } });
+  await run({ type: "dimensionValue.create", value: { id: ids.sales!, dimensionId: ids.dept!, code: "SALES", name: "Sales", activeFrom: "1900-01-01", acceptsPostings: true } });
+  await run({ type: "dimensionValue.create", value: { id: ids.ops!, dimensionId: ids.dept!, code: "OPS", name: "Operations", activeFrom: "1900-01-01", acceptsPostings: true } });
+  await run(account(ids.cash!, "1000", "Cash", "asset"));
+  await run(account(ids.eurBank!, "1010", "Euro bank", "asset", { fixedCurrency: "EUR" }));
+  await run(account(ids.receivables!, "1100", "Accounts receivable", "asset", { controlSubledger: "receivables" }));
+  await run(account(ids.supplies!, "6200", "Office supplies", "expense"));
+  await run(account(ids.software!, "6300", "Software", "expense"));
+  await run(account(ids.rent!, "6100", "Rent", "expense", { dimensionRules: { [ids.dept!]: "required" } }));
+  await run(account(ids.rounding!, "7999", "Currency rounding", "expense"));
+  await run(account(ids.locked!, "8100", "Locked", "expense", { lockedFrom: "2026-12-01" }));
+  await run({ type: "entity.create", entity: { id: ids.us!, code: "US", name: "US Co", kind: "legal", functionalCurrency: "USD", calendarId: ids.cal!, roundingAccountId: ids.rounding! } });
+  await run({ type: "entity.create", entity: { id: ids.uk!, code: "UK", name: "UK Ltd", kind: "legal", functionalCurrency: "GBP", calendarId: ids.cal!, roundingAccountId: ids.rounding! } });
 
-  const store = new PgLedgerStore(pool, ids.org!);
+  const setup = await store.setup();
+  const period = (n: number) => setup.periods(ids.cal!).find((p) => p.fiscalYear === 2026 && p.number === n)!.id;
+  ids.nov = period(11);
+  ids.dec = period(12);
+  ids.adj = period(13);
+  for (const e of [ids.us!, ids.uk!]) {
+    await run({ type: "period.setStatus", entityId: e, periodId: ids.nov, module: "gl", status: "closed" });
+    await run({ type: "period.setStatus", entityId: e, periodId: ids.dec, module: "gl", status: "open" });
+    await run({ type: "period.setStatus", entityId: e, periodId: ids.adj, module: "gl", status: "open" });
+  }
+  for (const [from, to, date, rate] of [
+    ["EUR", "GBP", "2026-12-01", "0.8350"], ["EUR", "GBP", "2026-12-15", "0.8333"],
+    ["EUR", "USD", "2026-12-01", "1.0599"], ["GBP", "USD", "2026-12-01", "1.2700"],
+  ] as const) {
+    await run({ type: "rate.add", rate: { from, to, date, type: "daily", rate, source: "test" } });
+  }
+  await run({ type: "taxCode.create", code: "OUT_OF_SCOPE", name: "Out of scope" });
+
   return {
-    orgId: ids.org!, store, engine: new PostingEngine(store), commands: new CommandEngine(store), ids,
-    closePeriod: async (entity, period) => {
-      await q("update period_status set status = 'closed' where entity_id = $1 and period_id = $2",
-        [entity === "US" ? ids.us : ids.uk, period === "nov" ? ids.nov : ids.dec]);
+    orgId, store, engine: new PostingEngine(store), commands, ids,
+    closePeriod: async (entity, which) => {
+      await run({ type: "period.setStatus", entityId: entity === "US" ? ids.us! : ids.uk!, periodId: which === "nov" ? ids.nov! : ids.dec!, module: "gl", status: "closed" });
     },
   };
 }
