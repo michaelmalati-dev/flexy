@@ -1,6 +1,6 @@
 import { ZERO_HASH } from "./canonical";
 import type {
-  Account, AuditEntry, Book, BookLayer, Currency, Dimension, DimensionValue, Entity, FiscalCalendar, FiscalPeriod, Id, IsoDate,
+  Account, AuditEntry, Book, DocumentState, OpenItem, BookLayer, Currency, Dimension, DimensionValue, Entity, FiscalCalendar, FiscalPeriod, Id, IsoDate,
   Item, Organization, Party, PeriodStatus, PostedJournal, PostingRecord, Principal, Proposal, Rate, ReopenRequest, SetupChange,
 } from "./model";
 import type { BalanceRow, ChainHead, CommitPlan, CommitTx, LedgerSetup, LedgerStore } from "./store";
@@ -41,6 +41,9 @@ export class InMemoryLedgerStore implements LedgerStore {
   private readonly texts = new Map<string, { salt: string; body: string }>();
   private readonly cache = new Map<string, BalanceRow>();
   private readonly dimensionSets = new Map<string, Readonly<Record<Id, Id>>>();
+  private readonly docStates = new Map<Id, DocumentState>();
+  private readonly sequences = new Map<string, number>();
+  private readonly openItemMap = new Map<Id, OpenItem>();
   private readonly audit: AuditEntry[] = [];
   private readonly auditHeads = new Map<string, ChainHead>();
   private commitQueue: Promise<unknown> = Promise.resolve();
@@ -185,6 +188,17 @@ export class InMemoryLedgerStore implements LedgerStore {
     return this.auditHeads.get(scopeEntityId ?? "") ?? { sequenceNo: 0, hash: ZERO_HASH };
   }
   allAuditEntries(): readonly AuditEntry[] { return this.audit; }
+  documentStateOf(id: Id): DocumentState | undefined { return this.docStates.get(id); }
+  /** For the document store's own writes (drafts), which post nothing. */
+  putDocumentState(state: DocumentState): void { this.docStates.set(state.id, structuredClone(state)); }
+  allocateNumberNow(entityId: Id, key: string): number {
+    const k = `${entityId}|${key}`;
+    const n = (this.sequences.get(k) ?? 0) + 1;
+    this.sequences.set(k, n);
+    return n;
+  }
+  openItemById(id: Id): OpenItem | undefined { return this.openItemMap.get(id); }
+  allOpenItems(): readonly OpenItem[] { return [...this.openItemMap.values()]; }
   text(digest: string): { salt: string; body: string } | undefined { return this.texts.get(digest); }
 
   balanceRows(): readonly BalanceRow[] { return [...this.cache.values()]; }
@@ -217,6 +231,9 @@ export class InMemoryLedgerStore implements LedgerStore {
       audit: [] as AuditEntry[],
       auditHeads: new Map<string, ChainHead>(),
       setup: [] as SetupChange[],
+      docStates: new Map<Id, DocumentState>(),
+      sequences: new Map<string, number>(),
+      openItems: new Map<Id, OpenItem>(),
     };
     const store = this;
     const tx: CommitTx = Object.assign(Object.create(this) as InMemoryLedgerStore, {
@@ -265,6 +282,19 @@ export class InMemoryLedgerStore implements LedgerStore {
         staged.auditHeads.set(a.scopeEntityId ?? "", { sequenceNo: a.sequenceNo, hash: a.hash });
       },
       applySetup(change: SetupChange) { staged.setup.push(structuredClone(change)); },
+      documentState(id: Id) { return staged.docStates.get(id) ?? store.docStates.get(id); },
+      setDocumentState(state: DocumentState) { staged.docStates.set(state.id, structuredClone(state)); },
+      allocateNumber(entityId: Id, key: string) {
+        const k = `${entityId}|${key}`;
+        const n = (staged.sequences.get(k) ?? store.sequences.get(k) ?? 0) + 1;
+        staged.sequences.set(k, n);
+        return n;
+      },
+      openItem(id: Id) { return staged.openItems.get(id) ?? store.openItemMap.get(id); },
+      addOpenItem(item: OpenItem) {
+        if (this.openItem(item.id)) throw new Error(`Unique violation: open item ${item.id}`);
+        staged.openItems.set(item.id, structuredClone(item));
+      },
     });
 
     const result = work(tx);
@@ -286,6 +316,9 @@ export class InMemoryLedgerStore implements LedgerStore {
     for (const a of staged.audit) this.audit.push(a);
     for (const [k, v] of staged.auditHeads) this.auditHeads.set(k, v);
     for (const c of staged.setup) this.applyChange(c);
+    for (const [k, v] of staged.docStates) this.docStates.set(k, v);
+    for (const [k, v] of staged.sequences) this.sequences.set(k, v);
+    for (const [k, v] of staged.openItems) this.openItemMap.set(k, v);
     return result;
   }
 

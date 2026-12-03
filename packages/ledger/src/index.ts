@@ -3,7 +3,7 @@ export * from "./money";
 export * from "./setup";
 export * from "./store";
 export { canonicalJson, hashOf, sha256Hex, uuidv7, ZERO_HASH } from "./canonical";
-export { PostingEngine, OUT_OF_SCOPE, journalHash, requestHashOf } from "./engine";
+export { PostingEngine, OUT_OF_SCOPE, journalHash, requestHashOf, reversalDraft } from "./engine";
 export type { EngineOptions } from "./engine";
 export { InMemoryLedgerStore } from "./memory-store";
 export { checkInvariants, postingsWhileReopened, trialBalance, verifyAuditChains, verifyChains } from "./verify";

@@ -76,6 +76,10 @@ export interface DocumentRecord {
   /** Issued at approval, gapless per entity and type. A draft has none. */
   number?: string | undefined;
   currentVersion: number;
+  /** The journals of the current posting, which unapprove or void reverses. */
+  journalIds: readonly Id[];
+  /** How many posting events the document has had; part of each posting's request key. */
+  eventCount: number;
   flags: { sent: boolean; disputed: boolean; onHold: boolean };
   createdBy: Id;
   createdAt: string;
@@ -109,10 +113,13 @@ export type DocumentErrorCode =
   | "PRINCIPAL_UNKNOWN" | "TYPE_UNSUPPORTED" | "ENTITY_UNKNOWN" | "PARTY_UNKNOWN" | "PARTY_ARCHIVED" | "PARTY_ROLE_MISSING"
   | "CURRENCY_UNKNOWN" | "ITEM_UNKNOWN" | "ITEM_ARCHIVED" | "ACCOUNT_UNKNOWN" | "CONTROL_ACCOUNT" | "TAX_CODE_UNKNOWN"
   | "DIMENSION_VALUE_UNKNOWN" | "NUMBER_INVALID" | "DATE_INVALID" | "DOCUMENT_UNKNOWN" | "VERSION_STALE"
-  | "NOT_A_DRAFT" | "NOT_SUBMITTED" | "DOCUMENT_CHANGED_TYPE";
+  | "NOT_A_DRAFT" | "NOT_SUBMITTED" | "DOCUMENT_CHANGED_TYPE"
+  | "PARTY_REQUIRED" | "ACCOUNT_REQUIRED" | "DOCUMENT_EMPTY" | "NOT_APPROVED" | "SETTLED" | "TAX_NOT_READY"
+  | "POSTING_REFUSED";
 
 export interface DocumentError {
-  code: DocumentErrorCode;
+  /** A document code, or the posting engine's own code where the engine refused. */
+  code: DocumentErrorCode | string;
   message: string;
   line?: number | undefined;
   field?: string | undefined;
@@ -120,4 +127,8 @@ export interface DocumentError {
 
 export type DocumentResult =
   | { status: "saved"; documentId: Id; version: number; record: DocumentRecord; current: DocumentVersion }
+  | { status: "proposed"; documentId: Id; proposalId: Id }
   | { status: "refused"; errors: DocumentError[] };
+
+/** The settlement dial: worked out from the open item, never typed (DOC-3). */
+export type SettlementState = "unpaid" | "part_paid" | "paid";

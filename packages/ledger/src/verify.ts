@@ -6,7 +6,7 @@ import { auditHash } from "./commands";
 import { journalHash } from "./engine";
 import type { AuditEntry, Id, PostedJournal } from "./model";
 import { sum } from "./money";
-import type { BalanceRow } from "./store";
+import type { BalanceRow, LedgerSetup } from "./store";
 
 export interface LedgerReader {
   allJournals(): readonly PostedJournal[];
@@ -49,7 +49,7 @@ export function verifyChains(journals: readonly PostedJournal[]): ChainVerificat
  * layer, date and period per journal), 3 (balancing dimensions), 4 and 5
  * (append-only, gapless, chained), 6 (integers only) and 11 (cache agrees).
  */
-export function checkInvariants(reader: LedgerReader, balancingDimensionIds: readonly Id[] = []): string[] {
+export function checkInvariants(reader: LedgerReader & Partial<Pick<LedgerSetup, "account">>, balancingDimensionIds: readonly Id[] = []): string[] {
   const failures: string[] = [];
   const journals = reader.allJournals();
 
@@ -60,6 +60,12 @@ export function checkInvariants(reader: LedgerReader, balancingDimensionIds: rea
       for (const v of [l.txAmount, l.functionalAmount, l.reportingAmount]) {
         if (typeof v !== "bigint") failures.push(`journal ${j.id} line ${l.lineNo} has a non-integer amount`);
       }
+      // A control account line names the open item it moves (invariant 10, CLS-11).
+      const control = reader.account?.(l.accountId)?.controlSubledger;
+      if (control && (!l.subledgerRecordId || l.subledgerKind !== control)) {
+        failures.push(`journal ${j.id} line ${l.lineNo} posts to a ${control} control account without naming its item`);
+      }
+      if (reader.account && !control && l.subledgerRecordId) failures.push(`journal ${j.id} line ${l.lineNo} names an item on a non-control account`);
     }
     if (j.type !== "migration") {
       for (const dimId of balancingDimensionIds) {

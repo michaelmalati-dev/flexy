@@ -2,55 +2,13 @@
 // Done when a draft of every type saves, keeps its versions and takes no number.
 
 import { describe, expect, it } from "vitest";
-import { CommandEngine, type CommandResult, type SetupCommand } from "@flexy/ledger";
-import {
-  DOCUMENT_TYPES, DocumentService, InMemoryDocumentStore, formatNumber,
-  type Direction, type DocumentKind, type DocumentResult, type SaveDraftRequest,
-} from "../src";
-import { A, DEPT, MICHAEL, OPS_DEPT, SALES_DEPT, UK, US, setup } from "../../ledger/test/fixtures";
-
-const AP = "acct-2000";
-const ACME = "party-acme", PAPERCO = "party-paperco", BOTH = "party-both", ANN = "party-ann";
-const CONSULT = "item-consult", WIDGET = "item-widget";
+import type { CommandResult } from "@flexy/ledger";
+import { DOCUMENT_TYPES, formatNumber, type Direction, type DocumentKind, type DocumentResult } from "../src";
+import { A, DEPT, MICHAEL, OPS_DEPT, SALES_DEPT, UK, US } from "../../ledger/test/fixtures";
+import { ACME, BOTH, CONSULT, PAPERCO, WIDGET, world } from "./world";
 
 function codes(r: DocumentResult | CommandResult): string[] {
   return r.status === "refused" ? r.errors.map((e) => e.code) : [];
-}
-
-async function world() {
-  const { store } = setup();
-  const commands = new CommandEngine(store);
-  let n = 0;
-  const cmd = (command: SetupCommand) => commands.execute({ key: `c${n++}`, principalId: MICHAEL, command });
-  const must = async (command: SetupCommand) => {
-    const r = await cmd(command);
-    if (r.status !== "done") throw new Error(`${command.type}: ${JSON.stringify(r)}`);
-  };
-  await must({ type: "account.create", account: { id: AP, code: "2000", name: "Accounts payable", type: "liability", statistical: false, activeFrom: "2020-01-01", dimensionRules: {}, controlSubledger: "payables" } });
-  await must({ type: "party.create", party: { id: ACME, name: "Acme Corp", email: "ap@acme.example", roles: [
-    { role: "customer", controlAccountId: A.receivables, termsDays: 30, defaultDimensions: { [DEPT]: SALES_DEPT } },
-  ] } });
-  await must({ type: "party.create", party: { id: PAPERCO, name: "PaperCo", taxId: "12-3456789", roles: [
-    { role: "supplier", controlAccountId: AP, termsDays: 15, defaultAccountId: A.supplies, defaultTaxCode: "EXEMPT" },
-  ] } });
-  await must({ type: "party.create", party: { id: BOTH, name: "Northwind", roles: [
-    { role: "customer", controlAccountId: A.receivables, termsDays: 10 },
-    { role: "supplier", controlAccountId: AP, termsDays: 45 },
-  ] } });
-  await must({ type: "party.create", party: { id: ANN, name: "Ann Lee", roles: [{ role: "employee", controlAccountId: AP, termsDays: 0 }] } });
-  await must({ type: "item.create", item: { id: CONSULT, code: "CONSULT", name: "Consulting hour", unit: "hour", salePrice: "125.00", currency: "USD", incomeAccountId: A.software, salesTaxCode: "OUT_OF_SCOPE", tracked: false } });
-  await must({ type: "item.create", item: { id: WIDGET, code: "WIDGET", name: "Widget", unit: "each", salePrice: "0.125", purchasePrice: "0.08", currency: "USD", incomeAccountId: A.software, expenseAccountId: A.supplies, tracked: true } });
-
-  const docs = new InMemoryDocumentStore(store);
-  const service = new DocumentService(docs, { now: () => "2026-12-03T20:00:00.000Z" });
-  const draft = (kind: DocumentKind, direction: Direction, extra: Partial<SaveDraftRequest> = {}) =>
-    service.saveDraft({
-      kind, direction, principalId: MICHAEL,
-      header: { entityId: US, partyId: direction === "sales" ? ACME : kind === "expense_claim" ? ANN : PAPERCO, documentDate: "2026-12-03" },
-      lines: [{ itemId: CONSULT, quantity: "3" }],
-      ...extra,
-    });
-  return { store, cmd, docs, service, draft };
 }
 
 describe("parties and items (DOC-1, DOC-19, CTL-6)", () => {

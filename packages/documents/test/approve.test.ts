@@ -1,0 +1,223 @@
+// M2 slice 2: invoices, bills and credit notes. Posting rules, open items and
+// the three dials. Done when random documents leave every control account
+// equal to its open items.
+
+import { describe, expect, it } from "vitest";
+import { checkInvariants, trialBalance, type PostingResult } from "@flexy/ledger";
+import { openItemBalances, type DocumentResult, type DocumentRecord } from "../src";
+import { A, BOT, CONTROLLER, MICHAEL, UK, US, journal, line, post } from "../../ledger/test/fixtures";
+import { ACME, ANN, AP, CONSULT, PAPERCO, WIDGET, world } from "./world";
+
+function codes(r: DocumentResult | PostingResult): string[] {
+  return r.status === "refused" ? r.errors.map((e) => e.code) : [];
+}
+function saved(r: DocumentResult): Extract<DocumentResult, { status: "saved" }> {
+  if (r.status !== "saved") throw new Error(`expected saved, got ${JSON.stringify(r, (_, v) => (typeof v === "bigint" ? String(v) : v))}`);
+  return r;
+}
+const tb = (store: Awaited<ReturnType<typeof world>>["store"], accountId: string, entity = US) =>
+  trialBalance(store, { entityIds: [entity] }).find((r) => r.accountId === accountId) ?? { debit: 0n, credit: 0n };
+
+describe("approval posts, numbers and opens what is owed, in one commit", () => {
+  it("approves a sales invoice: receivables against income, INV-000001, an open receivable", async () => {
+    const { store, service, draft } = await world();
+    const d = saved(await draft("invoice", "sales"));
+    const a = saved(await service.approve(d.documentId, 1, MICHAEL));
+    expect(a.record).toMatchObject({ status: "approved", number: "INV-000001", eventCount: 1 });
+    const j = store.journal(a.record.journalIds[0]!)!;
+    expect(j.lines.map((l) => [l.accountId, l.functionalAmount, l.subledgerKind ?? null])).toEqual([
+      [A.receivables, 37500n, "receivables"], [A.software, -37500n, null],
+    ]);
+    expect(tb(store, A.receivables)).toEqual({ accountId: A.receivables, debit: 37500n, credit: 0n });
+    const st = (await service.settlementState(d.documentId))!;
+    expect(st.state).toBe("unpaid");
+    expect(st.items.map((i) => [i.original, i.open, i.item.dueDate])).toEqual([[37500n, 37500n, "2027-01-02"]]);
+    expect(checkInvariants(store)).toEqual([]);
+  });
+
+  it("posts each type by its rule", async () => {
+    const { store, service, draft } = await world();
+    const go = async (kind: Parameters<typeof draft>[0], dir: Parameters<typeof draft>[1]) =>
+      saved(await service.approve(saved(await draft(kind, dir, { lines: [{ accountId: A.supplies, description: "x", quantity: "1", unitPrice: "100.00" }] })).documentId, 1, MICHAEL));
+    const bill = await go("invoice", "purchase");
+    const cn = await go("credit_note", "sales");
+    const sc = await go("credit_note", "purchase");
+    const claim = await go("expense_claim", "purchase");
+    const control = (r: { record: DocumentRecord }) => store.journal(r.record.journalIds[0]!)!.lines[0]!;
+    expect([bill, cn, sc, claim].map((r) => [r.record.number, control(r).accountId, control(r).functionalAmount])).toEqual([
+      ["BILL-000001", AP, -10000n],          // credit payables
+      ["CN-000001", A.receivables, -10000n], // credit receivables
+      ["SC-000001", AP, 10000n],             // debit payables
+      ["EXP-000001", AP, -10000n],           // credit the employee's claims account
+    ]);
+    expect(store.journal(claim.record.journalIds[0]!)!.lines[0]!.partyId).toBe(ANN);
+    expect(checkInvariants(store)).toEqual([]);
+  });
+
+  it("numbers a quote and a purchase order but posts nothing", async () => {
+    const { store, service, draft } = await world();
+    const q = saved(await service.approve(saved(await draft("quote", "sales")).documentId, 1, MICHAEL));
+    const po = saved(await service.approve(saved(await draft("order", "purchase")).documentId, 1, MICHAEL));
+    expect([q.record.number, po.record.number]).toEqual(["QU-000001", "PO-000001"]);
+    expect(store.allJournals()).toHaveLength(0);
+  });
+
+  it("numbers gaplessly per entity and type, and a refused approval uses no number", async () => {
+    const { service, draft } = await world();
+    const closed = saved(await draft("invoice", "sales", { header: { entityId: US, partyId: ACME, documentDate: "2026-11-20" } }));
+    expect(codes(await service.approve(closed.documentId, 1, MICHAEL))).toEqual(["PERIOD_CLOSED"]);
+    const a = saved(await service.approve(saved(await draft("invoice", "sales")).documentId, 1, MICHAEL));
+    const b = saved(await service.approve(saved(await draft("invoice", "sales")).documentId, 1, MICHAEL));
+    const uk = saved(await service.approve(saved(await draft("invoice", "sales", { header: { entityId: UK, partyId: ACME, documentDate: "2026-12-03" }, lines: [{ accountId: A.software, description: "Fee", quantity: "1", unitPrice: "10" }] })).documentId, 1, MICHAEL));
+    expect([a.record.number, b.record.number, uk.record.number]).toEqual(["INV-000001", "INV-000002", "INV-000001"]);
+  });
+
+  it("refuses a document that isn't ready, naming the line", async () => {
+    const { cmd, service, draft } = await world();
+    await cmd({ type: "taxCode.create", code: "STATE", name: "State sales tax" });
+    const d = saved(await draft("invoice", "sales", { lines: [
+      { description: "No account", quantity: "1", unitPrice: "5" },
+      { accountId: A.software, description: "Taxed", quantity: "1", unitPrice: "5", taxCode: "STATE" },
+    ] }));
+    const r = await service.approve(d.documentId, 1, MICHAEL);
+    expect(r.status === "refused" && r.errors.map((e) => [e.code, e.line])).toEqual([["ACCOUNT_REQUIRED", 1], ["TAX_NOT_READY", 2]]);
+    const noParty = saved(await draft("invoice", "sales", { header: { entityId: US, documentDate: "2026-12-03" } }));
+    expect(codes(await service.approve(noParty.documentId, 1, MICHAEL))).toEqual(["PARTY_REQUIRED"]);
+  });
+
+  it("maps an engine refusal back to the document's own line", async () => {
+    const { cmd, service, draft } = await world();
+    await cmd({ type: "account.update", accountId: A.software, changes: { lockedFrom: "2026-12-01" } });
+    const d = saved(await draft("invoice", "sales", { lines: [{ accountId: A.supplies, description: "a", quantity: "1", unitPrice: "1" }, { itemId: CONSULT }] }));
+    const r = await service.approve(d.documentId, 1, MICHAEL);
+    expect(r.status === "refused" && r.errors.map((e) => [e.code, e.line])).toEqual([["ACCOUNT_LOCKED", 2]]);
+  });
+});
+
+describe("the ledger refuses control-account lines that name no item (invariant 10, CLS-11)", () => {
+  it("refuses a manual journal to receivables, and any other posting that names no item", async () => {
+    const { engine } = await world();
+    expect(codes(await engine.submit(post("m1", [journal([line(A.receivables, 100n), line(A.sales, -100n)])])))).toEqual(["CONTROL_ACCOUNT"]);
+    const r = await engine.submit(post("m2", [journal([line(A.receivables, 100n), line(A.sales, -100n)])], { source: { type: "import" } }));
+    expect(codes(r)).toEqual(["SUBLEDGER_RECORD_MISSING"]);
+    const bogus = await engine.submit(post("m3", [journal([line(A.receivables, 100n, { subledgerRecordId: "item-none" }), line(A.sales, -100n)])], { source: { type: "import" } }));
+    expect(codes(bogus)).toEqual(["SUBLEDGER_RECORD_MISSING"]);
+    const wrong = await engine.submit(post("m4", [journal([line(A.receivables, 100n), line(A.sales, -100n, { subledgerRecordId: "x" })])], { source: { type: "import" } }));
+    expect(codes(wrong)).toEqual(["SUBLEDGER_RECORD_MISSING", "SUBLEDGER_RECORD_UNEXPECTED"]);
+  });
+});
+
+describe("unapprove and void (DOC-3)", () => {
+  it("unapproves: reverses, keeps the number, zeroes the item, and re-approval reuses the number", async () => {
+    const { store, service, draft } = await world();
+    const d = saved(await draft("invoice", "sales"));
+    saved(await service.approve(d.documentId, 1, MICHAEL));
+    const u = saved(await service.unapprove(d.documentId, 1, MICHAEL));
+    expect(u.record).toMatchObject({ status: "draft", number: "INV-000001", eventCount: 2 });
+    expect(tb(store, A.receivables)).toEqual({ debit: 0n, credit: 0n });
+    expect((await (await world()).docs.openItemsFor(d.documentId))).toEqual([]);
+    const items = openItemBalances(store.allOpenItems(), store.allJournals());
+    expect(items.map((i) => [i.original, i.open])).toEqual([[37500n, 0n]]);
+
+    const edited = saved(await service.saveDraft({ documentId: d.documentId, expectedVersion: 1, kind: "invoice", direction: "sales", principalId: MICHAEL, header: { entityId: US, partyId: ACME, documentDate: "2026-12-03" }, lines: [{ itemId: CONSULT, quantity: "4" }] }));
+    const again = saved(await service.approve(d.documentId, edited.version, MICHAEL));
+    expect(again.record).toMatchObject({ status: "approved", number: "INV-000001", currentVersion: 2, eventCount: 3 });
+    expect(tb(store, A.receivables)).toEqual({ accountId: A.receivables, debit: 50000n, credit: 0n });
+    expect(checkInvariants(store)).toEqual([]);
+  });
+
+  it("voids for good", async () => {
+    const { store, service, draft } = await world();
+    const d = saved(await draft("invoice", "purchase"));
+    saved(await service.approve(d.documentId, 1, MICHAEL));
+    expect(saved(await service.void(d.documentId, 1, MICHAEL)).record).toMatchObject({ status: "voided", number: "BILL-000001" });
+    expect(codes(await service.approve(d.documentId, 1, MICHAEL))).toEqual(["NOT_A_DRAFT"]);
+    expect(codes(await service.void(d.documentId, 1, MICHAEL))).toEqual(["NOT_APPROVED"]);
+    expect(tb(store, AP)).toEqual({ debit: 0n, credit: 0n });
+  });
+
+  it("can't unapprove into a closed period", async () => {
+    const { store, service, draft } = await world();
+    const d = saved(await draft("invoice", "sales"));
+    saved(await service.approve(d.documentId, 1, MICHAEL));
+    store.setPeriodStatus(US, "cal:2026:12", "closed");
+    expect(codes(await service.unapprove(d.documentId, 1, MICHAEL))).toEqual(["PERIOD_CLOSED"]);
+    expect((await service.settlementState(d.documentId))!.state).toBe("unpaid");
+  });
+});
+
+describe("approval like any posting (CTL-4, AI-4, LED-12)", () => {
+  it("turns an AI agent's approval into a proposal that someone else releases", async () => {
+    const { store, service, draft, engine, docs } = await world();
+    const d = saved(await draft("invoice", "purchase"));
+    const p = await service.approve(d.documentId, 1, BOT);
+    expect(p.status).toBe("proposed");
+    expect((await docs.loadDocument(d.documentId))!.status).toBe("draft");
+    store.addPrincipal({ id: CONTROLLER, kind: "person", name: "Controller", roles: [] });
+    const released = await engine.approve(p.status === "proposed" ? p.proposalId : "", CONTROLLER);
+    expect(released.status === "posted" && released.number).toBe("BILL-000001");
+    expect((await docs.loadDocument(d.documentId))).toMatchObject({ status: "approved", number: "BILL-000001" });
+  });
+
+  it("posts once when two people approve the same document at once", async () => {
+    const { store, service, draft } = await world();
+    const d = saved(await draft("invoice", "sales"));
+    const [a, b] = await Promise.all([service.approve(d.documentId, 1, MICHAEL), service.approve(d.documentId, 1, MICHAEL)]);
+    expect(a.status === "saved" && b.status === "saved" && [a.record.number, b.record.number]).toEqual(["INV-000001", "INV-000001"]);
+    expect(store.allJournals()).toHaveLength(1);
+  });
+
+  it("refuses to post a document edited after the AI proposed it", async () => {
+    const { store, service, draft, engine } = await world();
+    const d = saved(await draft("invoice", "purchase"));
+    const p = await service.approve(d.documentId, 1, BOT);
+    saved(await service.saveDraft({ documentId: d.documentId, expectedVersion: 1, kind: "invoice", direction: "purchase", principalId: MICHAEL, header: { entityId: US, partyId: PAPERCO, documentDate: "2026-12-03" }, lines: [{ itemId: WIDGET, quantity: "1" }] }));
+    store.addPrincipal({ id: CONTROLLER, kind: "person", name: "Controller", roles: [] });
+    expect(codes(await engine.approve(p.status === "proposed" ? p.proposalId : "", CONTROLLER))).toEqual(["DOCUMENT_STALE"]);
+    expect(store.allJournals()).toHaveLength(0);
+  });
+});
+
+describe("random documents: control accounts always equal their open items (CLS-11)", () => {
+  const COUNT = Number(process.env.TIE_OUT_COUNT ?? 2000);
+  it(`holds over ${COUNT} random documents, approvals, unapprovals and voids`, async () => {
+    const { store, service, draft } = await world();
+    let seed = 7;
+    const rnd = (n: number) => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed % n; };
+    const kinds = [["invoice", "sales"], ["invoice", "purchase"], ["credit_note", "sales"], ["credit_note", "purchase"], ["expense_claim", "purchase"]] as const;
+    const live: { id: string; version: number }[] = [];
+    for (let i = 0; i < COUNT; i++) {
+      const roll = rnd(10);
+      if (roll < 7 || live.length === 0) {
+        const [kind, dir] = kinds[rnd(kinds.length)]!;
+        const lines = Array.from({ length: 1 + rnd(3) }, () => ({ accountId: rnd(2) ? A.supplies : A.software, description: "x", quantity: String(1 + rnd(9)), unitPrice: `${rnd(5000)}.${String(rnd(100)).padStart(2, "0")}` }));
+        const d = await draft(kind, dir, { lines });
+        if (d.status !== "saved") continue;
+        const a = await service.approve(d.documentId, 1, MICHAEL);
+        if (a.status === "saved") live.push({ id: d.documentId, version: 1 });
+      } else {
+        const pickI = rnd(live.length);
+        const target = live[pickI]!;
+        live.splice(pickI, 1);
+        if (roll === 7) await service.void(target.id, target.version, MICHAEL);
+        else await service.unapprove(target.id, target.version, MICHAEL);
+      }
+    }
+    // Every control line names an item of that account, and each account's balance equals its items' open amounts.
+    const items = openItemBalances(store.allOpenItems(), store.allJournals());
+    for (const accountId of [A.receivables, AP]) {
+      const row = tb(store, accountId);
+      const ledger = row.debit - row.credit;
+      const open = items.filter((i) => i.item.controlAccountId === accountId).reduce((t, i) => t + i.open, 0n);
+      expect(open).toBe(ledger);
+    }
+    for (const j of store.allJournals()) for (const l of j.lines) {
+      if (store.account(l.accountId)?.controlSubledger) {
+        expect(store.openItemById(l.subledgerRecordId ?? "")?.controlAccountId).toBe(l.accountId);
+      }
+    }
+    expect(checkInvariants(store)).toEqual([]);
+    expect(store.allOpenItems().length).toBeGreaterThan(COUNT / 3);
+  });
+});
+

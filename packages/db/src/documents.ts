@@ -3,10 +3,13 @@
 // document loses cleanly. Numbers come from a locked sequence row, so they
 // stay gapless under concurrency.
 
-import type { Id, LedgerSetup } from "@flexy/ledger";
-import type { DocumentRecord, DocumentStatus, DocumentStore, DocumentVersion } from "@flexy/documents";
+import type { Id, LedgerSetup, PostedJournal } from "@flexy/ledger";
+import {
+  openItemBalances,
+  type DocumentRecord, type DocumentStatus, type DocumentStore, type DocumentVersion, type OpenItemBalance,
+} from "@flexy/documents";
 import { fromJson, toJson } from "./json";
-import { loadSetup, type SqlClient, type SqlPool } from "./pg-store";
+import { loadJournals, loadSetup, toOpenItem, type SqlClient, type SqlPool } from "./pg-store";
 
 type Row = Record<string, unknown>;
 
@@ -80,6 +83,28 @@ export class PgDocumentStore implements DocumentStore {
     });
   }
 
+  loadJournal(id: Id): Promise<PostedJournal | undefined> {
+    return this.tx(async (c) => (await loadJournals(c, this.orgId, [id]))[0], true);
+  }
+
+  /** A document's open items, with what is still open worked out from the lines that name them. */
+  openItemsFor(documentId: Id): Promise<OpenItemBalance[]> {
+    return this.tx(async (c) => {
+      const { rows } = await c.query(
+        `select id, entity_id, party_id, control_account_id, subledger, currency, document_id, due_date::text, opened_on::text
+           from open_item where org_id = $1 and document_id = $2 order by id`, [this.orgId, documentId]);
+      const items = rows.map(toOpenItem);
+      if (!items.length) return [];
+      const { rows: js } = await c.query(
+        `select distinct l.journal_id, j.entity_id, j.sequence_no from journal_line l join journal j on j.id = l.journal_id
+          where l.org_id = $1 and l.subledger_record_id = any($2::uuid[]) order by j.entity_id, j.sequence_no`,
+        [this.orgId, items.map((i) => i.id)]);
+      const order = js.map((r) => String(r.journal_id));
+      const journals = new Map((await loadJournals(c, this.orgId, order)).map((j) => [j.id, j]));
+      return openItemBalances(items, order.map((id) => journals.get(id)!));
+    }, true);
+  }
+
   allocateNumber(entityId: Id, key: string): Promise<number> {
     return this.tx((c) => allocateNumber(c, this.orgId, entityId, key));
   }
@@ -120,6 +145,7 @@ export async function allocateNumber(c: SqlClient, orgId: Id, entityId: Id, key:
 }
 
 const RECORD_SELECT = `select id, kind, direction, entity_id, status, number, current_version, flags,
+                              to_json(journal_ids) as journal_ids, event_count,
                               created_by, to_char(created_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') as created_at
                          from document`;
 
@@ -127,7 +153,8 @@ function toRecord(r: Row): DocumentRecord {
   return {
     id: String(r.id), kind: r.kind as DocumentRecord["kind"], direction: r.direction as DocumentRecord["direction"],
     entityId: String(r.entity_id), status: r.status as DocumentStatus, number: r.number === null ? undefined : String(r.number),
-    currentVersion: Number(r.current_version), flags: r.flags as DocumentRecord["flags"], createdBy: String(r.created_by),
+    currentVersion: Number(r.current_version), journalIds: (r.journal_ids as string[] | null) ?? [], eventCount: Number(r.event_count),
+    flags: r.flags as DocumentRecord["flags"], createdBy: String(r.created_by),
     createdAt: String(r.created_at),
   };
 }

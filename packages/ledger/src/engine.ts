@@ -190,10 +190,14 @@ export class PostingEngine {
     request: PostingRequest, snapshot: Snapshot, token: string, keyScope: string, requestHash: string,
     postedBy: Id, approvedBy: Id[], proposal?: Proposal,
   ): Promise<PostingResult> {
+    const ev = request.documentEvent;
     const plan: CommitPlan = {
       entityIds: [...new Set(snapshot.journals.map((j) => j.entityId))].sort(),
       keys: [{ keyScope, key: request.key }],
       journalIds: snapshot.journals.flatMap((j) => (j.reversesJournalId ? [j.reversesJournalId] : [])),
+      documentIds: ev ? [ev.documentId] : [],
+      numberKeys: ev?.number ? [ev.number.key] : [],
+      openItemIds: [...new Set(snapshot.journals.flatMap((j) => j.lines.flatMap((l) => (l.subledgerRecordId ? [l.subledgerRecordId] : []))))],
     };
     try {
       return await this.store.commit(plan, (tx) => {
@@ -208,6 +212,22 @@ export class PostingEngine {
 
         // Repeat every state-dependent check under the locks.
         const recheck = recheckUnderLock(tx, snapshot);
+        // The document must still be where the request found it (invariant 12).
+        const doc = ev ? tx.documentState(ev.documentId) : undefined;
+        if (ev && (!doc || doc.status !== ev.expect.status || doc.version !== ev.expect.version || doc.eventCount !== ev.expect.eventCount)) {
+          recheck.push({ code: "DOCUMENT_STALE", message: "The document changed while this was being posted; open it again" });
+        }
+        // Every control line names a record of the subledger that owns the account (invariant 10).
+        const opened = new Map((ev?.openItems ?? []).map((i) => [i.id, i]));
+        snapshot.journals.forEach((j, ji) => j.lines.forEach((l) => {
+          if (!l.subledgerRecordId || !l.subledgerKind) return;
+          const item = opened.get(l.subledgerRecordId) ?? tx.openItem(l.subledgerRecordId);
+          if (!item) {
+            recheck.push({ code: "SUBLEDGER_RECORD_MISSING", message: "The line names an item that doesn't exist", journal: ji, line: l.lineNo });
+          } else if (item.subledger !== l.subledgerKind || item.controlAccountId !== l.accountId || item.entityId !== j.entityId) {
+            recheck.push({ code: "SUBLEDGER_MISMATCH", message: "The line's item belongs to another control account or entity", journal: ji, line: l.lineNo });
+          }
+        }));
         if (recheck.length > 0) return { status: "refused", errors: recheck } as const;
 
         const postingId = uuidv7();
@@ -236,7 +256,13 @@ export class PostingEngine {
         if (proposal) {
           tx.saveProposal({ ...proposal, status: "posted", approvedBy: [...proposal.approvedBy, ...approvedBy] });
         }
-        return { status: "posted", postingId, journalIds, token, replay: false } as const;
+        let number: string | undefined;
+        if (ev && doc) {
+          number = doc.number ?? (ev.number ? `${ev.number.prefix}-${String(tx.allocateNumber(doc.entityId, ev.number.key)).padStart(6, "0")}` : undefined);
+          for (const item of ev.openItems ?? []) tx.addOpenItem(item);
+          tx.setDocumentState({ ...doc, status: ev.status, number, journalIds, eventCount: doc.eventCount + 1 });
+        }
+        return { status: "posted", postingId, journalIds, token, replay: false, number } as const;
       });
     } catch (e) {
       // A concurrent request with the same key, or a second reversal, lost the race.
@@ -353,6 +379,8 @@ function buildSnapshot(s: LedgerSetup, request: PostingRequest): { snapshot: Sna
         quantityScale: line.quantity?.scale,
         unit: line.quantity?.unit,
         description: line.description,
+        subledgerKind: line.subledgerRecordId ? account?.controlSubledger : undefined,
+        subledgerRecordId: line.subledgerRecordId,
       };
     });
 
@@ -452,7 +480,7 @@ function validate(s: LedgerSetup, snapshot: Snapshot, principal: Principal, reve
     // Period: the module's own status and the general ledger's (CLS-1).
     if (j.periodId) {
       for (const module of new Set([j.module, "gl"])) {
-        const status = s.periodStatus(j.entityId, j.periodId, module, j.layerId);
+        const status = moduleStatus(s, j.entityId, j.periodId, module, j.layerId);
         if (status === "closed") at({ code: "PERIOD_CLOSED", message: `The ${module} period is closed`, field: "effectiveDate" });
         else if (status === "not_yet_open") at({ code: "PERIOD_NOT_OPEN", message: `The ${module} period is not yet open`, field: "effectiveDate" });
         else if (status === "soft_closed" && (principal.kind === "ai_agent" || !principal.roles.includes("soft_close"))) {
@@ -477,6 +505,11 @@ function validate(s: LedgerSetup, snapshot: Snapshot, principal: Principal, reve
       if (a.entityIds && !a.entityIds.includes(j.entityId)) lat({ code: "ACCOUNT_NOT_ALLOWED_FOR_ENTITY", message: `Account ${a.code} is closed to this entity`, field: "accountId" });
       if (a.controlSubledger && MANUAL_SOURCES.includes(snapshot.source.type) && entity.kind !== "elimination") {
         lat({ code: "CONTROL_ACCOUNT", message: `Account ${a.code} belongs to the ${a.controlSubledger} subledger; post through its documents`, field: "accountId" });
+      } else if (a.controlSubledger && !l.subledgerRecordId && entity.kind !== "elimination") {
+        lat({ code: "SUBLEDGER_RECORD_MISSING", message: `A line on ${a.code} must name the ${a.controlSubledger} item it belongs to`, field: "subledgerRecordId" });
+      }
+      if (!a.controlSubledger && l.subledgerRecordId) {
+        lat({ code: "SUBLEDGER_RECORD_UNEXPECTED", message: `Account ${a.code} isn't a control account, so its lines name no subledger item`, field: "subledgerRecordId" });
       }
       if (a.fixedCurrency && l.engineLine === undefined && l.txCurrency !== a.fixedCurrency) {
         lat({ code: "CURRENCY_NOT_ALLOWED", message: `Account ${a.code} takes only ${a.fixedCurrency}`, field: "currency" });
@@ -555,7 +588,7 @@ function recheckUnderLock(tx: CommitTx, snapshot: Snapshot): LedgerError[] {
   }
   snapshot.journals.forEach((j, ji) => {
     for (const module of new Set([j.module, "gl"])) {
-      const status = tx.periodStatus(j.entityId, j.periodId, module, j.layerId);
+      const status = moduleStatus(tx, j.entityId, j.periodId, module, j.layerId);
       if (status === "closed" || status === "not_yet_open") {
         errors.push({ code: "PERIOD_CLOSED", message: `The ${module} period closed while posting`, journal: ji });
       }
@@ -565,6 +598,17 @@ function recheckUnderLock(tx: CommitTx, snapshot: Snapshot): LedgerError[] {
     }
   });
   return errors;
+}
+
+/**
+ * A module with no status of its own for a period follows the general
+ * ledger's, which is always checked too, so it adds nothing here. Once a
+ * module's status is set, such as payables closing first, that status
+ * applies as well (CLS-1).
+ */
+function moduleStatus(s: LedgerSetup, entityId: Id, periodId: Id, module: string, layerId: Id) {
+  if (module === "gl") return s.periodStatus(entityId, periodId, "gl", layerId);
+  return s.periodStatuses(entityId, periodId, layerId).find((x) => x.module === module)?.status;
 }
 
 // ---------------------------------------------------------------------------
@@ -604,7 +648,8 @@ function storeText(tx: CommitTx, body: string): string {
   return digest;
 }
 
-function reversalDraft(original: PostedJournal, effectiveDate?: string): DraftJournal {
+/** The draft that reverses a posted journal at its original amounts, naming the same subledger items. */
+export function reversalDraft(original: PostedJournal, effectiveDate?: string): DraftJournal {
   return {
     entityId: original.entityId,
     layerId: original.layerId,
@@ -622,6 +667,7 @@ function reversalDraft(original: PostedJournal, effectiveDate?: string): DraftJo
       quantity: l.quantity !== undefined ? { value: -l.quantity, scale: l.quantityScale ?? 0, unit: l.unit ?? "" } : undefined,
       functionalAmount: -l.functionalAmount,
       reportingAmount: -l.reportingAmount,
+      subledgerRecordId: l.subledgerRecordId,
     })),
   };
 }
@@ -660,6 +706,7 @@ export function journalHash(j: Omit<PostedJournal, "hash">): string {
       reportingRate: rate(l.reportingRate), reportingScale: l.reportingScale, reportingAmount: l.reportingAmount,
       taxCode: l.taxCode, quantity: l.quantity, quantityScale: l.quantityScale, unit: l.unit,
       descriptionDigest: l.descriptionDigest, engineLine: l.engineLine,
+      subledgerKind: l.subledgerKind, subledgerRecordId: l.subledgerRecordId,
     })),
   }));
 }

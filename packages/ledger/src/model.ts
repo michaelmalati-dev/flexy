@@ -221,6 +221,54 @@ export interface DraftLine {
   /** Only opening, migration and reversal journals may state these. */
   functionalAmount?: bigint | undefined;
   reportingAmount?: bigint | undefined;
+  /**
+   * The subledger record this line belongs to, such as an invoice's open item.
+   * Required on every line of a control account (invariant 10, CLS-11).
+   */
+  subledgerRecordId?: Id | undefined;
+}
+
+/**
+ * An amount owed, opened by a document's approval. What is still owed is
+ * worked out from the ledger lines that name the item (and, from slice 3,
+ * settlements), so it can't drift from the control account (CLS-11).
+ */
+export interface OpenItem {
+  id: Id;
+  entityId: Id;
+  partyId: Id;
+  controlAccountId: Id;
+  /** The subledger that owns the control account: receivables, payables, employee_claims... */
+  subledger: string;
+  currency: string;
+  documentId?: Id | undefined;
+  dueDate?: IsoDate | undefined;
+  openedOn: IsoDate;
+}
+
+/** A document's state as the posting commit sees it (invariant 12). */
+export interface DocumentState {
+  id: Id;
+  entityId: Id;
+  status: string;
+  version: number;
+  number?: string | undefined;
+  /** The journals of the document's current posting, reversed by unapprove or void. */
+  journalIds: readonly Id[];
+  /** How many posting events the document has had; part of its natural request key. */
+  eventCount: number;
+}
+
+/** What a posting does to the document behind it, in the same commit. */
+export interface DocumentEvent {
+  documentId: Id;
+  /** The commit refuses if the document is no longer in this state. */
+  expect: { status: string; version: number; eventCount: number };
+  status: string;
+  /** Issue a number from this sequence if the document has none yet. */
+  number?: { key: string; prefix: string } | undefined;
+  /** Open items this posting opens. */
+  openItems?: readonly OpenItem[] | undefined;
 }
 
 export interface DraftJournal {
@@ -249,6 +297,8 @@ export interface PostingRequest {
   journals: readonly DraftJournal[];
   /** Set by the engine for corrections: the reversal and replacement share it. */
   correctionId?: Id | undefined;
+  /** The document this posting belongs to, moved in the same commit (invariant 12). */
+  documentEvent?: DocumentEvent | undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -276,6 +326,8 @@ export interface SnapshotLine {
   unit?: string | undefined;
   description?: string | undefined;
   engineLine?: "rounding" | "balancing" | undefined;
+  subledgerKind?: string | undefined;
+  subledgerRecordId?: Id | undefined;
 }
 
 export interface SnapshotJournal {
@@ -375,7 +427,8 @@ export type ErrorCode =
   | "STATED_AMOUNT_NOT_ALLOWED" | "UNBALANCED_FUNCTIONAL" | "UNBALANCED_REPORTING"
   | "UNBALANCED_TRANSACTION" | "UNBALANCED_DIMENSION" | "ROUNDING_WITH_BALANCING_DIMENSION"
   | "JOURNAL_UNKNOWN" | "JOURNAL_ALREADY_REVERSED"
-  | "NOT_AUTHORIZED" | "AI_PROPOSE_ONLY" | "SELF_APPROVAL" | "PROPOSAL_NOT_WAITING";
+  | "NOT_AUTHORIZED" | "AI_PROPOSE_ONLY" | "SELF_APPROVAL" | "PROPOSAL_NOT_WAITING"
+  | "SUBLEDGER_RECORD_MISSING" | "SUBLEDGER_RECORD_UNEXPECTED" | "SUBLEDGER_MISMATCH" | "DOCUMENT_STALE";
 
 export interface LedgerError {
   code: ErrorCode;
@@ -388,7 +441,7 @@ export interface LedgerError {
 export type PostingResult =
   | { status: "valid"; snapshot: Snapshot; token: string }
   | { status: "proposed"; proposalId: Id; token: string; replay: boolean }
-  | { status: "posted"; postingId: Id; journalIds: readonly Id[]; token: string; replay: boolean }
+  | { status: "posted"; postingId: Id; journalIds: readonly Id[]; token: string; replay: boolean; number?: string | undefined }
   | { status: "refused"; errors: LedgerError[] };
 
 // ---------------------------------------------------------------------------
