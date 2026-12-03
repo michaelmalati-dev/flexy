@@ -318,12 +318,15 @@ export interface SettlementDraft {
   releasesSettlementId?: Id | undefined;
   /** Index of the request's journal that posts this settlement's currency difference, if any. */
   differenceJournal?: number | undefined;
+  /** Index of the request's journal that makes tax due on this payment, if any. */
+  taxJournal?: number | undefined;
 }
 
-export interface Settlement extends Omit<SettlementDraft, "differenceJournal"> {
+export interface Settlement extends Omit<SettlementDraft, "differenceJournal" | "taxJournal"> {
   postingId: Id;
   recordedAt: string;
   differenceJournalId?: Id | undefined;
+  taxJournalId?: Id | undefined;
 }
 
 /** What is still open on an item, from its lines and its settlements. */
@@ -358,6 +361,13 @@ export interface TaxComponent {
   rates: readonly { from: IsoDate; rate: string }[];
   /** The return boxes its base and tax go to. */
   boxes?: { base?: string | undefined; tax?: string | undefined } | undefined;
+  /**
+   * Whether tax falls due on the invoice (the default) or on payment, from
+   * the registration. Due on payment, approval posts to `notYetDueAccountId`
+   * and each settlement by money moves its share to `accountId`.
+   */
+  dueOn?: "invoice" | "payment" | undefined;
+  notYetDueAccountId?: Id | undefined;
 }
 
 export interface TaxCode {
@@ -392,6 +402,8 @@ export interface TaxEntryDraft {
   /** Tax that couldn't be recovered and joined the cost of the lines. */
   nonRecoverable?: bigint | undefined;
   taxDate: IsoDate;
+  /** Tax posted to tax-not-yet-due: it joins a return only once a settlement makes it due. */
+  notYetDue?: boolean | undefined;
   /** Index of the request's journal holding the tax line, and that line's number. */
   journal?: number | undefined;
   lineNo?: number | undefined;

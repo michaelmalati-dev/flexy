@@ -639,6 +639,11 @@ function checkComponents(s: LedgerSetup, kind: TaxCode["kind"], components: read
       prev = r.from;
     }
     if (x.recoverable !== undefined && !isFraction(x.recoverable)) fail(`Component ${x.name}: the recoverable share is from 0 to 1`);
+    if (x.dueOn === "payment") {
+      const n = x.notYetDueAccountId ? s.account(x.notYetDueAccountId) : undefined;
+      if (!n || n.controlSubledger || n.id === x.accountId) fail(`Component ${x.name}: tax due on payment needs its own tax-not-yet-due account`);
+      if (kind === "self_assessed") fail(`Component ${x.name}: self-assessed tax falls due on the invoice`);
+    }
   }
   return errors;
 }

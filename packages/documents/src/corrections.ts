@@ -21,6 +21,7 @@ import { DOCUMENT_TYPES } from "./model";
 import { laterOf, pair, type Working } from "./payments";
 import { asDraft, build, derivedUuid, postingPlan } from "./service";
 import { reversingEntries } from "./tax";
+import { moveTaxDue, undoSettlementPostings } from "./tax-due";
 import type { DocumentStore } from "./store";
 
 export type CorrectionKind = "words" | "coding" | "amount" | "date" | "party";
@@ -113,7 +114,8 @@ export async function prepareCorrection(
   const reapply: { st: Settlement; amount: bigint }[] = [];
   if (kind === "party") {
     toRelease = active;
-  } else if (kind === "date") {
+  } else if (kind === "date" || ((kind === "amount" || kind === "coding") && priorEntries.some((e) => e.notYetDue))) {
+    // A date change re-applies at the new rate; with tax due on payment, any change re-applies so the tax moves follow the new document.
     toRelease = active;
     let room = newOwed;
     for (const st of active) {
@@ -149,20 +151,16 @@ export async function prepareCorrection(
     const [d, c] = st.debitItemId === oldItem.id ? [target, other] : [other, target];
     d.tx += st.amount; d.functional += st.functionalAmount;
     c.tx -= st.amount; c.functional -= st.functionalAmount;
-    if (st.differenceJournalId) {
-      const dj = await store.loadJournal(st.differenceJournalId);
-      if (dj) {
-        journals.push(reversalDraft(dj, laterOf(date, dj.effectiveDate)));
-        for (const l of dj.lines) if (l.subledgerRecordId === oldItem.id) target.functional -= l.functionalAmount;
-      }
-    }
+    target.functional -= await undoSettlementPostings(store, st, date, journals, taxEntries, oldItem.id);
     releasedBy.set(other.item.id, (releasedBy.get(other.item.id) ?? 0n) + st.amount);
   }
   for (const [i, { st, amount }] of reapply.entries()) {
     const other = others.get(st.debitItemId === oldItem.id ? st.creditItemId : st.debitItemId)!;
+    const openBefore = target.tx;
     const r = pair(s, { realizedFxAccountId }, target, other, amount, st.type, laterOf(date, other.item.openedOn),
       `correction:${record.id}:${record.eventCount}:${i}`, journals);
     if ("error" in r) return { result: { status: "refused", errors: [r.error] } };
+    r.settlement.taxJournal = await moveTaxDue(store, s, target, amount, openBefore, st.type, r.settlement.date, r.settlement.id, journals, taxEntries);
     settlements.push(r.settlement);
     releasedBy.set(other.item.id, (releasedBy.get(other.item.id) ?? 0n) - amount);
   }

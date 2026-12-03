@@ -114,10 +114,13 @@ export function taxLines(
       const common = { entityId: v.header.entityId, documentId, taxCode: code, componentId: c.id, authority: c.authority, kind: tc.kind, rate, currency, taxDate: date, boxes: c.boxes };
       if (tc.kind === "taxable") {
         taxTotal += tax;
-        const at = recoverable !== 0n ? taxLines.push({ accountId: c.accountId, amount: -sign * recoverable, currency, taxCode: code, description: c.name }) - 1 : undefined;
+        // Due on payment: the tax waits in not-yet-due until a settlement moves it (LED-15).
+        const onPayment = c.dueOn === "payment" && c.notYetDueAccountId !== undefined;
+        const account = onPayment ? c.notYetDueAccountId! : c.accountId;
+        const at = recoverable !== 0n ? taxLines.push({ accountId: account, amount: -sign * recoverable, currency, taxCode: code, description: onPayment ? `${c.name} (due on payment)` : c.name }) - 1 : undefined;
         pending.push({
           ...common, id: entryId(seed, code, c.id, direction), direction: direction === "sales" ? "sales" : "purchase",
-          base: -sign * base, tax: -sign * recoverable, nonRecoverable: nonRecoverable || undefined, taxLine: at,
+          base: -sign * base, tax: -sign * recoverable, nonRecoverable: nonRecoverable || undefined, taxLine: at, notYetDue: onPayment || undefined,
         });
       } else {
         // Self-assessed: the output is owed to the authority; the input is recovered or joins cost.

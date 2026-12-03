@@ -81,7 +81,8 @@ export class TaxReturnService {
     const filed = await this.store.filedTaxEntryIds(req.entityId);
     const lines: ReturnLine[] = [];
     for (const e of entries) {
-      if (!e.authority || !req.authorities.includes(e.authority) || filed.has(e.id) || e.taxDate > req.to) continue;
+      // Tax not yet due waits for its payment; the settlement's own entry joins the return.
+      if (!e.authority || !req.authorities.includes(e.authority) || filed.has(e.id) || e.taxDate > req.to || e.notYetDue) continue;
       lines.push({ entry: e, functional: await this.functionalTax(e), adjustmentFor: e.taxDate < req.from ? e.taxDate : undefined });
     }
     const amountDue = -lines.reduce((t, l) => t + l.functional, 0n);
