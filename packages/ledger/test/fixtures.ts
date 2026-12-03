@@ -65,7 +65,7 @@ export function setup(options: { withFunds?: boolean } = {}) {
     .addBook({ id: "book-tax", code: "TAX", layerIds: [BASE, TAXADJ] })
     .addEntity({ id: US, code: "US", name: "US Co", kind: "legal", functionalCurrency: "USD", calendarId: CAL, roundingAccountId: A.rounding })
     .addEntity({ id: UK, code: "UK", name: "UK Ltd", kind: "legal", functionalCurrency: "GBP", calendarId: CAL, roundingAccountId: A.rounding })
-    .addPrincipal({ id: MICHAEL, kind: "person", name: "Michael", roles: ["soft_close"] })
+    .addPrincipal({ id: MICHAEL, kind: "person", name: "Michael", roles: ["soft_close", "admin"] })
     .addPrincipal({ id: CLERK, kind: "person", name: "Clerk", roles: [] })
     .addPrincipal({ id: CONTROLLER, kind: "person", name: "Controller", roles: [] })
     .addPrincipal({ id: BOT, kind: "ai_agent", name: "Categorizer", ownerPrincipalId: MICHAEL, roles: [] })

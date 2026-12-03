@@ -14,9 +14,9 @@
 
 import {
   InMemoryLedgerStore, normalizeDecimal,
-  type BalanceRow, type ChainHead, type CommitPlan, type CommitTx, type Id, type LedgerReader,
+  type AuditEntry, type BalanceRow, type ChainHead, type CommitPlan, type CommitTx, type Id, type LedgerReader,
   type LedgerSetup, type LedgerStore, type PostedJournal, type PostedLine, type PostingRecord,
-  type Proposal, type Rate,
+  type Proposal, type Rate, type SetupChange,
 } from "@flexy/ledger";
 import { fromJson, toJson } from "./json";
 
@@ -61,6 +61,15 @@ export class PgLedgerStore implements LedgerStore {
     return this.withClient(async (c) => (await reversedAmong(c, this.orgId, [journalId])).has(journalId));
   }
 
+  async loadCommand(keyScope: string, key: string): Promise<AuditEntry | undefined> {
+    return this.withClient(async (c) => (await loadAudit(c, this.orgId, "and key_scope = $2 and request_key = $3", [keyScope, key]))[0]);
+  }
+
+  /** Every audit entry, for the audit-chain verifier. */
+  async loadAuditEntries(): Promise<AuditEntry[]> {
+    return this.withClient((c) => loadAudit(c, this.orgId, "", []));
+  }
+
   /** Every journal, line and cache row, for the invariant checker and reports. */
   async reader(): Promise<LedgerReader> {
     return this.withClient(async (c) => {
@@ -98,7 +107,10 @@ export class PgLedgerStore implements LedgerStore {
     try {
       await client.query("begin");
       await client.query("select set_config('app.org_id', $1, true)", [this.orgId]);
-      await client.query("select pg_advisory_xact_lock_shared(hashtextextended($1, 0))", [`org:${this.orgId}`]);
+      // Chart, dimension and other organization changes take the lock exclusively,
+      // so no posting can read setup halfway through a change.
+      const lockFn = plan.orgLock === "exclusive" ? "pg_advisory_xact_lock" : "pg_advisory_xact_lock_shared";
+      await client.query(`select ${lockFn}(hashtextextended($1, 0))`, [`org:${this.orgId}`]);
 
       // Lock the chains in entity-ID order so two postings can't deadlock.
       const heads = new Map<Id, ChainHead>();
@@ -109,6 +121,18 @@ export class PgLedgerStore implements LedgerStore {
         const { rows } = await client.query(
           "select last_sequence_no, last_hash from entity_chain where entity_id = $1 for update", [entityId]);
         heads.set(entityId, { sequenceNo: Number(rows[0]!.last_sequence_no), hash: str(rows[0]!.last_hash) });
+      }
+
+      // Lock the audit chains this commit appends to.
+      const auditHeads = new Map<string, ChainHead>();
+      for (const scope of plan.auditScopes ?? []) {
+        await client.query(
+          `insert into audit_chain (org_id, scope_entity_id) values ($1, $2)
+           on conflict (org_id, scope_entity_id) do nothing`, [this.orgId, scope]);
+        const { rows } = await client.query(
+          `select last_sequence_no, last_hash from audit_chain
+            where org_id = $1 and scope_entity_id is not distinct from $2 for update`, [this.orgId, scope]);
+        auditHeads.set(scope ?? "", { sequenceNo: Number(rows[0]!.last_sequence_no), hash: str(rows[0]!.last_hash) });
       }
 
       // Everything the work reads, loaded under the locks.
@@ -123,6 +147,12 @@ export class PgLedgerStore implements LedgerStore {
       }
       const journals = new Map((await loadJournals(client, this.orgId, plan.journalIds)).map((j) => [j.id, j]));
       const reversed = await reversedAmong(client, this.orgId, plan.journalIds);
+      const commands = new Map<string, AuditEntry>();
+      if (plan.commandKey) {
+        const [prior] = await loadAudit(client, this.orgId, "and key_scope = $2 and request_key = $3",
+          [plan.commandKey.keyScope, plan.commandKey.key]);
+        if (prior) commands.set(keyOf(prior.keyScope, prior.key), prior);
+      }
 
       // Run the engine's commit step, collecting its writes.
       const writes = {
@@ -130,6 +160,8 @@ export class PgLedgerStore implements LedgerStore {
         journals: [] as PostedJournal[],
         texts: [] as { digest: string; salt: string; body: string }[],
         proposals: [] as Proposal[],
+        audit: [] as AuditEntry[],
+        setup: [] as SetupChange[],
       };
       const tx: CommitTx = Object.assign(Object.create(setup) as LedgerSetup, {
         findPosting: (keyScope: string, key: string) => postings.get(keyOf(keyScope, key)),
@@ -159,6 +191,22 @@ export class PgLedgerStore implements LedgerStore {
         },
         storeText: (digest: string, salt: string, body: string) => { writes.texts.push({ digest, salt, body }); },
         saveProposal: (p: Proposal) => { writes.proposals.push(p); },
+        findCommand: (keyScope: string, key: string) => commands.get(keyOf(keyScope, key)),
+        auditHead: (scope: Id | undefined) => {
+          const h = auditHeads.get(scope ?? "");
+          if (!h) throw new Error("That audit chain was not locked for this commit");
+          return h;
+        },
+        appendAudit: (a: AuditEntry) => {
+          const head = auditHeads.get(a.scopeEntityId ?? "");
+          if (!head || a.sequenceNo !== head.sequenceNo + 1 || a.prevHash !== head.hash) {
+            throw new Error("Chain violation: audit entry does not extend its chain");
+          }
+          auditHeads.set(a.scopeEntityId ?? "", { sequenceNo: a.sequenceNo, hash: a.hash });
+          commands.set(keyOf(a.keyScope, a.key), a);
+          writes.audit.push(a);
+        },
+        applySetup: (change: SetupChange) => { writes.setup.push(change); },
       });
 
       const result = work(tx);
@@ -177,6 +225,14 @@ export class PgLedgerStore implements LedgerStore {
       }
       await upsertBalances(client, this.orgId, writes.journals);
       for (const p of writes.proposals) await saveProposal(client, this.orgId, p);
+      for (const change of writes.setup) await applySetup(client, this.orgId, change);
+      for (const a of writes.audit) await insertAudit(client, this.orgId, a);
+      for (const [scope, h] of auditHeads) {
+        await client.query(
+          `update audit_chain set last_sequence_no = $3, last_hash = $4
+            where org_id = $1 and scope_entity_id is not distinct from $2`,
+          [this.orgId, scope || null, h.sequenceNo, h.hash]);
+      }
 
       await client.query("commit");
       return result;
@@ -249,12 +305,12 @@ export async function loadSetup(c: SqlClient, orgId: Id): Promise<InMemoryLedger
     rules.set(str(r.account_id), m);
   }
   for (const r of await q(`select a.id, a.code, a.name, a.account_type, a.parent_id, a.control_subledger, a.fixed_currency,
-                                  a.statistical, a.active_from::text, a.active_to::text, a.locked_from::text, a.version,
+                                  a.statistical, a.detail_type, a.active_from::text, a.active_to::text, a.locked_from::text, a.version,
                                   (select json_agg(e.entity_id) from account_entity e where e.account_id = a.id) as entity_ids
                              from account a where a.org_id = $1`)) {
     s.addAccount({
       id: str(r.id), code: str(r.code), name: str(r.name), type: r.account_type as never,
-      parentId: opt(r.parent_id), controlSubledger: opt(r.control_subledger), fixedCurrency: opt(r.fixed_currency),
+      detailType: opt(r.detail_type), parentId: opt(r.parent_id), controlSubledger: opt(r.control_subledger), fixedCurrency: opt(r.fixed_currency),
       statistical: r.statistical === true, activeFrom: str(r.active_from), activeTo: opt(r.active_to),
       lockedFrom: opt(r.locked_from), entityIds: (r.entity_ids as string[] | null) ?? undefined,
       dimensionRules: rules.get(str(r.id)) ?? {}, version: Number(r.version),
@@ -291,6 +347,9 @@ export async function loadSetup(c: SqlClient, orgId: Id): Promise<InMemoryLedger
     });
   }
   for (const r of await q("select code from tax_code where org_id = $1")) s.addTaxCode(str(r.code));
+  for (const r of await q("select code, account_id from account_code_history where org_id = $1")) {
+    s.reserveCode(str(r.code), str(r.account_id));
+  }
   return s;
 }
 
@@ -492,6 +551,105 @@ async function upsertBalances(c: SqlClient, orgId: Id, journals: readonly Posted
       [orgId, j.entityId, j.layerId, l.accountId, l.dimensionSetId, l.txCurrency, l.unit ?? "", j.periodId,
        ...v.map(String)]);
   }
+}
+
+// ---------------------------------------------------------------------------
+// Setup changes and the audit log
+// ---------------------------------------------------------------------------
+
+async function applySetup(c: SqlClient, orgId: Id, change: SetupChange): Promise<void> {
+  switch (change.kind) {
+    case "account": {
+      const a = change.account;
+      await c.query(
+        `insert into account (id, org_id, code, name, account_type, detail_type, parent_id, control_subledger,
+                              fixed_currency, statistical, active_from, active_to, locked_from, version)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+         on conflict (id) do update set code = excluded.code, name = excluded.name, account_type = excluded.account_type,
+           detail_type = excluded.detail_type, parent_id = excluded.parent_id, control_subledger = excluded.control_subledger,
+           fixed_currency = excluded.fixed_currency, statistical = excluded.statistical, active_from = excluded.active_from,
+           active_to = excluded.active_to, locked_from = excluded.locked_from, version = excluded.version`,
+        [a.id, orgId, a.code, a.name, a.type, a.detailType ?? null, a.parentId ?? null, a.controlSubledger ?? null,
+         a.fixedCurrency ?? null, a.statistical, a.activeFrom, a.activeTo ?? null, a.lockedFrom ?? null, a.version]);
+      await c.query("delete from account_entity where account_id = $1", [a.id]);
+      for (const e of a.entityIds ?? []) {
+        await c.query("insert into account_entity (account_id, entity_id) values ($1, $2)", [a.id, e]);
+      }
+      await c.query("delete from account_dimension_rule where account_id = $1 and entity_id is null", [a.id]);
+      for (const [dimensionId, rule] of Object.entries(a.dimensionRules)) {
+        await c.query("insert into account_dimension_rule (account_id, dimension_id, rule) values ($1, $2, $3)", [a.id, dimensionId, rule]);
+      }
+      return;
+    }
+    case "accountCode":
+      await c.query(
+        `insert into account_code_history (org_id, code, account_id, valid_from, valid_to) values ($1, $2, $3, $4, $5)
+         on conflict (org_id, code) do update set valid_to = excluded.valid_to
+         where account_code_history.account_id = excluded.account_id`,
+        [orgId, change.code, change.accountId, change.validFrom, change.validTo ?? null]);
+      return;
+    case "dimension": {
+      const d = change.dimension;
+      await c.query(
+        `insert into dimension (id, org_id, code, name, balancing, balancing_from, due_from_account_id, due_to_account_id)
+         values ($1, $2, $3, $4, $5, $6, $7, $8)
+         on conflict (id) do update set name = excluded.name, version = dimension.version + 1`,
+        [d.id, orgId, d.code, d.name, d.balancing, d.balancingFrom ?? null, d.dueFromAccountId ?? null, d.dueToAccountId ?? null]);
+      return;
+    }
+    case "dimensionValue": {
+      const v = change.value;
+      await c.query(
+        `insert into dimension_value (id, org_id, dimension_id, code, name, active_from, active_to, accepts_postings, version)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+         on conflict (id) do update set name = excluded.name, active_to = excluded.active_to,
+           accepts_postings = excluded.accepts_postings, version = excluded.version`,
+        [v.id, orgId, v.dimensionId, v.code, v.name, v.activeFrom, v.activeTo ?? null, v.acceptsPostings, v.version]);
+      return;
+    }
+    case "periodStatus":
+      await c.query(
+        `insert into period_status (org_id, entity_id, period_id, module, book_layer_id, status) values ($1, $2, $3, $4, $5, $6)
+         on conflict (entity_id, period_id, module, book_layer_id) do update set status = excluded.status, updated_at = now()`,
+        [orgId, change.entityId, change.periodId, change.module, change.layerId, change.status]);
+      return;
+    case "rate":
+      await c.query(
+        `insert into currency_rate (org_id, from_currency, to_currency, rate_date, rate_type, rate, source)
+         values ($1, $2, $3, $4, $5, $6, $7)`,
+        [orgId, change.rate.from, change.rate.to, change.rate.date, change.rate.type, change.rate.rate, change.rate.source]);
+      return;
+    case "taxCode":
+      await c.query("insert into tax_code (org_id, code, name) values ($1, $2, $3)", [orgId, change.code, change.name]);
+      return;
+  }
+}
+
+async function insertAudit(c: SqlClient, orgId: Id, a: AuditEntry): Promise<void> {
+  await c.query(
+    `insert into audit_log (id, org_id, scope_entity_id, sequence_no, principal_id, command, target_type, target_id,
+                            old_value, new_value, recorded_at, prev_hash, hash, key_scope, request_key, request_hash, hash_version)
+     values ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10::jsonb, $11, $12, $13, $14, $15, $16, $17)`,
+    [a.id, orgId, a.scopeEntityId ?? null, a.sequenceNo, a.principalId, a.command, a.targetType, a.targetId,
+     a.oldValue === undefined ? null : toJson(a.oldValue), a.newValue === undefined ? null : toJson(a.newValue),
+     a.recordedAt, a.prevHash, a.hash, a.keyScope, a.key, a.requestHash, a.hashVersion]);
+}
+
+async function loadAudit(c: SqlClient, orgId: Id, where: string, values: unknown[]): Promise<AuditEntry[]> {
+  const { rows } = await c.query(
+    `select id, scope_entity_id, sequence_no, principal_id, command, target_type, target_id,
+            old_value::text as old_value, new_value::text as new_value,
+            to_char(recorded_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') as recorded_at,
+            prev_hash, hash, key_scope, request_key, request_hash
+       from audit_log where org_id = $1 ${where} order by scope_entity_id nulls first, sequence_no`, [orgId, ...values]);
+  return rows.map((r) => ({
+    id: str(r.id), scopeEntityId: opt(r.scope_entity_id), sequenceNo: Number(r.sequence_no), principalId: str(r.principal_id),
+    command: r.command as AuditEntry["command"], targetType: str(r.target_type), targetId: str(r.target_id),
+    oldValue: r.old_value === null ? undefined : fromJson(str(r.old_value)),
+    newValue: r.new_value === null ? undefined : fromJson(str(r.new_value)),
+    recordedAt: str(r.recorded_at), keyScope: str(r.key_scope), key: str(r.request_key), requestHash: str(r.request_hash),
+    hashVersion: 1, prevHash: str(r.prev_hash), hash: str(r.hash),
+  }));
 }
 
 // ---------------------------------------------------------------------------

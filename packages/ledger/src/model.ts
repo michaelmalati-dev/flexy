@@ -61,6 +61,7 @@ export interface Account {
   code: string;
   name: string;
   type: AccountType;
+  detailType?: string | undefined;
   parentId?: Id | undefined;
   controlSubledger?: string | undefined;
   fixedCurrency?: string | undefined;
@@ -306,3 +307,78 @@ export type PostingResult =
   | { status: "proposed"; proposalId: Id; token: string; replay: boolean }
   | { status: "posted"; postingId: Id; journalIds: readonly Id[]; token: string; replay: boolean }
   | { status: "refused"; errors: LedgerError[] };
+
+// ---------------------------------------------------------------------------
+// Setup commands (CTL-6): every write that isn't a journal takes steps 1, 6,
+// 7 and 8 of the same path and leaves a hash-chained audit entry.
+// ---------------------------------------------------------------------------
+
+export type AccountChanges = Partial<Pick<Account,
+  "name" | "parentId" | "lockedFrom" | "activeTo" | "fixedCurrency" | "entityIds" | "dimensionRules" | "detailType">>;
+
+export type SetupCommand =
+  | { type: "account.create"; account: Omit<Account, "version"> }
+  | { type: "account.update"; accountId: Id; changes: AccountChanges }
+  /** A dated code change. The old code stays reserved as an alias for good (LED-13). */
+  | { type: "account.changeCode"; accountId: Id; code: string; effectiveDate: IsoDate }
+  | { type: "dimension.create"; dimension: Dimension }
+  | { type: "dimensionValue.create"; value: Omit<DimensionValue, "version"> }
+  | { type: "dimensionValue.update"; valueId: Id; changes: Partial<Pick<DimensionValue, "name" | "activeTo" | "acceptsPostings">> }
+  | { type: "period.setStatus"; entityId: Id; periodId: Id; module: string; layerId?: Id | undefined; status: PeriodStatus }
+  | { type: "rate.add"; rate: Rate }
+  | { type: "taxCode.create"; code: string; name: string };
+
+export interface CommandRequest {
+  key: string;
+  keyScope?: "caller" | "natural" | undefined;
+  principalId: Id;
+  command: SetupCommand;
+}
+
+/** The rows a command writes, applied by the store inside the commit. */
+export type SetupChange =
+  | { kind: "account"; account: Account }
+  | { kind: "accountCode"; code: string; accountId: Id; validFrom: IsoDate; validTo?: IsoDate | undefined }
+  | { kind: "dimension"; dimension: Dimension }
+  | { kind: "dimensionValue"; value: DimensionValue }
+  | { kind: "periodStatus"; entityId: Id; periodId: Id; module: string; layerId: Id; status: PeriodStatus }
+  | { kind: "rate"; rate: Rate }
+  | { kind: "taxCode"; code: string; name: string };
+
+export interface AuditEntry {
+  id: Id;
+  /** The entity's chain for entity settings and period status; undefined = the organization's chain. */
+  scopeEntityId?: Id | undefined;
+  sequenceNo: number;
+  principalId: Id;
+  command: SetupCommand["type"];
+  targetType: string;
+  targetId: string;
+  oldValue?: unknown;
+  newValue?: unknown;
+  recordedAt: string;
+  keyScope: string;
+  key: string;
+  requestHash: string;
+  hashVersion: 1;
+  prevHash: string;
+  hash: string;
+}
+
+export type CommandErrorCode =
+  | "PRINCIPAL_UNKNOWN" | "IDEMPOTENCY_CONFLICT" | "NOT_AUTHORIZED" | "AI_PROPOSE_ONLY"
+  | "CODE_IN_USE" | "ACCOUNT_UNKNOWN" | "ACCOUNT_EXISTS" | "PARENT_UNKNOWN" | "PARENT_CYCLE"
+  | "CURRENCY_UNKNOWN" | "DIMENSION_UNKNOWN" | "DIMENSION_EXISTS" | "DIMENSION_VALUE_UNKNOWN"
+  | "DIMENSION_VALUE_EXISTS" | "BALANCING_ACCOUNTS_MISSING" | "ENTITY_UNKNOWN" | "LAYER_UNKNOWN"
+  | "PERIOD_NOT_FOUND" | "GL_CLOSES_LAST" | "MODULE_UNDER_CLOSED_GL" | "RATE_EXISTS" | "RATE_INVALID"
+  | "TAX_CODE_EXISTS";
+
+export interface CommandError {
+  code: CommandErrorCode;
+  message: string;
+  field?: string | undefined;
+}
+
+export type CommandResult =
+  | { status: "done"; auditId: Id; replay: boolean }
+  | { status: "refused"; errors: CommandError[] };

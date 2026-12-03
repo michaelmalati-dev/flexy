@@ -2,8 +2,9 @@
 // what was stored, so it proves the invariants independently of the engine.
 
 import { ZERO_HASH } from "./canonical";
+import { auditHash } from "./commands";
 import { journalHash } from "./engine";
-import type { Id, PostedJournal } from "./model";
+import type { AuditEntry, Id, PostedJournal } from "./model";
 import { sum } from "./money";
 import type { BalanceRow } from "./store";
 
@@ -127,4 +128,27 @@ export function trialBalance(reader: LedgerReader, q: TrialBalanceQuery = {}): T
   return [...net.entries()]
     .filter(([, v]) => v !== 0n)
     .map(([accountId, v]) => ({ accountId, debit: v > 0n ? v : 0n, credit: v < 0n ? -v : 0n }));
+}
+
+/**
+ * Recomputes every audit chain (the organization's and each entity's): gapless
+ * numbers, each entry linking to the one before, each hash matching (CTL-6).
+ */
+export function verifyAuditChains(entries: readonly AuditEntry[]): ChainVerification {
+  const problems: ChainVerification["problems"] = [];
+  const byScope = new Map<string, AuditEntry[]>();
+  for (const a of entries) byScope.set(a.scopeEntityId ?? "", [...(byScope.get(a.scopeEntityId ?? "") ?? []), a]);
+  for (const [scope, list] of byScope) {
+    list.sort((a, b) => a.sequenceNo - b.sequenceNo);
+    let prev = ZERO_HASH;
+    list.forEach((a, i) => {
+      const at = (problem: string) => problems.push({ entityId: scope || "organization", sequenceNo: a.sequenceNo, problem });
+      if (a.sequenceNo !== i + 1) at(`sequence gap: expected ${i + 1}`);
+      if (a.prevHash !== prev) at("does not link to the previous entry");
+      const { hash, ...rest } = a;
+      if (auditHash(rest) !== hash) at("content does not match its hash");
+      prev = a.hash;
+    });
+  }
+  return { ok: problems.length === 0, journalsChecked: entries.length, problems };
 }

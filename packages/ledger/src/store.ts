@@ -1,6 +1,6 @@
 import type {
-  Account, Book, BookLayer, Currency, Dimension, DimensionValue, Entity, FiscalPeriod, Id, IsoDate,
-  Organization, PeriodStatus, PostedJournal, PostingRecord, Principal, Proposal, Rate,
+  Account, AuditEntry, Book, BookLayer, Currency, Dimension, DimensionValue, Entity, FiscalPeriod, Id, IsoDate,
+  Organization, PeriodStatus, PostedJournal, PostingRecord, Principal, Proposal, Rate, SetupChange,
 } from "./model";
 
 /**
@@ -26,6 +26,10 @@ export interface LedgerSetup {
   /** The latest rate on or before the date. */
   rate(from: string, to: string, date: IsoDate): Rate | undefined;
   taxCodeExists(code: string): boolean;
+  /** The account that holds or ever held this code (LED-13); codes are never reused. */
+  codeOwner(code: string): Id | undefined;
+  /** Every module status recorded for one entity, period and layer. */
+  periodStatuses(entityId: Id, periodId: Id, layerId: Id): readonly { module: string; status: PeriodStatus }[];
 }
 
 /** One balance-cache row: period activity only, never an opening balance (LED-14). */
@@ -60,6 +64,12 @@ export interface CommitPlan {
   keys: readonly { keyScope: string; key: string }[];
   /** Journals the commit reads, such as the targets of reversals. */
   journalIds: readonly Id[];
+  /** "exclusive" for changes to the chart, dimensions and other organization setup. Default "shared". */
+  orgLock?: "shared" | "exclusive" | undefined;
+  /** Audit chains the commit appends to; null = the organization's chain. */
+  auditScopes?: readonly (Id | null)[] | undefined;
+  /** A command's key, loaded under the locks for replay. */
+  commandKey?: { keyScope: string; key: string } | undefined;
 }
 
 /**
@@ -77,6 +87,10 @@ export interface CommitTx extends LedgerSetup {
   appendJournal(journal: PostedJournal): void;
   storeText(digest: string, salt: string, body: string): void;
   saveProposal(proposal: Proposal): void;
+  findCommand(keyScope: string, key: string): AuditEntry | undefined;
+  auditHead(scopeEntityId: Id | undefined): ChainHead;
+  appendAudit(entry: AuditEntry): void;
+  applySetup(change: SetupChange): void;
 }
 
 export interface LedgerStore {
@@ -88,6 +102,7 @@ export interface LedgerStore {
   loadProposal(id: Id): Promise<Proposal | undefined>;
   loadJournal(id: Id): Promise<PostedJournal | undefined>;
   loadIsReversed(journalId: Id): Promise<boolean>;
+  loadCommand(keyScope: string, key: string): Promise<AuditEntry | undefined>;
   /**
    * Runs `work` as one transaction: the organization lock in shared mode,
    * then every entity chain in the plan, held to the end (LED-14). If `work`
