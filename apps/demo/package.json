@@ -9,5 +9,9 @@
   },
   "devDependencies": {
     "esbuild": "^0.25.0"
+  },
+  "dependencies": {
+    "@flexy/documents": "workspace:*",
+    "@flexy/ledger": "workspace:*"
   }
 }

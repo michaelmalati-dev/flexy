@@ -3,10 +3,14 @@
 // Nothing here is a mock: every refusal, hash and balance comes from the engine.
 
 import {
-  CommandEngine, InMemoryLedgerStore, PostingEngine, buildMonthlyCalendar, checkInvariants,
+  CommandEngine, InMemoryLedgerStore, PostingEngine, checkInvariants,
   postingsWhileReopened, trialBalance, verifyAuditChains, verifyChains,
   type Account, type DraftLine, type LedgerError, type PostedJournal, type PostingResult, type SetupCommand,
-} from "../../../packages/ledger/src";
+} from "@flexy/ledger";
+import {
+  DOCUMENT_TYPES, DocumentService, InMemoryDocumentStore, PaymentService,
+  type DocumentRecord, type DocumentResult, type DocumentVersion, type MoneyResult,
+} from "@flexy/documents";
 
 // ---------------------------------------------------------------------------
 // The sample company
@@ -23,6 +27,7 @@ const DEPTS = [["v-sales", "Sales"], ["v-ops", "Operations"], ["v-admin", "Admin
 const ACCOUNTS: [string, string, string, Account["type"], Partial<Account>?][] = [
   ["a-1000", "1000", "Cash", "asset"],
   ["a-1010", "1010", "Euro bank account", "asset", { fixedCurrency: "EUR" }],
+  ["a-1050", "1050", "Payments in transit", "asset", { controlSubledger: "payments_in_transit" }],
   ["a-1100", "1100", "Accounts receivable", "asset", { controlSubledger: "receivables" }],
   ["a-2000", "2000", "Accounts payable", "liability", { controlSubledger: "payables" }],
   ["a-3000", "3000", "Owner's equity", "equity"],
@@ -32,12 +37,25 @@ const ACCOUNTS: [string, string, string, Account["type"], Partial<Account>?][] =
   ["a-6200", "6200", "Office supplies", "expense", { parentId: "a-6000" }],
   ["a-6300", "6300", "Software", "expense", { parentId: "a-6000" }],
   ["a-6400", "6400", "Travel", "expense", { parentId: "a-6000" }],
+  ["a-4900", "4900", "Discounts allowed", "expense"],
+  ["a-6900", "6900", "Bad debts", "expense"],
+  ["a-7900", "7900", "Realized currency gains and losses", "expense"],
   ["a-7999", "7999", "Currency rounding", "expense"],
+];
+
+const PARTIES = [
+  { id: "p-acme", name: "Acme Corp", role: "customer" as const, control: "a-1100", terms: 30, account: "a-4000" },
+  { id: "p-bright", name: "Brightline LLC", role: "customer" as const, control: "a-1100", terms: 15, account: "a-4000" },
+  { id: "p-paper", name: "PaperCo", role: "supplier" as const, control: "a-2000", terms: 30, account: "a-6200" },
+  { id: "p-euro", name: "EuroPrint GmbH", role: "supplier" as const, control: "a-2000", terms: 30, account: "a-6300" },
 ];
 
 let store: InMemoryLedgerStore;
 let engine: PostingEngine;
 let commands: CommandEngine;
+let docs: InMemoryDocumentStore;
+let documents: DocumentService;
+let payments: PaymentService;
 let proposals: string[] = [];
 let reopenIds: string[] = [];
 let keyN = 0;
@@ -56,6 +74,9 @@ async function seed(): Promise<void> {
   store.addLayer({ id: "base", code: "BASE", kind: "base" });
   engine = new PostingEngine(store);
   commands = new CommandEngine(store);
+  docs = new InMemoryDocumentStore(store);
+  documents = new DocumentService(docs, engine);
+  payments = new PaymentService(docs, engine, { realizedFxAccountId: "a-7900" });
   proposals = [];
   reopenIds = [];
 
@@ -99,6 +120,19 @@ async function seed(): Promise<void> {
   for (const e of [US, UK]) for (const m of [10, 11]) {
     await run({ type: "period.setStatus", entityId: e, periodId: pid(2026, m), module: "gl", status: "closed" }, "u-dana");
   }
+
+  for (const p of PARTIES) {
+    await run({ type: "party.create", party: { id: p.id, name: p.name, roles: [{ role: p.role, controlAccountId: p.control, termsDays: p.terms, defaultAccountId: p.account }] } });
+  }
+  await run({ type: "item.create", item: { id: "i-consult", code: "CONSULT", name: "Consulting hour", unit: "hour", salePrice: "125.00", currency: "USD", incomeAccountId: "a-4000", tracked: false } });
+  // Two invoices and a bill to start from.
+  const inv = async (partyId: string, date: string, hours: string) => {
+    const d = await documents.saveDraft({ kind: "invoice", direction: "sales", principalId: "u-sam", header: { entityId: US, partyId, documentDate: date }, lines: [{ itemId: "i-consult", quantity: hours, dimensions: { [DEPT]: "v-sales" } }] });
+    if (d.status === "saved") await documents.approve(d.documentId, 1, "u-sam");
+  };
+  await inv("p-acme", "2026-12-01", "16");
+  await inv("p-bright", "2026-12-02", "10");
+  await documents.saveDraft({ kind: "invoice", direction: "purchase", principalId: "u-sam", header: { entityId: US, partyId: "p-paper", documentDate: "2026-12-03" }, lines: [{ accountId: "a-6200", description: "Toner, 12 cartridges", quantity: "12", unitPrice: "38.50", dimensions: { [DEPT]: "v-ops" } }] });
 }
 
 /** Period IDs as the calendar command derives them. */
@@ -147,16 +181,20 @@ const describe = (j: PostedJournal) => (j.descriptionDigest ? store.text(j.descr
 // State and rendering
 // ---------------------------------------------------------------------------
 
-type View = "journals" | "trial" | "periods" | "audit";
+type View = "documents" | "journals" | "trial" | "periods" | "audit";
 const state = {
-  view: "journals" as View,
+  view: "documents" as View,
+  doc: { kind: "sales" as "sales" | "purchase", entity: US, partyId: "p-acme", date: "2026-12-04", currency: "", description: "", amount: "", accountId: "" },
+  pay: null as null | { documentId: string; amount: string; discount: string; date: string; via: string; viaAmount: string },
+  openDoc: new Set<string>(),
+  docCache: [] as { r: DocumentRecord; v: DocumentVersion }[],
   user: "u-sam",
   entity: US,
   date: localToday(),
   currency: "",
   description: "",
   lines: [blankLine(), blankLine()],
-  notice: null as null | { kind: "ok" | "warn" | "err"; title: string; errors?: LedgerError[]; body?: string },
+  notice: null as null | { kind: "ok" | "warn" | "err"; title: string; errors?: LedgerError[]; body?: string | undefined },
   preview: null as null | PostingResult,
   open: new Set<string>(),
   tbEntity: US, tbPeriod: "", tbDept: "",
@@ -171,10 +209,11 @@ function localToday() {
 
 const $ = (sel: string) => document.querySelector(sel) as HTMLElement;
 
-function render(): void {
+async function render(): Promise<void> {
   document.querySelectorAll<HTMLElement>("[data-nav]").forEach((a) => a.setAttribute("aria-current", String(a.dataset.nav === state.view)));
   ($("#user") as HTMLSelectElement).value = state.user;
-  $("#main").innerHTML = state.view === "journals" ? viewJournals()
+  if (state.view === "documents") await loadDocs();
+  $("#main").innerHTML = state.view === "documents" ? viewDocuments() : state.view === "journals" ? viewJournals()
     : state.view === "trial" ? viewTrial() : state.view === "periods" ? viewPeriods() : viewAudit();
 }
 
@@ -351,6 +390,234 @@ function auditWhat(cmd: string, target: string, oldV: unknown, newV: unknown): s
   return esc(n.name ?? n.code ?? target);
 }
 
+
+// ---------------------------------------------------------------------------
+// Invoices, bills and payments (M2)
+// ---------------------------------------------------------------------------
+
+async function loadDocs(): Promise<void> {
+  const rows: { r: DocumentRecord; v: DocumentVersion }[] = [];
+  for (const r of await docs.listDocuments()) {
+    if (r.status === "deleted") continue;
+    const v = await docs.loadVersion(r.id, r.currentVersion);
+    if (v) rows.push({ r, v });
+  }
+  state.docCache = rows.reverse();
+}
+
+const partyName = (id?: string) => store.party(id ?? "")?.name ?? "";
+const docLabel = (r: DocumentRecord) => DOCUMENT_TYPES[r.kind][r.direction]?.label ?? r.kind;
+const itemsOf = (documentId: string) => store.allOpenItems().filter((i) => i.documentId === documentId);
+
+/** Paid, part paid or unpaid, worked out from the open item and never typed (DOC-3). */
+function dial(r: DocumentRecord): { label: string; cls: string; open: bigint; original: bigint } {
+  const items = itemsOf(r.id);
+  const original = items.reduce((t, i) => {
+    const first = store.allJournals().flatMap((j) => j.lines).find((l) => l.subledgerRecordId === i.id);
+    return t + (first ? (first.txAmount < 0n ? -first.txAmount : first.txAmount) : 0n);
+  }, 0n);
+  const open = items.reduce((t, i) => { const b = store.itemBalance(i.id).tx; return t + (b < 0n ? -b : b); }, 0n);
+  if (r.status !== "approved") return { label: r.status, cls: r.status === "voided" ? "muted" : "st-not_yet_open", open, original };
+  if (open === 0n && original > 0n) return { label: "paid", cls: "st-open", open, original };
+  if (open < original) return { label: "part paid", cls: "st-soft_closed", open, original };
+  return { label: "approved · unpaid", cls: "", open, original };
+}
+
+function viewDocuments(): string {
+  const d = state.doc;
+  const role = d.kind === "sales" ? "customer" : "supplier";
+  const fc = store.entity(d.entity)!.functionalCurrency;
+  const accounts = postable().filter((a) => !a.controlSubledger && (d.kind === "sales" ? a.type === "revenue" : a.type === "expense"));
+  const rows = state.docCache.map(({ r, v }) => {
+    const st = dial(r);
+    const open = state.openDoc.has(r.id);
+    const cur = v.header.currency;
+    const settled = itemsOf(r.id).flatMap((i) => store.allSettlements().filter((x) => (x.debitItemId === i.id || x.creditItemId === i.id) && !x.releasesSettlementId && !store.isReleased(x.id)));
+    const acts = r.status === "draft"
+      ? `<button class="primary" data-act="doc-approve" data-id="${r.id}" data-v="${r.currentVersion}">Approve</button>`
+      : r.status === "approved" ? [
+        st.open > 0n ? `<button class="primary" data-act="doc-pay" data-id="${r.id}">${r.direction === "sales" ? "Record receipt" : "Record payment"}</button>` : "",
+        settled.length === 0 ? `<button class="ghost" data-act="doc-unapprove" data-id="${r.id}" data-v="${r.currentVersion}">Unapprove</button><button class="ghost danger" data-act="doc-void" data-id="${r.id}" data-v="${r.currentVersion}">Void</button>` : "",
+      ].join("") : "";
+    const pay = state.pay?.documentId === r.id ? payForm(r, v) : "";
+    const detail = open ? `<tr class="detail"><td colspan="8">${docDetail(r, v)}</td></tr>` : "";
+    return `<tr class="row" data-act="doc-toggle" data-id="${r.id}" aria-expanded="${open}">
+      <td class="mono nowrap">${esc(r.number ?? "Draft")}</td><td>${esc(docLabel(r))}<br><small>${entityCode(r.entityId)}</small></td><td>${esc(partyName(v.header.partyId))}</td>
+      <td class="nowrap">${v.header.documentDate}<br><small>due ${esc(v.header.dueDate ?? "")}</small></td>
+      <td class="n">${cur} ${money(v.subtotal)}</td><td class="n">${r.status === "approved" ? `${cur} ${money(st.open)}` : ""}</td>
+      <td><span class="pill ${st.cls}">${esc(st.label)}</span></td><td><div class="acts docacts">${acts}</div></td></tr>${pay}${detail}`;
+  }).join("");
+
+  const money_ = store.allOpenItems().filter((i) => ["receipt", "payment", "refund"].includes(i.kind ?? "") && store.itemBalance(i.id).tx !== 0n);
+  const transit = store.allOpenItems().filter((i) => i.kind === "in_transit" && store.itemBalance(i.id).tx !== 0n);
+  const onAccount = money_.length || transit.length ? `<section class="card"><h2>Money not yet matched</h2>
+    <p class="sub">An overpayment stays on the customer as a credit until it's used or refunded; it's never written off by a threshold. Money a provider or the mail still holds waits in payments in transit for its bank line.</p>
+    <div class="scroll"><table class="list"><thead><tr><th>What</th><th>Party</th><th>Date</th><th class="n">Open</th><th></th></tr></thead><tbody>
+    ${money_.map((i) => {
+      const targets = state.docCache.filter(({ r, v }) => r.status === "approved" && v.header.partyId === i.partyId && v.header.currency === i.currency && dial(r).open > 0n);
+      const b = store.itemBalance(i.id).tx;
+      return `<tr><td>${esc(i.kind === "receipt" ? "Credit on account" : i.kind === "payment" ? "Payment on account" : "Refund")}</td><td>${esc(partyName(i.partyId))}</td><td>${i.openedOn}</td>
+        <td class="n">${i.currency} ${money(b < 0n ? -b : b)}</td><td class="acts">${targets.length ? `<select id="apply-${i.id}" aria-label="Apply to">${targets.map(({ r }) => `<option value="${r.id}">${esc(r.number)}</option>`).join("")}</select>
+        <button class="ghost" data-act="apply" data-id="${i.id}">Apply</button>` : `<span class="muted">Nothing open to apply it to</span>`}</td></tr>`;
+    }).join("")}
+    ${transit.map((i) => { const b = store.itemBalance(i.id).tx; const a = b < 0n ? -b : b; return `<tr><td>In transit</td><td>${esc(partyName(i.partyId))}</td><td>${i.openedOn}</td><td class="n">${i.currency} ${money(a)}</td>
+      <td class="acts"><input id="clear-${i.id}" inputmode="decimal" value="${money(a).replace(/,/g, "")}" aria-label="What the bank moved" style="width:140px"><button class="ghost" data-act="clear" data-id="${i.id}">Bank line arrived</button></td></tr>`; }).join("")}
+    </tbody></table></div></section>` : "";
+
+  return `<header class="head"><div><h1>Invoices and bills</h1><p class="sub">Approving posts the journal, issues the number and opens what's owed in one step. Paid is worked out from what's settled; nobody sets it. Sample data.</p></div></header>
+  ${notice()}
+  <section class="card"><h2>Worked examples from the design</h2><p class="sub">Each runs through the same services as the buttons below, and posts exactly the entries in the design.</p>
+    <div class="actions"><button class="ghost" data-act="ex1">1. Part payment with a 2% discount</button><button class="ghost" data-act="ex2">2. Overpayment, then a refund</button><button class="ghost" data-act="ex3">3. Euro bill paid from sterling</button></div></section>
+  <section class="card"><h2>New ${d.kind === "sales" ? "invoice" : "bill"}</h2>
+    <div class="fields">
+      <label>Type<select data-d="kind"><option value="sales" ${d.kind === "sales" ? "selected" : ""}>Sales invoice</option><option value="purchase" ${d.kind === "purchase" ? "selected" : ""}>Bill</option></select></label>
+      <label>Entity<select data-d="entity">${[US, UK].map((e) => `<option value="${e}" ${e === d.entity ? "selected" : ""}>${esc(store.entity(e)!.name)}</option>`).join("")}</select></label>
+      <label>${role === "customer" ? "Customer" : "Supplier"}<select data-d="partyId">${PARTIES.filter((p) => p.role === role).map((p) => `<option value="${p.id}" ${p.id === d.partyId ? "selected" : ""}>${esc(p.name)}</option>`).join("")}</select></label>
+      <label>Date<input type="date" data-d="date" value="${d.date}"></label>
+      <label>Currency<select data-d="currency"><option value="">${fc}</option>${["USD", "GBP", "EUR"].filter((c) => c !== fc).map((c) => `<option ${c === d.currency ? "selected" : ""}>${c}</option>`).join("")}</select></label>
+    </div>
+    <div class="fields">
+      <label class="grow">Description<input data-d="description" value="${esc(d.description)}" placeholder="${d.kind === "sales" ? "Consulting, December" : "Office chairs"}"></label>
+      <label>Account<select data-d="accountId"><option value="">${d.kind === "sales" ? "Customer's default" : "Supplier's default"}</option>${accounts.map((a) => `<option value="${a.id}" ${a.id === d.accountId ? "selected" : ""}>${esc(a.code)} ${esc(a.name)}</option>`).join("")}</select></label>
+      <label>Amount<input inputmode="decimal" data-d="amount" value="${esc(d.amount)}" placeholder="0.00" style="text-align:right"></label>
+    </div>
+    <div class="actions"><button class="ghost" data-act="doc-draft">Save draft</button><button class="primary" data-act="doc-save-approve">Save and approve as ${esc(userName(state.user).split(" ")[0])}</button></div>
+  </section>
+  ${proposalsCard()}
+  <section class="card"><h2>Documents <span class="count">${state.docCache.length}</span></h2><p class="sub">Click a row for its journal, open item and settlements.</p>
+    <div class="scroll"><table class="list"><thead><tr><th>No.</th><th>Type</th><th>Party</th><th>Date</th><th class="n">Total</th><th class="n">Still open</th><th>Status</th><th></th></tr></thead><tbody>
+    ${rows || `<tr><td colspan="8" class="muted">No documents yet.</td></tr>`}</tbody></table></div></section>
+  ${onAccount}`;
+}
+
+function payForm(r: DocumentRecord, v: DocumentVersion): string {
+  const p = state.pay!;
+  const fc = store.entity(r.entityId)!.functionalCurrency;
+  const foreign = v.header.currency !== fc;
+  return `<tr class="detail"><td colspan="8"><div class="fields">
+    <label>Date<input type="date" data-p="date" value="${p.date}"></label>
+    <label>Amount (${v.header.currency})<input inputmode="decimal" data-p="amount" value="${esc(p.amount)}" style="text-align:right"></label>
+    <label>Early-payment discount<input inputmode="decimal" data-p="discount" value="${esc(p.discount)}" placeholder="0.00" style="text-align:right"></label>
+    <label>Through<select data-p="via"><option value="a-1000" ${p.via === "a-1000" ? "selected" : ""}>Bank, at once</option><option value="a-1050" ${p.via === "a-1050" ? "selected" : ""}>Payments in transit</option></select></label>
+    ${foreign ? `<label>${fc} the bank moved<input inputmode="decimal" data-p="viaAmount" value="${esc(p.viaAmount)}" placeholder="0.00" style="text-align:right"></label>` : ""}
+  </div>${foreign ? `<p class="sub">Both amounts are recorded; their ratio is the payment's rate. The gap against the ${v.header.currency} rate on the ${r.direction === "sales" ? "invoice" : "bill"} posts as a realized currency gain or loss.</p>` : ""}
+  <div class="actions"><button class="primary" data-act="pay-post" data-id="${r.id}">Post</button><button class="ghost" data-act="pay-cancel">Cancel</button></div></td></tr>`;
+}
+
+function docDetail(r: DocumentRecord, v: DocumentVersion): string {
+  const journals = r.journalIds.map((id) => store.journal(id)).filter(Boolean) as PostedJournal[];
+  const items = itemsOf(r.id);
+  const sets = items.flatMap((i) => store.allSettlements().filter((x) => x.debitItemId === i.id || x.creditItemId === i.id));
+  const lineTable = (j: PostedJournal) => `<table class="inner"><thead><tr><th>${entityCode(j.entityId)}-${String(j.sequenceNo).padStart(4, "0")} · ${j.effectiveDate}${j.type === "settlement" ? " · currency difference" : ""}</th><th class="n">Transaction</th><th class="n">${j.functionalCurrency}</th></tr></thead><tbody>
+    ${j.lines.map((l) => `<tr><td>${esc(acct(l.accountId)?.code)} ${esc(acct(l.accountId)?.name)}${l.subledgerRecordId ? ` <span class="pill">names item ${short(l.subledgerRecordId)}</span>` : ""}</td><td class="n">${l.txCurrency} ${money(l.txAmount)}${l.functionalRate ? `<small> @ ${l.functionalRate.rate}</small>` : ""}</td><td class="n">${money(l.functionalAmount)}</td></tr>`).join("")}</tbody></table>`;
+  const settleRows = sets.map((x) => {
+    const diff = x.differenceJournalId ? store.journal(x.differenceJournalId) : undefined;
+    const released = store.isReleased(x.id);
+    return `<tr><td>${x.date}</td><td>${esc(x.releasesSettlementId ? "Release" : x.type.replace("_", "-"))}</td><td class="n">${v.header.currency} ${money(x.amount)}</td>
+      <td>${diff ? `currency difference ${money(diff.lines[0]!.functionalAmount)}` : x.type === "discount" || x.type === "write_off" ? `with its ${x.type === "discount" ? "discount" : "write-off"} journal, below` : `<span class="muted">posts nothing</span>`}</td>
+      <td>${!x.releasesSettlementId && !released ? `<button class="ghost" data-act="release" data-id="${x.id}">Undo</button>` : released ? `<span class="pill muted">released</span>` : ""}</td></tr>`;
+  }).join("");
+  const moneyJournals = [...new Set(sets.map((x) => x.postingId))].flatMap((pid) => store.allJournals().filter((j) => j.postingId === pid));
+  return `<p class="sub">${r.journalIds.length ? "What approval posted:" : "Nothing posted yet. Drafts never touch the ledger."}</p>${journals.map(lineTable).join("")}
+    ${sets.length ? `<p class="sub">Settlements. Each pairs this document's item with the money's item; it is never edited, and undoing one writes a second record.</p>
+      <table class="inner"><thead><tr><th>Date</th><th>Type</th><th class="n">Amount</th><th>Posted</th><th></th></tr></thead><tbody>${settleRows}</tbody></table>
+      <p class="sub">The money and anything posted with it:</p>${moneyJournals.map(lineTable).join("")}` : ""}`;
+}
+
+function proposalsCard(): string {
+  const waiting = proposals.map((id) => store.proposal(id)).filter((p) => p && p.status === "waiting");
+  if (!waiting.length) return "";
+  return `<section class="card"><h2>Waiting for approval</h2><p class="sub">An AI agent can only propose. A person other than the agent's owner approves the exact entry it will post.</p>
+    <table><thead><tr><th>Proposed by</th><th>Date</th><th>What</th><th></th></tr></thead><tbody>
+    ${waiting.map((p) => `<tr><td>${esc(userName(p!.proposedBy))}</td><td>${esc(p!.request.journals[0]?.effectiveDate ?? "")}</td><td>${esc(p!.request.journals[0]?.description ?? p!.request.source.type)}</td>
+      <td><button class="primary" data-act="approve" data-id="${p!.id}">Approve as ${esc(userName(state.user).split(" ")[0])}</button></td></tr>`).join("")}</tbody></table></section>`;
+}
+
+function docNotice(r: DocumentResult | MoneyResult, ok: string, body?: string): void {
+  if (r.status === "refused") state.notice = { kind: "err", title: "Refused. Nothing was posted.", errors: r.errors.map((e) => ({ code: e.code as never, message: e.message, line: e.line })) };
+  else if (r.status === "proposed") { proposals.push(r.proposalId); state.notice = { kind: "warn", title: "Sent for approval", body: "AI agents can only propose. Switch to Dana and approve it below." }; }
+  else state.notice = { kind: "ok", title: ok, body };
+}
+
+async function saveDoc(approve: boolean): Promise<void> {
+  const d = state.doc;
+  const amt = parseMoney(d.amount);
+  if (amt === null || amt === 0n) { state.notice = { kind: "err", title: "Enter an amount, such as 1,250.00." }; return render(); }
+  const party = PARTIES.find((p) => p.id === d.partyId)!;
+  const saved = await documents.saveDraft({
+    kind: "invoice", direction: d.kind, principalId: state.user,
+    header: { entityId: d.entity, partyId: d.partyId, documentDate: d.date, currency: d.currency || undefined },
+    lines: [{ accountId: d.accountId || party.account, description: d.description || (d.kind === "sales" ? "Services" : "Purchase"), quantity: "1", unitPrice: `${amt / 100n}.${String(amt % 100n).padStart(2, "0")}`, dimensions: { [DEPT]: d.kind === "sales" ? "v-sales" : "v-ops" } }],
+  });
+  if (saved.status !== "saved" || !approve) {
+    docNotice(saved, "Draft saved", "Drafts post nothing and take no number until they're approved.");
+  } else {
+    const a = await documents.approve(saved.documentId, saved.version, state.user);
+    docNotice(a, a.status === "saved" ? `Approved ${a.record.number}` : "Approved", "The journal, the number and the open item were created together.");
+  }
+  if (saved.status === "saved") { state.doc.amount = ""; state.doc.description = ""; }
+  return render();
+}
+
+async function postPayment(documentId: string): Promise<void> {
+  const p = state.pay!;
+  const row = state.docCache.find((x) => x.r.id === documentId)!;
+  const item = itemsOf(documentId).find((i) => store.itemBalance(i.id).tx !== 0n);
+  if (!item) return;
+  const amount = parseMoney(p.amount), discount = parseMoney(p.discount), viaAmount = parseMoney(p.viaAmount);
+  if (!amount || discount === null || viaAmount === null) { state.notice = { kind: "err", title: "Amounts are numbers with at most two decimals." }; return render(); }
+  const text = (v: bigint) => `${v / 100n}.${String(v % 100n).padStart(2, "0")}`;
+  const foreign = row.v.header.currency !== store.entity(row.r.entityId)!.functionalCurrency;
+  const r = await payments.record({
+    key: key(), principalId: state.user, entityId: row.r.entityId, partyId: item.partyId, role: row.r.direction === "sales" ? "customer" : "supplier",
+    direction: row.r.direction === "sales" ? "in" : "out", date: p.date, currency: item.currency, amount: text(amount),
+    via: { accountId: p.via, amount: foreign ? text(viaAmount) : undefined },
+    applications: [{ itemId: item.id, amount: text(amount), discount: discount ? text(discount) : undefined }], discountAccountId: "a-4900",
+  });
+  docNotice(r, row.r.direction === "sales" ? "Receipt posted and applied" : "Payment posted and applied", "The money, its settlement and anything they cause posted in one commit.");
+  if (r.status !== "refused") state.pay = null;
+  return render();
+}
+
+/** Worked examples from the design, posted through the same services. */
+async function example(n: number): Promise<void> {
+  const ok = (r: DocumentResult | MoneyResult) => { if (r.status === "refused") throw new Error(r.errors.map((e) => e.message).join("; ")); return r; };
+  const approved = async (direction: "sales" | "purchase", entityId: string, partyId: string, date: string, currency: string | undefined, accountId: string, description: string, amount: string) => {
+    const d = ok(await documents.saveDraft({ kind: "invoice", direction, principalId: "u-sam", header: { entityId, partyId, documentDate: date, currency }, lines: [{ accountId, description, quantity: "1", unitPrice: amount, dimensions: { [DEPT]: direction === "sales" ? "v-sales" : "v-ops" } }] }));
+    if (d.status !== "saved") throw new Error("not saved");
+    const a = ok(await documents.approve(d.documentId, 1, "u-sam"));
+    return { id: d.documentId, number: a.status === "saved" ? a.record.number : "", item: itemsOf(d.documentId)[0]!.id };
+  };
+  try {
+    if (n === 1) {
+      const inv = await approved("sales", US, "p-acme", "2026-12-01", undefined, "a-4000", "Consulting, 2/10 net 30", "2000.00");
+      ok(await payments.record({ key: key(), principalId: "u-sam", entityId: US, partyId: "p-acme", role: "customer", direction: "in", date: "2026-12-08", currency: "USD", amount: "980.00", via: { accountId: "a-1000" }, applications: [{ itemId: inv.item, amount: "980.00", discount: "20.00" }], discountAccountId: "a-4900" }));
+      ok(await payments.record({ key: key(), principalId: "u-sam", entityId: US, partyId: "p-acme", role: "customer", direction: "in", date: "2026-12-28", currency: "USD", amount: "1000.00", via: { accountId: "a-1000" }, applications: [{ itemId: inv.item, amount: "1000.00" }] }));
+      state.openDoc.add(inv.id);
+      state.notice = { kind: "ok", title: `Example 1 posted: ${inv.number}`, body: "Acme paid 980.00 on Dec 8 (half, less 2%) and 1,000.00 on Dec 28. The 20.00 discount posted to Discounts allowed. The invoice read part paid, then paid, and nobody set either." };
+    } else if (n === 2) {
+      const inv = await approved("sales", US, "p-bright", "2026-12-04", undefined, "a-4000", "Workshop", "750.00");
+      const wire = ok(await payments.record({ key: key(), principalId: "u-sam", entityId: US, partyId: "p-bright", role: "customer", direction: "in", date: "2026-12-07", currency: "USD", amount: "800.00", via: { accountId: "a-1000" }, applications: [{ itemId: inv.item, amount: "750.00" }] }));
+      const credit = wire.status === "posted" ? wire.itemIds[0]! : "";
+      const refund = ok(await payments.record({ key: key(), principalId: "u-dana", entityId: US, partyId: "p-bright", role: "customer", direction: "out", date: "2026-12-10", currency: "USD", amount: "50.00", via: { accountId: "a-1050" }, applications: [{ itemId: credit, amount: "50.00" }] }));
+      const transit = refund.status === "posted" ? refund.itemIds[1]! : "";
+      ok(await payments.clear({ key: key(), principalId: "u-dana", itemId: transit, bankAccountId: "a-1000", bankAmount: "50.00", date: "2026-12-11" }));
+      state.openDoc.add(inv.id);
+      state.notice = { kind: "ok", title: `Example 2 posted: ${inv.number}`, body: "Brightline wired 800.00 for a 750.00 invoice. The 50.00 stayed on them as a credit, was refunded through payments in transit, and cleared when the bank line arrived. It never touched income." };
+    } else {
+      const bill = await approved("purchase", UK, "p-euro", "2026-12-03", "EUR", "a-6300", "Print run", "1200.00");
+      const pay = ok(await payments.record({ key: key(), principalId: "u-dana", entityId: UK, partyId: "p-euro", role: "supplier", direction: "out", date: "2026-12-10", currency: "EUR", amount: "1200.00", via: { accountId: "a-1050", amount: "1020.00" }, applications: [{ itemId: bill.item, amount: "1200.00" }] }));
+      const transit = pay.status === "posted" ? pay.itemIds[1]! : "";
+      ok(await payments.clear({ key: key(), principalId: "u-dana", itemId: transit, bankAccountId: "a-1000", bankAmount: "1021.50", date: "2026-12-12" }));
+      state.openDoc.add(bill.id);
+      state.notice = { kind: "ok", title: `Example 3 posted: ${bill.number}`, body: "UK Ltd owed EUR 1,200.00, booked at 0.8350 (GBP 1,002.00). It paid at 0.8500 (GBP 1,020.00), and the bank took GBP 1,021.50. Loss: 18.00 from the rate, posted on the bill's item, plus 1.50 from the bank's own rate. Payables ends at zero in euros and pounds." };
+    }
+  } catch (err) {
+    state.notice = { kind: "err", title: "The example was refused", body: String(err) };
+  }
+  return render();
+}
+
 // ---------------------------------------------------------------------------
 // Actions
 // ---------------------------------------------------------------------------
@@ -456,6 +723,46 @@ async function onClick(e: Event): Promise<void> {
       state.verify = { ok: false, lines: [`Someone with database access just added 100.00 to both lines of ${target ? `US-${String(target.sequenceNo).padStart(4, "0")}` : "a journal"}. It still balances. Press Verify.`] };
       return render();
     }
+    case "doc-toggle": if (state.openDoc.has(id)) state.openDoc.delete(id); else state.openDoc.add(id); return render();
+    case "doc-draft": return saveDoc(false);
+    case "doc-save-approve": return saveDoc(true);
+    case "doc-approve": { e.stopPropagation(); const r = await documents.approve(id, Number(t.dataset.v), state.user); docNotice(r, r.status === "saved" ? `Approved ${r.record.number}` : "Approved", "The journal, the number and the open item were created together."); return render(); }
+    case "doc-unapprove": { e.stopPropagation(); const r = await documents.unapprove(id, Number(t.dataset.v), state.user); docNotice(r, "Back to draft", "The journal was reversed and the number kept. Approving again reuses it."); return render(); }
+    case "doc-void": { e.stopPropagation(); const r = await documents.void(id, Number(t.dataset.v), state.user); docNotice(r, "Voided", "The journal was reversed. The number stays used, so the sequence has no gaps."); return render(); }
+    case "doc-pay": {
+      e.stopPropagation();
+      const row = state.docCache.find((x) => x.r.id === id)!;
+      const open = dial(row.r).open;
+      state.pay = { documentId: id, amount: `${open / 100n}.${String(open % 100n).padStart(2, "0")}`, discount: "", date: row.v.header.documentDate > "2026-12-08" ? row.v.header.documentDate : "2026-12-08", via: "a-1000", viaAmount: "" };
+      return render();
+    }
+    case "pay-cancel": state.pay = null; return render();
+    case "pay-post": return postPayment(id);
+    case "release": {
+      e.stopPropagation();
+      const r = await payments.release({ key: key(), principalId: state.user, settlementId: id, date: "2026-12-29" });
+      docNotice(r, "Undone", "A second settlement record with the amounts negated; anything the first posted is reversed. The money is back on account.");
+      return render();
+    }
+    case "apply": {
+      const target = ($(`#apply-${id}`) as HTMLSelectElement | null)?.value;
+      const item = target ? itemsOf(target).find((i) => store.itemBalance(i.id).tx !== 0n) : undefined;
+      if (!item) return;
+      const a = store.itemBalance(id).tx, b = store.itemBalance(item.id).tx;
+      const amt = (a < 0n ? -a : a) < (b < 0n ? -b : b) ? (a < 0n ? -a : a) : (b < 0n ? -b : b);
+      const r = await payments.apply({ key: key(), principalId: state.user, targetItemId: item.id, sourceItemId: id, amount: `${amt / 100n}.${String(amt % 100n).padStart(2, "0")}`, date: "2026-12-29" });
+      docNotice(r, "Applied", "A plain settlement: it posts nothing, because both items already sit on the same control account.");
+      return render();
+    }
+    case "clear": {
+      const v = ($(`#clear-${id}`) as HTMLInputElement | null)?.value ?? "";
+      const r = await payments.clear({ key: key(), principalId: state.user, itemId: id, bankAccountId: "a-1000", bankAmount: v.replace(/,/g, ""), date: "2026-12-30" });
+      docNotice(r, "Matched to the bank line", "Payments in transit cleared against the bank. Any gap posted as well.");
+      return render();
+    }
+    case "ex1": return example(1);
+    case "ex2": return example(2);
+    case "ex3": return example(3);
     case "reset":
       $("#main").innerHTML = `<p class="sub">Rebuilding the demo company…</p>`;
       await seed(); state.verify = null; state.notice = { kind: "ok", title: "Demo reset to its starting data." };
@@ -472,13 +779,21 @@ function onInput(e: Event): void {
     return;
   }
   if (t.dataset.f) { (state as unknown as Record<string, string>)[t.dataset.f] = t.value; state.preview = null; if (t.tagName === "SELECT") render(); return; }
-  if (t.dataset.tb) { (state as unknown as Record<string, string>)[t.dataset.tb] = t.value; return render(); }
-  if (t.dataset.per) { state.perEntity = t.value; return render(); }
-  if (t.id === "user") { state.user = t.value; state.notice = null; return render(); }
+  if (t.dataset.tb) { (state as unknown as Record<string, string>)[t.dataset.tb] = t.value; { void render(); return; } }
+  if (t.dataset.per) { state.perEntity = t.value; { void render(); return; } }
+  if (t.dataset.d) {
+    (state.doc as Record<string, string>)[t.dataset.d] = t.value;
+    if (t.dataset.d === "kind") { state.doc.partyId = PARTIES.find((p) => p.role === (t.value === "sales" ? "customer" : "supplier"))!.id; state.doc.accountId = ""; }
+    if (t.dataset.d === "entity") state.doc.currency = "";
+    if (t.tagName === "SELECT") void render();
+    return;
+  }
+  if (t.dataset.p && state.pay) { (state.pay as Record<string, string>)[t.dataset.p] = t.value; return; }
+  if (t.id === "user") { state.user = t.value; state.notice = null; { void render(); return; } }
 }
 
 document.addEventListener("click", (e) => { void onClick(e); });
 document.addEventListener("change", onInput);
 document.addEventListener("input", (e) => { const t = e.target as HTMLElement; if (t.tagName === "INPUT" && (t as HTMLInputElement).type !== "date") onInput(e); });
 
-seed().then(render).catch((err) => { $("#main").innerHTML = `<div class="notice err"><b>The demo failed to start.</b><p>${esc(err)}</p></div>`; });
+seed().then(() => render()).catch((err) => { $("#main").innerHTML = `<div class="notice err"><b>The demo failed to start.</b><p>${esc(err)}</p></div>`; });

@@ -1,8 +1,14 @@
 # Ledger demo
 
-One page that runs the real posting engine and command engine from
-`packages/ledger` in the browser, against an in-memory store and a sample
-company. Every refusal, hash and balance on the page comes from the engine.
+One page that runs the real posting engine, command engine, document service
+and payment service from `packages/ledger` and `packages/documents` in the
+browser, against an in-memory store and a sample company. Every refusal,
+number, hash and balance on the page comes from those packages.
+
+Views: invoices and bills (with receipts, payments, discounts, undoing a
+settlement, money on account and payments in transit, and one-click worked
+examples 1 to 3 of the documents design), manual journals, the trial balance,
+periods, and the audit trail.
 
 ```sh
 pnpm demo:build   # writes apps/demo/dist/index.html, one self-contained file

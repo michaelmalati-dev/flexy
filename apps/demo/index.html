@@ -57,7 +57,7 @@ button{font:inherit;font-weight:600;font-size:14px;border-radius:8px;padding:10p
 .primary{background:var(--ind);color:#fff}.primary:hover{background:#4338ca}.ghost{background:transparent;border-color:var(--line);color:var(--ink)}.ghost:hover{border-color:var(--ind);color:var(--ind)}
 .danger:hover{border-color:var(--bad);color:var(--bad)}.link{background:none;color:var(--ind);text-decoration:underline;padding-inline:4px}
 .icon{background:none;color:var(--mute);font-size:20px;min-width:44px;padding:0}.icon:disabled{opacity:.3;cursor:default}
-.actions,.acts{display:flex;flex-wrap:wrap;gap:8px;margin-top:14px}.acts{margin:0}
+.actions,.acts{display:flex;flex-wrap:wrap;gap:8px;margin-top:14px}.acts{margin:0}.docacts{flex-wrap:nowrap;justify-content:flex-end}.docacts button{white-space:nowrap}
 .notice{border-radius:12px;padding:14px 18px;border:1px solid}.notice p{margin:4px 0 0}.notice ul{margin:8px 0 0;padding-left:20px}.notice code{font-size:12px;color:var(--mute)}
 .notice.ok{border-color:light-dark(#a7e3c6,#1f5c43);background:light-dark(#effbf4,#0f2a20)}.notice.err{border-color:light-dark(#f5b5b0,#6b2420);background:light-dark(#fff3f2,#2d1414)}.notice.warn{border-color:light-dark(#f5d08a,#6b4a10);background:light-dark(#fffaf0,#2a2010)}
 .preview{margin-top:14px;padding:12px 14px;border:1px dashed var(--ind);border-radius:10px}
@@ -68,7 +68,8 @@ button{font:inherit;font-weight:600;font-size:14px;border-radius:8px;padding:10p
 <div class="app">
   <nav class="side" aria-label="Main">
     <div class="brand"><i aria-hidden="true">F</i>Flexy</div>
-    <button data-nav="journals" aria-current="true">Journals</button>
+    <button data-nav="documents" aria-current="true">Invoices and bills</button>
+    <button data-nav="journals">Journals</button>
     <button data-nav="trial">Trial balance</button>
     <button data-nav="periods">Periods</button>
     <button data-nav="audit">Audit trail</button>
