@@ -103,7 +103,7 @@ export async function prepareCorrection(
   const active = all.filter((x) => !x.releasesSettlementId && !releasedIds.has(x.id));
   const newOwed = control.amount < 0n ? -control.amount : control.amount;
   let toRelease: Settlement[] = [];
-  let reapply: { st: Settlement; amount: bigint }[] = [];
+  const reapply: { st: Settlement; amount: bigint }[] = [];
   if (kind === "party") {
     toRelease = active;
   } else if (kind === "date") {
