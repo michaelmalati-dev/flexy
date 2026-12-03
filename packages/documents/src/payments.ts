@@ -25,7 +25,7 @@ export interface Application {
   /** What this money settles on it, in the item's currency. */
   amount: string;
   /** An early-payment discount settled alongside, such as 2% under 2/10 net 30. */
-  discount?: string;
+  discount?: string | undefined;
 }
 
 export interface MoneyRequest {
@@ -46,10 +46,10 @@ export interface MoneyRequest {
    * `amount` is the same money in the account's currency when that differs,
    * as when a sterling account pays a euro bill; the ratio is the rate.
    */
-  via: { accountId: Id; amount?: string };
-  applications?: Application[];
-  discountAccountId?: Id;
-  reference?: string;
+  via: { accountId: Id; amount?: string | undefined };
+  applications?: Application[] | undefined;
+  discountAccountId?: Id | undefined;
+  reference?: string | undefined;
 }
 
 export interface ApplyRequest {
@@ -61,7 +61,7 @@ export interface ApplyRequest {
   sourceItemId: Id;
   amount: string;
   date: IsoDate;
-  type?: SettlementType;
+  type?: SettlementType | undefined;
 }
 
 export interface AdjustRequest {
@@ -74,7 +74,7 @@ export interface AdjustRequest {
   type: "discount" | "write_off";
   date: IsoDate;
   /** A write-off needs a reason (DOC-14, CLS-5). */
-  reason?: string;
+  reason?: string | undefined;
 }
 
 export interface ReleaseRequest {
@@ -95,7 +95,7 @@ export interface ClearRequest {
   bankAmount: string;
   date: IsoDate;
   /** Where a gap between the in-transit amount and the bank's posts. Defaults to realized currency differences. */
-  differenceAccountId?: Id;
+  differenceAccountId?: Id | undefined;
 }
 
 export type MoneyResult =
