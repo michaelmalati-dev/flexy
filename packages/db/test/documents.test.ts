@@ -4,7 +4,7 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, describe, expect, it } from "vitest";
 import { checkInvariants, verifyChains, type SetupCommand } from "@flexy/ledger";
-import { DocumentService, PaymentService, TaxReturnService } from "@flexy/documents";
+import { BankService, DocumentService, PaymentService, TaxReturnService } from "@flexy/documents";
 import { PgDocumentStore, allocateNumber } from "../src";
 import { DATABASE_URL, newOrg, scratchDatabase, type Org } from "./support";
 
@@ -410,6 +410,51 @@ if (!DATABASE_URL) {
       expect((await docs.loadVersion(t.documentId, 1))!.header).toMatchObject({ toAmount: "1000.00", amount: "1060.00" });
       const { rows } = await db.pool.query("select count(*)::int as n from open_item where org_id = $1", [o.orgId]);
       expect(rows[0]!.n).toBe(0);
+    });
+
+    it("imports, matches and unmatches bank lines on Postgres; a line is matched once even under concurrency", async () => {
+      const o = await newOrg(db.pool);
+      await withParties(o);
+      const transit = randomUUID();
+      const made = await o.commands.execute({ key: "acct-transit", principalId: o.ids.michael!, command: { type: "account.create", account: { id: transit, code: "1050", name: "Payments in transit", type: "asset", statistical: false, activeFrom: "2020-01-01", dimensionRules: {}, controlSubledger: "payments_in_transit" } } });
+      if (made.status !== "done") throw new Error(JSON.stringify(made));
+      const docs = new PgDocumentStore(db.pool, o.orgId);
+      const service = new DocumentService(docs, o.engine);
+      const payments = new PaymentService(docs, o.engine);
+      const bank = new BankService(docs, o.engine, service);
+      const receipt = await payments.record({ key: "r", principalId: o.ids.michael!, entityId: o.ids.us!, partyId: ids.acme, role: "customer", direction: "in", date: "2026-12-04", currency: "USD", amount: "250.00", via: { accountId: o.ids.cash! } });
+      const pay = await payments.record({ key: "p", principalId: o.ids.michael!, entityId: o.ids.us!, partyId: ids.paperco, role: "supplier", direction: "out", date: "2026-12-04", currency: "USD", amount: "80.00", via: { accountId: transit } });
+      if (receipt.status !== "posted" || pay.status !== "posted") throw new Error("setup");
+      const imp = await bank.importLines({ key: "imp", principalId: o.ids.michael!, entityId: o.ids.us!, bankAccountId: o.ids.cash!, lines: [
+        { date: "2026-12-05", amount: "250.00", externalId: "f1" }, { date: "2026-12-06", amount: "-80.00", externalId: "f2" }] });
+      if (imp.status !== "imported") throw new Error(JSON.stringify(imp));
+      const again = await bank.importLines({ key: "imp2", principalId: o.ids.michael!, entityId: o.ids.us!, bankAccountId: o.ids.cash!, lines: [{ date: "2026-12-05", amount: "250.00", externalId: "f1" }] });
+      expect(again.status === "imported" && again.skipped).toBe(1);
+      const [l1, l2] = imp.lineIds;
+      const sug = await bank.suggest(l1!);
+      expect(sug.map((x) => x.journalId)).toEqual([receipt.journalIds[0]]);
+      const [a, b] = await Promise.all([
+        bank.match({ key: "m1", principalId: o.ids.michael!, bankLineIds: [l1!], postedLines: [{ journalId: sug[0]!.journalId!, lineNo: sug[0]!.lineNo! }] }),
+        bank.match({ key: "m1b", principalId: o.ids.michael!, bankLineIds: [l1!], postedLines: [{ journalId: sug[0]!.journalId!, lineNo: sug[0]!.lineNo! }] }),
+      ]);
+      expect([a.status, b.status].sort()).toEqual(["matched", "refused"]);
+      expect((await bank.suggest(l2!)).map((x) => x.kind)).toEqual(["in_transit"]);
+      const m2 = await bank.match({ key: "m2", principalId: o.ids.michael!, bankLineIds: [l2!], inTransitItemIds: [pay.itemIds[1]!] });
+      if (m2.status !== "matched") throw new Error(JSON.stringify(m2));
+      expect((await docs.openItems({ ids: [pay.itemIds[1]!] }))[0]!.open).toBe(0n);
+      expect(await docs.bankLineMatch(l2!)).toBe(m2.matchId);
+      expect((await bank.unmatch({ key: "u2", principalId: o.ids.michael!, matchId: m2.matchId })).status).toBe("unmatched");
+      expect(await docs.bankLineMatch(l2!)).toBeUndefined();
+      expect((await docs.openItems({ ids: [pay.itemIds[1]!] }))[0]!.open).toBe(-8000n);
+      expect((await bank.unmatch({ key: "u2b", principalId: o.ids.michael!, matchId: m2.matchId })).status).toBe("refused");
+      const m3 = await bank.match({ key: "m3", principalId: o.ids.michael!, bankLineIds: [l2!], inTransitItemIds: [pay.itemIds[1]!] });
+      expect(m3.status).toBe("matched");
+      let error = "";
+      try { await db.pool.query("delete from bank_match where org_id = $1", [o.orgId]); } catch (e) { error = (e as Error).message; }
+      expect(error).toMatch(/APPEND_ONLY/);
+      const reader = await o.store.reader();
+      const setup = await o.store.setup();
+      expect(checkInvariants(Object.assign(reader, { account: (id: string) => setup.account(id) }))).toEqual([]);
     });
 
     it("refuses at the database a control-account line that names no item", async () => {

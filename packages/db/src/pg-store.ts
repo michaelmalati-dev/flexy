@@ -14,7 +14,7 @@
 
 import {
   InMemoryLedgerStore, normalizeDecimal,
-  type AuditEntry, type BalanceRow, type ChainHead, type CommitPlan, type CommitTx, type DocumentState, type Id, type ItemBalance, type LedgerReader, type OpenItem, type Settlement, type TaxCode, type TaxEntry, type TaxReturn,
+  type AuditEntry, type BalanceRow, type ChainHead, type CommitPlan, type CommitTx, type DocumentState, type Id, type ItemBalance, type LedgerReader, type OpenItem, type Settlement, type TaxCode, type TaxEntry, type TaxReturn, type BankLine, type BankMatch,
   type LedgerSetup, type LedgerStore, type PostedJournal, type PostedLine, type PostingRecord,
   type PartyRole, type Proposal, type Rate, type SetupChange,
 } from "@flexy/ledger";
@@ -191,6 +191,28 @@ export class PgLedgerStore implements LedgerStore {
           if (r.return_id) filedEntries.set(str(r.id), str(r.return_id));
         }
       }
+      // Bank lines, matches and the posted lines a match names, read under the entity lock.
+      const bankLines = new Map((await loadBankLines(client, this.orgId, "and id = any($2::uuid[])", [plan.bankLineIds ?? []])).map((l) => [l.id, l]));
+      const matchIds = new Set(plan.matchIds ?? []);
+      const lineMatch = new Map<Id, Id>();
+      const targetMatch = new Map<string, Id>();
+      const matches = new Map<Id, BankMatch>();
+      const unmatchedSet = new Set<Id>();
+      if ((plan.bankLineIds ?? []).length || (plan.matchJournalIds ?? []).length || matchIds.size) {
+        const active = await loadBankMatches(client, this.orgId,
+          `and (bank_line_ids && $2::uuid[] or id = any($3::uuid[])
+                or exists (select 1 from jsonb_array_elements(targets) t where (t->>'journalId')::uuid = any($4::uuid[])))`,
+          [plan.bankLineIds ?? [], [...matchIds], plan.matchJournalIds ?? []]);
+        const undone = new Set((await client.query("select unmatches from bank_match where org_id = $1 and unmatches = any($2::uuid[])",
+          [this.orgId, active.map((m) => m.id)])).rows.map((r) => str(r.unmatches)));
+        for (const m of active) {
+          matches.set(m.id, m);
+          if (undone.has(m.id)) unmatchedSet.add(m.id);
+          if (m.unmatches || undone.has(m.id)) continue;
+          for (const l of m.bankLineIds) lineMatch.set(l, m.id);
+          for (const t of m.targets) targetMatch.set(`${t.journalId}:${t.lineNo}`, m.id);
+        }
+      }
       const returns = new Map((await loadTaxReturns(client, this.orgId, "and id = any($2::uuid[]) for update", [plan.taxReturnIds ?? []])).map((r) => [r.id, r]));
       const commands = new Map<string, AuditEntry>();
       if (plan.commandKey) {
@@ -214,6 +236,8 @@ export class PgLedgerStore implements LedgerStore {
         taxEntries: [] as TaxEntry[],
         returns: [] as TaxReturn[],
         paid: [] as { id: Id; postingId: Id }[],
+        bankLines: [] as BankLine[],
+        matches: [] as BankMatch[],
       };
       const tx: CommitTx = Object.assign(Object.create(setup) as LedgerSetup, {
         findPosting: (keyScope: string, key: string) => postings.get(keyOf(keyScope, key)),
@@ -288,6 +312,26 @@ export class PgLedgerStore implements LedgerStore {
         settlement: (id: Id) => settlements.get(id),
         isReleased: (id: Id) => released.has(id),
         addTaxEntry: (e: TaxEntry) => { writes.taxEntries.push(e); existingEntries.add(e.id); },
+        bankLine: (id: Id) => bankLines.get(id),
+        addBankLine: (l: BankLine) => {
+          if (bankLines.has(l.id)) throw new Error("Unique violation: bank line already imported");
+          bankLines.set(l.id, l);
+          writes.bankLines.push(l);
+        },
+        bankLineMatch: (lineId: Id) => lineMatch.get(lineId),
+        journalLineMatch: (journalId: Id, lineNo: number) => targetMatch.get(`${journalId}:${lineNo}`),
+        bankMatch: (id: Id) => matches.get(id),
+        isUnmatched: (id: Id) => unmatchedSet.has(id),
+        addBankMatch: (m: BankMatch) => {
+          if (matches.has(m.id)) throw new Error("Unique violation: match exists");
+          matches.set(m.id, m);
+          if (m.unmatches) unmatchedSet.add(m.unmatches);
+          else {
+            for (const l of m.bankLineIds) lineMatch.set(l, m.id);
+            for (const t of m.targets) targetMatch.set(`${t.journalId}:${t.lineNo}`, m.id);
+          }
+          writes.matches.push(m);
+        },
         filedIn: (entryId: Id) => filedEntries.get(entryId),
         taxEntryExists: (entryId: Id) => existingEntries.has(entryId),
         taxReturn: (id: Id) => returns.get(id),
@@ -344,6 +388,19 @@ export class PgLedgerStore implements LedgerStore {
           [e.id, this.orgId, e.entityId, e.documentId ?? null, e.postingId, e.journalId ?? null, e.journalId ? e.lineNo ?? null : null, e.taxCode,
            e.componentId ?? null, e.authority ?? null, e.direction, e.kind, e.rate ?? null, e.currency, String(e.base), String(e.tax),
            e.nonRecoverable === undefined ? null : String(e.nonRecoverable), e.taxDate, e.boxes ? toJson(e.boxes) : null, e.notYetDue === true]);
+      }
+      for (const l of writes.bankLines) {
+        await client.query(
+          `insert into bank_line (id, org_id, entity_id, bank_account_id, line_date, amount, currency, payee, reference, external_id, import_batch)
+           values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+          [l.id, this.orgId, l.entityId, l.bankAccountId, l.date, String(l.amount), l.currency, l.payee ?? null, l.reference ?? null, l.externalId ?? null, l.importBatch ?? null]);
+      }
+      // Matches after the journals they name.
+      for (const m of writes.matches) {
+        await client.query(
+          `insert into bank_match (id, org_id, entity_id, bank_account_id, bank_line_ids, targets, journal_ids, unmatches, posting_id, matched_by, recorded_at)
+           values ($1, $2, $3, $4, $5::uuid[], $6::jsonb, $7::uuid[], $8, $9, $10, $11)`,
+          [m.id, this.orgId, m.entityId, m.bankAccountId, [...m.bankLineIds], JSON.stringify(m.targets), [...m.journalIds], m.unmatches ?? null, m.postingId, m.matchedBy, m.recordedAt]);
       }
       for (const r of writes.returns) {
         await client.query(
@@ -739,6 +796,28 @@ export async function loadTaxEntries(c: SqlClient, orgId: Id, where: string, par
     direction: r.direction as TaxEntry["direction"], kind: r.kind as TaxEntry["kind"], rate: r.rate === null ? undefined : normalizeDecimal(str(r.rate)),
     currency: str(r.currency).trim(), base: big(r.base), tax: big(r.tax), nonRecoverable: r.non_recoverable === null ? undefined : big(r.non_recoverable),
     taxDate: str(r.tax_date), boxes: r.boxes === null ? undefined : fromJson(str(r.boxes)), notYetDue: r.not_yet_due === true ? true : undefined,
+  }));
+}
+
+export async function loadBankLines(c: SqlClient, orgId: Id, where: string, params: unknown[]): Promise<BankLine[]> {
+  const { rows } = await c.query(
+    `select id, entity_id, bank_account_id, line_date::text, amount, currency, payee, reference, external_id, import_batch
+       from bank_line where org_id = $1 ${where} order by line_date, id`, [orgId, ...params]);
+  return rows.map((r): BankLine => ({
+    id: str(r.id), entityId: str(r.entity_id), bankAccountId: str(r.bank_account_id), date: str(r.line_date), amount: big(r.amount),
+    currency: str(r.currency).trim(), payee: opt(r.payee), reference: opt(r.reference), externalId: opt(r.external_id), importBatch: opt(r.import_batch),
+  }));
+}
+
+export async function loadBankMatches(c: SqlClient, orgId: Id, where: string, params: unknown[]): Promise<BankMatch[]> {
+  const { rows } = await c.query(
+    `select id, entity_id, bank_account_id, to_json(bank_line_ids) as bank_line_ids, targets::text as targets, to_json(journal_ids) as journal_ids,
+            unmatches, posting_id, matched_by, to_char(recorded_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') as recorded_at
+       from bank_match where org_id = $1 ${where}`, [orgId, ...params]);
+  return rows.map((r): BankMatch => ({
+    id: str(r.id), entityId: str(r.entity_id), bankAccountId: str(r.bank_account_id), bankLineIds: r.bank_line_ids as string[],
+    targets: fromJson(str(r.targets)), journalIds: r.journal_ids as string[], unmatches: opt(r.unmatches), postingId: str(r.posting_id),
+    matchedBy: str(r.matched_by), recordedAt: str(r.recorded_at),
   }));
 }
 

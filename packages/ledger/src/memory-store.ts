@@ -1,6 +1,6 @@
 import { ZERO_HASH } from "./canonical";
 import type {
-  Account, AuditEntry, Book, DocumentState, ItemBalance, OpenItem, Settlement, TaxCode, TaxEntry, TaxReturn, BookLayer, Currency, Dimension, DimensionValue, Entity, FiscalCalendar, FiscalPeriod, Id, IsoDate,
+  Account, AuditEntry, Book, DocumentState, ItemBalance, OpenItem, Settlement, TaxCode, TaxEntry, TaxReturn, BankLine, BankMatch, BookLayer, Currency, Dimension, DimensionValue, Entity, FiscalCalendar, FiscalPeriod, Id, IsoDate,
   Item, Organization, Party, PeriodStatus, PostedJournal, PostingRecord, Principal, Proposal, Rate, ReopenRequest, SetupChange,
 } from "./model";
 import type { BalanceRow, ChainHead, CommitPlan, CommitTx, LedgerSetup, LedgerStore } from "./store";
@@ -31,6 +31,9 @@ export class InMemoryLedgerStore implements LedgerStore {
   private readonly taxEntryList: TaxEntry[] = [];
   private readonly taxReturns = new Map<Id, TaxReturn>();
   private readonly filed = new Map<Id, Id>();
+  private readonly bankLineMap = new Map<Id, BankLine>();
+  private readonly matches = new Map<Id, BankMatch>();
+  private readonly unmatched = new Set<Id>();
   /** Every code an account has ever had → that account (LED-13). */
   private readonly codes = new Map<string, Id>();
   private baseLayer: Id | undefined;
@@ -161,6 +164,22 @@ export class InMemoryLedgerStore implements LedgerStore {
   filedIn(entryId: Id): Id | undefined { return this.filed.get(entryId); }
   taxEntryExists(entryId: Id): boolean { return this.taxEntryList.some((e) => e.id === entryId); }
   taxReturn(id: Id): TaxReturn | undefined { return this.taxReturns.get(id); }
+  bankLine(id: Id): BankLine | undefined { return this.bankLineMap.get(id); }
+  allBankLines(): readonly BankLine[] { return [...this.bankLineMap.values()]; }
+  bankMatch(id: Id): BankMatch | undefined { return this.matches.get(id); }
+  allBankMatches(): readonly BankMatch[] { return [...this.matches.values()]; }
+  isUnmatched(matchId: Id): boolean { return this.unmatched.has(matchId); }
+  /** The active match holding a bank line: not an unmatch, and not undone by one. */
+  bankLineMatch(lineId: Id): Id | undefined {
+    for (const m of this.matches.values()) if (!m.unmatches && !this.unmatched.has(m.id) && m.bankLineIds.includes(lineId)) return m.id;
+    return undefined;
+  }
+  journalLineMatch(journalId: Id, lineNo: number): Id | undefined {
+    for (const m of this.matches.values()) {
+      if (!m.unmatches && !this.unmatched.has(m.id) && m.targets.some((t) => t.journalId === journalId && t.lineNo === lineNo)) return m.id;
+    }
+    return undefined;
+  }
   codeOwner(code: string): Id | undefined { return this.codes.get(code); }
   periodStatuses(entityId: Id, periodId: Id, layerId: Id): readonly { module: string; status: PeriodStatus }[] {
     const prefix = `${entityId}|${periodId}|`;
@@ -263,6 +282,8 @@ export class InMemoryLedgerStore implements LedgerStore {
       versions: new Map<string, unknown>(),
       taxEntries: [] as TaxEntry[],
       returns: new Map<Id, TaxReturn>(),
+      bankLines: new Map<Id, BankLine>(),
+      matches: new Map<Id, BankMatch>(),
     };
     const bump = (id: Id, tx: bigint, functional: bigint) => {
       const t = staged.totals.get(id) ?? store.itemBalance(id);
@@ -321,6 +342,28 @@ export class InMemoryLedgerStore implements LedgerStore {
       addTaxEntry(entry: TaxEntry) {
         if (staged.taxEntries.some((x) => x.id === entry.id) || store.taxEntryList.some((x) => x.id === entry.id)) throw new Error(`Unique violation: tax entry ${entry.id}`);
         staged.taxEntries.push(deepFreeze(structuredClone(entry)));
+      },
+      bankLine(id: Id) { return staged.bankLines.get(id) ?? store.bankLineMap.get(id); },
+      addBankLine(line: BankLine) {
+        if (this.bankLine(line.id)) throw new Error(`Unique violation: bank line ${line.id}`);
+        staged.bankLines.set(line.id, structuredClone(line));
+      },
+      bankMatch(id: Id) { return staged.matches.get(id) ?? store.matches.get(id); },
+      isUnmatched(matchId: Id) { return [...staged.matches.values()].some((m) => m.unmatches === matchId) || store.unmatched.has(matchId); },
+      bankLineMatch(lineId: Id) {
+        for (const m of staged.matches.values()) if (!m.unmatches && m.bankLineIds.includes(lineId)) return m.id;
+        const id = store.bankLineMatch(lineId);
+        return id && !this.isUnmatched(id) ? id : undefined;
+      },
+      journalLineMatch(journalId: Id, lineNo: number) {
+        for (const m of staged.matches.values()) if (!m.unmatches && m.targets.some((t) => t.journalId === journalId && t.lineNo === lineNo)) return m.id;
+        const id = store.journalLineMatch(journalId, lineNo);
+        return id && !this.isUnmatched(id) ? id : undefined;
+      },
+      addBankMatch(m: BankMatch) {
+        if (this.bankMatch(m.id)) throw new Error(`Unique violation: match ${m.id}`);
+        if (m.unmatches && this.isUnmatched(m.unmatches)) throw new Error("Unique violation: match already undone");
+        staged.matches.set(m.id, structuredClone(m));
       },
       filedIn(entryId: Id) {
         for (const r of staged.returns.values()) if (r.entryIds.includes(entryId)) return r.id;
@@ -396,6 +439,11 @@ export class InMemoryLedgerStore implements LedgerStore {
     for (const [k, v] of staged.totals) this.itemTotals.set(k, v);
     for (const [k, v] of staged.versions) this.docVersions.set(k, v);
     for (const e of staged.taxEntries) this.taxEntryList.push(e);
+    for (const [id, l] of staged.bankLines) this.bankLineMap.set(id, l);
+    for (const [id, m] of staged.matches) {
+      this.matches.set(id, m);
+      if (m.unmatches) this.unmatched.add(m.unmatches);
+    }
     for (const [id, r] of staged.returns) {
       this.taxReturns.set(id, r);
       for (const e of r.entryIds) this.filed.set(e, id);

@@ -439,6 +439,58 @@ export interface TaxReturn {
   remittancePostingId?: Id | undefined;
 }
 
+// ---------------------------------------------------------------------------
+// Bank lines and matching (BNK-1, BNK-2, BNK-4)
+// ---------------------------------------------------------------------------
+
+/** A line of a bank statement. Evidence: it never posts, and links to the ledger only by a match (BNK-1). */
+export interface BankLine {
+  id: Id;
+  entityId: Id;
+  bankAccountId: Id;
+  date: IsoDate;
+  /** In the account's currency, money in positive. */
+  amount: bigint;
+  currency: string;
+  payee?: string | undefined;
+  reference?: string | undefined;
+  /** The bank's own ID for the line, such as an OFX FITID, for spotting duplicates (BNK-7). */
+  externalId?: string | undefined;
+  importBatch?: Id | undefined;
+}
+
+/** A posted line on the bank account that a match accounts for. */
+export interface MatchTarget {
+  /** A journal already posted, or the index of a journal in the same request. */
+  journalId?: Id | undefined;
+  journal?: number | undefined;
+  lineNo: number;
+}
+
+/**
+ * Links bank lines to the posted lines they evidence. Bank lines and target
+ * lines are on one bank account and add up exactly. Never edited: unmatching
+ * writes a second record naming this one, and reverses what this one posted.
+ */
+export interface BankMatchDraft {
+  id: Id;
+  entityId: Id;
+  bankAccountId: Id;
+  bankLineIds: readonly Id[];
+  targets: readonly MatchTarget[];
+  /** Journals of the request posted by the match: clearing entries and named differences. */
+  journals?: readonly number[] | undefined;
+  unmatches?: Id | undefined;
+}
+
+export interface BankMatch extends Omit<BankMatchDraft, "targets" | "journals"> {
+  targets: readonly { journalId: Id; lineNo: number }[];
+  journalIds: readonly Id[];
+  postingId: Id;
+  matchedBy: Id;
+  recordedAt: string;
+}
+
 /** File a return, or record that its remittance was released, in a posting's commit. */
 export type TaxReturnEvent =
   | { action: "file"; taxReturn: TaxReturn }
@@ -480,6 +532,10 @@ export interface PostingRequest {
   taxEntries?: readonly TaxEntryDraft[] | undefined;
   /** A tax return filed, or paid, in the same commit. */
   taxReturn?: TaxReturnEvent | undefined;
+  /** Bank statement lines imported in the same commit. They post nothing. */
+  bankLines?: readonly BankLine[] | undefined;
+  /** A match or an unmatch, committed with anything it posts. */
+  bankMatch?: BankMatchDraft | undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -611,7 +667,8 @@ export type ErrorCode =
   | "NOT_AUTHORIZED" | "AI_PROPOSE_ONLY" | "SELF_APPROVAL" | "PROPOSAL_NOT_WAITING"
   | "SUBLEDGER_RECORD_MISSING" | "SUBLEDGER_RECORD_UNEXPECTED" | "SUBLEDGER_MISMATCH" | "DOCUMENT_STALE"
   | "SETTLEMENT_INVALID" | "SETTLEMENT_EXCEEDS_OPEN" | "SETTLEMENT_UNBALANCED" | "SETTLEMENT_RELEASE_INVALID" | "TAX_ENTRY_MISMATCH"
-  | "TAX_ENTRY_FILED" | "TAX_RETURN_INVALID";
+  | "TAX_ENTRY_FILED" | "TAX_RETURN_INVALID"
+  | "BANK_LINE_INVALID" | "BANK_LINE_MATCHED" | "MATCH_TARGET_INVALID" | "MATCH_TARGET_MATCHED" | "MATCH_UNBALANCED" | "UNMATCH_INVALID";
 
 export interface LedgerError {
   code: ErrorCode;

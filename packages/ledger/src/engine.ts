@@ -7,7 +7,7 @@
 
 import { canonicalJson, hashOf, randomSalt, sha256Hex, uuidv7 } from "./canonical";
 import type {
-  DraftJournal, DraftLine, Id, ItemBalance, JournalType, LedgerError, ErrorCode, OpenItem, SettlementDraft, TaxEntryDraft, PostedJournal, PostedLine, PostingRequest,
+  DraftJournal, DraftLine, Id, ItemBalance, JournalType, LedgerError, ErrorCode, OpenItem, SettlementDraft, TaxEntryDraft, BankLine, BankMatchDraft, PostedJournal, PostedLine, PostingRequest,
   PostingResult, Principal, Proposal, Rate, Snapshot, SnapshotJournal, SnapshotLine,
 } from "./model";
 import { abs, convert, normalizeDecimal, sum } from "./money";
@@ -196,7 +196,10 @@ export class PostingEngine {
     const plan: CommitPlan = {
       entityIds: [...new Set([...snapshot.journals.map((j) => j.entityId), ...settlements.map((x) => x.entityId)])].sort(),
       keys: [{ keyScope, key: request.key }],
-      journalIds: snapshot.journals.flatMap((j) => (j.reversesJournalId ? [j.reversesJournalId] : [])),
+      journalIds: [
+        ...snapshot.journals.flatMap((j) => (j.reversesJournalId ? [j.reversesJournalId] : [])),
+        ...(request.bankMatch?.targets ?? []).flatMap((t) => (t.journalId ? [t.journalId] : [])),
+      ],
       documentIds: ev ? [ev.documentId] : [],
       numberKeys: ev?.number ? [ev.number.key] : [],
       openItemIds: [...new Set([
@@ -204,9 +207,16 @@ export class PostingEngine {
         ...settlements.flatMap((x) => [x.debitItemId, x.creditItemId]),
       ])].sort(),
       settlementIds: settlements.flatMap((x) => (x.releasesSettlementId ? [x.releasesSettlementId] : [])),
+      bankLineIds: [...(request.bankLines ?? []).map((l) => l.id), ...(request.bankMatch?.bankLineIds ?? [])],
+      matchIds: request.bankMatch ? [request.bankMatch.id, ...(request.bankMatch.unmatches ? [request.bankMatch.unmatches] : [])] : [],
+      matchJournalIds: (request.bankMatch?.targets ?? []).flatMap((t) => (t.journalId ? [t.journalId] : [])),
       taxEntryIds: request.taxReturn?.action === "file" ? request.taxReturn.taxReturn.entryIds : [],
       taxReturnIds: request.taxReturn ? [request.taxReturn.action === "file" ? request.taxReturn.taxReturn.id : request.taxReturn.returnId] : [],
     };
+    // Bank lines and matches belong to an entity: take its lock even when nothing posts.
+    for (const e of [...(request.bankLines ?? []).map((l) => l.entityId), ...(request.bankMatch ? [request.bankMatch.entityId] : [])]) {
+      if (!plan.entityIds.includes(e)) plan.entityIds = [...plan.entityIds, e].sort();
+    }
     // A return locks its entity's tax, so it takes the entity's chain lock even when nothing posts.
     if (request.taxReturn?.action === "file" && !plan.entityIds.includes(request.taxReturn.taxReturn.entityId)) {
       plan.entityIds = [...plan.entityIds, request.taxReturn.taxReturn.entityId].sort();
@@ -243,6 +253,7 @@ export class PostingEngine {
         }));
         recheck.push(...checkSettlements(tx, snapshot, settlements, opened));
         recheck.push(...checkTaxEntries(snapshot, request.taxEntries ?? []));
+        recheck.push(...checkBank(tx, snapshot, request.bankLines ?? [], request.bankMatch));
         const tr = request.taxReturn;
         if (tr?.action === "file") {
           if (tx.taxReturn(tr.taxReturn.id)) recheck.push({ code: "TAX_RETURN_INVALID", message: "That return is already filed" });
@@ -285,6 +296,15 @@ export class PostingEngine {
         // Open items go in before the settlements that pair them.
         for (const item of newItems) tx.addOpenItem(item);
         // The journals are appended above, so item balances already include their lines.
+        for (const l of request.bankLines ?? []) tx.addBankLine(l);
+        if (request.bankMatch) {
+          const { targets, journals: own, ...m } = request.bankMatch;
+          tx.addBankMatch({
+            ...m, postingId, matchedBy: postedBy, recordedAt,
+            targets: targets.map((t) => ({ journalId: t.journalId ?? journalIds[t.journal!]!, lineNo: t.lineNo })),
+            journalIds: (own ?? []).map((i) => journalIds[i]!),
+          });
+        }
         if (request.taxReturn?.action === "file") tx.addTaxReturn(request.taxReturn.taxReturn);
         if (request.taxReturn?.action === "remit") tx.markTaxReturnPaid(request.taxReturn.returnId, postingId);
         for (const { journal, ...e } of request.taxEntries ?? []) {
@@ -720,6 +740,54 @@ function checkSettlements(
       errors.push({ code: "SETTLEMENT_UNBALANCED", message: `Item ${id} would be settled with ${b.functional} of home-currency value left; post the currency difference`, field: "settlements" });
     }
   }
+  return errors;
+}
+
+/**
+ * Bank lines and matches, under the entity lock (BNK-1). A match takes lines
+ * of one bank account that no active match holds, accounts for posted lines
+ * on that account that no active match holds, and adds up exactly.
+ */
+function checkBank(tx: CommitTx, snapshot: Snapshot, lines: readonly BankLine[], m: BankMatchDraft | undefined): LedgerError[] {
+  const errors: LedgerError[] = [];
+  const bad = (code: ErrorCode, message: string) => errors.push({ code, message, field: "bank" });
+  for (const l of lines) {
+    if (tx.bankLine(l.id)) bad("BANK_LINE_INVALID", "That bank line was already imported");
+    const a = tx.account(l.bankAccountId);
+    if (!a || a.controlSubledger || a.type !== "asset" && a.type !== "liability") bad("BANK_LINE_INVALID", "Bank lines belong to a bank or card account");
+  }
+  if (!m) return errors;
+  if (m.unmatches) {
+    const orig = tx.bankMatch(m.unmatches);
+    if (!orig || orig.unmatches || tx.isUnmatched(orig.id) || orig.bankAccountId !== m.bankAccountId
+      || [...orig.bankLineIds].sort().join() !== [...m.bankLineIds].sort().join()) {
+      bad("UNMATCH_INVALID", "An unmatch undoes one active match, once");
+    }
+    return errors;
+  }
+  if (!m.bankLineIds.length || !m.targets.length) bad("MATCH_UNBALANCED", "A match takes at least one bank line and one posted line");
+  let bank = 0n;
+  for (const id of m.bankLineIds) {
+    const l = tx.bankLine(id) ?? lines.find((x) => x.id === id);
+    if (!l || l.bankAccountId !== m.bankAccountId || l.entityId !== m.entityId) { bad("BANK_LINE_INVALID", "Every bank line must be on this account"); continue; }
+    if (tx.bankLineMatch(id)) bad("BANK_LINE_MATCHED", "A bank line in this match is already matched");
+    bank += l.amount;
+  }
+  let posted = 0n;
+  const seen = new Set<string>();
+  for (const t of m.targets) {
+    const line = t.journal !== undefined
+      ? snapshot.journals[t.journal]?.lines.find((x) => x.lineNo === t.lineNo)
+      : tx.journal(t.journalId ?? "")?.lines.find((x) => x.lineNo === t.lineNo);
+    const entity = t.journal !== undefined ? snapshot.journals[t.journal]?.entityId : tx.journal(t.journalId ?? "")?.entityId;
+    const key = `${t.journalId ?? `#${t.journal}`}:${t.lineNo}`;
+    if (!line || line.accountId !== m.bankAccountId || entity !== m.entityId || seen.has(key)) { bad("MATCH_TARGET_INVALID", "Every matched line must be a posted line on this bank account"); continue; }
+    seen.add(key);
+    if (t.journalId && tx.journalLineMatch(t.journalId, t.lineNo)) bad("MATCH_TARGET_MATCHED", "A posted line in this match is already matched");
+    if (t.journalId && tx.isReversed(t.journalId)) bad("MATCH_TARGET_INVALID", "A reversed journal can't be matched");
+    posted += line.txAmount;
+  }
+  if (!errors.length && bank !== posted) bad("MATCH_UNBALANCED", `The bank lines come to ${bank} and the posted lines to ${posted}; name the difference`);
   return errors;
 }
 

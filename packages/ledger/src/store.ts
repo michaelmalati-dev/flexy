@@ -1,5 +1,5 @@
 import type {
-  Account, AuditEntry, Book, DocumentState, ItemBalance, OpenItem, Settlement, TaxCode, TaxEntry, TaxReturn, BookLayer, Currency, Dimension, DimensionValue, Entity, FiscalCalendar, FiscalPeriod, Id, IsoDate,
+  Account, AuditEntry, Book, DocumentState, ItemBalance, OpenItem, Settlement, TaxCode, TaxEntry, TaxReturn, BankLine, BankMatch, BookLayer, Currency, Dimension, DimensionValue, Entity, FiscalCalendar, FiscalPeriod, Id, IsoDate,
   Item, Organization, Party, PeriodStatus, PostedJournal, PostingRecord, Principal, Proposal, Rate, ReopenRequest, SetupChange,
 } from "./model";
 
@@ -88,6 +88,10 @@ export interface CommitPlan {
   documentIds?: readonly Id[] | undefined;
   /** Open items the commit's lines name. */
   openItemIds?: readonly Id[] | undefined;
+  /** Bank lines, matches and posted lines a match touches, loaded under the locks. */
+  bankLineIds?: readonly Id[] | undefined;
+  matchIds?: readonly Id[] | undefined;
+  matchJournalIds?: readonly Id[] | undefined;
   /** Tax entries and returns the commit files or pays, loaded under the locks. */
   taxEntryIds?: readonly Id[] | undefined;
   taxReturnIds?: readonly Id[] | undefined;
@@ -137,6 +141,16 @@ export interface CommitTx extends LedgerSetup {
   taxReturn(id: Id): TaxReturn | undefined;
   addTaxReturn(r: TaxReturn): void;
   markTaxReturnPaid(id: Id, postingId: Id): void;
+  bankLine(id: Id): BankLine | undefined;
+  addBankLine(line: BankLine): void;
+  /** The active match a bank line is in, if any. */
+  bankLineMatch(lineId: Id): Id | undefined;
+  /** The active match a posted line is in, if any. */
+  journalLineMatch(journalId: Id, lineNo: number): Id | undefined;
+  bankMatch(id: Id): BankMatch | undefined;
+  /** Whether an unmatch names this match. */
+  isUnmatched(matchId: Id): boolean;
+  addBankMatch(m: BankMatch): void;
 }
 
 export interface LedgerStore {

@@ -1,4 +1,4 @@
-import type { Id, InMemoryLedgerStore, LedgerSetup, OpenItem, PostedJournal, Settlement, TaxEntry, TaxReturn } from "@flexy/ledger";
+import type { BankLine, BankMatch, Id, InMemoryLedgerStore, IsoDate, LedgerSetup, OpenItem, PostedJournal, Settlement, TaxEntry, TaxReturn } from "@flexy/ledger";
 import type { DocumentRecord, DocumentStatus, DocumentVersion } from "./model";
 
 /** An open item with what was owed and what is still open, worked out from the ledger lines that name it. */
@@ -59,6 +59,14 @@ export interface DocumentStore {
   loadTaxReturn(id: Id): Promise<TaxReturn | undefined>;
   /** An account's net balance in the entity's own currency, debit positive. */
   accountBalance(entityId: Id, accountId: Id): Promise<bigint>;
+  bankLine(id: Id): Promise<BankLine | undefined>;
+  /** Every statement line of a bank account, by date. */
+  bankLines(bankAccountId: Id): Promise<BankLine[]>;
+  loadBankMatch(id: Id): Promise<BankMatch | undefined>;
+  /** The active match holding a bank line, if any. */
+  bankLineMatch(lineId: Id): Promise<Id | undefined>;
+  /** Posted lines on a bank account that no active match holds, in the account's currency. */
+  unmatchedBankAccountLines(bankAccountId: Id): Promise<{ journalId: Id; lineNo: number; date: IsoDate; amount: bigint }[]>;
 }
 
 type StaticPart = Omit<DocumentRecord, "status" | "currentVersion" | "number" | "journalIds" | "eventCount">;
@@ -130,6 +138,22 @@ export class InMemoryDocumentStore implements DocumentStore {
     return new Set(this.ledger.allTaxReturns().filter((r) => r.entityId === entityId && r.status === "paid").flatMap((r) => r.entryIds));
   }
   async loadTaxReturn(id: Id) { return this.ledger.taxReturn(id); }
+  async bankLine(id: Id) { return this.ledger.bankLine(id); }
+  async bankLines(bankAccountId: Id) {
+    return this.ledger.allBankLines().filter((l) => l.bankAccountId === bankAccountId).sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+  }
+  async loadBankMatch(id: Id) { return this.ledger.bankMatch(id); }
+  async bankLineMatch(lineId: Id) { return this.ledger.bankLineMatch(lineId); }
+  async unmatchedBankAccountLines(bankAccountId: Id) {
+    const out: { journalId: Id; lineNo: number; date: IsoDate; amount: bigint }[] = [];
+    for (const j of this.ledger.allJournals()) {
+      if (this.ledger.isReversed(j.id) || j.reversesJournalId) continue;
+      for (const l of j.lines) {
+        if (l.accountId === bankAccountId && !this.ledger.journalLineMatch(j.id, l.lineNo)) out.push({ journalId: j.id, lineNo: l.lineNo, date: j.effectiveDate, amount: l.txAmount });
+      }
+    }
+    return out;
+  }
   async accountBalance(entityId: Id, accountId: Id) {
     return this.ledger.balanceRows().filter((r) => r.entityId === entityId && r.accountId === accountId)
       .reduce((t, r) => t + r.functionalDebit - r.functionalCredit, 0n);

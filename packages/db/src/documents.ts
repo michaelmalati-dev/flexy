@@ -3,13 +3,13 @@
 // document loses cleanly. Numbers come from a locked sequence row, so they
 // stay gapless under concurrency.
 
-import type { Id, LedgerSetup, PostedJournal, Settlement, TaxEntry, TaxReturn } from "@flexy/ledger";
+import type { Id, LedgerSetup, PostedJournal, Settlement, TaxEntry, TaxReturn, BankLine, BankMatch, IsoDate } from "@flexy/ledger";
 import type {
   DocumentRecord, DocumentStatus, DocumentStore, DocumentVersion, OpenItemBalance, OpenItemFilter,
 } from "@flexy/documents";
 import { fromJson, toJson } from "./json";
 import {
-  OPEN_ITEM_COLUMNS, loadItemBalances, loadJournals, loadSettlements, loadSetup, loadTaxEntries, loadTaxReturns, toOpenItem, type SqlClient, type SqlPool,
+  OPEN_ITEM_COLUMNS, loadItemBalances, loadJournals, loadSettlements, loadSetup, loadTaxEntries, loadTaxReturns, loadBankLines, loadBankMatches, toOpenItem, type SqlClient, type SqlPool,
 } from "./pg-store";
 
 type Row = Record<string, unknown>;
@@ -143,6 +143,43 @@ export class PgDocumentStore implements DocumentStore {
         `select coalesce(sum(functional_debit - functional_credit), 0)::text as v from balance_cache
           where org_id = $1 and entity_id = $2 and account_id = $3`, [this.orgId, entityId, accountId]);
       return BigInt(String(rows[0]!.v));
+    }, true);
+  }
+
+  bankLine(id: Id): Promise<BankLine | undefined> {
+    return this.tx(async (c) => (await loadBankLines(c, this.orgId, "and id = $2", [id]))[0], true);
+  }
+
+  bankLines(bankAccountId: Id): Promise<BankLine[]> {
+    return this.tx((c) => loadBankLines(c, this.orgId, "and bank_account_id = $2", [bankAccountId]), true);
+  }
+
+  loadBankMatch(id: Id): Promise<BankMatch | undefined> {
+    return this.tx(async (c) => (await loadBankMatches(c, this.orgId, "and id = $2", [id]))[0], true);
+  }
+
+  bankLineMatch(lineId: Id): Promise<Id | undefined> {
+    return this.tx(async (c) => {
+      const { rows } = await c.query(
+        `select m.id from bank_match m where m.org_id = $1 and m.unmatches is null and $2::uuid = any(m.bank_line_ids)
+            and not exists (select 1 from bank_match u where u.unmatches = m.id)`, [this.orgId, lineId]);
+      return rows[0] ? String(rows[0].id) : undefined;
+    }, true);
+  }
+
+  /** Posted lines on a bank account that no active match holds, leaving out reversed journals and reversals. */
+  unmatchedBankAccountLines(bankAccountId: Id): Promise<{ journalId: Id; lineNo: number; date: IsoDate; amount: bigint }[]> {
+    return this.tx(async (c) => {
+      const { rows } = await c.query(
+        `select l.journal_id, l.line_no, j.effective_date::text as d, l.tx_amount::text as a
+           from journal_line l join journal j on j.id = l.journal_id
+          where l.org_id = $1 and l.account_id = $2 and j.reverses_journal_id is null
+            and not exists (select 1 from journal r where r.reverses_journal_id = j.id)
+            and not exists (select 1 from bank_match m where m.unmatches is null
+                              and not exists (select 1 from bank_match u where u.unmatches = m.id)
+                              and m.targets @> jsonb_build_array(jsonb_build_object('journalId', l.journal_id::text, 'lineNo', l.line_no)))
+          order by j.effective_date, l.journal_id, l.line_no`, [this.orgId, bankAccountId]);
+      return rows.map((r) => ({ journalId: String(r.journal_id), lineNo: Number(r.line_no), date: String(r.d), amount: BigInt(String(r.a)) }));
     }, true);
   }
 
