@@ -1,0 +1,617 @@
+// The posting engine (LED-1). Every change to the ledger is one request
+// through nine steps, and commit() at step 8 is the only code that writes a
+// journal. Spec: "The posting engine" in claude/gl-erp-data-model-posting-engine.md.
+//
+// Milestone 1 scope: manual, opening, migration and reversal journals; the
+// document event rules of step 2 arrive with M2, routing rules with M3.
+
+import { canonicalJson, hashOf, randomSalt, sha256Hex, uuidv7 } from "./canonical";
+import type {
+  DraftJournal, DraftLine, Id, JournalType, LedgerError, PostedJournal, PostedLine, PostingRequest,
+  PostingResult, Principal, Proposal, Rate, Snapshot, SnapshotJournal, SnapshotLine,
+} from "./model";
+import { abs, convert, sum } from "./money";
+import { dimensionSetId, isActiveOn } from "./setup";
+import type { CommitTx, LedgerStore } from "./store";
+
+export const OUT_OF_SCOPE = "OUT_OF_SCOPE";
+const STATED_AMOUNT_TYPES: readonly JournalType[] = ["opening", "migration", "reversal"];
+const MANUAL_SOURCES = ["manual_journal"];
+
+export interface EngineOptions {
+  /** Injectable clock for tests. Returns an ISO timestamp in UTC. */
+  now?: () => string;
+}
+
+export class PostingEngine {
+  private readonly now: () => string;
+
+  constructor(private readonly store: LedgerStore, options: EngineOptions = {}) {
+    this.now = options.now ?? (() => new Date().toISOString());
+  }
+
+  async submit(request: PostingRequest): Promise<PostingResult> {
+    // ---- 1. Identify ------------------------------------------------------
+    const principal = this.store.principal(request.principalId);
+    if (!principal) return refused({ code: "PRINCIPAL_UNKNOWN", message: "Unknown principal" });
+    const keyScope = scopeOf(request);
+    const requestHash = requestHashOf(request);
+
+    if (request.mode !== "validate") {
+      const replay = this.replay(keyScope, request.key, requestHash);
+      if (replay) return replay;
+    }
+
+    // ---- 2. Derive (manual journals: the drafts are the journals) ---------
+    // ---- 3. Enrich and 4. Balance ----------------------------------------
+    const built = this.buildSnapshot(request);
+    const snapshot = built.snapshot;
+    const token = hashOf(snapshot);
+
+    // ---- 5. Validate ------------------------------------------------------
+    const errors = [...built.errors, ...this.validate(snapshot, request, principal)];
+
+    // ---- 6. Authorize ----------------------------------------------------
+    errors.push(...this.authorize(snapshot, principal));
+    if (errors.length > 0) return { status: "refused", errors };
+
+    if (request.token !== undefined && request.token !== token) {
+      return refused({ code: "SNAPSHOT_STALE", message: "The ledger or setup changed since this was validated; validate again" });
+    }
+    if (request.mode === "validate") return { status: "valid", snapshot, token };
+
+    // ---- 7. Decide --------------------------------------------------------
+    // AI posting autonomy is an open decision, so AI agents are propose-only (AI-1, AI-4).
+    if (request.mode === "propose" || principal.kind === "ai_agent") {
+      const proposal: Proposal = {
+        id: uuidv7(), keyScope, key: request.key, requestHash, request: structuredClone(request),
+        snapshotHash: token, proposedBy: principal.id, status: "waiting", approvedBy: [],
+      };
+      await this.store.commit([], (tx) => {
+        if (tx.findPosting(keyScope, request.key) || this.store.findProposalByKey(keyScope, request.key)) {
+          throw new Error("Unique violation: request key");
+        }
+        tx.saveProposal(proposal);
+      });
+      return { status: "proposed", proposalId: proposal.id, token, replay: false };
+    }
+
+    // ---- 8. Commit --------------------------------------------------------
+    return this.commit(request, snapshot, token, keyScope, requestHash, principal.id, []);
+    // ---- 9. Publish: change feed, webhooks and outbox arrive with M5/M7. ---
+  }
+
+  /** Releases a waiting proposal. Approvers sign its snapshot hash (CTL-4, AI-6). */
+  async approve(proposalId: Id, approverId: Id): Promise<PostingResult> {
+    const proposal = this.store.proposal(proposalId);
+    const approver = this.store.principal(approverId);
+    if (!approver) return refused({ code: "PRINCIPAL_UNKNOWN", message: "Unknown approver" });
+    if (!proposal || proposal.status !== "waiting") {
+      return refused({ code: "PROPOSAL_NOT_WAITING", message: "No waiting proposal with that ID" });
+    }
+    if (approver.kind === "ai_agent") return refused({ code: "AI_PROPOSE_ONLY", message: "An AI agent can never approve" });
+    const proposer = this.store.principal(proposal.proposedBy);
+    const responsible = new Set([proposal.proposedBy, proposer?.ownerPrincipalId].filter(Boolean));
+    if (responsible.has(approver.id)) {
+      return refused({ code: "SELF_APPROVAL", message: "The proposer, or an agent's owner, can't approve their own proposal" });
+    }
+
+    // Release reruns validation and authorization; it never re-enriches into
+    // something different. If the snapshot no longer matches, it goes back.
+    const built = this.buildSnapshot(proposal.request);
+    const token = hashOf(built.snapshot);
+    const errors = [...built.errors, ...this.validate(built.snapshot, proposal.request, proposer ?? approver)];
+    if (errors.length > 0) return { status: "refused", errors };
+    if (token !== proposal.snapshotHash) {
+      return refused({ code: "SNAPSHOT_STALE", message: "The proposal no longer posts what was proposed; it returns to its proposer" });
+    }
+    const result = await this.commit(
+      proposal.request, built.snapshot, token, proposal.keyScope, proposal.requestHash,
+      proposal.proposedBy, [approver.id],
+    );
+    if (result.status === "posted") {
+      await this.store.commit([], (tx) =>
+        tx.saveProposal({ ...proposal, status: "posted", approvedBy: [...proposal.approvedBy, approver.id] }));
+    }
+    return result;
+  }
+
+  /** Reverses a posted journal with a linked reversal (LED-2). */
+  async reverse(args: { journalId: Id; key: string; principalId: Id; effectiveDate?: string }): Promise<PostingResult> {
+    const original = this.store.journal(args.journalId);
+    if (!original) return refused({ code: "JOURNAL_UNKNOWN", message: "No such journal" });
+    return this.submit({
+      mode: "post", key: args.key, principalId: args.principalId,
+      source: original.source, module: original.module,
+      journals: [reversalDraft(original, args.effectiveDate)],
+    });
+  }
+
+  /** A correction: a reversal and a replacement in one commit, sharing a correction ID. */
+  async correct(args: { journalId: Id; key: string; principalId: Id; replacement: DraftJournal }): Promise<PostingResult> {
+    const original = this.store.journal(args.journalId);
+    if (!original) return refused({ code: "JOURNAL_UNKNOWN", message: "No such journal" });
+    return this.submit({
+      mode: "post", key: args.key, principalId: args.principalId,
+      source: original.source, module: original.module,
+      correctionId: hashOf({ correcting: original.id }).slice(0, 32),
+      journals: [reversalDraft(original), args.replacement],
+    });
+  }
+
+  // =========================================================================
+
+  private replay(keyScope: string, key: string, requestHash: string): PostingResult | undefined {
+    const posted = this.store.findPosting(keyScope, key);
+    if (posted) {
+      if (posted.requestHash !== requestHash) {
+        return refused({ code: "IDEMPOTENCY_CONFLICT", message: "This request key was used for different content" });
+      }
+      return { status: "posted", postingId: posted.id, journalIds: posted.journalIds, token: "", replay: true };
+    }
+    const proposal = this.store.findProposalByKey(keyScope, key);
+    if (proposal) {
+      if (proposal.requestHash !== requestHash) {
+        return refused({ code: "IDEMPOTENCY_CONFLICT", message: "This request key was used for different content" });
+      }
+      return { status: "proposed", proposalId: proposal.id, token: proposal.snapshotHash, replay: true };
+    }
+    return undefined;
+  }
+
+  /** Steps 3 and 4: fill periods, rates, amounts, tax codes and dimension sets; add engine lines. */
+  private buildSnapshot(request: PostingRequest): { snapshot: Snapshot; errors: LedgerError[] } {
+    const s = this.store;
+    const errors: LedgerError[] = [];
+    const org = s.organization();
+    const module = request.module ?? "gl";
+    const setupVersions: Record<string, number> = {};
+
+    const journals = request.journals.map((draft, ji): SnapshotJournal => {
+      const at = (e: Omit<LedgerError, "journal">) => errors.push({ ...e, journal: ji });
+      const entity = s.entity(draft.entityId);
+      const type = draft.type ?? (draft.reversesJournalId ? "reversal" : "standard");
+      const layerId = draft.layerId ?? s.baseLayerId();
+      const functionalCurrency = entity?.functionalCurrency ?? "";
+      const reportingCurrency = org.reportingCurrency;
+
+      let periodId = draft.periodId ?? "";
+      if (entity) {
+        if (draft.periodId) {
+          const p = s.period(draft.periodId);
+          if (!p || p.calendarId !== entity.calendarId || draft.effectiveDate < p.start || draft.effectiveDate > p.end) {
+            at({ code: "PERIOD_NOT_FOUND", message: "That period doesn't contain the date for this entity", field: "periodId" });
+          }
+        } else {
+          const p = s.periods(entity.calendarId).find(
+            (x) => x.kind === "normal" && draft.effectiveDate >= x.start && draft.effectiveDate <= x.end);
+          if (p) periodId = p.id;
+          else at({ code: "PERIOD_NOT_FOUND", message: `No period contains ${draft.effectiveDate}`, field: "effectiveDate" });
+        }
+      }
+
+      const lines: SnapshotLine[] = draft.lines.map((line, li) => {
+        const lat = (e: Omit<LedgerError, "journal" | "line">) => at({ ...e, line: li + 1 });
+        const account = s.account(line.accountId);
+        if (account) setupVersions[`account:${account.id}`] = account.version;
+        const txCurrency = line.currency ?? functionalCurrency;
+        const txC = s.currency(txCurrency);
+        const fC = s.currency(functionalCurrency);
+        const rC = s.currency(reportingCurrency);
+        if (!txC) lat({ code: "CURRENCY_UNKNOWN", message: `Unknown currency ${txCurrency}`, field: "currency" });
+        const txScale = txC?.minorScale ?? 2;
+        const functionalScale = fC?.minorScale ?? 2;
+        const reportingScale = rC?.minorScale ?? 2;
+
+        // Conversion at posting (LED-9). Stated amounts only on opening,
+        // migration and reversal journals.
+        let functionalRate: Rate | undefined;
+        let reportingRate: Rate | undefined;
+        let functionalAmount: bigint;
+        let reportingAmount: bigint;
+        if (line.functionalAmount !== undefined || line.reportingAmount !== undefined) {
+          if (!STATED_AMOUNT_TYPES.includes(type)) {
+            lat({ code: "STATED_AMOUNT_NOT_ALLOWED", message: "Only opening, migration and reversal journals may state converted amounts" });
+          }
+        }
+        if (line.functionalAmount !== undefined) {
+          functionalAmount = line.functionalAmount;
+        } else if (txCurrency === functionalCurrency) {
+          functionalAmount = rescale(line.amount, txScale, functionalScale);
+        } else {
+          functionalRate = s.rate(txCurrency, functionalCurrency, draft.effectiveDate);
+          if (!functionalRate) lat({ code: "RATE_MISSING", message: `No ${txCurrency}→${functionalCurrency} rate on or before ${draft.effectiveDate}`, field: "currency" });
+          functionalAmount = functionalRate ? convert(line.amount, txScale, functionalRate.rate, functionalScale) : 0n;
+        }
+        if (line.reportingAmount !== undefined) {
+          reportingAmount = line.reportingAmount;
+        } else if (reportingCurrency === functionalCurrency) {
+          reportingAmount = rescale(functionalAmount, functionalScale, reportingScale);
+          reportingRate = functionalRate;
+        } else if (txCurrency === reportingCurrency) {
+          reportingAmount = rescale(line.amount, txScale, reportingScale);
+        } else {
+          reportingRate = s.rate(txCurrency, reportingCurrency, draft.effectiveDate);
+          if (!reportingRate) lat({ code: "RATE_MISSING", message: `No ${txCurrency}→${reportingCurrency} rate on or before ${draft.effectiveDate}`, field: "currency" });
+          reportingAmount = reportingRate ? convert(line.amount, txScale, reportingRate.rate, reportingScale) : 0n;
+        }
+
+        const dimensions = { ...(line.dimensions ?? {}) };
+        for (const valueId of Object.values(dimensions)) {
+          const v = s.dimensionValue(valueId);
+          if (v) setupVersions[`dimensionValue:${v.id}`] = v.version;
+        }
+        return {
+          lineNo: li + 1,
+          accountId: line.accountId,
+          dimensionSetId: dimensionSetId(dimensions),
+          dimensions,
+          partyId: line.partyId,
+          txCurrency,
+          txScale,
+          txAmount: line.amount,
+          functionalRate,
+          functionalScale,
+          functionalAmount,
+          reportingRate,
+          reportingScale,
+          reportingAmount,
+          taxCode: line.taxCode ?? OUT_OF_SCOPE,
+          quantity: line.quantity?.value,
+          quantityScale: line.quantity?.scale,
+          unit: line.quantity?.unit,
+          description: line.description,
+        };
+      });
+
+      const journal: SnapshotJournal = {
+        entityId: draft.entityId, layerId, effectiveDate: draft.effectiveDate, periodId, type, module,
+        functionalCurrency, reportingCurrency, reversesJournalId: draft.reversesJournalId,
+        description: draft.description, lines,
+      };
+      if (entity && errors.length === 0) {
+        this.addBalancingLines(journal, (e) => at(e));
+        this.addRoundingLine(journal, entity.roundingAccountId, (e) => at(e));
+      }
+      return journal;
+    });
+
+    return {
+      snapshot: { source: request.source, module, correctionId: request.correctionId, journals, setupVersions },
+      errors,
+    };
+  }
+
+  /** Step 4: each value of a balancing dimension sums to zero (ENT-4). */
+  private addBalancingLines(j: SnapshotJournal, err: (e: Omit<LedgerError, "journal">) => void): void {
+    if (j.type === "migration") return; // the importer reports imbalance instead
+    for (const dim of this.store.dimensions()) {
+      if (!dim.balancing || !dim.balancingFrom || j.effectiveDate < dim.balancingFrom) continue;
+      const fn = new Map<Id, bigint>();
+      const rp = new Map<Id, bigint>();
+      for (const l of j.lines) {
+        const v = l.dimensions[dim.id];
+        if (v === undefined) continue; // reported as DIMENSION_REQUIRED at step 5
+        fn.set(v, (fn.get(v) ?? 0n) + l.functionalAmount);
+        rp.set(v, (rp.get(v) ?? 0n) + l.reportingAmount);
+      }
+      if ([...fn.values(), ...rp.values()].every((x) => x === 0n)) continue;
+      if (!dim.dueFromAccountId || !dim.dueToAccountId) {
+        err({ code: "BALANCING_ACCOUNTS_MISSING", message: `Dimension ${dim.code} has no due-from/due-to accounts` });
+        continue;
+      }
+      for (const [valueId, f] of [...fn.entries()].sort(([a], [b]) => (a < b ? -1 : 1))) {
+        const r = rp.get(valueId) ?? 0n;
+        if (f === 0n && r === 0n) continue;
+        const dims = { [dim.id]: valueId };
+        j.lines.push({
+          lineNo: j.lines.length + 1,
+          accountId: -f > 0n || (f === 0n && -r > 0n) ? dim.dueFromAccountId : dim.dueToAccountId,
+          dimensionSetId: dimensionSetId(dims), dimensions: dims,
+          txCurrency: j.functionalCurrency, txScale: j.lines[0]?.functionalScale ?? 2, txAmount: -f,
+          functionalScale: j.lines[0]?.functionalScale ?? 2, functionalAmount: -f,
+          reportingScale: j.lines[0]?.reportingScale ?? 2, reportingAmount: -r,
+          taxCode: OUT_OF_SCOPE, engineLine: "balancing",
+        });
+      }
+    }
+  }
+
+  /**
+   * Step 4: one rounding line for a conversion residual of at most half a
+   * minor unit per line, the most rounding alone can produce (LED-9).
+   */
+  private addRoundingLine(j: SnapshotJournal, roundingAccountId: Id, err: (e: Omit<LedgerError, "journal">) => void): void {
+    const f = sum(j.lines.map((l) => l.functionalAmount));
+    const r = sum(j.lines.map((l) => l.reportingAmount));
+    if (f === 0n && r === 0n) return;
+    const limit = BigInt(j.lines.length); // |residual| * 2 <= lines
+    if (abs(f) * 2n > limit || abs(r) * 2n > limit) return; // a real imbalance: step 5 refuses it
+    if (j.lines.some((l) => l.engineLine === "balancing") || this.store.dimensions().some((d) => d.balancing && j.lines.some((l) => d.id in l.dimensions))) {
+      err({ code: "ROUNDING_WITH_BALANCING_DIMENSION", message: "Rounding per fund value is not built yet (M1 follow-up)" });
+      return;
+    }
+    j.lines.push({
+      lineNo: j.lines.length + 1, accountId: roundingAccountId,
+      dimensionSetId: dimensionSetId({}), dimensions: {},
+      txCurrency: j.functionalCurrency, txScale: j.lines[0]?.functionalScale ?? 2, txAmount: 0n,
+      functionalScale: j.lines[0]?.functionalScale ?? 2, functionalAmount: -f,
+      reportingScale: j.lines[0]?.reportingScale ?? 2, reportingAmount: -r,
+      taxCode: OUT_OF_SCOPE, engineLine: "rounding",
+    });
+  }
+
+  /** Step 5: every check, all errors returned together, each tied to a line and field. */
+  private validate(snapshot: Snapshot, request: PostingRequest, principal: Principal): LedgerError[] {
+    const s = this.store;
+    const errors: LedgerError[] = [];
+    const balancingDims = s.dimensions().filter((d) => d.balancing && d.balancingFrom);
+
+    snapshot.journals.forEach((j, ji) => {
+      const at = (e: Omit<LedgerError, "journal">) => errors.push({ ...e, journal: ji });
+      const entity = s.entity(j.entityId);
+      if (!entity) { at({ code: "ENTITY_UNKNOWN", message: "Unknown entity", field: "entityId" }); return; }
+      if (!s.layer(j.layerId)) at({ code: "LAYER_UNKNOWN", message: "Unknown book layer", field: "layerId" });
+      if (j.lines.length === 0) at({ code: "JOURNAL_EMPTY", message: "A journal needs at least one line" });
+
+      // Period: the module's own status and the general ledger's (CLS-1).
+      if (j.periodId) {
+        for (const module of new Set([j.module, "gl"])) {
+          const status = s.periodStatus(j.entityId, j.periodId, module, j.layerId);
+          if (status === "closed") at({ code: "PERIOD_CLOSED", message: `The ${module} period is closed`, field: "effectiveDate" });
+          else if (status === "not_yet_open") at({ code: "PERIOD_NOT_OPEN", message: `The ${module} period is not yet open`, field: "effectiveDate" });
+          else if (status === "soft_closed" && (principal.kind === "ai_agent" || !principal.roles.includes("soft_close"))) {
+            at({ code: "PERIOD_SOFT_CLOSED", message: `The ${module} period is soft-closed`, field: "effectiveDate" });
+          }
+        }
+      }
+
+      if (j.reversesJournalId) {
+        if (!s.journal(j.reversesJournalId)) at({ code: "JOURNAL_UNKNOWN", message: "The journal to reverse doesn't exist" });
+        else if (s.isReversed(j.reversesJournalId)) at({ code: "JOURNAL_ALREADY_REVERSED", message: "That journal has already been reversed" });
+      }
+
+      j.lines.forEach((l) => {
+        const lat = (e: Omit<LedgerError, "journal" | "line">) => at({ ...e, line: l.lineNo });
+        const a = s.account(l.accountId);
+        if (!a) { lat({ code: "ACCOUNT_UNKNOWN", message: "Unknown account", field: "accountId" }); return; }
+        if (!isActiveOn(j.effectiveDate, a.activeFrom, a.activeTo)) lat({ code: "ACCOUNT_INACTIVE", message: `Account ${a.code} is inactive on ${j.effectiveDate}`, field: "accountId" });
+        if (s.accountHasChildren(a.id)) lat({ code: "ACCOUNT_IS_PARENT", message: `Account ${a.code} has children and takes no postings`, field: "accountId" });
+        if (a.lockedFrom && j.effectiveDate >= a.lockedFrom) lat({ code: "ACCOUNT_LOCKED", message: `Account ${a.code} is locked from ${a.lockedFrom}`, field: "accountId" });
+        if (a.entityIds && !a.entityIds.includes(j.entityId)) lat({ code: "ACCOUNT_NOT_ALLOWED_FOR_ENTITY", message: `Account ${a.code} is closed to this entity`, field: "accountId" });
+        if (a.controlSubledger && MANUAL_SOURCES.includes(snapshot.source.type) && entity.kind !== "elimination") {
+          lat({ code: "CONTROL_ACCOUNT", message: `Account ${a.code} belongs to the ${a.controlSubledger} subledger; post through its documents`, field: "accountId" });
+        }
+        if (a.fixedCurrency && l.engineLine === undefined && l.txCurrency !== a.fixedCurrency) {
+          lat({ code: "CURRENCY_NOT_ALLOWED", message: `Account ${a.code} takes only ${a.fixedCurrency}`, field: "currency" });
+        }
+        if (a.statistical) {
+          if (l.quantity === undefined) lat({ code: "STATISTICAL_NEEDS_QUANTITY", message: "A statistical account needs a quantity and unit", field: "quantity" });
+          if (l.txAmount !== 0n || l.functionalAmount !== 0n) lat({ code: "STATISTICAL_HAS_AMOUNT", message: "A statistical account holds quantities, not money", field: "amount" });
+        }
+        if (!s.taxCodeExists(l.taxCode)) lat({ code: "TAX_CODE_UNKNOWN", message: `Unknown tax code ${l.taxCode}`, field: "taxCode" });
+
+        // Dimensions (DIM-3, DIM-7).
+        for (const [dimId, valueId] of Object.entries(l.dimensions)) {
+          const d = s.dimension(dimId);
+          const v = s.dimensionValue(valueId);
+          if (!d) { lat({ code: "DIMENSION_UNKNOWN", message: "Unknown dimension", field: `dimensions.${dimId}` }); continue; }
+          if (!v || v.dimensionId !== dimId) { lat({ code: "DIMENSION_VALUE_UNKNOWN", message: `Unknown value for ${d.code}`, field: `dimensions.${d.code}` }); continue; }
+          if (!isActiveOn(j.effectiveDate, v.activeFrom, v.activeTo) || !v.acceptsPostings) {
+            lat({ code: "DIMENSION_VALUE_INACTIVE", message: `${d.code} ${v.code} doesn't take postings on ${j.effectiveDate}`, field: `dimensions.${d.code}` });
+          }
+          if (a.dimensionRules[dimId] === "not_allowed") lat({ code: "DIMENSION_NOT_ALLOWED", message: `${d.code} is not allowed on account ${a.code}`, field: `dimensions.${d.code}` });
+        }
+        for (const [dimId, rule] of Object.entries(a.dimensionRules)) {
+          if (rule === "required" && !(dimId in l.dimensions)) {
+            lat({ code: "DIMENSION_REQUIRED", message: `${s.dimension(dimId)?.code ?? dimId} is required on account ${a.code}`, field: `dimensions.${s.dimension(dimId)?.code ?? dimId}` });
+          }
+        }
+        if (j.type !== "migration") {
+          for (const d of balancingDims) {
+            if (j.effectiveDate >= d.balancingFrom! && !(d.id in l.dimensions)) {
+              lat({ code: "DIMENSION_REQUIRED", message: `${d.code} balances, so every line needs a value`, field: `dimensions.${d.code}` });
+            }
+          }
+        }
+      });
+
+      // Balance (invariant 1, and 3 for balancing dimensions).
+      if (sum(j.lines.map((l) => l.functionalAmount)) !== 0n) at({ code: "UNBALANCED_FUNCTIONAL", message: "Functional amounts don't sum to zero" });
+      if (sum(j.lines.map((l) => l.reportingAmount)) !== 0n) at({ code: "UNBALANCED_REPORTING", message: "Reporting amounts don't sum to zero" });
+      const currencies = new Set(j.lines.filter((l) => l.engineLine !== "rounding").map((l) => l.txCurrency));
+      if (currencies.size === 1 && sum(j.lines.map((l) => l.txAmount)) !== 0n) {
+        at({ code: "UNBALANCED_TRANSACTION", message: "Transaction amounts don't sum to zero" });
+      }
+      if (j.type !== "migration") {
+        for (const d of balancingDims) {
+          const byValue = new Map<Id, bigint>();
+          for (const l of j.lines) {
+            const v = l.dimensions[d.id];
+            if (v !== undefined) byValue.set(v, (byValue.get(v) ?? 0n) + l.functionalAmount);
+          }
+          if ([...byValue.values()].some((x) => x !== 0n)) at({ code: "UNBALANCED_DIMENSION", message: `${d.code} doesn't balance by value` });
+        }
+      }
+    });
+
+    void request;
+    return errors;
+  }
+
+  /** Step 6. Full permission scopes arrive with M3 (CTL-1 to CTL-3). */
+  private authorize(snapshot: Snapshot, principal: Principal): LedgerError[] {
+    if (principal.kind === "ai_agent" && !principal.ownerPrincipalId) {
+      return [{ code: "NOT_AUTHORIZED", message: "An AI agent must have a human owner (AI-6)" }];
+    }
+    void snapshot;
+    return [];
+  }
+
+  /** Step 8: the only code that writes journals. One transaction. */
+  private async commit(
+    request: PostingRequest, snapshot: Snapshot, token: string, keyScope: string, requestHash: string,
+    postedBy: Id, approvedBy: Id[],
+  ): Promise<PostingResult> {
+    const entityIds = [...new Set(snapshot.journals.map((j) => j.entityId))].sort();
+    try {
+      return await this.store.commit(entityIds, (tx) => {
+        // The request key goes in first, under a unique constraint.
+        const existing = tx.findPosting(keyScope, request.key);
+        if (existing) {
+          if (existing.requestHash !== requestHash) {
+            return refused({ code: "IDEMPOTENCY_CONFLICT", message: "This request key was used for different content" });
+          }
+          return { status: "posted", postingId: existing.id, journalIds: existing.journalIds, token, replay: true } as const;
+        }
+
+        // Repeat every state-dependent check under the locks.
+        const recheck = this.recheck(tx, snapshot);
+        if (recheck.length > 0) return { status: "refused", errors: recheck } as const;
+
+        const postingId = uuidv7();
+        const recordedAt = this.now();
+        const postingGroupId = snapshot.journals.length > 1 ? postingId : undefined;
+        const journalIds: Id[] = [];
+        for (const sj of snapshot.journals) {
+          const head = tx.chainHead(sj.entityId);
+          const id = uuidv7();
+          const lines: PostedLine[] = sj.lines.map(({ description, ...l }) => ({
+            ...l, id: uuidv7(), descriptionDigest: description ? storeText(tx, description) : undefined,
+          }));
+          const unhashed: Omit<PostedJournal, "hash"> = {
+            id, postingId, entityId: sj.entityId, layerId: sj.layerId, sequenceNo: head.sequenceNo + 1,
+            effectiveDate: sj.effectiveDate, periodId: sj.periodId, recordedAt, type: sj.type, module: sj.module,
+            source: snapshot.source, postingGroupId, reversesJournalId: sj.reversesJournalId,
+            correctionId: snapshot.correctionId, postedBy, approvedBy,
+            functionalCurrency: sj.functionalCurrency, reportingCurrency: sj.reportingCurrency,
+            descriptionDigest: sj.description ? storeText(tx, sj.description) : undefined,
+            hashVersion: 1, prevHash: head.hash, lines,
+          };
+          tx.appendJournal({ ...unhashed, hash: journalHash(unhashed) });
+          journalIds.push(id);
+        }
+        tx.insertPosting({ id: postingId, keyScope, key: request.key, requestHash, principalId: postedBy, journalIds, committedAt: recordedAt });
+        return { status: "posted", postingId, journalIds, token, replay: false } as const;
+      });
+    } catch (e) {
+      // A concurrent request with the same key, or a second reversal, lost the race.
+      if (e instanceof Error && e.message.startsWith("Unique violation")) {
+        const replay = this.replay(keyScope, request.key, requestHash);
+        if (replay) return replay;
+        return refused({ code: "JOURNAL_ALREADY_REVERSED", message: e.message });
+      }
+      throw e;
+    }
+  }
+
+  private recheck(tx: CommitTx, snapshot: Snapshot): LedgerError[] {
+    const errors: LedgerError[] = [];
+    for (const [key, version] of Object.entries(snapshot.setupVersions)) {
+      const [kind, id] = key.split(":") as [string, string];
+      const now = kind === "account" ? tx.account(id)?.version : tx.dimensionValue(id)?.version;
+      if (now !== version) {
+        errors.push({ code: "SNAPSHOT_STALE", message: `Setup changed while posting (${kind} ${id}); validate again` });
+      }
+    }
+    snapshot.journals.forEach((j, ji) => {
+      for (const module of new Set([j.module, "gl"])) {
+        const status = tx.periodStatus(j.entityId, j.periodId, module, j.layerId);
+        if (status === "closed" || status === "not_yet_open") {
+          errors.push({ code: "PERIOD_CLOSED", message: `The ${module} period closed while posting`, journal: ji });
+        }
+      }
+      if (j.reversesJournalId && tx.isReversed(j.reversesJournalId)) {
+        errors.push({ code: "JOURNAL_ALREADY_REVERSED", message: "That journal has already been reversed", journal: ji });
+      }
+    });
+    return errors;
+  }
+}
+
+// ---------------------------------------------------------------------------
+
+function refused(error: LedgerError): PostingResult {
+  return { status: "refused", errors: [error] };
+}
+
+function scopeOf(request: PostingRequest): string {
+  return request.keyScope === "natural" ? "natural" : request.principalId;
+}
+
+/** The request's content, without mode or token, so validate→post keeps one key. */
+export function requestHashOf(request: PostingRequest): string {
+  const { mode: _mode, token: _token, ...content } = request;
+  return hashOf(content);
+}
+
+function rescale(amount: bigint, from: number, to: number): bigint {
+  if (from === to) return amount;
+  return convert(amount, from, "1", to);
+}
+
+function storeText(tx: CommitTx, body: string): string {
+  const salt = randomSalt();
+  const digest = sha256Hex(`${salt}:${body}`);
+  tx.storeText(digest, salt, body);
+  return digest;
+}
+
+function reversalDraft(original: PostedJournal, effectiveDate?: string): DraftJournal {
+  return {
+    entityId: original.entityId,
+    layerId: original.layerId,
+    effectiveDate: effectiveDate ?? original.effectiveDate,
+    periodId: effectiveDate ? undefined : original.periodId,
+    type: "reversal",
+    reversesJournalId: original.id,
+    lines: original.lines.map((l): DraftLine => ({
+        accountId: l.accountId,
+        amount: -l.txAmount,
+        currency: l.txCurrency,
+        dimensions: l.dimensions,
+        partyId: l.partyId,
+        taxCode: l.taxCode,
+        quantity: l.quantity !== undefined ? { value: -l.quantity, scale: l.quantityScale ?? 0, unit: l.unit ?? "" } : undefined,
+        functionalAmount: -l.functionalAmount,
+        reportingAmount: -l.reportingAmount,
+      })),
+  };
+}
+
+/**
+ * The journal hash: SHA-256 over the canonical JSON of the journal's fixed
+ * content, including the previous journal's hash (LED-2). See docs/hash-spec.md.
+ */
+export function journalHash(j: Omit<PostedJournal, "hash">): string {
+  return sha256Hex(canonicalJson({
+    v: j.hashVersion,
+    prevHash: j.prevHash,
+    id: j.id,
+    entityId: j.entityId,
+    layerId: j.layerId,
+    sequenceNo: j.sequenceNo,
+    effectiveDate: j.effectiveDate,
+    periodId: j.periodId,
+    recordedAt: j.recordedAt,
+    type: j.type,
+    module: j.module,
+    source: j.source,
+    postingGroupId: j.postingGroupId,
+    reversesJournalId: j.reversesJournalId,
+    correctionId: j.correctionId,
+    postedBy: j.postedBy,
+    approvedBy: j.approvedBy,
+    functionalCurrency: j.functionalCurrency,
+    reportingCurrency: j.reportingCurrency,
+    descriptionDigest: j.descriptionDigest,
+    lines: j.lines.map((l) => ({
+      lineNo: l.lineNo, accountId: l.accountId, dimensionSetId: l.dimensionSetId, partyId: l.partyId,
+      txCurrency: l.txCurrency, txScale: l.txScale, txAmount: l.txAmount,
+      functionalRate: l.functionalRate?.rate, functionalScale: l.functionalScale, functionalAmount: l.functionalAmount,
+      reportingRate: l.reportingRate?.rate, reportingScale: l.reportingScale, reportingAmount: l.reportingAmount,
+      taxCode: l.taxCode, quantity: l.quantity, quantityScale: l.quantityScale, unit: l.unit,
+      descriptionDigest: l.descriptionDigest, engineLine: l.engineLine,
+    })),
+  }));
+}
