@@ -1,6 +1,6 @@
 import type {
   Account, AuditEntry, Book, BookLayer, Currency, Dimension, DimensionValue, Entity, FiscalCalendar, FiscalPeriod, Id, IsoDate,
-  Organization, PeriodStatus, PostedJournal, PostingRecord, Principal, Proposal, Rate, ReopenRequest, SetupChange,
+  Item, Organization, Party, PeriodStatus, PostedJournal, PostingRecord, Principal, Proposal, Rate, ReopenRequest, SetupChange,
 } from "./model";
 
 /**
@@ -31,6 +31,10 @@ export interface LedgerSetup {
   /** Who holds the lock on a closed period (CLS-1, CLS-2). */
   periodLockHolder(entityId: Id, periodId: Id, module: string, layerId: Id): Id | undefined;
   reopenRequest(id: Id): ReopenRequest | undefined;
+  party(id: Id): Party | undefined;
+  parties(): readonly Party[];
+  item(id: Id): Item | undefined;
+  items(): readonly Item[];
   /** The latest rate on or before the date. */
   rate(from: string, to: string, date: IsoDate): Rate | undefined;
   taxCodeExists(code: string): boolean;

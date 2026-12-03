@@ -16,7 +16,7 @@ import {
   InMemoryLedgerStore, normalizeDecimal,
   type AuditEntry, type BalanceRow, type ChainHead, type CommitPlan, type CommitTx, type Id, type LedgerReader,
   type LedgerSetup, type LedgerStore, type PostedJournal, type PostedLine, type PostingRecord,
-  type Proposal, type Rate, type SetupChange,
+  type PartyRole, type Proposal, type Rate, type SetupChange,
 } from "@flexy/ledger";
 import { fromJson, toJson } from "./json";
 
@@ -361,6 +361,36 @@ export async function loadSetup(c: SqlClient, orgId: Id): Promise<InMemoryLedger
   for (const r of await q("select code, account_id from account_code_history where org_id = $1")) {
     s.reserveCode(str(r.code), str(r.account_id));
   }
+  const roles = new Map<string, PartyRole[]>();
+  for (const r of await q(`select party_id, role, control_account_id, terms_days, currency, default_account_id, default_tax_code,
+                                  default_dimensions from party_role where org_id = $1 order by role`)) {
+    const list = roles.get(str(r.party_id)) ?? [];
+    const dims = r.default_dimensions as Record<string, string>;
+    list.push({
+      role: r.role as PartyRole["role"], controlAccountId: str(r.control_account_id), termsDays: Number(r.terms_days),
+      currency: opt(r.currency), defaultAccountId: opt(r.default_account_id), defaultTaxCode: opt(r.default_tax_code),
+      defaultDimensions: Object.keys(dims).length ? dims : undefined,
+    });
+    roles.set(str(r.party_id), list);
+  }
+  for (const r of await q("select id, name, tax_id, email, parent_id, archived, version from party where org_id = $1")) {
+    s.addParty({
+      id: str(r.id), name: str(r.name), roles: roles.get(str(r.id)) ?? [], taxId: opt(r.tax_id), email: opt(r.email),
+      parentId: opt(r.parent_id), archived: r.archived === true, version: Number(r.version),
+    });
+  }
+  for (const r of await q(`select id, code, name, unit, sale_price::text, purchase_price::text, currency, income_account_id,
+                                  expense_account_id, sales_tax_code, purchase_tax_code, tracked, archived, version
+                             from item where org_id = $1`)) {
+    s.addItem({
+      id: str(r.id), code: str(r.code), name: str(r.name), unit: str(r.unit),
+      salePrice: r.sale_price === null ? undefined : trimPrice(str(r.sale_price)),
+      purchasePrice: r.purchase_price === null ? undefined : trimPrice(str(r.purchase_price)),
+      currency: str(r.currency), incomeAccountId: opt(r.income_account_id), expenseAccountId: opt(r.expense_account_id),
+      salesTaxCode: opt(r.sales_tax_code), purchaseTaxCode: opt(r.purchase_tax_code), tracked: r.tracked === true,
+      archived: r.archived === true, version: Number(r.version),
+    });
+  }
   return s;
 }
 
@@ -408,10 +438,10 @@ function toProposal(r: Row): Proposal {
 }
 
 async function saveProposal(c: SqlClient, orgId: Id, p: Proposal): Promise<void> {
-  await c.query(
-    `insert into proposal (id, org_id, key_scope, request_key, request_hash, request, snapshot_hash, proposed_by, status, approved_by)
+  await own(c, "proposal", `insert into proposal (id, org_id, key_scope, request_key, request_hash, request, snapshot_hash, proposed_by, status, approved_by)
      values ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10::uuid[])
-     on conflict (id) do update set status = excluded.status, approved_by = excluded.approved_by, updated_at = now()`,
+     on conflict (id) do update set status = excluded.status, approved_by = excluded.approved_by, updated_at = now()
+         where proposal.org_id = excluded.org_id`,
     [p.id, orgId, p.keyScope, p.key, p.requestHash, toJson(p.request), p.snapshotHash, p.proposedBy, p.status, p.approvedBy]);
 }
 
@@ -572,14 +602,14 @@ async function applySetup(c: SqlClient, orgId: Id, change: SetupChange): Promise
   switch (change.kind) {
     case "account": {
       const a = change.account;
-      await c.query(
-        `insert into account (id, org_id, code, name, account_type, detail_type, parent_id, control_subledger,
+      await own(c, "account", `insert into account (id, org_id, code, name, account_type, detail_type, parent_id, control_subledger,
                               fixed_currency, statistical, active_from, active_to, locked_from, version)
          values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
          on conflict (id) do update set code = excluded.code, name = excluded.name, account_type = excluded.account_type,
            detail_type = excluded.detail_type, parent_id = excluded.parent_id, control_subledger = excluded.control_subledger,
            fixed_currency = excluded.fixed_currency, statistical = excluded.statistical, active_from = excluded.active_from,
-           active_to = excluded.active_to, locked_from = excluded.locked_from, version = excluded.version`,
+           active_to = excluded.active_to, locked_from = excluded.locked_from, version = excluded.version
+         where account.org_id = excluded.org_id`,
         [a.id, orgId, a.code, a.name, a.type, a.detailType ?? null, a.parentId ?? null, a.controlSubledger ?? null,
          a.fixedCurrency ?? null, a.statistical, a.activeFrom, a.activeTo ?? null, a.lockedFrom ?? null, a.version]);
       await c.query("delete from account_entity where account_id = $1", [a.id]);
@@ -601,20 +631,20 @@ async function applySetup(c: SqlClient, orgId: Id, change: SetupChange): Promise
       return;
     case "dimension": {
       const d = change.dimension;
-      await c.query(
-        `insert into dimension (id, org_id, code, name, balancing, balancing_from, due_from_account_id, due_to_account_id)
+      await own(c, "dimension", `insert into dimension (id, org_id, code, name, balancing, balancing_from, due_from_account_id, due_to_account_id)
          values ($1, $2, $3, $4, $5, $6, $7, $8)
-         on conflict (id) do update set name = excluded.name, version = dimension.version + 1`,
+         on conflict (id) do update set name = excluded.name, version = dimension.version + 1
+         where dimension.org_id = excluded.org_id`,
         [d.id, orgId, d.code, d.name, d.balancing, d.balancingFrom ?? null, d.dueFromAccountId ?? null, d.dueToAccountId ?? null]);
       return;
     }
     case "dimensionValue": {
       const v = change.value;
-      await c.query(
-        `insert into dimension_value (id, org_id, dimension_id, code, name, active_from, active_to, accepts_postings, version)
+      await own(c, "dimension_value", `insert into dimension_value (id, org_id, dimension_id, code, name, active_from, active_to, accepts_postings, version)
          values ($1, $2, $3, $4, $5, $6, $7, $8, $9)
          on conflict (id) do update set name = excluded.name, active_to = excluded.active_to,
-           accepts_postings = excluded.accepts_postings, version = excluded.version`,
+           accepts_postings = excluded.accepts_postings, version = excluded.version
+         where dimension_value.org_id = excluded.org_id`,
         [v.id, orgId, v.dimensionId, v.code, v.name, v.activeFrom, v.activeTo ?? null, v.acceptsPostings, v.version]);
       return;
     }
@@ -628,11 +658,11 @@ async function applySetup(c: SqlClient, orgId: Id, change: SetupChange): Promise
       return;
     case "reopenRequest": {
       const r = change.request;
-      await c.query(
-        `insert into reopen_request (id, org_id, entity_id, period_id, module, book_layer_id, status, reason, requested_by,
+      await own(c, "reopen_request", `insert into reopen_request (id, org_id, entity_id, period_id, module, book_layer_id, status, reason, requested_by,
                                      lock_holder_id, state, decided_by)
          values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-         on conflict (id) do update set state = excluded.state, decided_by = excluded.decided_by, decided_at = now()`,
+         on conflict (id) do update set state = excluded.state, decided_by = excluded.decided_by, decided_at = now()
+         where reopen_request.org_id = excluded.org_id`,
         [r.id, orgId, r.entityId, r.periodId, r.module, r.layerId, r.status, r.reason, r.requestedBy, r.lockHolderId, r.state, r.decidedBy ?? null]);
       return;
     }
@@ -675,11 +705,44 @@ async function applySetup(c: SqlClient, orgId: Id, change: SetupChange): Promise
         await c.query("insert into book_layer_member (book_id, layer_id) values ($1, $2)", [change.book.id, layerId]);
       }
       return;
+    case "party": {
+      const p = change.party;
+      await own(c, "party", `insert into party (id, org_id, name, tax_id, email, parent_id, archived, version) values ($1, $2, $3, $4, $5, $6, $7, $8)
+         on conflict (id) do update set name = excluded.name, tax_id = excluded.tax_id, email = excluded.email,
+           parent_id = excluded.parent_id, archived = excluded.archived, version = excluded.version
+         where party.org_id = excluded.org_id`,
+        [p.id, orgId, p.name, p.taxId ?? null, p.email ?? null, p.parentId ?? null, p.archived, p.version]);
+      await c.query("delete from party_role where party_id = $1", [p.id]);
+      for (const r of p.roles) {
+        await c.query(
+          `insert into party_role (party_id, org_id, role, control_account_id, terms_days, currency, default_account_id,
+                                   default_tax_code, default_dimensions)
+           values ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb)`,
+          [p.id, orgId, r.role, r.controlAccountId, r.termsDays, r.currency ?? null, r.defaultAccountId ?? null,
+           r.defaultTaxCode ?? null, JSON.stringify(r.defaultDimensions ?? {})]);
+      }
+      return;
+    }
+    case "item": {
+      const i = change.item;
+      await own(c, "item", `insert into item (id, org_id, code, name, unit, sale_price, purchase_price, currency, income_account_id, expense_account_id,
+                           sales_tax_code, purchase_tax_code, tracked, archived, version)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+         on conflict (id) do update set code = excluded.code, name = excluded.name, unit = excluded.unit,
+           sale_price = excluded.sale_price, purchase_price = excluded.purchase_price, currency = excluded.currency,
+           income_account_id = excluded.income_account_id, expense_account_id = excluded.expense_account_id,
+           sales_tax_code = excluded.sales_tax_code, purchase_tax_code = excluded.purchase_tax_code,
+           tracked = excluded.tracked, archived = excluded.archived, version = excluded.version
+         where item.org_id = excluded.org_id`,
+        [i.id, orgId, i.code, i.name, i.unit, i.salePrice ?? null, i.purchasePrice ?? null, i.currency, i.incomeAccountId ?? null,
+         i.expenseAccountId ?? null, i.salesTaxCode ?? null, i.purchaseTaxCode ?? null, i.tracked, i.archived, i.version]);
+      return;
+    }
     case "principal": {
       const p = change.principal;
-      await c.query(
-        `insert into principal (id, org_id, kind, name, owner_principal_id, roles) values ($1, $2, $3, $4, $5, $6::text[])
-         on conflict (id) do update set name = excluded.name, roles = excluded.roles`,
+      await own(c, "principal", `insert into principal (id, org_id, kind, name, owner_principal_id, roles) values ($1, $2, $3, $4, $5, $6::text[])
+         on conflict (id) do update set name = excluded.name, roles = excluded.roles
+         where principal.org_id = excluded.org_id`,
         [p.id, orgId, p.kind, p.name, p.ownerPrincipalId ?? null, [...p.roles]]);
       return;
     }
@@ -714,6 +777,23 @@ async function loadAudit(c: SqlClient, orgId: Id, where: string, values: unknown
 }
 
 // ---------------------------------------------------------------------------
+
+/** Prices come back from numeric with padding zeros; keep at least two decimals, as entered prices usually have. */
+function trimPrice(text: string): string {
+  const [whole, frac = ""] = text.split(".");
+  const trimmed = frac.replace(/0+$/, "");
+  return `${whole}.${trimmed.padEnd(2, "0")}`;
+}
+
+/**
+ * An insert-or-update keyed on a caller-chosen ID. The update only ever
+ * touches a row of this organization: an ID that belongs to another
+ * organization changes nothing, and the commit is refused.
+ */
+async function own(c: SqlClient, table: string, sql: string, values: unknown[]): Promise<void> {
+  const { rowCount } = await c.query(sql, values);
+  if (rowCount !== 1) throw new Error(`ID_IN_USE: that ${table} ID belongs to another organization`);
+}
 
 function rateOf(r: Row, prefix: "functional" | "reporting", from: string, to: string): Rate | undefined {
   const rate = r[`${prefix}_rate`];

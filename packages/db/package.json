@@ -9,7 +9,8 @@
   },
   "dependencies": {
     "@flexy/ledger": "workspace:*",
-    "pg": "^8.16.0"
+    "pg": "^8.16.0",
+    "@flexy/documents": "workspace:*"
   },
   "devDependencies": {
     "@types/pg": "^8.15.0"
