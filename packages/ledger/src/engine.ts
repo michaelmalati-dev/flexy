@@ -7,7 +7,7 @@
 
 import { canonicalJson, hashOf, randomSalt, sha256Hex, uuidv7 } from "./canonical";
 import type {
-  DraftJournal, DraftLine, Id, JournalType, LedgerError, PostedJournal, PostedLine, PostingRequest,
+  DraftJournal, DraftLine, Id, ItemBalance, JournalType, LedgerError, ErrorCode, OpenItem, SettlementDraft, PostedJournal, PostedLine, PostingRequest,
   PostingResult, Principal, Proposal, Rate, Snapshot, SnapshotJournal, SnapshotLine,
 } from "./model";
 import { abs, convert, normalizeDecimal, sum } from "./money";
@@ -191,13 +191,19 @@ export class PostingEngine {
     postedBy: Id, approvedBy: Id[], proposal?: Proposal,
   ): Promise<PostingResult> {
     const ev = request.documentEvent;
+    const settlements = request.settlements ?? [];
+    const newItems = [...(ev?.openItems ?? []), ...(request.openItems ?? [])];
     const plan: CommitPlan = {
-      entityIds: [...new Set(snapshot.journals.map((j) => j.entityId))].sort(),
+      entityIds: [...new Set([...snapshot.journals.map((j) => j.entityId), ...settlements.map((x) => x.entityId)])].sort(),
       keys: [{ keyScope, key: request.key }],
       journalIds: snapshot.journals.flatMap((j) => (j.reversesJournalId ? [j.reversesJournalId] : [])),
       documentIds: ev ? [ev.documentId] : [],
       numberKeys: ev?.number ? [ev.number.key] : [],
-      openItemIds: [...new Set(snapshot.journals.flatMap((j) => j.lines.flatMap((l) => (l.subledgerRecordId ? [l.subledgerRecordId] : []))))],
+      openItemIds: [...new Set([
+        ...snapshot.journals.flatMap((j) => j.lines.flatMap((l) => (l.subledgerRecordId ? [l.subledgerRecordId] : []))),
+        ...settlements.flatMap((x) => [x.debitItemId, x.creditItemId]),
+      ])].sort(),
+      settlementIds: settlements.flatMap((x) => (x.releasesSettlementId ? [x.releasesSettlementId] : [])),
     };
     try {
       return await this.store.commit(plan, (tx) => {
@@ -218,7 +224,7 @@ export class PostingEngine {
           recheck.push({ code: "DOCUMENT_STALE", message: "The document changed while this was being posted; open it again" });
         }
         // Every control line names a record of the subledger that owns the account (invariant 10).
-        const opened = new Map((ev?.openItems ?? []).map((i) => [i.id, i]));
+        const opened = new Map(newItems.map((i) => [i.id, i]));
         snapshot.journals.forEach((j, ji) => j.lines.forEach((l) => {
           if (!l.subledgerRecordId || !l.subledgerKind) return;
           const item = opened.get(l.subledgerRecordId) ?? tx.openItem(l.subledgerRecordId);
@@ -228,6 +234,7 @@ export class PostingEngine {
             recheck.push({ code: "SUBLEDGER_MISMATCH", message: "The line's item belongs to another control account or entity", journal: ji, line: l.lineNo });
           }
         }));
+        recheck.push(...checkSettlements(tx, snapshot, settlements, opened));
         if (recheck.length > 0) return { status: "refused", errors: recheck } as const;
 
         const postingId = uuidv7();
@@ -256,10 +263,15 @@ export class PostingEngine {
         if (proposal) {
           tx.saveProposal({ ...proposal, status: "posted", approvedBy: [...proposal.approvedBy, ...approvedBy] });
         }
+        // Open items go in before the settlements that pair them.
+        for (const item of newItems) tx.addOpenItem(item);
+        // The journals are appended above, so item balances already include their lines.
+        for (const { differenceJournal, ...st } of settlements) {
+          tx.addSettlement({ ...st, postingId, recordedAt, differenceJournalId: differenceJournal === undefined ? undefined : journalIds[differenceJournal] });
+        }
         let number: string | undefined;
         if (ev && doc) {
           number = doc.number ?? (ev.number ? `${ev.number.prefix}-${String(tx.allocateNumber(doc.entityId, ev.number.key)).padStart(6, "0")}` : undefined);
-          for (const item of ev.openItems ?? []) tx.addOpenItem(item);
           tx.setDocumentState({ ...doc, status: ev.status, number, journalIds, eventCount: doc.eventCount + 1 });
         }
         return { status: "posted", postingId, journalIds, token, replay: false, number } as const;
@@ -329,11 +341,18 @@ function buildSnapshot(s: LedgerSetup, request: PostingRequest): { snapshot: Sna
       let reportingRate: Rate | undefined;
       let functionalAmount: bigint;
       let reportingAmount: bigint;
-      if ((line.functionalAmount !== undefined || line.reportingAmount !== undefined) && !STATED_AMOUNT_TYPES.includes(type)) {
-        lat({ code: "STATED_AMOUNT_NOT_ALLOWED", message: "Only opening, migration and reversal journals may state converted amounts" });
+      const differenceOnly = type === "settlement" && line.amount === 0n && line.functionalAmount !== undefined && line.reportingAmount === undefined;
+      if ((line.functionalAmount !== undefined || line.reportingAmount !== undefined) && !STATED_AMOUNT_TYPES.includes(type) && !differenceOnly) {
+        lat({ code: "STATED_AMOUNT_NOT_ALLOWED", message: "Only opening, migration and reversal journals may state converted amounts, and settlement journals on lines with no transaction amount" });
+      }
+      if (line.rate !== undefined && (txCurrency === functionalCurrency || line.functionalAmount !== undefined || !/^\d+(\.\d+)?$/.test(line.rate) || /^0+(\.0+)?$/.test(line.rate))) {
+        lat({ code: "RATE_INVALID", message: "A stated rate needs a foreign-currency line, a positive decimal, and no stated amount", field: "rate" });
       }
       if (line.functionalAmount !== undefined) {
         functionalAmount = line.functionalAmount;
+      } else if (line.rate !== undefined && txCurrency !== functionalCurrency) {
+        functionalRate = { from: txCurrency, to: functionalCurrency, date: draft.effectiveDate, type: "contract", rate: normalizeDecimal(line.rate), source: "transaction" };
+        functionalAmount = convert(line.amount, txScale, functionalRate.rate, functionalScale);
       } else if (txCurrency === functionalCurrency) {
         functionalAmount = rescale(line.amount, txScale, functionalScale);
       } else {
@@ -343,6 +362,12 @@ function buildSnapshot(s: LedgerSetup, request: PostingRequest): { snapshot: Sna
       }
       if (line.reportingAmount !== undefined) {
         reportingAmount = line.reportingAmount;
+      } else if ((differenceOnly || line.rate !== undefined) && reportingCurrency !== functionalCurrency && txCurrency !== reportingCurrency) {
+        // A currency difference has no transaction amount, and a stated rate fixes the
+        // home-currency value; either way, convert the home-currency value.
+        reportingRate = s.rate(functionalCurrency, reportingCurrency, draft.effectiveDate);
+        if (!reportingRate) lat({ code: "RATE_MISSING", message: `No ${functionalCurrency}→${reportingCurrency} rate on or before ${draft.effectiveDate}`, field: "currency" });
+        reportingAmount = reportingRate ? convert(functionalAmount, functionalScale, reportingRate.rate, reportingScale) : 0n;
       } else if (reportingCurrency === functionalCurrency) {
         reportingAmount = rescale(functionalAmount, functionalScale, reportingScale);
         reportingRate = functionalRate;
@@ -597,6 +622,74 @@ function recheckUnderLock(tx: CommitTx, snapshot: Snapshot): LedgerError[] {
       errors.push({ code: "JOURNAL_ALREADY_REVERSED", message: "That journal has already been reversed", journal: ji });
     }
   });
+  return errors;
+}
+
+/**
+ * Settlements, checked under the locks against what is open now, including
+ * this commit's own lines and earlier settlements in the same request.
+ * An item that ends at zero in its own currency must end at zero in home
+ * currency too: the currency difference has to post with the settlement.
+ */
+function checkSettlements(
+  tx: CommitTx, snapshot: Snapshot, settlements: readonly SettlementDraft[], opened: ReadonlyMap<Id, OpenItem>,
+): LedgerError[] {
+  if (settlements.length === 0) return [];
+  const errors: LedgerError[] = [];
+  const balances = new Map<Id, ItemBalance>();
+  const balance = (id: Id): ItemBalance => {
+    let b = balances.get(id);
+    if (!b) {
+      b = opened.has(id) ? { tx: 0n, functional: 0n } : tx.itemBalance(id);
+      for (const j of snapshot.journals) for (const l of j.lines) {
+        if (l.subledgerRecordId === id) b = { tx: b.tx + l.txAmount, functional: b.functional + l.functionalAmount };
+      }
+      balances.set(id, b);
+    }
+    return b;
+  };
+  const item = (id: Id) => opened.get(id) ?? tx.openItem(id);
+  const seen = new Set<Id>();
+  settlements.forEach((st, i) => {
+    const bad = (code: ErrorCode, message: string) => errors.push({ code, message, field: `settlements.${i}` });
+    if (st.releasesSettlementId && (tx.isReleased(st.releasesSettlementId) || settlements.some((x, k) => k < i && x.releasesSettlementId === st.releasesSettlementId))) {
+      return bad("SETTLEMENT_RELEASE_INVALID", "That settlement is already released");
+    }
+    if (seen.has(st.id) || tx.settlement(st.id)) return bad("SETTLEMENT_INVALID", "That settlement already exists");
+    if (st.differenceJournal !== undefined && snapshot.journals[st.differenceJournal]?.type !== "settlement") {
+      return bad("SETTLEMENT_INVALID", "A settlement's currency difference must be a settlement journal in the same request");
+    }
+    seen.add(st.id);
+    const d = item(st.debitItemId);
+    const c = item(st.creditItemId);
+    if (!d || !c) return bad("SETTLEMENT_INVALID", "A settlement names an item that doesn't exist");
+    if (st.releasesSettlementId) {
+      const orig = tx.settlement(st.releasesSettlementId);
+      const released = tx.isReleased(st.releasesSettlementId) || settlements.some((x, k) => k < i && x.releasesSettlementId === st.releasesSettlementId);
+      if (!orig || orig.releasesSettlementId || released || orig.debitItemId !== st.debitItemId || orig.creditItemId !== st.creditItemId
+        || st.amount !== -orig.amount || st.functionalAmount !== -orig.functionalAmount || st.entityId !== orig.entityId) {
+        return bad("SETTLEMENT_RELEASE_INVALID", "A release must undo one settlement exactly, once");
+      }
+    } else {
+      if (st.amount <= 0n) return bad("SETTLEMENT_INVALID", "A settlement moves a positive amount");
+      if (d.entityId !== st.entityId || c.entityId !== st.entityId) return bad("SETTLEMENT_INVALID", "Both items must belong to the settlement's entity");
+      if (d.partyId !== c.partyId) return bad("SETTLEMENT_INVALID", "A settlement pairs two items of one party");
+      if (d.currency !== c.currency) return bad("SETTLEMENT_INVALID", "A settlement pairs two items in one currency");
+      if (d.controlAccountId !== c.controlAccountId) return bad("SETTLEMENT_INVALID", "A settlement pairs two items on one control account");
+      if (st.date < d.openedOn || st.date < c.openedOn) return bad("SETTLEMENT_INVALID", "A settlement can't be dated before either item");
+      if (balance(d.id).tx < st.amount) return bad("SETTLEMENT_EXCEEDS_OPEN", "That is more than is open on the debit item");
+      if (-balance(c.id).tx < st.amount) return bad("SETTLEMENT_EXCEEDS_OPEN", "That is more than is open on the credit item");
+    }
+    const bd = balance(d.id);
+    const bc = balance(c.id);
+    balances.set(d.id, { tx: bd.tx - st.amount, functional: bd.functional - st.functionalAmount });
+    balances.set(c.id, { tx: bc.tx + st.amount, functional: bc.functional + st.functionalAmount });
+  });
+  for (const [id, b] of balances) {
+    if (b.tx === 0n && b.functional !== 0n) {
+      errors.push({ code: "SETTLEMENT_UNBALANCED", message: `Item ${id} would be settled with ${b.functional} of home-currency value left; post the currency difference`, field: "settlements" });
+    }
+  }
   return errors;
 }
 
