@@ -1,5 +1,5 @@
 -- Database guarantees from the independent review of Dec 3, 2026
--- (issues #20 and #23 M2). Each block raises an exception,
+-- (issues #20, #21 and #23 M2). Each block raises an exception,
 -- failing the run, if a guarantee does not hold. Uses its own organization.
 
 \set org   '''00000000-0000-0000-0000-000000000002'''
@@ -108,4 +108,52 @@ begin
 end;
 $$;
 
-\echo 'review guarantees: all 2 checks passed'
+-- R3 (#21). A journal must have at least two lines and balance in functional and
+-- reporting amounts, and in transaction amounts when it uses one currency. Checked at commit.
+do $$
+declare
+  t text;
+  j uuid;
+begin
+  foreach t in array array['unbalanced', 'one line', 'no lines', 'tx unbalanced'] loop
+    begin
+      j := gen_random_uuid();
+      perform pg_temp.add_journal(j, 901);
+      if t = 'unbalanced' then
+        perform pg_temp.add_line(j, 1, '00000000-0000-0000-0000-0000000002e1', 500);
+        perform pg_temp.add_line(j, 2, '00000000-0000-0000-0000-0000000002e1', -499);
+      elsif t = 'one line' then
+        perform pg_temp.add_line(j, 1, '00000000-0000-0000-0000-0000000002e1', 0);
+      elsif t = 'tx unbalanced' then
+        -- Functional and reporting balance; the one currency's transaction amounts don't.
+        insert into journal_line (id, journal_id, line_no, org_id, entity_id, book_layer_id, period_id, effective_date, account_id,
+                                  dimension_set_id, tx_currency, tx_scale, tx_amount, functional_scale, functional_amount,
+                                  reporting_scale, reporting_amount, tax_code)
+        select gen_random_uuid(), j, n, '00000000-0000-0000-0000-000000000002', '00000000-0000-0000-0000-0000000002e1',
+               '00000000-0000-0000-0000-0000000002b1', '00000000-0000-0000-0000-0000000002f1', '2026-12-03',
+               '00000000-0000-0000-0000-000000000301', encode(sha256('org2'::bytea), 'hex'), 'USD', 2, tx, 2, f, 2, f, 'OUT_OF_SCOPE'
+        from (values (1, 100000::bigint, 100::bigint), (2, -100, -100)) v(n, tx, f);
+      end if;
+      set constraints all immediate;
+      raise exception 'FAILED R3: a journal with % was accepted', t;
+    exception when others then
+      if sqlerrm not like 'JOURNAL_UNBALANCED%' then raise exception 'FAILED R3 (%): %', t, sqlerrm; end if;
+    end;
+  end loop;
+end;
+$$;
+
+-- R4 (#21). A balanced journal, including one mixing currencies, still commits.
+begin;
+select pg_temp.add_journal('00000000-0000-0000-0000-000000000402', 2);
+select pg_temp.add_line('00000000-0000-0000-0000-000000000402', 1, '00000000-0000-0000-0000-0000000002e1', 700);
+-- A EUR line whose functional amount offsets the USD line.
+insert into journal_line (id, journal_id, line_no, org_id, entity_id, book_layer_id, period_id, effective_date, account_id,
+                          dimension_set_id, tx_currency, tx_scale, tx_amount, functional_scale, functional_amount,
+                          reporting_scale, reporting_amount, tax_code)
+values (gen_random_uuid(), '00000000-0000-0000-0000-000000000402', 2, '00000000-0000-0000-0000-000000000002',
+        '00000000-0000-0000-0000-0000000002e1', '00000000-0000-0000-0000-0000000002b1', '00000000-0000-0000-0000-0000000002f1',
+        '2026-12-03', '00000000-0000-0000-0000-000000000302', encode(sha256('org2'::bytea), 'hex'), 'EUR', 2, -650, 2, -700, 2, -700, 'OUT_OF_SCOPE');
+commit;
+
+\echo 'review guarantees: all 4 checks passed'
