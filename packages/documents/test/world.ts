@@ -7,6 +7,7 @@ import { A, DEPT, MICHAEL, SALES_DEPT, US, setup } from "../../ledger/test/fixtu
 
 export const AP = "acct-2000";
 export const DISCOUNTS = "acct-4900", FX = "acct-7900", TRANSIT = "acct-1050", BADDEBT = "acct-6900";
+export const RECEIPTS_TRANSIT = "acct-1060", FEES = "acct-6950";
 export const ACME = "party-acme", PAPERCO = "party-paperco", BOTH = "party-both", ANN = "party-ann";
 export const CONSULT = "item-consult", WIDGET = "item-widget";
 
@@ -26,6 +27,8 @@ export async function world() {
   await acct(FX, "7900", "Realized currency gains and losses", "expense");
   await acct(BADDEBT, "6900", "Bad debts", "expense");
   await acct(TRANSIT, "1050", "Payments in transit", "asset", { controlSubledger: "payments_in_transit" });
+  await acct(RECEIPTS_TRANSIT, "1060", "Receipts in transit", "asset", { controlSubledger: "receipts_in_transit" });
+  await acct(FEES, "6950", "Processing fees", "expense");
   await must({ type: "party.create", party: { id: ACME, name: "Acme Corp", email: "ap@acme.example", roles: [
     { role: "customer", controlAccountId: A.receivables, termsDays: 30, defaultDimensions: { [DEPT]: SALES_DEPT } },
   ] } });

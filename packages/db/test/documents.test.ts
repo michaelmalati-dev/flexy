@@ -230,6 +230,38 @@ if (!DATABASE_URL) {
       expect(verifyChains(reader.allJournals()).ok).toBe(true);
     });
 
+    it("posts a card receipt, a chargeback and a payout on Postgres, and receipts in transit returns to zero", async () => {
+      const o = await newOrg(db.pool);
+      await withParties(o);
+      const rit = randomUUID(), fees = randomUUID();
+      for (const [id, code, name, type, extra] of [[rit, "1060", "Receipts in transit", "asset", { controlSubledger: "receipts_in_transit" }], [fees, "6950", "Processing fees", "expense", {}]] as const) {
+        const r = await o.commands.execute({ key: `acct-${code}`, principalId: o.ids.michael!, command: { type: "account.create", account: { id, code, name, type, statistical: false, activeFrom: "2020-01-01", dimensionRules: {}, ...extra } } });
+        if (r.status !== "done") throw new Error(JSON.stringify(r));
+      }
+      const docs = new PgDocumentStore(db.pool, o.orgId);
+      const service = new DocumentService(docs, o.engine);
+      const payments = new PaymentService(docs, o.engine);
+      const inv = await service.saveDraft({ kind: "invoice", direction: "sales", principalId: o.ids.michael!, header: { entityId: o.ids.us!, partyId: ids.acme, documentDate: "2026-12-01" }, lines: [{ accountId: o.ids.software!, description: "Order", quantity: "1", unitPrice: "500.00" }] });
+      if (inv.status !== "saved") throw new Error(JSON.stringify(inv));
+      await service.approve(inv.documentId, 1, o.ids.michael!);
+      const item = (await docs.openItemsFor(inv.documentId))[0]!.item.id;
+      const cardPay = await payments.record({ key: "card", principalId: o.ids.michael!, entityId: o.ids.us!, partyId: ids.acme, role: "customer", direction: "in", date: "2026-12-03", currency: "USD", amount: "500.00", via: { accountId: rit }, applications: [{ itemId: item, amount: "500.00" }] });
+      if (cardPay.status !== "posted") throw new Error(JSON.stringify(cardPay));
+      const cb = await payments.chargeback({ key: "cb", principalId: o.ids.michael!, receiptItemId: cardPay.itemIds[0]!, transitAccountId: rit, date: "2026-12-20", fee: "15.00", feeAccountId: fees });
+      if (cb.status !== "posted") throw new Error(JSON.stringify(cb));
+      expect((await service.settlementState(inv.documentId))!.state).toBe("unpaid");
+      // The card money and the chargeback cancel in the processor's hands; it charges the 15.00 fee.
+      const po = await payments.payout({ key: "po", principalId: o.ids.michael!, entityId: o.ids.us!, itemIds: [cardPay.itemIds[1]!, ...cb.itemIds], bankAccountId: o.ids.cash!, bankAmount: "0.00", fees: "-15.00", feeAccountId: fees, date: "2026-12-21" });
+      expect(po.status).toBe("refused");
+      const po2 = await payments.payout({ key: "po2", principalId: o.ids.michael!, entityId: o.ids.us!, itemIds: [cardPay.itemIds[1]!, cb.itemIds[0]!], bankAccountId: o.ids.cash!, bankAmount: "0.00", date: "2026-12-21" });
+      expect(po2.status).toBe("posted");
+      const reader = await o.store.reader();
+      const setup = await o.store.setup();
+      expect(checkInvariants(Object.assign(reader, { account: (id: string) => setup.account(id) }))).toEqual([]);
+      const open = await docs.openItems({ ids: [cardPay.itemIds[1]!, ...cb.itemIds] });
+      expect(open.map((x) => x.open)).toEqual([0n, 0n, -1500n]);
+    });
+
     it("refuses at the database a control-account line that names no item", async () => {
       const o = await newOrg(db.pool);
       const { rows } = await db.pool.query("select prosrc from pg_proc where proname = 'check_subledger_line'");
