@@ -6,8 +6,8 @@ export type { DocumentServiceOptions } from "./service";
 export { InMemoryDocumentStore, openItemBalances } from "./store";
 export type { DocumentStore, OpenItemBalance, OpenItemFilter } from "./store";
 export { PaymentService } from "./payments";
-export { toMinor } from "./payments";
+export { DEPOSIT_SUBLEDGERS, toMinor } from "./payments";
 export type {
-  AdjustRequest, Application, ApplyRequest, ChargebackRequest, ClearRequest, MoneyRequest, MoneyResult, NettingRequest,
+  AdjustRequest, Application, ApplyDepositRequest, ApplyRequest, ChargebackRequest, ClearRequest, MoneyRequest, MoneyResult, NettingRequest,
   PaymentServiceOptions, PayoutRequest, ReleaseRequest,
 } from "./payments";

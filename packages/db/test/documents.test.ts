@@ -262,6 +262,32 @@ if (!DATABASE_URL) {
       expect([cardPay.itemIds[1]!, ...cb.itemIds].map((id) => open.get(id))).toEqual([0n, 0n, -1500n]);
     });
 
+    it("applies a euro deposit dated before the invoice at the deposit's rate, on Postgres", async () => {
+      const o = await newOrg(db.pool);
+      await withParties(o);
+      const deposits = randomUUID();
+      const made = await o.commands.execute({ key: "acct-2300", principalId: o.ids.michael!, command: { type: "account.create", account: { id: deposits, code: "2300", name: "Customer deposits", type: "liability", statistical: false, activeFrom: "2020-01-01", dimensionRules: {}, controlSubledger: "customer_deposits" } } });
+      if (made.status !== "done") throw new Error(JSON.stringify(made));
+      const docs = new PgDocumentStore(db.pool, o.orgId);
+      const service = new DocumentService(docs, o.engine);
+      const payments = new PaymentService(docs, o.engine);
+      const dep = await payments.record({ key: "dep", principalId: o.ids.michael!, entityId: o.ids.uk!, partyId: ids.acme, role: "customer", direction: "in", date: "2026-12-01", currency: "EUR", amount: "300.00", via: { accountId: o.ids.eurBank! }, depositAccountId: deposits });
+      if (dep.status !== "posted") throw new Error(JSON.stringify(dep));
+      const inv = await service.saveDraft({ kind: "invoice", direction: "sales", principalId: o.ids.michael!, header: { entityId: o.ids.uk!, partyId: ids.acme, documentDate: "2026-12-16", currency: "EUR" }, lines: [{ accountId: o.ids.software!, description: "Work", quantity: "1", unitPrice: "1000.00" }] });
+      if (inv.status !== "saved") throw new Error(JSON.stringify(inv));
+      await service.approve(inv.documentId, 1, o.ids.michael!);
+      const item = (await docs.openItemsFor(inv.documentId))[0]!.item.id;
+      const applied = await payments.applyDeposit({ key: "apply", principalId: o.ids.michael!, depositItemId: dep.itemIds[0]!, targetItemId: item, amount: "300.00", date: "2026-12-16" });
+      expect(applied.status).toBe("posted");
+      const { rows } = await db.pool.query(
+        "select account_id, sum(functional_amount)::text as v from journal_line where org_id = $1 and account_id = any($2::uuid[]) group by account_id",
+        [o.orgId, [o.ids.software, deposits]]);
+      expect(Object.fromEntries(rows.map((r) => [r.account_id, r.v]))).toEqual({ [o.ids.software!]: "-83381", [deposits]: "0" });
+      const reader = await o.store.reader();
+      const setup = await o.store.setup();
+      expect(checkInvariants(Object.assign(reader, { account: (id: string) => setup.account(id) }))).toEqual([]);
+    });
+
     it("refuses at the database a control-account line that names no item", async () => {
       const o = await newOrg(db.pool);
       const { rows } = await db.pool.query("select prosrc from pg_proc where proname = 'check_subledger_line'");
