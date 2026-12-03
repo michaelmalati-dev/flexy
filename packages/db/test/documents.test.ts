@@ -308,7 +308,8 @@ if (!DATABASE_URL) {
       if (a.status !== "saved") throw new Error(JSON.stringify(a));
       expect((await docs.loadJournal(a.record.journalIds[0]!))!.lines.map((l) => [l.accountId, l.functionalAmount])).toEqual([
         [o.ids.receivables, 541250n], [o.ids.software, -500000n], [tax, -31250n], [tax, -10000n]]);
-      expect((await docs.taxEntriesFor(d.documentId)).map((e) => [e.authority, e.base, e.tax, e.rate])).toEqual([["City", -500000n, -10000n, "0.02"], ["State", -500000n, -31250n, "0.0625"]].sort((x, y) => String(x[0]).localeCompare(String(y[0]))));
+      const entries = (await docs.taxEntriesFor(d.documentId)).map((e) => [e.authority, e.base, e.tax, e.rate]).sort((x, y) => String(x[0]).localeCompare(String(y[0])));
+      expect(entries).toEqual([["City", -500000n, -10000n, "0.02"], ["State", -500000n, -31250n, "0.0625"]]);
       await run("rate", { type: "taxCode.addRate", code: "SALES", componentId: "state", from: "2026-12-15", rate: "0.07" });
       expect((await o.store.setup()).taxCode("SALES")!.components[0]!.rates.map((r) => r.rate)).toEqual(["0.0625", "0.07"]);
       const v = await service.void(d.documentId, 1, o.ids.michael!);
