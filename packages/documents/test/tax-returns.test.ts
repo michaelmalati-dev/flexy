@@ -1,0 +1,111 @@
+// Tax returns, filing and remittance (LED-16). The documents design's build
+// test: the March example posts to the cent (here in December), the return
+// can't change after filing, and the tax account equals the unremitted
+// entries after every step.
+
+import { describe, expect, it } from "vitest";
+import { checkInvariants, trialBalance, type SetupCommand } from "@flexy/ledger";
+import { TaxReturnService, type DocumentResult, type PreparedReturn } from "../src";
+import { A, BOT, MICHAEL, US } from "../../ledger/test/fixtures";
+import { ACME, AP, TRANSIT, world } from "./world";
+
+type World = Awaited<ReturnType<typeof world>>;
+const show = (x: unknown) => JSON.stringify(x, (_, v) => (typeof v === "bigint" ? String(v) : v));
+function saved(r: DocumentResult): Extract<DocumentResult, { status: "saved" }> { if (r.status !== "saved") throw new Error(show(r)); return r; }
+const TAX = "acct-2200", OTHER = "acct-4800", STATE = "party-state";
+
+async function setup() {
+  const w = await world();
+  const run = async (command: SetupCommand) => { const r = await w.cmd(command); if (r.status !== "done") throw new Error(`${command.type}: ${show(r)}`); };
+  await run({ type: "account.create", account: { id: TAX, code: "2200", name: "Sales tax payable", type: "liability", statistical: false, activeFrom: "2020-01-01", dimensionRules: {} } });
+  await run({ type: "account.create", account: { id: OTHER, code: "4800", name: "Other income", type: "revenue", statistical: false, activeFrom: "2020-01-01", dimensionRules: {} } });
+  await run({ type: "party.create", party: { id: STATE, name: "State Department of Revenue", roles: [{ role: "supplier", controlAccountId: AP, termsDays: 20 }] } });
+  await run({ type: "taxCode.create", code: "SALES", name: "State and city sales tax", kind: "taxable", components: [
+    { id: "state", name: "State", authority: "State", accountId: TAX, rates: [{ from: "2026-01-01", rate: "0.0625" }], boxes: { base: "1", tax: "2" } },
+    { id: "city", name: "City", authority: "City", accountId: TAX, rates: [{ from: "2026-01-01", rate: "0.02" }], boxes: { tax: "3" } },
+  ] });
+  return { ...w, returns: new TaxReturnService(w.docs, w.engine) };
+}
+type W = Awaited<ReturnType<typeof setup>>;
+
+async function sell(w: W, kind: "invoice" | "credit_note", date: string, amount: string) {
+  const d = saved(await w.draft(kind, "sales", { header: { entityId: US, partyId: ACME, documentDate: date }, lines: [{ accountId: A.software, description: "Goods", quantity: "1", unitPrice: amount, taxCode: "SALES" }] }));
+  return saved(await w.service.approve(d.documentId, 1, MICHAEL));
+}
+function taxBalance(w: World): bigint {
+  const r = trialBalance(w.store, { entityIds: [US] }).find((x) => x.accountId === TAX);
+  return r ? r.debit - r.credit : 0n;
+}
+async function prepared(w: W, from: string, to: string): Promise<PreparedReturn> {
+  const p = await w.returns.prepare({ entityId: US, authorities: ["State", "City"], from, to });
+  if (p.status !== "prepared") throw new Error(show(p));
+  return p;
+}
+
+describe("the design's example: a return, a remittance and a late credit note", () => {
+  it("posts to the cent, locks the filed return, and keeps the tax account equal to the unremitted entries", async () => {
+    const w = await setup();
+    // "March": taxable sales of 5,000.00 at 6.25% state and 2% city.
+    await sell(w, "invoice", "2026-12-02", "3000.00");
+    await sell(w, "invoice", "2026-12-04", "2000.00");
+    expect(taxBalance(w)).toBe(-41250n);
+
+    const first = await prepared(w, "2026-12-01", "2026-12-10");
+    expect([first.amountDue, first.problems]).toEqual([41250n, []]);
+    expect(first.figures).toEqual({
+      "box.1": "500000", "box.2": "31250", "box.3": "10000",
+      "sales.base.taxable": "1000000", "sales.tax.City.city": "10000", "sales.tax.State.state": "31250",
+    });
+    const filed = await w.returns.file({ prepared: first, principalId: MICHAEL, filedOn: "2026-12-12", reference: "ST-2026-12A" });
+    expect(filed.status).toBe("filed");
+    expect(taxBalance(w)).toBe(-41250n); // filing posts nothing
+
+    // The remittance, less a 0.5% filing allowance: tax payable 412.50; payments in transit 410.44; other income 2.06.
+    const remit = await w.returns.remit({ key: "remit", principalId: MICHAEL, returnId: first.id, date: "2026-12-12", viaAccountId: TRANSIT, partyId: STATE, allowanceRate: "0.005", allowanceAccountId: OTHER });
+    if (remit.status !== "posted") throw new Error(show(remit));
+    expect(w.store.journal(remit.journalIds[0]!)!.lines.map((l) => [l.accountId, l.functionalAmount])).toEqual([[TAX, 41250n], [OTHER, -206n], [TRANSIT, -41044n]]);
+    expect(taxBalance(w)).toBe(0n);
+    expect(w.store.taxReturn(first.id)!.status).toBe("paid");
+
+    // "Apr 25": a credit note dated in the filed period, for 100.00 of goods.
+    await sell(w, "credit_note", "2026-12-08", "100.00");
+    expect(taxBalance(w)).toBe(825n); // owed back
+
+    // The filed return can't change: the same period prepares with nothing new in it, and can't be filed again.
+    const again = await prepared(w, "2026-12-01", "2026-12-10");
+    expect(again.lines.map((l) => l.adjustmentFor)).toEqual([undefined, undefined]);
+    expect((await w.returns.file({ prepared: again, principalId: MICHAEL, filedOn: "2026-12-13" })).status).toBe("refused");
+    expect(w.store.taxReturn(first.id)!.amountDue).toBe(41250n);
+
+    // The next return takes the credit note as an adjustment for the earlier period, reducing what is due.
+    const next = await prepared(w, "2026-12-11", "2026-12-20");
+    expect(next.lines.map((l) => [l.entry.authority, l.functional, l.adjustmentFor])).toEqual([["State", 625n, "2026-12-08"], ["City", 200n, "2026-12-08"]]);
+    expect([next.amountDue, next.figures.adjustments, next.problems]).toEqual([-825n, "-825", []]);
+    expect(checkInvariants(w.store)).toEqual([]);
+  });
+});
+
+describe("filing and paying a return like any posting", () => {
+  it("refuses a return whose tax account doesn't tie out, a second remittance, and an AI agent filing alone", async () => {
+    const w = await setup();
+    await sell(w, "invoice", "2026-12-02", "1000.00");
+    const p = await prepared(w, "2026-12-01", "2026-12-10");
+    // Someone posts straight to the tax account, outside any document.
+    expect((await w.engine.submit({ mode: "post", key: "stray", principalId: MICHAEL, source: { type: "manual_journal" },
+      journals: [{ entityId: US, effectiveDate: "2026-12-05", lines: [{ accountId: TAX, amount: 1000n }, { accountId: A.cash, amount: -1000n }] }] })).status).toBe("posted");
+    const bad = await prepared(w, "2026-12-01", "2026-12-10");
+    expect(bad.problems).toHaveLength(1);
+    expect((await w.returns.file({ prepared: bad, principalId: MICHAEL, filedOn: "2026-12-12" })).status).toBe("refused");
+    expect((await w.returns.file({ prepared: p, principalId: BOT, filedOn: "2026-12-12" })).status).toBe("proposed");
+  });
+
+  it("pays a return once, straight from the bank", async () => {
+    const w = await setup();
+    await sell(w, "invoice", "2026-12-02", "1000.00");
+    const p = await prepared(w, "2026-12-01", "2026-12-10");
+    expect((await w.returns.file({ prepared: p, principalId: MICHAEL, filedOn: "2026-12-11" })).status).toBe("filed");
+    expect((await w.returns.remit({ key: "r1", principalId: MICHAEL, returnId: p.id, date: "2026-12-11", viaAccountId: A.cash })).status).toBe("posted");
+    expect((await w.returns.remit({ key: "r2", principalId: MICHAEL, returnId: p.id, date: "2026-12-11", viaAccountId: A.cash })).status).toBe("refused");
+    expect(taxBalance(w)).toBe(0n);
+  });
+});

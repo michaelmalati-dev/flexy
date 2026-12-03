@@ -204,7 +204,13 @@ export class PostingEngine {
         ...settlements.flatMap((x) => [x.debitItemId, x.creditItemId]),
       ])].sort(),
       settlementIds: settlements.flatMap((x) => (x.releasesSettlementId ? [x.releasesSettlementId] : [])),
+      taxEntryIds: request.taxReturn?.action === "file" ? request.taxReturn.taxReturn.entryIds : [],
+      taxReturnIds: request.taxReturn ? [request.taxReturn.action === "file" ? request.taxReturn.taxReturn.id : request.taxReturn.returnId] : [],
     };
+    // A return locks its entity's tax, so it takes the entity's chain lock even when nothing posts.
+    if (request.taxReturn?.action === "file" && !plan.entityIds.includes(request.taxReturn.taxReturn.entityId)) {
+      plan.entityIds = [...plan.entityIds, request.taxReturn.taxReturn.entityId].sort();
+    }
     try {
       return await this.store.commit(plan, (tx) => {
         // The request key goes in first, under a unique constraint.
@@ -237,6 +243,17 @@ export class PostingEngine {
         }));
         recheck.push(...checkSettlements(tx, snapshot, settlements, opened));
         recheck.push(...checkTaxEntries(snapshot, request.taxEntries ?? []));
+        const tr = request.taxReturn;
+        if (tr?.action === "file") {
+          if (tx.taxReturn(tr.taxReturn.id)) recheck.push({ code: "TAX_RETURN_INVALID", message: "That return is already filed" });
+          for (const id of tr.taxReturn.entryIds) {
+            if (!tx.taxEntryExists(id)) recheck.push({ code: "TAX_RETURN_INVALID", message: `Tax entry ${id} doesn't exist` });
+            else if (tx.filedIn(id)) recheck.push({ code: "TAX_ENTRY_FILED", message: "An entry in this return was filed in another while it was prepared; prepare it again" });
+          }
+        } else if (tr?.action === "remit") {
+          const r = tx.taxReturn(tr.returnId);
+          if (!r || r.status !== "filed") recheck.push({ code: "TAX_RETURN_INVALID", message: r ? "That return is already paid" : "No such return" });
+        }
         if (recheck.length > 0) return { status: "refused", errors: recheck } as const;
 
         const postingId = uuidv7();
@@ -268,6 +285,8 @@ export class PostingEngine {
         // Open items go in before the settlements that pair them.
         for (const item of newItems) tx.addOpenItem(item);
         // The journals are appended above, so item balances already include their lines.
+        if (request.taxReturn?.action === "file") tx.addTaxReturn(request.taxReturn.taxReturn);
+        if (request.taxReturn?.action === "remit") tx.markTaxReturnPaid(request.taxReturn.returnId, postingId);
         for (const { journal, ...e } of request.taxEntries ?? []) {
           tx.addTaxEntry({ ...e, postingId, journalId: journal === undefined ? undefined : journalIds[journal] });
         }

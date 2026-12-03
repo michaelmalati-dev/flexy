@@ -4,7 +4,7 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, describe, expect, it } from "vitest";
 import { checkInvariants, verifyChains, type SetupCommand } from "@flexy/ledger";
-import { DocumentService, PaymentService } from "@flexy/documents";
+import { DocumentService, PaymentService, TaxReturnService } from "@flexy/documents";
 import { PgDocumentStore, allocateNumber } from "../src";
 import { DATABASE_URL, newOrg, scratchDatabase, type Org } from "./support";
 
@@ -319,6 +319,45 @@ if (!DATABASE_URL) {
       const reader = await o.store.reader();
       const setup = await o.store.setup();
       expect(checkInvariants(Object.assign(reader, { account: (id: string) => setup.account(id) }))).toEqual([]);
+    });
+
+    it("files and pays a tax return on Postgres; its entries can't be filed twice or changed", async () => {
+      const o = await newOrg(db.pool);
+      await withParties(o);
+      const tax = randomUUID();
+      const run = async (key: string, command: SetupCommand) => {
+        const r = await o.commands.execute({ key, principalId: o.ids.michael!, command });
+        if (r.status !== "done") throw new Error(JSON.stringify(r));
+      };
+      await run("acct-tax", { type: "account.create", account: { id: tax, code: "2200", name: "Sales tax payable", type: "liability", statistical: false, activeFrom: "2020-01-01", dimensionRules: {} } });
+      await run("tc", { type: "taxCode.create", code: "SALES", name: "State and city", kind: "taxable", components: [
+        { id: "state", name: "State", authority: "State", accountId: tax, rates: [{ from: "2026-01-01", rate: "0.0625" }] },
+        { id: "city", name: "City", authority: "City", accountId: tax, rates: [{ from: "2026-01-01", rate: "0.02" }] }] });
+      const docs = new PgDocumentStore(db.pool, o.orgId);
+      const service = new DocumentService(docs, o.engine);
+      const returns = new TaxReturnService(docs, o.engine);
+      const d = await service.saveDraft({ kind: "invoice", direction: "sales", principalId: o.ids.michael!, header: { entityId: o.ids.us!, partyId: ids.acme, documentDate: "2026-12-03" }, lines: [{ accountId: o.ids.software!, description: "Work", quantity: "1", unitPrice: "5000.00", taxCode: "SALES" }] });
+      if (d.status !== "saved") throw new Error(JSON.stringify(d));
+      await service.approve(d.documentId, 1, o.ids.michael!);
+      const p = await returns.prepare({ entityId: o.ids.us!, authorities: ["State", "City"], from: "2026-12-01", to: "2026-12-10" });
+      if (p.status !== "prepared") throw new Error(JSON.stringify(p));
+      expect([p.amountDue, p.problems]).toEqual([41250n, []]);
+      const [f1, f2] = await Promise.all([
+        returns.file({ prepared: p, principalId: o.ids.michael!, filedOn: "2026-12-12" }),
+        returns.file({ prepared: p, principalId: o.ids.michael!, filedOn: "2026-12-12" }),
+      ]);
+      expect([f1.status, f2.status]).toEqual(["filed", "filed"]); // one filing; the retry replays it
+      const paid = await returns.remit({ key: "remit", principalId: o.ids.michael!, returnId: p.id, date: "2026-12-12", viaAccountId: o.ids.cash! });
+      expect(paid.status).toBe("posted");
+      expect((await docs.loadTaxReturn(p.id))).toMatchObject({ status: "paid", amountDue: 41250n });
+      expect(await docs.accountBalance(o.ids.us!, tax)).toBe(0n);
+      for (const sql of ["update tax_return set amount_due = 1 where org_id = $1", "delete from tax_return_entry where org_id = $1", "update tax_return set status = 'filed' where org_id = $1"]) {
+        let error = "";
+        try { await db.pool.query(sql, [o.orgId]); } catch (e) { error = (e as Error).message; }
+        expect(error).toMatch(/APPEND_ONLY/);
+      }
+      const { rows } = await db.pool.query("select count(*)::int as n from tax_return_entry where org_id = $1", [o.orgId]);
+      expect(rows[0]!.n).toBe(2);
     });
 
     it("refuses at the database a control-account line that names no item", async () => {

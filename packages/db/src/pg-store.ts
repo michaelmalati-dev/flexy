@@ -14,7 +14,7 @@
 
 import {
   InMemoryLedgerStore, normalizeDecimal,
-  type AuditEntry, type BalanceRow, type ChainHead, type CommitPlan, type CommitTx, type DocumentState, type Id, type ItemBalance, type LedgerReader, type OpenItem, type Settlement, type TaxCode, type TaxEntry,
+  type AuditEntry, type BalanceRow, type ChainHead, type CommitPlan, type CommitTx, type DocumentState, type Id, type ItemBalance, type LedgerReader, type OpenItem, type Settlement, type TaxCode, type TaxEntry, type TaxReturn,
   type LedgerSetup, type LedgerStore, type PostedJournal, type PostedLine, type PostingRecord,
   type PartyRole, type Proposal, type Rate, type SetupChange,
 } from "@flexy/ledger";
@@ -179,6 +179,19 @@ export class PgLedgerStore implements LedgerStore {
       const released = new Set((await client.query(
         "select releases_settlement_id from settlement where org_id = $1 and releases_settlement_id = any($2::uuid[])",
         [this.orgId, plan.settlementIds ?? []])).rows.map((r) => str(r.releases_settlement_id)));
+      // Tax entries a return files, and returns a commit files or pays, read under the entity lock.
+      const filedEntries = new Map<Id, Id>();
+      const existingEntries = new Set<Id>();
+      if (plan.taxEntryIds?.length) {
+        const { rows } = await client.query(
+          `select e.id, r.return_id from tax_entry e left join tax_return_entry r on r.entry_id = e.id
+            where e.org_id = $1 and e.id = any($2::uuid[])`, [this.orgId, plan.taxEntryIds]);
+        for (const r of rows) {
+          existingEntries.add(str(r.id));
+          if (r.return_id) filedEntries.set(str(r.id), str(r.return_id));
+        }
+      }
+      const returns = new Map((await loadTaxReturns(client, this.orgId, "and id = any($2::uuid[]) for update", [plan.taxReturnIds ?? []])).map((r) => [r.id, r]));
       const commands = new Map<string, AuditEntry>();
       if (plan.commandKey) {
         const [prior] = await loadAudit(client, this.orgId, "and key_scope = $2 and request_key = $3",
@@ -199,6 +212,8 @@ export class PgLedgerStore implements LedgerStore {
         openItems: [] as OpenItem[],
         settlements: [] as Settlement[],
         taxEntries: [] as TaxEntry[],
+        returns: [] as TaxReturn[],
+        paid: [] as { id: Id; postingId: Id }[],
       };
       const tx: CommitTx = Object.assign(Object.create(setup) as LedgerSetup, {
         findPosting: (keyScope: string, key: string) => postings.get(keyOf(keyScope, key)),
@@ -272,7 +287,25 @@ export class PgLedgerStore implements LedgerStore {
         },
         settlement: (id: Id) => settlements.get(id),
         isReleased: (id: Id) => released.has(id),
-        addTaxEntry: (e: TaxEntry) => { writes.taxEntries.push(e); },
+        addTaxEntry: (e: TaxEntry) => { writes.taxEntries.push(e); existingEntries.add(e.id); },
+        filedIn: (entryId: Id) => filedEntries.get(entryId),
+        taxEntryExists: (entryId: Id) => existingEntries.has(entryId),
+        taxReturn: (id: Id) => returns.get(id),
+        addTaxReturn: (r: TaxReturn) => {
+          if (returns.has(r.id)) throw new Error("Unique violation: tax return already filed");
+          for (const e of r.entryIds) {
+            if (filedEntries.has(e)) throw new Error("Unique violation: tax entry already filed");
+            filedEntries.set(e, r.id);
+          }
+          returns.set(r.id, r);
+          writes.returns.push(r);
+        },
+        markTaxReturnPaid: (id: Id, postingId: Id) => {
+          const r = returns.get(id);
+          if (!r || r.status !== "filed") throw new Error("Unique violation: return already paid");
+          returns.set(id, { ...r, status: "paid", remittancePostingId: postingId });
+          writes.paid.push({ id, postingId });
+        },
         addSettlement: (st: Settlement) => {
           if (settlements.has(st.id)) throw new Error("Unique violation: settlement already exists");
           if (st.releasesSettlementId) {
@@ -311,6 +344,18 @@ export class PgLedgerStore implements LedgerStore {
           [e.id, this.orgId, e.entityId, e.documentId ?? null, e.postingId, e.journalId ?? null, e.journalId ? e.lineNo ?? null : null, e.taxCode,
            e.componentId ?? null, e.authority ?? null, e.direction, e.kind, e.rate ?? null, e.currency, String(e.base), String(e.tax),
            e.nonRecoverable === undefined ? null : String(e.nonRecoverable), e.taxDate, e.boxes ? toJson(e.boxes) : null]);
+      }
+      for (const r of writes.returns) {
+        await client.query(
+          `insert into tax_return (id, org_id, entity_id, authorities, period_from, period_to, status, amount_due, figures, filed_by, filed_on, reference)
+           values ($1, $2, $3, $4::text[], $5, $6, 'filed', $7, $8::jsonb, $9, $10, $11)`,
+          [r.id, this.orgId, r.entityId, [...r.authorities], r.from, r.to, String(r.amountDue), JSON.stringify(r.figures), r.filedBy, r.filedOn, r.reference ?? null]);
+        for (const e of r.entryIds) {
+          await client.query("insert into tax_return_entry (entry_id, return_id, org_id) values ($1, $2, $3)", [e, r.id, this.orgId]);
+        }
+      }
+      for (const p of writes.paid) {
+        await client.query("update tax_return set status = 'paid', remittance_posting_id = $3 where org_id = $1 and id = $2", [this.orgId, p.id, p.postingId]);
       }
       // Settlements after the journals their currency differences point to.
       for (const st of writes.settlements) {
@@ -694,6 +739,19 @@ export async function loadTaxEntries(c: SqlClient, orgId: Id, where: string, par
     direction: r.direction as TaxEntry["direction"], kind: r.kind as TaxEntry["kind"], rate: r.rate === null ? undefined : normalizeDecimal(str(r.rate)),
     currency: str(r.currency).trim(), base: big(r.base), tax: big(r.tax), nonRecoverable: r.non_recoverable === null ? undefined : big(r.non_recoverable),
     taxDate: str(r.tax_date), boxes: r.boxes === null ? undefined : fromJson(str(r.boxes)),
+  }));
+}
+
+export async function loadTaxReturns(c: SqlClient, orgId: Id, where: string, params: unknown[]): Promise<TaxReturn[]> {
+  const { rows } = await c.query(
+    `select id, entity_id, to_json(authorities) as authorities, period_from::text, period_to::text, status, amount_due, figures::text as figures,
+            filed_by, filed_on::text, reference, remittance_posting_id,
+            (select to_json(coalesce(array_agg(entry_id order by entry_id), '{}')) from tax_return_entry e where e.return_id = tax_return.id) as entry_ids
+       from tax_return where org_id = $1 ${where}`, [orgId, ...params]);
+  return rows.map((r): TaxReturn => ({
+    id: str(r.id), entityId: str(r.entity_id), authorities: r.authorities as string[], from: str(r.period_from), to: str(r.period_to),
+    status: r.status as TaxReturn["status"], entryIds: r.entry_ids as string[], amountDue: big(r.amount_due), figures: fromJson(str(r.figures)),
+    filedBy: str(r.filed_by), filedOn: str(r.filed_on), reference: opt(r.reference), remittancePostingId: opt(r.remittance_posting_id),
   }));
 }
 

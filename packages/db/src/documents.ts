@@ -3,13 +3,13 @@
 // document loses cleanly. Numbers come from a locked sequence row, so they
 // stay gapless under concurrency.
 
-import type { Id, LedgerSetup, PostedJournal, Settlement, TaxEntry } from "@flexy/ledger";
+import type { Id, LedgerSetup, PostedJournal, Settlement, TaxEntry, TaxReturn } from "@flexy/ledger";
 import type {
   DocumentRecord, DocumentStatus, DocumentStore, DocumentVersion, OpenItemBalance, OpenItemFilter,
 } from "@flexy/documents";
 import { fromJson, toJson } from "./json";
 import {
-  OPEN_ITEM_COLUMNS, loadItemBalances, loadJournals, loadSettlements, loadSetup, loadTaxEntries, toOpenItem, type SqlClient, type SqlPool,
+  OPEN_ITEM_COLUMNS, loadItemBalances, loadJournals, loadSettlements, loadSetup, loadTaxEntries, loadTaxReturns, toOpenItem, type SqlClient, type SqlPool,
 } from "./pg-store";
 
 type Row = Record<string, unknown>;
@@ -124,6 +124,35 @@ export class PgDocumentStore implements DocumentStore {
 
   taxEntriesFor(documentId: Id): Promise<TaxEntry[]> {
     return this.tx((c) => loadTaxEntries(c, this.orgId, "and document_id = $2", [documentId]), true);
+  }
+
+  taxEntriesForEntity(entityId: Id): Promise<TaxEntry[]> {
+    return this.tx((c) => loadTaxEntries(c, this.orgId, "and entity_id = $2", [entityId]), true);
+  }
+
+  filedTaxEntryIds(entityId: Id): Promise<Set<Id>> { return this.returnEntries(entityId, false); }
+  paidTaxEntryIds(entityId: Id): Promise<Set<Id>> { return this.returnEntries(entityId, true); }
+
+  loadTaxReturn(id: Id): Promise<TaxReturn | undefined> {
+    return this.tx(async (c) => (await loadTaxReturns(c, this.orgId, "and id = $2", [id]))[0], true);
+  }
+
+  accountBalance(entityId: Id, accountId: Id): Promise<bigint> {
+    return this.tx(async (c) => {
+      const { rows } = await c.query(
+        `select coalesce(sum(functional_debit - functional_credit), 0)::text as v from balance_cache
+          where org_id = $1 and entity_id = $2 and account_id = $3`, [this.orgId, entityId, accountId]);
+      return BigInt(String(rows[0]!.v));
+    }, true);
+  }
+
+  private returnEntries(entityId: Id, paidOnly: boolean): Promise<Set<Id>> {
+    return this.tx(async (c) => {
+      const { rows } = await c.query(
+        `select e.entry_id from tax_return_entry e join tax_return r on r.id = e.return_id
+          where r.org_id = $1 and r.entity_id = $2 and ($3::boolean is false or r.status = 'paid')`, [this.orgId, entityId, paidOnly]);
+      return new Set(rows.map((r) => String(r.entry_id)));
+    }, true);
   }
 
   settlementsFor(itemId: Id): Promise<Settlement[]> {
