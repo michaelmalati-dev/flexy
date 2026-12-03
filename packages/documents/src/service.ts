@@ -270,7 +270,7 @@ function postingPlan(s: LedgerSetup, r: DocumentRecord, v: DocumentVersion): Pla
 function abs(x: bigint): bigint { return x < 0n ? -x : x; }
 
 /** A stable UUID-shaped ID from a name (version 8, the custom variant). */
-function derivedUuid(name: string): string {
+export function derivedUuid(name: string): string {
   const h = sha256Hex(name);
   const variant = ((parseInt(h[16]!, 16) & 0x3) | 0x8).toString(16);
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-8${h.slice(13, 16)}-${variant}${h.slice(17, 20)}-${h.slice(20, 32)}`;

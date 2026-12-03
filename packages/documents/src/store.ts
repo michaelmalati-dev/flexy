@@ -1,4 +1,4 @@
-import type { Id, InMemoryLedgerStore, LedgerSetup, OpenItem, PostedJournal } from "@flexy/ledger";
+import type { Id, InMemoryLedgerStore, LedgerSetup, OpenItem, PostedJournal, Settlement } from "@flexy/ledger";
 import type { DocumentRecord, DocumentStatus, DocumentVersion } from "./model";
 
 /** An open item with what was owed and what is still open, worked out from the ledger lines that name it. */
@@ -6,8 +6,18 @@ export interface OpenItemBalance {
   item: OpenItem;
   /** The amount the document opened, in the item's currency. Signed: receivable positive, payable negative. */
   original: bigint;
-  /** What is still open after every later line naming the item (reversals now; settlements from slice 3). */
+  /** What is still open in the item's currency: every line naming it, less its settlements. */
   open: bigint;
+  /** The same in home currency. */
+  openFunctional: bigint;
+}
+
+/** Which open items to read. */
+export interface OpenItemFilter {
+  ids?: readonly Id[];
+  documentId?: Id;
+  entityId?: Id;
+  partyId?: Id;
 }
 
 /**
@@ -34,6 +44,11 @@ export interface DocumentStore {
   loadJournal(id: Id): Promise<PostedJournal | undefined>;
   /** The open items a document opened, with their balances. */
   openItemsFor(documentId: Id): Promise<OpenItemBalance[]>;
+  /** Open items with their balances, in the order they were opened. */
+  openItems(filter: OpenItemFilter): Promise<OpenItemBalance[]>;
+  loadSettlement(id: Id): Promise<Settlement | undefined>;
+  /** Every settlement and release naming an item, oldest first. */
+  settlementsFor(itemId: Id): Promise<Settlement[]>;
 }
 
 type StaticPart = Omit<DocumentRecord, "status" | "currentVersion" | "number" | "journalIds" | "eventCount">;
@@ -82,8 +97,19 @@ export class InMemoryDocumentStore implements DocumentStore {
 
   async loadJournal(id: Id) { return this.ledger.journal(id); }
 
-  async openItemsFor(documentId: Id): Promise<OpenItemBalance[]> {
-    return openItemBalances(this.ledger.allOpenItems().filter((i) => i.documentId === documentId), this.ledger.allJournals());
+  async openItemsFor(documentId: Id): Promise<OpenItemBalance[]> { return this.openItems({ documentId }); }
+
+  async openItems(f: OpenItemFilter): Promise<OpenItemBalance[]> {
+    const items = this.ledger.allOpenItems().filter((i) =>
+      (!f.ids || f.ids.includes(i.id)) && (!f.documentId || i.documentId === f.documentId)
+      && (!f.entityId || i.entityId === f.entityId) && (!f.partyId || i.partyId === f.partyId));
+    return openItemBalances(items, this.ledger.allJournals(), this.ledger.allSettlements());
+  }
+
+  async loadSettlement(id: Id) { return this.ledger.settlement(id); }
+
+  async settlementsFor(itemId: Id) {
+    return this.ledger.allSettlements().filter((x) => x.debitItemId === itemId || x.creditItemId === itemId);
   }
 
   private record(id: Id): DocumentRecord | undefined {
@@ -98,18 +124,35 @@ export class InMemoryDocumentStore implements DocumentStore {
 }
 
 /**
- * Balances worked out from the lines that name each item: the first line is
- * what the document opened; every line after it moves what is still open.
+ * Balances worked out from the lines that name each item and its
+ * settlements: the first line is what was opened; every later line and
+ * every settlement moves what is still open. Nothing is stored.
  */
-export function openItemBalances(items: readonly OpenItem[], journals: readonly PostedJournal[]): OpenItemBalance[] {
-  const byItem = new Map<Id, bigint[]>();
+export function openItemBalances(
+  items: readonly OpenItem[], journals: readonly PostedJournal[], settlements: readonly Settlement[] = [],
+): OpenItemBalance[] {
+  const wanted = new Set(items.map((i) => i.id));
+  const acc = new Map<Id, { original?: bigint; open: bigint; openFunctional: bigint }>();
+  const at = (id: Id) => {
+    let a = acc.get(id);
+    if (!a) { a = { open: 0n, openFunctional: 0n }; acc.set(id, a); }
+    return a;
+  };
   for (const j of journals) {
     for (const l of j.lines) {
-      if (l.subledgerRecordId) byItem.set(l.subledgerRecordId, [...(byItem.get(l.subledgerRecordId) ?? []), l.txAmount]);
+      if (!l.subledgerRecordId || !wanted.has(l.subledgerRecordId)) continue;
+      const a = at(l.subledgerRecordId);
+      if (a.original === undefined) a.original = l.txAmount;
+      a.open += l.txAmount;
+      a.openFunctional += l.functionalAmount;
     }
   }
+  for (const st of settlements) {
+    if (wanted.has(st.debitItemId)) { const a = at(st.debitItemId); a.open -= st.amount; a.openFunctional -= st.functionalAmount; }
+    if (wanted.has(st.creditItemId)) { const a = at(st.creditItemId); a.open += st.amount; a.openFunctional += st.functionalAmount; }
+  }
   return items.map((item) => {
-    const amounts = byItem.get(item.id) ?? [];
-    return { item, original: amounts[0] ?? 0n, open: amounts.reduce((a, b) => a + b, 0n) };
+    const a = acc.get(item.id);
+    return { item, original: a?.original ?? 0n, open: a?.open ?? 0n, openFunctional: a?.openFunctional ?? 0n };
   });
 }

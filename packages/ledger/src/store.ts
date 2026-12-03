@@ -1,5 +1,5 @@
 import type {
-  Account, AuditEntry, Book, DocumentState, OpenItem, BookLayer, Currency, Dimension, DimensionValue, Entity, FiscalCalendar, FiscalPeriod, Id, IsoDate,
+  Account, AuditEntry, Book, DocumentState, ItemBalance, OpenItem, Settlement, BookLayer, Currency, Dimension, DimensionValue, Entity, FiscalCalendar, FiscalPeriod, Id, IsoDate,
   Item, Organization, Party, PeriodStatus, PostedJournal, PostingRecord, Principal, Proposal, Rate, ReopenRequest, SetupChange,
 } from "./model";
 
@@ -86,6 +86,8 @@ export interface CommitPlan {
   documentIds?: readonly Id[] | undefined;
   /** Open items the commit's lines name. */
   openItemIds?: readonly Id[] | undefined;
+  /** Settlements the commit releases, loaded under the locks. */
+  settlementIds?: readonly Id[] | undefined;
   /** Number sequences the commit may draw from, per locked document's entity. */
   numberKeys?: readonly string[] | undefined;
 }
@@ -115,6 +117,12 @@ export interface CommitTx extends LedgerSetup {
   allocateNumber(entityId: Id, key: string): number;
   openItem(id: Id): OpenItem | undefined;
   addOpenItem(item: OpenItem): void;
+  /** What is open on an item as committed: its lines less its settlements. */
+  itemBalance(id: Id): ItemBalance;
+  settlement(id: Id): Settlement | undefined;
+  /** Whether a release already names this settlement. */
+  isReleased(settlementId: Id): boolean;
+  addSettlement(settlement: Settlement): void;
 }
 
 export interface LedgerStore {

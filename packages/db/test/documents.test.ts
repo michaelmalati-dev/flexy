@@ -4,7 +4,7 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, describe, expect, it } from "vitest";
 import { checkInvariants, verifyChains, type SetupCommand } from "@flexy/ledger";
-import { DocumentService } from "@flexy/documents";
+import { DocumentService, PaymentService } from "@flexy/documents";
 import { PgDocumentStore, allocateNumber } from "../src";
 import { DATABASE_URL, newOrg, scratchDatabase, type Org } from "./support";
 
@@ -134,6 +134,63 @@ if (!DATABASE_URL) {
                 (select sum(x.functional_amount)::text from journal_line x where x.org_id = $1 and x.subledger_record_id is not null) as items
            from journal_line l where l.org_id = $1 and l.account_id = $2`, [o.orgId, o.ids.receivables]);
       expect(rows[0]).toEqual({ ledger: "50000", items: "50000" });
+    });
+
+    it("posts worked example 3 on Postgres: a euro bill paid from sterling, the loss on the bill's item, the bank's rate", async () => {
+      const o = await newOrg(db.pool);
+      await withParties(o);
+      const fx = randomUUID(), transit = randomUUID();
+      for (const [id, code, name, extra] of [[fx, "7900", "Realized currency gains and losses", {}], [transit, "1050", "Payments in transit", { controlSubledger: "payments_in_transit" }]] as const) {
+        const r = await o.commands.execute({ key: `acct-${code}`, principalId: o.ids.michael!, command: { type: "account.create", account: { id, code, name, type: id === fx ? "expense" : "asset", statistical: false, activeFrom: "2020-01-01", dimensionRules: {}, ...extra } } });
+        if (r.status !== "done") throw new Error(JSON.stringify(r));
+      }
+      const docs = new PgDocumentStore(db.pool, o.orgId);
+      const service = new DocumentService(docs, o.engine);
+      const payments = new PaymentService(docs, o.engine, { realizedFxAccountId: fx });
+      const bill = await service.saveDraft({ kind: "invoice", direction: "purchase", principalId: o.ids.michael!, header: { entityId: o.ids.uk!, partyId: ids.paperco, documentDate: "2026-12-03", currency: "EUR" }, lines: [{ accountId: o.ids.supplies!, description: "Paper", quantity: "1", unitPrice: "1200.00" }] });
+      if (bill.status !== "saved") throw new Error(JSON.stringify(bill));
+      expect((await service.approve(bill.documentId, 1, o.ids.michael!)).status).toBe("saved");
+      const billItem = (await docs.openItemsFor(bill.documentId))[0]!.item.id;
+
+      const pay = { key: "eur-pay", principalId: o.ids.michael!, entityId: o.ids.uk!, partyId: ids.paperco, role: "supplier" as const, direction: "out" as const,
+        date: "2026-12-10", currency: "EUR", amount: "1200.00", via: { accountId: transit, amount: "1020.00" }, applications: [{ itemId: billItem, amount: "1200.00" }] };
+      const [p1, p2] = await Promise.all([payments.record(pay), payments.record(pay)]);
+      if (p1.status !== "posted" || p2.status !== "posted") throw new Error(JSON.stringify([p1.status, p2.status]));
+      const lines = async (ids: readonly string[]) => Promise.all(ids.map(async (id) => (await docs.loadJournal(id))!.lines.map((l) => [l.accountId, l.functionalAmount])));
+      expect(await lines(p1.journalIds)).toEqual([[[ids.ap, 102000n], [transit, -102000n]], [[fx, 1800n], [ids.ap, -1800n]]]);
+      expect((await service.settlementState(bill.documentId))!.state).toBe("paid");
+
+      const transitItem = p1.itemIds.find((id) => id !== p1.itemIds[0])!;
+      const cleared = await payments.clear({ key: "bank", principalId: o.ids.michael!, itemId: transitItem, bankAccountId: o.ids.cash!, bankAmount: "1021.50", date: "2026-12-12" });
+      if (cleared.status !== "posted") throw new Error(JSON.stringify(cleared));
+      expect(await lines(cleared.journalIds)).toEqual([[[transit, 102000n], [fx, 150n], [o.ids.cash, -102150n]]]);
+
+      // Released, the bill reopens and the loss reverses; a second release is refused.
+      const settlementId = p1.settlementIds[0]!;
+      expect((await payments.release({ key: "undo", principalId: o.ids.michael!, settlementId, date: "2026-12-14" })).status).toBe("posted");
+      expect((await payments.release({ key: "undo-2", principalId: o.ids.michael!, settlementId, date: "2026-12-14" })).status).toBe("refused");
+      expect((await service.settlementState(bill.documentId))!.state).toBe("unpaid");
+      expect((await docs.settlementsFor(billItem)).map((x) => x.amount)).toEqual([120000n, -120000n]);
+
+      // From the stored rows alone: chains hold, every control account equals its items' open value.
+      const reader = await o.store.reader();
+      const setup = await o.store.setup();
+      expect(checkInvariants(Object.assign(reader, { account: (id: string) => setup.account(id) }))).toEqual([]);
+      expect(verifyChains(reader.allJournals()).ok).toBe(true);
+      const { rows } = await db.pool.query(
+        `select a.id, coalesce(sum(l.functional_amount), 0)::text as ledger,
+                (select coalesce(sum(x.fn), 0)::text from (
+                   select l2.functional_amount as fn from journal_line l2 where l2.org_id = $1 and l2.account_id = a.id and l2.subledger_record_id is not null
+                   union all select -s.functional_amount from settlement s join open_item i on i.id = s.debit_item_id where s.org_id = $1 and i.control_account_id = a.id
+                   union all select s.functional_amount from settlement s join open_item i on i.id = s.credit_item_id where s.org_id = $1 and i.control_account_id = a.id) x) as items
+           from account a left join journal_line l on l.account_id = a.id and l.org_id = $1
+          where a.org_id = $1 and a.control_subledger is not null group by a.id`, [o.orgId]);
+      for (const r of rows) expect(r.ledger).toBe(r.items);
+      for (const sql of ["update settlement set amount = 1", "delete from settlement"]) {
+        let error = "";
+        try { await db.pool.query(`${sql} where org_id = $1`, [o.orgId]); } catch (e) { error = (e as Error).message; }
+        expect(error).toMatch(/APPEND_ONLY/);
+      }
     });
 
     it("refuses at the database a control-account line that names no item", async () => {

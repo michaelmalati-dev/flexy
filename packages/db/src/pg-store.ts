@@ -14,7 +14,7 @@
 
 import {
   InMemoryLedgerStore, normalizeDecimal,
-  type AuditEntry, type BalanceRow, type ChainHead, type CommitPlan, type CommitTx, type DocumentState, type Id, type LedgerReader, type OpenItem,
+  type AuditEntry, type BalanceRow, type ChainHead, type CommitPlan, type CommitTx, type DocumentState, type Id, type ItemBalance, type LedgerReader, type OpenItem, type Settlement,
   type LedgerSetup, type LedgerStore, type PostedJournal, type PostedLine, type PostingRecord,
   type PartyRole, type Proposal, type Rate, type SetupChange,
 } from "@flexy/ledger";
@@ -173,6 +173,12 @@ export class PgLedgerStore implements LedgerStore {
         }
       }
       const openItems = new Map((await loadOpenItems(client, this.orgId, plan.openItemIds ?? [])).map((i) => [i.id, i]));
+      // What is open on each item, read under the entity locks taken above.
+      const itemTotals = await loadItemBalances(client, this.orgId, plan.openItemIds ?? []);
+      const settlements = new Map((await loadSettlements(client, this.orgId, "and id = any($2::uuid[])", [plan.settlementIds ?? []])).map((x) => [x.id, x]));
+      const released = new Set((await client.query(
+        "select releases_settlement_id from settlement where org_id = $1 and releases_settlement_id = any($2::uuid[])",
+        [this.orgId, plan.settlementIds ?? []])).rows.map((r) => str(r.releases_settlement_id)));
       const commands = new Map<string, AuditEntry>();
       if (plan.commandKey) {
         const [prior] = await loadAudit(client, this.orgId, "and key_scope = $2 and request_key = $3",
@@ -190,6 +196,7 @@ export class PgLedgerStore implements LedgerStore {
         setup: [] as SetupChange[],
         documents: new Map<Id, DocumentState>(),
         openItems: [] as OpenItem[],
+        settlements: [] as Settlement[],
       };
       const tx: CommitTx = Object.assign(Object.create(setup) as LedgerSetup, {
         findPosting: (keyScope: string, key: string) => postings.get(keyOf(keyScope, key)),
@@ -253,6 +260,21 @@ export class PgLedgerStore implements LedgerStore {
           openItems.set(item.id, item);
           writes.openItems.push(item);
         },
+        itemBalance: (id: Id): ItemBalance => {
+          if (!(plan.openItemIds ?? []).includes(id)) throw new Error("That open item was not loaded for this commit");
+          return { ...(itemTotals.get(id) ?? { tx: 0n, functional: 0n }) };
+        },
+        settlement: (id: Id) => settlements.get(id),
+        isReleased: (id: Id) => released.has(id),
+        addSettlement: (st: Settlement) => {
+          if (settlements.has(st.id)) throw new Error("Unique violation: settlement already exists");
+          if (st.releasesSettlementId) {
+            if (released.has(st.releasesSettlementId)) throw new Error("Unique violation: settlement already released");
+            released.add(st.releasesSettlementId);
+          }
+          settlements.set(st.id, st);
+          writes.settlements.push(st);
+        },
       });
 
       const result = work(tx);
@@ -267,12 +289,22 @@ export class PgLedgerStore implements LedgerStore {
       // Open items go before the lines that name them.
       for (const i of writes.openItems) {
         await client.query(
-          `insert into open_item (id, org_id, entity_id, party_id, control_account_id, subledger, currency, document_id, due_date, opened_on)
-           values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+          `insert into open_item (id, org_id, entity_id, party_id, control_account_id, subledger, currency, document_id, due_date,
+                                  opened_on, kind, reference)
+           values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
           [i.id, this.orgId, i.entityId, i.partyId, i.controlAccountId, i.subledger, i.currency, i.documentId ?? null,
-           i.dueDate ?? null, i.openedOn]);
+           i.dueDate ?? null, i.openedOn, i.kind ?? null, i.reference ?? null]);
       }
       for (const j of writes.journals) await insertJournal(client, this.orgId, j);
+      // Settlements after the journals their currency differences point to.
+      for (const st of writes.settlements) {
+        await client.query(
+          `insert into settlement (id, org_id, entity_id, type, debit_item_id, credit_item_id, amount, functional_amount,
+                                   settlement_date, releases_settlement_id, posting_id, difference_journal_id, recorded_at)
+           values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
+          [st.id, this.orgId, st.entityId, st.type, st.debitItemId, st.creditItemId, String(st.amount), String(st.functionalAmount),
+           st.date, st.releasesSettlementId ?? null, st.postingId, st.differenceJournalId ?? null, st.recordedAt]);
+      }
       for (const seq of sequences.values()) {
         if (seq.value !== seq.start) {
           await client.query("update number_sequence set last_value = $3 where entity_id = $1 and key = $2",
@@ -584,12 +616,14 @@ export async function loadJournals(c: SqlClient, orgId: Id, ids: readonly Id[]):
   return ids.flatMap((id) => (byId.has(id) ? [byId.get(id)!] : []));
 }
 
+export const OPEN_ITEM_COLUMNS = `id, entity_id, party_id, control_account_id, subledger, currency, document_id, due_date::text,
+                                  opened_on::text, kind, reference`;
+
 /** Open items by ID. */
 export async function loadOpenItems(c: SqlClient, orgId: Id, ids: readonly Id[]): Promise<OpenItem[]> {
   if (!ids.length) return [];
   const { rows } = await c.query(
-    `select id, entity_id, party_id, control_account_id, subledger, currency, document_id, due_date::text, opened_on::text
-       from open_item where org_id = $1 and id = any($2::uuid[])`, [orgId, ids]);
+    `select ${OPEN_ITEM_COLUMNS} from open_item where org_id = $1 and id = any($2::uuid[])`, [orgId, ids]);
   return rows.map(toOpenItem);
 }
 
@@ -597,8 +631,39 @@ export function toOpenItem(r: Record<string, unknown>): OpenItem {
   return {
     id: str(r.id), entityId: str(r.entity_id), partyId: str(r.party_id), controlAccountId: str(r.control_account_id),
     subledger: str(r.subledger), currency: str(r.currency).trim(), documentId: opt(r.document_id),
-    dueDate: opt(r.due_date), openedOn: str(r.opened_on),
+    dueDate: opt(r.due_date), openedOn: str(r.opened_on), kind: opt(r.kind), reference: opt(r.reference),
   };
+}
+
+/** What is open on each item: the lines naming it, less its settlements. */
+export async function loadItemBalances(c: SqlClient, orgId: Id, ids: readonly Id[]): Promise<Map<Id, ItemBalance>> {
+  const out = new Map<Id, ItemBalance>();
+  if (!ids.length) return out;
+  const { rows } = await c.query(
+    `with moves as (
+       select subledger_record_id as item_id, tx_amount as tx, functional_amount as fn
+         from journal_line where org_id = $1 and subledger_record_id = any($2::uuid[])
+       union all
+       select debit_item_id, -amount, -functional_amount from settlement where org_id = $1 and debit_item_id = any($2::uuid[])
+       union all
+       select credit_item_id, amount, functional_amount from settlement where org_id = $1 and credit_item_id = any($2::uuid[]))
+     select item_id, sum(tx)::text as tx, sum(fn)::text as fn from moves group by item_id`, [orgId, ids]);
+  for (const r of rows) out.set(str(r.item_id), { tx: big(r.tx), functional: big(r.fn) });
+  return out;
+}
+
+export async function loadSettlements(c: SqlClient, orgId: Id, where: string, params: unknown[]): Promise<Settlement[]> {
+  const { rows } = await c.query(
+    `select id, entity_id, type, debit_item_id, credit_item_id, amount, functional_amount, settlement_date::text,
+            releases_settlement_id, posting_id, difference_journal_id,
+            to_char(recorded_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') as recorded_at
+       from settlement where org_id = $1 ${where} order by recorded_at, id`, [orgId, ...params]);
+  return rows.map((r) => ({
+    id: str(r.id), entityId: str(r.entity_id), type: r.type as Settlement["type"], debitItemId: str(r.debit_item_id),
+    creditItemId: str(r.credit_item_id), amount: big(r.amount), functionalAmount: big(r.functional_amount), date: str(r.settlement_date),
+    releasesSettlementId: opt(r.releases_settlement_id), postingId: str(r.posting_id), differenceJournalId: opt(r.difference_journal_id),
+    recordedAt: str(r.recorded_at),
+  }));
 }
 
 async function insertJournal(c: SqlClient, orgId: Id, j: PostedJournal): Promise<void> {

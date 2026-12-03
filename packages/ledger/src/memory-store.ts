@@ -1,6 +1,6 @@
 import { ZERO_HASH } from "./canonical";
 import type {
-  Account, AuditEntry, Book, DocumentState, OpenItem, BookLayer, Currency, Dimension, DimensionValue, Entity, FiscalCalendar, FiscalPeriod, Id, IsoDate,
+  Account, AuditEntry, Book, DocumentState, ItemBalance, OpenItem, Settlement, BookLayer, Currency, Dimension, DimensionValue, Entity, FiscalCalendar, FiscalPeriod, Id, IsoDate,
   Item, Organization, Party, PeriodStatus, PostedJournal, PostingRecord, Principal, Proposal, Rate, ReopenRequest, SetupChange,
 } from "./model";
 import type { BalanceRow, ChainHead, CommitPlan, CommitTx, LedgerSetup, LedgerStore } from "./store";
@@ -42,6 +42,11 @@ export class InMemoryLedgerStore implements LedgerStore {
   private readonly cache = new Map<string, BalanceRow>();
   private readonly dimensionSets = new Map<string, Readonly<Record<Id, Id>>>();
   private readonly docStates = new Map<Id, DocumentState>();
+  private readonly settlementMap = new Map<Id, Settlement>();
+  private readonly settlementOrder: Id[] = [];
+  private readonly releasedSet = new Set<Id>();
+  /** Running totals per open item: its lines less its settlements. */
+  private readonly itemTotals = new Map<Id, ItemBalance>();
   private readonly sequences = new Map<string, number>();
   private readonly openItemMap = new Map<Id, OpenItem>();
   private readonly audit: AuditEntry[] = [];
@@ -198,6 +203,10 @@ export class InMemoryLedgerStore implements LedgerStore {
     return n;
   }
   openItemById(id: Id): OpenItem | undefined { return this.openItemMap.get(id); }
+  itemBalance(id: Id): ItemBalance { return { ...(this.itemTotals.get(id) ?? { tx: 0n, functional: 0n }) }; }
+  settlement(id: Id): Settlement | undefined { return this.settlementMap.get(id); }
+  isReleased(id: Id): boolean { return this.releasedSet.has(id); }
+  allSettlements(): readonly Settlement[] { return this.settlementOrder.map((id) => this.settlementMap.get(id)!); }
   allOpenItems(): readonly OpenItem[] { return [...this.openItemMap.values()]; }
   text(digest: string): { salt: string; body: string } | undefined { return this.texts.get(digest); }
 
@@ -234,6 +243,12 @@ export class InMemoryLedgerStore implements LedgerStore {
       docStates: new Map<Id, DocumentState>(),
       sequences: new Map<string, number>(),
       openItems: new Map<Id, OpenItem>(),
+      settlements: [] as Settlement[],
+      totals: new Map<Id, ItemBalance>(),
+    };
+    const bump = (id: Id, tx: bigint, functional: bigint) => {
+      const t = staged.totals.get(id) ?? store.itemBalance(id);
+      staged.totals.set(id, { tx: t.tx + tx, functional: t.functional + functional });
     };
     const store = this;
     const tx: CommitTx = Object.assign(Object.create(this) as InMemoryLedgerStore, {
@@ -265,6 +280,7 @@ export class InMemoryLedgerStore implements LedgerStore {
         }
         staged.journals.push(deepFreeze(structuredClone(j)));
         staged.heads.set(j.entityId, { sequenceNo: j.sequenceNo, hash: j.hash });
+        for (const l of j.lines) if (l.subledgerRecordId) bump(l.subledgerRecordId, l.txAmount, l.functionalAmount);
       },
       storeText(digest: string, salt: string, body: string) { staged.texts.set(digest, { salt, body }); },
       saveProposal(p: Proposal) { staged.proposals.set(p.id, structuredClone(p)); },
@@ -295,6 +311,16 @@ export class InMemoryLedgerStore implements LedgerStore {
         if (this.openItem(item.id)) throw new Error(`Unique violation: open item ${item.id}`);
         staged.openItems.set(item.id, structuredClone(item));
       },
+      itemBalance(id: Id) { return { ...(staged.totals.get(id) ?? store.itemBalance(id)) }; },
+      settlement(id: Id) { return staged.settlements.find((x) => x.id === id) ?? store.settlement(id); },
+      isReleased(id: Id) { return staged.settlements.some((x) => x.releasesSettlementId === id) || store.isReleased(id); },
+      addSettlement(st: Settlement) {
+        if (this.settlement(st.id)) throw new Error(`Unique violation: settlement ${st.id}`);
+        if (st.releasesSettlementId && this.isReleased(st.releasesSettlementId)) throw new Error("Unique violation: settlement already released");
+        staged.settlements.push(deepFreeze(structuredClone(st)));
+        bump(st.debitItemId, -st.amount, -st.functionalAmount);
+        bump(st.creditItemId, st.amount, st.functionalAmount);
+      },
     });
 
     const result = work(tx);
@@ -319,6 +345,12 @@ export class InMemoryLedgerStore implements LedgerStore {
     for (const [k, v] of staged.docStates) this.docStates.set(k, v);
     for (const [k, v] of staged.sequences) this.sequences.set(k, v);
     for (const [k, v] of staged.openItems) this.openItemMap.set(k, v);
+    for (const st of staged.settlements) {
+      this.settlementMap.set(st.id, st);
+      this.settlementOrder.push(st.id);
+      if (st.releasesSettlementId) this.releasedSet.add(st.releasesSettlementId);
+    }
+    for (const [k, v] of staged.totals) this.itemTotals.set(k, v);
     return result;
   }
 

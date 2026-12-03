@@ -10,7 +10,9 @@ export type DimensionRule = "required" | "optional" | "not_allowed";
 export type PeriodStatus = "not_yet_open" | "open" | "soft_closed" | "closed";
 export type JournalType =
   | "standard" | "reversal" | "opening" | "revaluation" | "translation"
-  | "elimination" | "allocation" | "migration" | "repair" | "restore_marker";
+  | "elimination" | "allocation" | "migration" | "repair" | "restore_marker"
+  /** A settlement's currency difference: lines with no transaction amount (worked example 3). */
+  | "settlement";
 
 export interface Organization {
   id: Id;
@@ -218,7 +220,15 @@ export interface DraftLine {
   taxCode?: string | undefined;
   quantity?: { value: bigint; scale: number; unit: string } | undefined;
   description?: string | undefined;
-  /** Only opening, migration and reversal journals may state these. */
+  /**
+   * The transaction's own rate to functional currency, such as a payment
+   * that records both amounts (LED-9). Otherwise the day's rate applies.
+   */
+  rate?: string | undefined;
+  /**
+   * Only opening, migration and reversal journals may state these, and
+   * settlement journals on lines with no transaction amount.
+   */
   functionalAmount?: bigint | undefined;
   reportingAmount?: bigint | undefined;
   /**
@@ -244,6 +254,10 @@ export interface OpenItem {
   documentId?: Id | undefined;
   dueDate?: IsoDate | undefined;
   openedOn: IsoDate;
+  /** What opened it: invoice, bill, receipt, payment, refund, discount, write_off, in_transit... */
+  kind?: string | undefined;
+  /** A reference the party knows it by, such as a check number. */
+  reference?: string | undefined;
 }
 
 /** A document's state as the posting commit sees it (invariant 12). */
@@ -269,6 +283,42 @@ export interface DocumentEvent {
   number?: { key: string; prefix: string } | undefined;
   /** Open items this posting opens. */
   openItems?: readonly OpenItem[] | undefined;
+}
+
+export type SettlementType = "cash" | "credit_note" | "deposit" | "discount" | "write_off" | "netting";
+
+/**
+ * Pairs a debit open item with a credit open item of one party and moves an
+ * amount off both. A plain settlement posts nothing: both items sit on one
+ * control account. Settlements are never edited; a release is a second
+ * record with the amounts negated.
+ */
+export interface SettlementDraft {
+  id: Id;
+  entityId: Id;
+  type: SettlementType;
+  debitItemId: Id;
+  creditItemId: Id;
+  /** In the items' currency, positive. Negative only on a release. */
+  amount: bigint;
+  /** The home-currency value moved off each item. */
+  functionalAmount: bigint;
+  date: IsoDate;
+  releasesSettlementId?: Id | undefined;
+  /** Index of the request's journal that posts this settlement's currency difference, if any. */
+  differenceJournal?: number | undefined;
+}
+
+export interface Settlement extends Omit<SettlementDraft, "differenceJournal"> {
+  postingId: Id;
+  recordedAt: string;
+  differenceJournalId?: Id | undefined;
+}
+
+/** What is still open on an item, from its lines and its settlements. */
+export interface ItemBalance {
+  tx: bigint;
+  functional: bigint;
 }
 
 export interface DraftJournal {
@@ -299,6 +349,10 @@ export interface PostingRequest {
   correctionId?: Id | undefined;
   /** The document this posting belongs to, moved in the same commit (invariant 12). */
   documentEvent?: DocumentEvent | undefined;
+  /** Open items this posting opens, apart from a document event's. */
+  openItems?: readonly OpenItem[] | undefined;
+  /** Settlements and releases written in the same commit. */
+  settlements?: readonly SettlementDraft[] | undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -420,7 +474,7 @@ export type ErrorCode =
   | "PERIOD_NOT_FOUND" | "PERIOD_CLOSED" | "PERIOD_NOT_OPEN" | "PERIOD_SOFT_CLOSED"
   | "ACCOUNT_UNKNOWN" | "ACCOUNT_INACTIVE" | "ACCOUNT_IS_PARENT" | "ACCOUNT_LOCKED"
   | "ACCOUNT_NOT_ALLOWED_FOR_ENTITY" | "CONTROL_ACCOUNT"
-  | "CURRENCY_UNKNOWN" | "CURRENCY_NOT_ALLOWED" | "RATE_MISSING"
+  | "CURRENCY_UNKNOWN" | "CURRENCY_NOT_ALLOWED" | "RATE_MISSING" | "RATE_INVALID"
   | "DIMENSION_UNKNOWN" | "DIMENSION_VALUE_UNKNOWN" | "DIMENSION_VALUE_INACTIVE"
   | "DIMENSION_REQUIRED" | "DIMENSION_NOT_ALLOWED" | "BALANCING_ACCOUNTS_MISSING"
   | "TAX_CODE_UNKNOWN" | "STATISTICAL_NEEDS_QUANTITY" | "STATISTICAL_HAS_AMOUNT"
@@ -428,7 +482,8 @@ export type ErrorCode =
   | "UNBALANCED_TRANSACTION" | "UNBALANCED_DIMENSION" | "ROUNDING_WITH_BALANCING_DIMENSION"
   | "JOURNAL_UNKNOWN" | "JOURNAL_ALREADY_REVERSED"
   | "NOT_AUTHORIZED" | "AI_PROPOSE_ONLY" | "SELF_APPROVAL" | "PROPOSAL_NOT_WAITING"
-  | "SUBLEDGER_RECORD_MISSING" | "SUBLEDGER_RECORD_UNEXPECTED" | "SUBLEDGER_MISMATCH" | "DOCUMENT_STALE";
+  | "SUBLEDGER_RECORD_MISSING" | "SUBLEDGER_RECORD_UNEXPECTED" | "SUBLEDGER_MISMATCH" | "DOCUMENT_STALE"
+  | "SETTLEMENT_INVALID" | "SETTLEMENT_EXCEEDS_OPEN" | "SETTLEMENT_UNBALANCED" | "SETTLEMENT_RELEASE_INVALID";
 
 export interface LedgerError {
   code: ErrorCode;

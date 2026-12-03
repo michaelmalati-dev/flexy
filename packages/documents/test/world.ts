@@ -2,10 +2,11 @@
 // payables account, four parties and two items, all made by audited commands.
 
 import { CommandEngine, PostingEngine, type SetupCommand } from "@flexy/ledger";
-import { DocumentService, InMemoryDocumentStore, type Direction, type DocumentKind, type SaveDraftRequest } from "../src";
+import { DocumentService, InMemoryDocumentStore, PaymentService, type Direction, type DocumentKind, type SaveDraftRequest } from "../src";
 import { A, DEPT, MICHAEL, SALES_DEPT, US, setup } from "../../ledger/test/fixtures";
 
 export const AP = "acct-2000";
+export const DISCOUNTS = "acct-4900", FX = "acct-7900", TRANSIT = "acct-1050", BADDEBT = "acct-6900";
 export const ACME = "party-acme", PAPERCO = "party-paperco", BOTH = "party-both", ANN = "party-ann";
 export const CONSULT = "item-consult", WIDGET = "item-widget";
 
@@ -19,6 +20,12 @@ export async function world() {
     if (r.status !== "done") throw new Error(`${command.type}: ${JSON.stringify(r)}`);
   };
   await must({ type: "account.create", account: { id: AP, code: "2000", name: "Accounts payable", type: "liability", statistical: false, activeFrom: "2020-01-01", dimensionRules: {}, controlSubledger: "payables" } });
+  const acct = (id: string, code: string, name: string, type: "asset" | "expense", extra: object = {}) =>
+    must({ type: "account.create", account: { id, code, name, type, statistical: false, activeFrom: "2020-01-01", dimensionRules: {}, ...extra } });
+  await acct(DISCOUNTS, "4900", "Discounts allowed", "expense");
+  await acct(FX, "7900", "Realized currency gains and losses", "expense");
+  await acct(BADDEBT, "6900", "Bad debts", "expense");
+  await acct(TRANSIT, "1050", "Payments in transit", "asset", { controlSubledger: "payments_in_transit" });
   await must({ type: "party.create", party: { id: ACME, name: "Acme Corp", email: "ap@acme.example", roles: [
     { role: "customer", controlAccountId: A.receivables, termsDays: 30, defaultDimensions: { [DEPT]: SALES_DEPT } },
   ] } });
@@ -43,6 +50,7 @@ export async function world() {
       lines: direction === "sales" ? [{ itemId: CONSULT, quantity: "3" }] : [{ accountId: A.supplies, description: "Paper", quantity: "3", unitPrice: "125.00" }],
       ...extra,
     });
-  return { store, cmd, docs, service, draft, engine };
+  const payments = new PaymentService(docs, engine, { realizedFxAccountId: FX });
+  return { store, cmd, docs, service, draft, engine, payments };
 }
 

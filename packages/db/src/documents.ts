@@ -3,13 +3,14 @@
 // document loses cleanly. Numbers come from a locked sequence row, so they
 // stay gapless under concurrency.
 
-import type { Id, LedgerSetup, PostedJournal } from "@flexy/ledger";
-import {
-  openItemBalances,
-  type DocumentRecord, type DocumentStatus, type DocumentStore, type DocumentVersion, type OpenItemBalance,
+import type { Id, LedgerSetup, PostedJournal, Settlement } from "@flexy/ledger";
+import type {
+  DocumentRecord, DocumentStatus, DocumentStore, DocumentVersion, OpenItemBalance, OpenItemFilter,
 } from "@flexy/documents";
 import { fromJson, toJson } from "./json";
-import { loadJournals, loadSetup, toOpenItem, type SqlClient, type SqlPool } from "./pg-store";
+import {
+  OPEN_ITEM_COLUMNS, loadItemBalances, loadJournals, loadSettlements, loadSetup, toOpenItem, type SqlClient, type SqlPool,
+} from "./pg-store";
 
 type Row = Record<string, unknown>;
 
@@ -87,22 +88,42 @@ export class PgDocumentStore implements DocumentStore {
     return this.tx(async (c) => (await loadJournals(c, this.orgId, [id]))[0], true);
   }
 
-  /** A document's open items, with what is still open worked out from the lines that name them. */
   openItemsFor(documentId: Id): Promise<OpenItemBalance[]> {
+    return this.openItems({ documentId });
+  }
+
+  /** Open items with what is still open: the lines naming each, less its settlements. Nothing is stored. */
+  openItems(f: OpenItemFilter): Promise<OpenItemBalance[]> {
     return this.tx(async (c) => {
       const { rows } = await c.query(
-        `select id, entity_id, party_id, control_account_id, subledger, currency, document_id, due_date::text, opened_on::text
-           from open_item where org_id = $1 and document_id = $2 order by id`, [this.orgId, documentId]);
+        `select ${OPEN_ITEM_COLUMNS} from open_item
+          where org_id = $1 and ($2::uuid[] is null or id = any($2::uuid[])) and ($3::uuid is null or document_id = $3)
+            and ($4::uuid is null or entity_id = $4) and ($5::uuid is null or party_id = $5)
+          order by opened_on, id`,
+        [this.orgId, f.ids ? [...f.ids] : null, f.documentId ?? null, f.entityId ?? null, f.partyId ?? null]);
       const items = rows.map(toOpenItem);
       if (!items.length) return [];
-      const { rows: js } = await c.query(
-        `select distinct l.journal_id, j.entity_id, j.sequence_no from journal_line l join journal j on j.id = l.journal_id
-          where l.org_id = $1 and l.subledger_record_id = any($2::uuid[]) order by j.entity_id, j.sequence_no`,
-        [this.orgId, items.map((i) => i.id)]);
-      const order = js.map((r) => String(r.journal_id));
-      const journals = new Map((await loadJournals(c, this.orgId, order)).map((j) => [j.id, j]));
-      return openItemBalances(items, order.map((id) => journals.get(id)!));
+      const ids = items.map((i) => i.id);
+      const balances = await loadItemBalances(c, this.orgId, ids);
+      const { rows: firsts } = await c.query(
+        `select distinct on (l.subledger_record_id) l.subledger_record_id as item_id, l.tx_amount::text as tx
+           from journal_line l join journal j on j.id = l.journal_id
+          where l.org_id = $1 and l.subledger_record_id = any($2::uuid[])
+          order by l.subledger_record_id, j.sequence_no, l.line_no`, [this.orgId, ids]);
+      const original = new Map(firsts.map((r) => [String(r.item_id), BigInt(String(r.tx))]));
+      return items.map((item) => {
+        const b = balances.get(item.id) ?? { tx: 0n, functional: 0n };
+        return { item, original: original.get(item.id) ?? 0n, open: b.tx, openFunctional: b.functional };
+      });
     }, true);
+  }
+
+  loadSettlement(id: Id): Promise<Settlement | undefined> {
+    return this.tx(async (c) => (await loadSettlements(c, this.orgId, "and id = $2", [id]))[0], true);
+  }
+
+  settlementsFor(itemId: Id): Promise<Settlement[]> {
+    return this.tx((c) => loadSettlements(c, this.orgId, "and (debit_item_id = $2 or credit_item_id = $2)", [itemId]), true);
   }
 
   allocateNumber(entityId: Id, key: string): Promise<number> {
