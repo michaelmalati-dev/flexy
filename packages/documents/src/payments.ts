@@ -98,6 +98,46 @@ export interface ClearRequest {
   differenceAccountId?: Id | undefined;
 }
 
+export interface PayoutRequest {
+  key: string;
+  principalId: Id;
+  entityId: Id;
+  /** The in-transit items the payout settles: receipts it pays out, and chargebacks and fees it deducts. */
+  itemIds: Id[];
+  bankAccountId: Id;
+  /** What reached the bank. */
+  bankAmount: string;
+  /** The processor's fees deducted from this payout. */
+  fees?: string | undefined;
+  feeAccountId?: Id | undefined;
+  date: IsoDate;
+}
+
+export interface ChargebackRequest {
+  key: string;
+  principalId: Id;
+  /** The receipt's own item, which a card receipt opened. */
+  receiptItemId: Id;
+  /** The in-transit account the processor holds money in. */
+  transitAccountId: Id;
+  date: IsoDate;
+  /** The processor's chargeback fee, if any. */
+  fee?: string | undefined;
+  feeAccountId?: Id | undefined;
+}
+
+export interface NettingRequest {
+  key: string;
+  principalId: Id;
+  entityId: Id;
+  partyId: Id;
+  /** The party's invoices this netting settles, and how much of each. */
+  receivables: { itemId: Id; amount: string }[];
+  /** The party's bills this netting settles. Equal in total to the receivables, in one currency. */
+  payables: { itemId: Id; amount: string }[];
+  date: IsoDate;
+}
+
 export type MoneyResult =
   | { status: "posted"; itemIds: Id[]; settlementIds: Id[]; journalIds: Id[] }
   | { status: "proposed"; proposalId: Id }
@@ -315,6 +355,164 @@ export class PaymentService {
     }, [], []);
   }
 
+  /**
+   * A processor's payout matched to its bank line (worked example 4): every
+   * receipt it pays out and every chargeback or fee it deducts clears, the
+   * fees post, and the bank takes the rest. It must add up exactly.
+   */
+  async payout(req: PayoutRequest): Promise<MoneyResult> {
+    const s = await this.store.setup();
+    const entity = s.entity(req.entityId);
+    const bank = s.account(req.bankAccountId);
+    if (!entity || !bank || bank.controlSubledger) return refusedOne("ACCOUNT_REQUIRED", "Choose the bank account", "bankAccountId");
+    const fc = entity.functionalCurrency;
+    const scale = s.currency(fc)!.minorScale;
+    const w = await this.workingItems(req.itemIds);
+    if (!req.itemIds.length || req.itemIds.some((id) => !w.has(id))) return refusedOne("ITEM_UNKNOWN", "Choose the receipts and deductions this payout covers", "itemIds");
+    for (const x of w.values()) {
+      if (x.item.kind !== "in_transit" && x.item.kind !== "chargeback" && x.item.kind !== "chargeback_fee") return refusedOne("ITEM_UNKNOWN", "Only money in transit is paid out", "itemIds");
+      if (x.item.entityId !== entity.id || x.item.currency !== fc) return refusedOne("CURRENCY_NOT_ALLOWED", "A payout is in the entity's own currency, from one entity", "itemIds");
+      if (x.tx === 0n) return refusedOne("ITEM_UNKNOWN", "One of those has already been paid out", "itemIds");
+    }
+    const bankAmount = toMinor(req.bankAmount, scale);
+    const fees = req.fees === undefined ? 0n : toMinor(req.fees, scale);
+    if (bankAmount === undefined || bankAmount < 0n || fees === undefined || fees < 0n) return refusedOne("AMOUNT_INVALID", "Enter what reached the bank, and the fees", "bankAmount");
+    if (fees > 0n && (!req.feeAccountId || !s.account(req.feeAccountId))) return refusedOne("ACCOUNT_REQUIRED", "Choose the processing fees account", "feeAccountId");
+    const held = [...w.values()].reduce((t, x) => t + x.tx, 0n);
+    if (held !== bankAmount + fees) {
+      const gap = held - bankAmount - fees;
+      return refusedOne("PAYOUT_MISMATCH", `The items come to ${formatMinor(held)}; the bank and fees come to ${formatMinor(bankAmount + fees)}, ${formatMinor(gap < 0n ? -gap : gap)} ${gap > 0n ? "short" : "over"}`, "bankAmount");
+    }
+    const lines: DraftLine[] = [];
+    if (bankAmount > 0n) lines.push({ accountId: bank.id, amount: bankAmount });
+    if (fees > 0n) lines.push({ accountId: req.feeAccountId!, amount: fees });
+    for (const x of w.values()) lines.push({ accountId: x.item.controlAccountId, amount: -x.tx, partyId: x.item.partyId, subledgerRecordId: x.item.id });
+    const date = laterOf(req.date, ...[...w.values()].map((x) => x.item.openedOn));
+    return this.submit({
+      mode: "post", key: req.key, principalId: req.principalId, source: { type: "bank.payout" }, module: "bank",
+      journals: [{ entityId: entity.id, effectiveDate: date, description: "Processor payout", lines }],
+    }, [], []);
+  }
+
+  /**
+   * A card receipt reversed by the customer's bank (worked example 4). Its
+   * settlements release, so what it paid reopens with its original due date;
+   * the processor takes the money back out of transit, with any fee.
+   */
+  async chargeback(req: ChargebackRequest): Promise<MoneyResult> {
+    const s = await this.store.setup();
+    const receipt = (await this.workingItems([req.receiptItemId])).get(req.receiptItemId);
+    if (!receipt || receipt.item.kind !== "receipt") return refusedOne("ITEM_UNKNOWN", "That isn't a receipt", "receiptItemId");
+    const transit = s.account(req.transitAccountId);
+    if (!transit?.controlSubledger) return refusedOne("ACCOUNT_REQUIRED", "Choose the processor's in-transit account", "transitAccountId");
+    const scale = s.currency(receipt.item.currency)?.minorScale ?? 2;
+    const fee = req.fee === undefined ? 0n : toMinor(req.fee, scale);
+    if (fee === undefined || fee < 0n) return refusedOne("AMOUNT_INVALID", "Enter the chargeback fee", "fee");
+    if (fee > 0n && (!req.feeAccountId || !s.account(req.feeAccountId))) return refusedOne("ACCOUNT_REQUIRED", "Choose the processing fees account", "feeAccountId");
+    const all = await this.store.settlementsFor(receipt.item.id);
+    const released = new Set(all.flatMap((x) => (x.releasesSettlementId ? [x.releasesSettlementId] : [])));
+    const active = all.filter((x) => !x.releasesSettlementId && !released.has(x.id));
+    const journals: DraftJournal[] = [];
+    const settlements: SettlementDraft[] = active.map((st) => ({
+      id: derivedUuid(`release:${st.id}`), entityId: st.entityId, type: st.type, debitItemId: st.debitItemId, creditItemId: st.creditItemId,
+      amount: -st.amount, functionalAmount: -st.functionalAmount, date: laterOf(req.date, st.date), releasesSettlementId: st.id,
+    }));
+    for (const st of active) {
+      if (!st.differenceJournalId) continue;
+      const j = await this.store.loadJournal(st.differenceJournalId);
+      if (j) journals.push(reversalDraft(j, laterOf(req.date, j.effectiveDate)));
+    }
+    // What the receipt took off receivables goes back on, against the processor's in-transit account.
+    const original = (await this.store.openItems({ ids: [receipt.item.id] }))[0]!.original;
+    const amount = -original;
+    const base = { entityId: receipt.item.entityId, partyId: receipt.item.partyId, currency: receipt.item.currency, openedOn: req.date };
+    const back: OpenItem = { ...base, id: derivedUuid(`chargeback:${req.principalId}:${req.key}`), controlAccountId: transit.id, subledger: transit.controlSubledger, kind: "chargeback" };
+    const items: OpenItem[] = [back];
+    journals.push({
+      entityId: base.entityId, effectiveDate: req.date, description: "Chargeback",
+      lines: [
+        { accountId: receipt.item.controlAccountId, amount, currency: base.currency, partyId: base.partyId, subledgerRecordId: receipt.item.id },
+        { accountId: transit.id, amount: -amount, currency: base.currency, partyId: base.partyId, subledgerRecordId: back.id },
+      ],
+    });
+    if (fee > 0n) {
+      const feeItem: OpenItem = { ...base, id: derivedUuid(`chargeback-fee:${req.principalId}:${req.key}`), controlAccountId: transit.id, subledger: transit.controlSubledger, kind: "chargeback_fee" };
+      items.push(feeItem);
+      journals.push({
+        entityId: base.entityId, effectiveDate: req.date, description: "Chargeback fee",
+        lines: [
+          { accountId: req.feeAccountId!, amount: fee, currency: base.currency, partyId: base.partyId },
+          { accountId: transit.id, amount: -fee, currency: base.currency, partyId: base.partyId, subledgerRecordId: feeItem.id },
+        ],
+      });
+    }
+    return this.submit({
+      mode: "post", key: req.key, principalId: req.principalId, source: { type: "money.chargeback", id: receipt.item.id },
+      module: moduleOf(receipt.item), journals, openItems: items, settlements,
+    }, items.map((x) => x.id), settlements.map((x) => x.id));
+  }
+
+  /**
+   * Nets one party's receivables against its payables (DOC-2). Equal totals
+   * in one currency; posts a debit to payables and a credit to receivables,
+   * and settles every item listed. Routes for approval like a payment.
+   */
+  async netting(req: NettingRequest): Promise<MoneyResult> {
+    const s = await this.store.setup();
+    const party = s.party(req.partyId);
+    const customer = party?.roles.find((r) => r.role === "customer");
+    const supplier = party?.roles.find((r) => r.role === "supplier");
+    if (!party || !customer || !supplier) return refusedOne("PARTY_ROLE_MISSING", "Netting needs a party that is both a customer and a supplier", "partyId");
+    const w = await this.workingItems([...req.receivables, ...req.payables].map((x) => x.itemId));
+    const pick = (list: { itemId: Id; amount: string }[], control: Id, sign: 1n | -1n) => list.map((x) => ({ w: w.get(x.itemId), amount: x.amount, control, sign }));
+    const rows = [...pick(req.receivables, customer.controlAccountId, 1n), ...pick(req.payables, supplier.controlAccountId, -1n)];
+    if (!req.receivables.length || !req.payables.length) return refusedOne("NETTING_ONE_SIDED", "List items on both sides", "receivables");
+    const currency = rows[0]?.w?.item.currency;
+    let ar = 0n, ap = 0n;
+    for (const [i, r] of rows.entries()) {
+      if (!r.w) return refusedOne("ITEM_UNKNOWN", "That item has nothing open", `items.${i}`);
+      if (r.w.item.partyId !== party.id || r.w.item.entityId !== req.entityId || r.w.item.controlAccountId !== r.control || r.w.item.currency !== currency) {
+        return refusedOne("SETTLEMENT_INVALID", "Every item must be this party's, in this entity, on its own control account, in one currency", `items.${i}`);
+      }
+      const a = toMinor(r.amount, s.currency(currency!)?.minorScale ?? 2);
+      if (a === undefined || a <= 0n) return refusedOne("AMOUNT_INVALID", "Enter a positive amount", `items.${i}`);
+      if (r.sign === 1n) ar += a; else ap += a;
+    }
+    if (ar !== ap) return refusedOne("NETTING_UNEQUAL", `The two sides must be equal: receivables ${formatMinor(ar)}, payables ${formatMinor(ap)}`, "payables");
+    const base = { entityId: req.entityId, partyId: party.id, currency: currency!, openedOn: req.date, kind: "netting" };
+    const arAccount = s.account(customer.controlAccountId)!, apAccount = s.account(supplier.controlAccountId)!;
+    const arItem: OpenItem = { ...base, id: derivedUuid(`netting:${req.principalId}:${req.key}:ar`), controlAccountId: arAccount.id, subledger: arAccount.controlSubledger! };
+    const apItem: OpenItem = { ...base, id: derivedUuid(`netting:${req.principalId}:${req.key}:ap`), controlAccountId: apAccount.id, subledger: apAccount.controlSubledger! };
+    const journals: DraftJournal[] = [{
+      entityId: req.entityId, effectiveDate: req.date, description: `Netting · ${party.name}`,
+      lines: [
+        { accountId: apAccount.id, amount: ar, currency: base.currency, partyId: party.id, subledgerRecordId: apItem.id },
+        { accountId: arAccount.id, amount: -ar, currency: base.currency, partyId: party.id, subledgerRecordId: arItem.id },
+      ],
+    }];
+    const entity = s.entity(req.entityId)!;
+    const fScale = s.currency(entity.functionalCurrency)?.minorScale ?? 2;
+    let functional = ar;
+    if (base.currency !== entity.functionalCurrency) {
+      const r = s.rate(base.currency, entity.functionalCurrency, req.date);
+      if (!r) return refusedOne("RATE_MISSING", `No ${base.currency}→${entity.functionalCurrency} rate on or before ${req.date}`);
+      functional = convert(ar, s.currency(base.currency)?.minorScale ?? 2, r.rate, fScale);
+    }
+    const sources = new Map<Id, Working>([[arItem.id, { item: arItem, tx: -ar, functional: -functional }], [apItem.id, { item: apItem, tx: ar, functional }]]);
+    const settlements: SettlementDraft[] = [];
+    for (const [i, r] of rows.entries()) {
+      const a = toMinor(r.amount, s.currency(base.currency)?.minorScale ?? 2)!;
+      const source = sources.get(r.sign === 1n ? arItem.id : apItem.id)!;
+      const p = pair(s, this.options, r.w!, source, a, "netting", laterOf(req.date, r.w!.item.openedOn), `${arItem.id}:${i}`, journals);
+      if ("error" in p) return { status: "refused", errors: [{ ...p.error, field: `items.${i}` }] };
+      settlements.push(p.settlement);
+    }
+    return this.submit({
+      mode: "post", key: req.key, principalId: req.principalId, source: { type: "netting", id: arItem.id }, module: "receivables",
+      journals, openItems: [arItem, apItem], settlements,
+    }, [arItem.id, apItem.id], settlements.map((x) => x.id));
+  }
+
   private async workingItems(ids: readonly Id[]): Promise<Map<Id, Working>> {
     if (!ids.length) return new Map();
     const rows: OpenItemBalance[] = await this.store.openItems({ ids });
@@ -427,6 +625,11 @@ function adjustment(
 
 function refusedOne(code: string, message: string, field?: string): MoneyResult {
   return { status: "refused", errors: [{ code, message, field }] };
+}
+
+function formatMinor(v: bigint, scale = 2): string {
+  const neg = v < 0n, a = neg ? -v : v, d = 10n ** BigInt(scale);
+  return `${neg ? "-" : ""}${(a / d).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",")}.${(a % d).toString().padStart(scale, "0")}`;
 }
 
 function moduleOf(item: OpenItem): string {

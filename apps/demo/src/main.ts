@@ -28,6 +28,7 @@ const ACCOUNTS: [string, string, string, Account["type"], Partial<Account>?][] =
   ["a-1000", "1000", "Cash", "asset"],
   ["a-1010", "1010", "Euro bank account", "asset", { fixedCurrency: "EUR" }],
   ["a-1050", "1050", "Payments in transit", "asset", { controlSubledger: "payments_in_transit" }],
+  ["a-1060", "1060", "Receipts in transit (card processor)", "asset", { controlSubledger: "receipts_in_transit" }],
   ["a-1100", "1100", "Accounts receivable", "asset", { controlSubledger: "receivables" }],
   ["a-2000", "2000", "Accounts payable", "liability", { controlSubledger: "payables" }],
   ["a-3000", "3000", "Owner's equity", "equity"],
@@ -38,6 +39,7 @@ const ACCOUNTS: [string, string, string, Account["type"], Partial<Account>?][] =
   ["a-6300", "6300", "Software", "expense", { parentId: "a-6000" }],
   ["a-6400", "6400", "Travel", "expense", { parentId: "a-6000" }],
   ["a-4900", "4900", "Discounts allowed", "expense"],
+  ["a-6950", "6950", "Processing fees", "expense"],
   ["a-6900", "6900", "Bad debts", "expense"],
   ["a-7900", "7900", "Realized currency gains and losses", "expense"],
   ["a-7999", "7999", "Currency rounding", "expense"],
@@ -469,7 +471,7 @@ function viewDocuments(): string {
   return `<header class="head"><div><h1>Invoices and bills</h1><p class="sub">Approving posts the journal, issues the number and opens what's owed in one step. Paid is worked out from what's settled; nobody sets it. Sample data.</p></div></header>
   ${notice()}
   <section class="card"><h2>Worked examples from the design</h2><p class="sub">Each runs through the same services as the buttons below, and posts exactly the entries in the design.</p>
-    <div class="actions"><button class="ghost" data-act="ex1">1. Part payment with a 2% discount</button><button class="ghost" data-act="ex2">2. Overpayment, then a refund</button><button class="ghost" data-act="ex3">3. Euro bill paid from sterling</button><button class="ghost" data-act="ex5">5. A paid bill turns out to be too high</button></div></section>
+    <div class="actions"><button class="ghost" data-act="ex1">1. Part payment with a 2% discount</button><button class="ghost" data-act="ex2">2. Overpayment, then a refund</button><button class="ghost" data-act="ex3">3. Euro bill paid from sterling</button><button class="ghost" data-act="ex4">4. Card receipt, payout and chargeback</button><button class="ghost" data-act="ex5">5. A paid bill turns out to be too high</button></div></section>
   <section class="card"><h2>New ${d.kind === "sales" ? "invoice" : "bill"}</h2>
     <div class="fields">
       <label>Type<select data-d="kind"><option value="sales" ${d.kind === "sales" ? "selected" : ""}>Sales invoice</option><option value="purchase" ${d.kind === "purchase" ? "selected" : ""}>Bill</option></select></label>
@@ -634,6 +636,26 @@ async function example(n: number): Promise<void> {
       ok(await payments.clear({ key: key(), principalId: "u-dana", itemId: transit, bankAccountId: "a-1000", bankAmount: "50.00", date: "2026-12-11" }));
       state.openDoc.add(inv.id);
       state.notice = { kind: "ok", title: `Example 2 posted: ${inv.number}`, body: "Brightline wired 800.00 for a 750.00 invoice. The 50.00 stayed on them as a credit, was refunded through payments in transit, and cleared when the bank line arrived. It never touched income." };
+    } else if (n === 4) {
+      const inv = await approved("sales", US, "p-acme", "2026-12-01", undefined, "a-4000", "Invoice 1061, paid by card", "500.00");
+      const o1 = await approved("sales", US, "p-bright", "2026-12-01", undefined, "a-4000", "Workshop, paid by card", "400.00");
+      const o2 = await approved("sales", US, "p-bright", "2026-12-01", undefined, "a-4000", "Session, paid by card", "500.00");
+      const cardIn = async (partyId: string, item: string, amount: string, date: string) => {
+        const r = ok(await payments.record({ key: key(), principalId: "u-sam", entityId: US, partyId, role: "customer", direction: "in", date, currency: "USD", amount, via: { accountId: "a-1060" }, applications: [{ itemId: item, amount }] }));
+        return r.status === "posted" ? { receipt: r.itemIds[0]!, transit: r.itemIds[1]! } : { receipt: "", transit: "" };
+      };
+      const c1 = await cardIn("p-acme", inv.item, "500.00", "2026-12-03");
+      const c2 = await cardIn("p-bright", o1.item, "400.00", "2026-12-03");
+      const c3 = await cardIn("p-bright", o2.item, "500.00", "2026-12-04");
+      ok(await payments.payout({ key: key(), principalId: "u-dana", entityId: US, itemIds: [c1.transit, c2.transit, c3.transit], bankAccountId: "a-1000", bankAmount: "1358.10", fees: "41.90", feeAccountId: "a-6950", date: "2026-12-05" }));
+      const cb = ok(await payments.chargeback({ key: key(), principalId: "u-dana", receiptItemId: c1.receipt, transitAccountId: "a-1060", date: "2026-12-20", fee: "15.00", feeAccountId: "a-6950" }));
+      const n1 = await approved("sales", US, "p-bright", "2026-12-15", undefined, "a-4000", "Retainer, paid by card", "600.00");
+      const n2 = await approved("sales", US, "p-bright", "2026-12-15", undefined, "a-4000", "Extra hours, paid by card", "300.00");
+      const c4 = await cardIn("p-bright", n1.item, "600.00", "2026-12-21");
+      const c5 = await cardIn("p-bright", n2.item, "300.00", "2026-12-21");
+      ok(await payments.payout({ key: key(), principalId: "u-dana", entityId: US, itemIds: [c4.transit, c5.transit, ...(cb.status === "posted" ? cb.itemIds : [])], bankAccountId: "a-1000", bankAmount: "358.60", fees: "26.40", feeAccountId: "a-6950", date: "2026-12-21" }));
+      state.openDoc.add(inv.id);
+      state.notice = { kind: "ok", title: `Example 4 posted: ${inv.number}`, body: "Acme paid 500.00 by card on Dec 3. The processor paid out three receipts (1,400.00) less 41.90 of fees on Dec 5. On Dec 20 Acme's bank reversed the 500.00 and the processor charged 15.00: the invoice is open again with its original due date. The Dec 21 payout of 900.00 less 26.40 of fees and the 515.00 left 358.60 in the bank. Receipts in transit is zero after each payout." };
     } else if (n === 5) {
       const bill = await approved("purchase", US, "p-paper", "2026-12-03", undefined, "a-6200", "Copier repair", "1000.00");
       ok(await payments.record({ key: key(), principalId: "u-dana", entityId: US, partyId: "p-paper", role: "supplier", direction: "out", date: "2026-12-05", currency: "USD", amount: "1000.00", via: { accountId: "a-1000" }, applications: [{ itemId: bill.item, amount: "1000.00" }] }));
@@ -823,6 +845,7 @@ async function onClick(e: Event): Promise<void> {
     case "ex1": return example(1);
     case "ex2": return example(2);
     case "ex3": return example(3);
+    case "ex4": return example(4);
     case "ex5": return example(5);
     case "reset":
       $("#main").innerHTML = `<p class="sub">Rebuilding the demo company…</p>`;
