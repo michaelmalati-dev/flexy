@@ -42,7 +42,7 @@ export async function world() {
 
   const docs = new InMemoryDocumentStore(store);
   const engine = new PostingEngine(store);
-  const service = new DocumentService(docs, engine, { now: () => "2026-12-03T20:00:00.000Z" });
+  const service = new DocumentService(docs, engine, { now: () => "2026-12-03T20:00:00.000Z", realizedFxAccountId: FX });
   const draft = (kind: DocumentKind, direction: Direction, extra: Partial<SaveDraftRequest> = {}) =>
     service.saveDraft({
       kind, direction, principalId: MICHAEL,

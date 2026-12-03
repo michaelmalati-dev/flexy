@@ -69,7 +69,8 @@ export class InMemoryDocumentStore implements DocumentStore {
   async loadDocument(id: Id) { return this.record(id); }
 
   async loadVersion(id: Id, version: number) {
-    const v = this.versions.get(`${id}#${version}`);
+    // A correction saves its version inside the posting commit, in the ledger store.
+    const v = this.versions.get(`${id}#${version}`) ?? (this.ledger.documentVersionOf(id, version) as DocumentVersion | undefined);
     return v ? structuredClone(v) : undefined;
   }
 

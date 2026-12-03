@@ -43,6 +43,7 @@ export class InMemoryLedgerStore implements LedgerStore {
   private readonly dimensionSets = new Map<string, Readonly<Record<Id, Id>>>();
   private readonly docStates = new Map<Id, DocumentState>();
   private readonly settlementMap = new Map<Id, Settlement>();
+  private readonly docVersions = new Map<string, unknown>();
   private readonly settlementOrder: Id[] = [];
   private readonly releasedSet = new Set<Id>();
   /** Running totals per open item: its lines less its settlements. */
@@ -194,6 +195,8 @@ export class InMemoryLedgerStore implements LedgerStore {
   }
   allAuditEntries(): readonly AuditEntry[] { return this.audit; }
   documentStateOf(id: Id): DocumentState | undefined { return this.docStates.get(id); }
+  /** Document versions written by a posting commit, for the in-memory document store. */
+  documentVersionOf(id: Id, version: number): unknown { return this.docVersions.get(`${id}#${version}`); }
   /** For the document store's own writes (drafts), which post nothing. */
   putDocumentState(state: DocumentState): void { this.docStates.set(state.id, structuredClone(state)); }
   allocateNumberNow(entityId: Id, key: string): number {
@@ -245,6 +248,7 @@ export class InMemoryLedgerStore implements LedgerStore {
       openItems: new Map<Id, OpenItem>(),
       settlements: [] as Settlement[],
       totals: new Map<Id, ItemBalance>(),
+      versions: new Map<string, unknown>(),
     };
     const bump = (id: Id, tx: bigint, functional: bigint) => {
       const t = staged.totals.get(id) ?? store.itemBalance(id);
@@ -300,6 +304,11 @@ export class InMemoryLedgerStore implements LedgerStore {
       applySetup(change: SetupChange) { staged.setup.push(structuredClone(change)); },
       documentState(id: Id) { return staged.docStates.get(id) ?? store.docStates.get(id); },
       setDocumentState(state: DocumentState) { staged.docStates.set(state.id, structuredClone(state)); },
+      saveDocumentVersion(id: Id, version: number, payload: unknown) {
+        const k = `${id}#${version}`;
+        if (staged.versions.has(k) || store.docVersions.has(k)) throw new Error(`Unique violation: document version ${k}`);
+        staged.versions.set(k, structuredClone(payload));
+      },
       allocateNumber(entityId: Id, key: string) {
         const k = `${entityId}|${key}`;
         const n = (staged.sequences.get(k) ?? store.sequences.get(k) ?? 0) + 1;
@@ -351,6 +360,7 @@ export class InMemoryLedgerStore implements LedgerStore {
       if (st.releasesSettlementId) this.releasedSet.add(st.releasesSettlementId);
     }
     for (const [k, v] of staged.totals) this.itemTotals.set(k, v);
+    for (const [k, v] of staged.versions) this.docVersions.set(k, v);
     return result;
   }
 

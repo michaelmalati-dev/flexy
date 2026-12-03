@@ -283,6 +283,17 @@ export interface DocumentEvent {
   number?: { key: string; prefix: string } | undefined;
   /** Open items this posting opens. */
   openItems?: readonly OpenItem[] | undefined;
+  /**
+   * A new document version saved in the same commit, as when a posted
+   * document is corrected. The payload belongs to the documents layer; the
+   * store writes it as the version row, and the document moves to `number`.
+   */
+  version?: { number: number; payload: unknown } | undefined;
+  /**
+   * Which of the request's journals the document now stands on, reversed by a
+   * later unapprove, void or correction. Defaults to all of them.
+   */
+  documentJournals?: readonly number[] | undefined;
 }
 
 export type SettlementType = "cash" | "credit_note" | "deposit" | "discount" | "write_off" | "netting";

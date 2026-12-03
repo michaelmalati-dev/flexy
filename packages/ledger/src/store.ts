@@ -113,6 +113,8 @@ export interface CommitTx extends LedgerSetup {
   applySetup(change: SetupChange): void;
   documentState(id: Id): DocumentState | undefined;
   setDocumentState(state: DocumentState): void;
+  /** Writes a document version row in this commit (see DocumentEvent.version). */
+  saveDocumentVersion(documentId: Id, version: number, payload: unknown): void;
   /** The next number in a gapless sequence per entity and key, inside this commit. */
   allocateNumber(entityId: Id, key: string): number;
   openItem(id: Id): OpenItem | undefined;

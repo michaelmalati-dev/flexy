@@ -75,7 +75,7 @@ async function seed(): Promise<void> {
   engine = new PostingEngine(store);
   commands = new CommandEngine(store);
   docs = new InMemoryDocumentStore(store);
-  documents = new DocumentService(docs, engine);
+  documents = new DocumentService(docs, engine, { realizedFxAccountId: "a-7900" });
   payments = new PaymentService(docs, engine, { realizedFxAccountId: "a-7900" });
   proposals = [];
   reopenIds = [];
@@ -186,6 +186,7 @@ const state = {
   view: "documents" as View,
   doc: { kind: "sales" as "sales" | "purchase", entity: US, partyId: "p-acme", date: "2026-12-04", currency: "", description: "", amount: "", accountId: "" },
   pay: null as null | { documentId: string; amount: string; discount: string; date: string; via: string; viaAmount: string },
+  fix: null as null | { documentId: string; amount: string; date: string; accountId: string; partyId: string; memo: string; preview: string[] | null },
   openDoc: new Set<string>(),
   docCache: [] as { r: DocumentRecord; v: DocumentVersion }[],
   user: "u-sam",
@@ -437,9 +438,10 @@ function viewDocuments(): string {
       ? `<button class="primary" data-act="doc-approve" data-id="${r.id}" data-v="${r.currentVersion}">Approve</button>`
       : r.status === "approved" ? [
         st.open > 0n ? `<button class="primary" data-act="doc-pay" data-id="${r.id}">${r.direction === "sales" ? "Record receipt" : "Record payment"}</button>` : "",
+        `<button class="ghost" data-act="fix-open" data-id="${r.id}">Edit</button>`,
         settled.length === 0 ? `<button class="ghost" data-act="doc-unapprove" data-id="${r.id}" data-v="${r.currentVersion}">Unapprove</button><button class="ghost danger" data-act="doc-void" data-id="${r.id}" data-v="${r.currentVersion}">Void</button>` : "",
       ].join("") : "";
-    const pay = state.pay?.documentId === r.id ? payForm(r, v) : "";
+    const pay = state.pay?.documentId === r.id ? payForm(r, v) : state.fix?.documentId === r.id ? fixForm(r, v) : "";
     const detail = open ? `<tr class="detail"><td colspan="8">${docDetail(r, v)}</td></tr>` : "";
     return `<tr class="row" data-act="doc-toggle" data-id="${r.id}" aria-expanded="${open}">
       <td class="mono nowrap">${esc(r.number ?? "Draft")}</td><td>${esc(docLabel(r))}<br><small>${entityCode(r.entityId)}</small></td><td>${esc(partyName(v.header.partyId))}</td>
@@ -467,7 +469,7 @@ function viewDocuments(): string {
   return `<header class="head"><div><h1>Invoices and bills</h1><p class="sub">Approving posts the journal, issues the number and opens what's owed in one step. Paid is worked out from what's settled; nobody sets it. Sample data.</p></div></header>
   ${notice()}
   <section class="card"><h2>Worked examples from the design</h2><p class="sub">Each runs through the same services as the buttons below, and posts exactly the entries in the design.</p>
-    <div class="actions"><button class="ghost" data-act="ex1">1. Part payment with a 2% discount</button><button class="ghost" data-act="ex2">2. Overpayment, then a refund</button><button class="ghost" data-act="ex3">3. Euro bill paid from sterling</button></div></section>
+    <div class="actions"><button class="ghost" data-act="ex1">1. Part payment with a 2% discount</button><button class="ghost" data-act="ex2">2. Overpayment, then a refund</button><button class="ghost" data-act="ex3">3. Euro bill paid from sterling</button><button class="ghost" data-act="ex5">5. A paid bill turns out to be too high</button></div></section>
   <section class="card"><h2>New ${d.kind === "sales" ? "invoice" : "bill"}</h2>
     <div class="fields">
       <label>Type<select data-d="kind"><option value="sales" ${d.kind === "sales" ? "selected" : ""}>Sales invoice</option><option value="purchase" ${d.kind === "purchase" ? "selected" : ""}>Bill</option></select></label>
@@ -502,6 +504,34 @@ function payForm(r: DocumentRecord, v: DocumentVersion): string {
     ${foreign ? `<label>${fc} the bank moved<input inputmode="decimal" data-p="viaAmount" value="${esc(p.viaAmount)}" placeholder="0.00" style="text-align:right"></label>` : ""}
   </div>${foreign ? `<p class="sub">Both amounts are recorded; their ratio is the payment's rate. The gap against the ${v.header.currency} rate on the ${r.direction === "sales" ? "invoice" : "bill"} posts as a realized currency gain or loss.</p>` : ""}
   <div class="actions"><button class="primary" data-act="pay-post" data-id="${r.id}">Post</button><button class="ghost" data-act="pay-cancel">Cancel</button></div></td></tr>`;
+}
+
+/** Editing a posted document: preview in plain words, then one commit (LED-2). */
+function fixForm(r: DocumentRecord, v: DocumentVersion): string {
+  const f = state.fix!;
+  const role = r.direction === "sales" ? "customer" : "supplier";
+  const accounts = postable().filter((a) => !a.controlSubledger && (r.direction === "sales" ? a.type === "revenue" : a.type === "expense"));
+  return `<tr class="detail"><td colspan="8"><p class="sub">Change anything, then preview. Nothing posted is ever edited: the change posts a reversal and a replacement, and moves payments by what changed.</p><div class="fields">
+    <label>${role === "customer" ? "Customer" : "Supplier"}<select data-x="partyId">${PARTIES.filter((p) => p.role === role).map((p) => `<option value="${p.id}" ${p.id === f.partyId ? "selected" : ""}>${esc(p.name)}</option>`).join("")}</select></label>
+    <label>Date<input type="date" data-x="date" value="${f.date}"></label>
+    <label>Account<select data-x="accountId">${accounts.map((a) => `<option value="${a.id}" ${a.id === f.accountId ? "selected" : ""}>${esc(a.code)} ${esc(a.name)}</option>`).join("")}</select></label>
+    <label>Amount (${v.header.currency})<input inputmode="decimal" data-x="amount" value="${esc(f.amount)}" style="text-align:right"></label>
+    <label class="grow">Memo<input data-x="memo" value="${esc(f.memo)}"></label>
+  </div>
+  ${f.preview ? `<div class="preview"><b>Before saving</b><ul class="checks">${f.preview.map((x) => `<li>${esc(x)}</li>`).join("")}</ul></div>` : ""}
+  <div class="actions"><button class="ghost" data-act="fix-preview" data-id="${r.id}">Preview</button><button class="primary" data-act="fix-save" data-id="${r.id}">Save change as ${esc(userName(state.user).split(" ")[0])}</button><button class="ghost" data-act="fix-cancel">Cancel</button></div></td></tr>`;
+}
+
+function fixRequest(id: string) {
+  const f = state.fix!;
+  const row = state.docCache.find((x) => x.r.id === id)!;
+  const amt = parseMoney(f.amount) ?? 0n;
+  const first = row.v.lines[0]!;
+  return {
+    documentId: id, expectedVersion: row.r.currentVersion, kind: row.r.kind, direction: row.r.direction, principalId: state.user,
+    header: { entityId: row.r.entityId, partyId: f.partyId, documentDate: f.date, currency: row.v.header.currency, memo: f.memo || undefined },
+    lines: [{ accountId: f.accountId, description: first.description, quantity: "1", unitPrice: `${amt / 100n}.${String(amt % 100n).padStart(2, "0")}`, dimensions: first.dimensions }],
+  };
 }
 
 function docDetail(r: DocumentRecord, v: DocumentVersion): string {
@@ -604,6 +634,16 @@ async function example(n: number): Promise<void> {
       ok(await payments.clear({ key: key(), principalId: "u-dana", itemId: transit, bankAccountId: "a-1000", bankAmount: "50.00", date: "2026-12-11" }));
       state.openDoc.add(inv.id);
       state.notice = { kind: "ok", title: `Example 2 posted: ${inv.number}`, body: "Brightline wired 800.00 for a 750.00 invoice. The 50.00 stayed on them as a credit, was refunded through payments in transit, and cleared when the bank line arrived. It never touched income." };
+    } else if (n === 5) {
+      const bill = await approved("purchase", US, "p-paper", "2026-12-03", undefined, "a-6200", "Copier repair", "1000.00");
+      ok(await payments.record({ key: key(), principalId: "u-dana", entityId: US, partyId: "p-paper", role: "supplier", direction: "out", date: "2026-12-05", currency: "USD", amount: "1000.00", via: { accountId: "a-1000" }, applications: [{ itemId: bill.item, amount: "1000.00" }] }));
+      const row = (await docs.loadDocument(bill.id))!;
+      const req = { documentId: bill.id, expectedVersion: row.currentVersion, kind: "invoice" as const, direction: "purchase" as const, principalId: "u-sam",
+        header: { entityId: US, partyId: "p-paper", documentDate: "2026-12-03" }, lines: [{ accountId: "a-6200", description: "Copier repair", quantity: "1", unitPrice: "900.00", dimensions: { [DEPT]: "v-ops" } }] };
+      const p = await documents.previewCorrection(req);
+      ok(await documents.correct(req));
+      state.openDoc.add(bill.id);
+      state.notice = { kind: "ok", title: `Example 5 posted: ${bill.number}`, body: `A 1,000.00 bill was paid in full, then corrected to 900.00. The preview read: "${p.status === "preview" ? p.sentences.join(" ") : ""}" The payment's cash entry didn't change; 100.00 now sits with PaperCo as a credit, under Money not yet matched.` };
     } else {
       const bill = await approved("purchase", UK, "p-euro", "2026-12-03", "EUR", "a-6300", "Print run", "1200.00");
       const pay = ok(await payments.record({ key: key(), principalId: "u-dana", entityId: UK, partyId: "p-euro", role: "supplier", direction: "out", date: "2026-12-10", currency: "EUR", amount: "1200.00", via: { accountId: "a-1050", amount: "1020.00" }, applications: [{ itemId: bill.item, amount: "1200.00" }] }));
@@ -737,6 +777,26 @@ async function onClick(e: Event): Promise<void> {
       return render();
     }
     case "pay-cancel": state.pay = null; return render();
+    case "fix-open": {
+      e.stopPropagation();
+      const row = state.docCache.find((x) => x.r.id === id)!;
+      state.pay = null;
+      state.fix = { documentId: id, amount: money(row.v.subtotal).replace(/,/g, ""), date: row.v.header.documentDate, accountId: row.v.lines[0]?.accountId ?? "", partyId: row.v.header.partyId ?? "", memo: row.v.header.memo ?? "", preview: null };
+      return render();
+    }
+    case "fix-cancel": state.fix = null; return render();
+    case "fix-preview": {
+      const p = await documents.previewCorrection(fixRequest(id));
+      if (p.status === "preview") { state.fix!.preview = p.sentences; state.notice = null; }
+      else state.notice = { kind: "err", title: "This change would be refused.", errors: p.errors.map((x) => ({ code: x.code as never, message: x.message })) };
+      return render();
+    }
+    case "fix-save": {
+      const r = await documents.correct(fixRequest(id));
+      docNotice(r, "Changed", "A reversal and a replacement sharing one correction ID, the new version, and any payment moves, in one commit.");
+      if (r.status !== "refused") state.fix = null;
+      return render();
+    }
     case "pay-post": return postPayment(id);
     case "release": {
       e.stopPropagation();
@@ -763,6 +823,7 @@ async function onClick(e: Event): Promise<void> {
     case "ex1": return example(1);
     case "ex2": return example(2);
     case "ex3": return example(3);
+    case "ex5": return example(5);
     case "reset":
       $("#main").innerHTML = `<p class="sub">Rebuilding the demo company…</p>`;
       await seed(); state.verify = null; state.notice = { kind: "ok", title: "Demo reset to its starting data." };
@@ -789,6 +850,7 @@ function onInput(e: Event): void {
     return;
   }
   if (t.dataset.p && state.pay) { (state.pay as Record<string, string>)[t.dataset.p] = t.value; return; }
+  if (t.dataset.x && state.fix) { (state.fix as Record<string, unknown>)[t.dataset.x] = t.value; state.fix.preview = null; if (t.tagName === "SELECT") void render(); return; }
   if (t.id === "user") { state.user = t.value; state.notice = null; { void render(); return; } }
 }
 

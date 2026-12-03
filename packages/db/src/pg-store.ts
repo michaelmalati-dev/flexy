@@ -195,6 +195,7 @@ export class PgLedgerStore implements LedgerStore {
         audit: [] as AuditEntry[],
         setup: [] as SetupChange[],
         documents: new Map<Id, DocumentState>(),
+        versions: [] as { documentId: Id; version: number; payload: unknown }[],
         openItems: [] as OpenItem[],
         settlements: [] as Settlement[],
       };
@@ -247,6 +248,10 @@ export class PgLedgerStore implements LedgerStore {
           if (!documents.has(state.id)) throw new Error("That document was not locked for this commit");
           documents.set(state.id, state);
           writes.documents.set(state.id, state);
+        },
+        saveDocumentVersion: (documentId: Id, version: number, payload: unknown) => {
+          if (!documents.has(documentId)) throw new Error("That document was not locked for this commit");
+          writes.versions.push({ documentId, version, payload });
         },
         allocateNumber: (entityId: Id, key: string) => {
           const seq = sequences.get(`${entityId}\u0000${key}`);
@@ -311,10 +316,11 @@ export class PgLedgerStore implements LedgerStore {
             [seq.entityId, seq.key, seq.value]);
         }
       }
+      for (const v of writes.versions) await insertDocumentVersion(client, this.orgId, v.documentId, v.version, v.payload);
       for (const d of writes.documents.values()) {
         await client.query(
-          `update document set status = $3, number = $4, journal_ids = $5::uuid[], event_count = $6
-            where org_id = $1 and id = $2`, [this.orgId, d.id, d.status, d.number ?? null, [...d.journalIds], d.eventCount]);
+          `update document set status = $3, number = $4, journal_ids = $5::uuid[], event_count = $6, current_version = $7
+            where org_id = $1 and id = $2`, [this.orgId, d.id, d.status, d.number ?? null, [...d.journalIds], d.eventCount, d.version]);
       }
       for (const [entityId, h] of heads) {
         await client.query("update entity_chain set last_sequence_no = $2, last_hash = $3 where entity_id = $1",
@@ -614,6 +620,18 @@ export async function loadJournals(c: SqlClient, orgId: Id, ids: readonly Id[]):
     lines: byJournal.get(str(h.id)) ?? [],
   }]));
   return ids.flatMap((id) => (byId.has(id) ? [byId.get(id)!] : []));
+}
+
+/**
+ * A document version written by a posting commit. The payload is the
+ * documents layer's version record: header, lines, subtotal, savedBy, savedAt.
+ */
+async function insertDocumentVersion(c: SqlClient, orgId: Id, documentId: Id, version: number, payload: unknown): Promise<void> {
+  const v = payload as { header: unknown; lines: unknown; subtotal: bigint; savedBy: Id; savedAt: string };
+  await c.query(
+    `insert into document_version (document_id, version, org_id, header, lines, subtotal, saved_by, saved_at)
+     values ($1, $2, $3, $4::jsonb, $5::jsonb, $6, $7, $8)`,
+    [documentId, version, orgId, toJson(v.header), toJson(v.lines), String(v.subtotal), v.savedBy, v.savedAt]);
 }
 
 export const OPEN_ITEM_COLUMNS = `id, entity_id, party_id, control_account_id, subledger, currency, document_id, due_date::text,
