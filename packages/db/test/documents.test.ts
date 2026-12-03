@@ -393,6 +393,25 @@ if (!DATABASE_URL) {
       expect(checkInvariants(Object.assign(reader, { account: (id: string) => setup.account(id) }))).toEqual([]);
     });
 
+    it("spends money and transfers on Postgres, with numbers and no open items", async () => {
+      const o = await newOrg(db.pool);
+      await withParties(o);
+      const docs = new PgDocumentStore(db.pool, o.orgId);
+      const service = new DocumentService(docs, o.engine);
+      const spend = await service.saveDraft({ kind: "cash", direction: "purchase", principalId: o.ids.michael!, header: { entityId: o.ids.us!, documentDate: "2026-12-03", bankAccountId: o.ids.cash! }, lines: [{ accountId: o.ids.supplies!, description: "Paper", quantity: "1", unitPrice: "25.00" }] });
+      if (spend.status !== "saved") throw new Error(JSON.stringify(spend));
+      const a = await service.approve(spend.documentId, 1, o.ids.michael!);
+      expect(a.status === "saved" && a.record.number).toBe("SPD-000001");
+      const t = await service.saveDraft({ kind: "transfer", direction: "purchase", principalId: o.ids.michael!, header: { entityId: o.ids.us!, documentDate: "2026-12-03", bankAccountId: o.ids.cash!, toBankAccountId: o.ids.eurBank!, amount: "1060.00", toAmount: "1000.00" }, lines: [] });
+      if (t.status !== "saved") throw new Error(JSON.stringify(t));
+      const b = await service.approve(t.documentId, 1, o.ids.michael!);
+      if (b.status !== "saved") throw new Error(JSON.stringify(b));
+      expect((await docs.loadJournal(b.record.journalIds[0]!))!.lines.map((l) => [l.accountId, l.txAmount, l.functionalAmount])).toEqual([[o.ids.eurBank, 100000n, 106000n], [o.ids.cash, -106000n, -106000n]]);
+      expect((await docs.loadVersion(t.documentId, 1))!.header).toMatchObject({ toAmount: "1000.00", amount: "1060.00" });
+      const { rows } = await db.pool.query("select count(*)::int as n from open_item where org_id = $1", [o.orgId]);
+      expect(rows[0]!.n).toBe(0);
+    });
+
     it("refuses at the database a control-account line that names no item", async () => {
       const o = await newOrg(db.pool);
       const { rows } = await db.pool.query("select prosrc from pg_proc where proname = 'check_subledger_line'");

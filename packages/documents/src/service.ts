@@ -15,6 +15,7 @@ import {
 import type { DocumentStore, OpenItemBalance } from "./store";
 import { prepareCorrection, type CorrectionKind } from "./corrections";
 import { reversingEntries, taxLines } from "./tax";
+import { toMinor } from "./payments";
 
 /** A stored tax entry as a draft again, for reversing it. */
 export function asDraft(e: TaxEntry): TaxEntryDraft {
@@ -177,7 +178,7 @@ export class DocumentService {
     const result = await this.engine.submit({
       mode: "post", key: `doc:${documentId}:${r.eventCount}:approve`, keyScope: "natural", principalId,
       source: { type: `document.${r.kind}.${r.direction}`, id: documentId, version },
-      module: r.direction === "sales" ? "receivables" : "payables",
+      module: r.kind === "cash" || r.kind === "transfer" ? "bank" : r.direction === "sales" ? "receivables" : "payables",
       journals: plan.lines.length ? [{ entityId: r.entityId, effectiveDate: v.header.documentDate, description: plan.description, lines: plan.lines }] : [],
       taxEntries: plan.taxEntries.map((e) => ({ ...e, journal: e.lineNo === undefined ? undefined : 0 })),
       documentEvent: {
@@ -205,7 +206,8 @@ export class DocumentService {
    */
   async settlementState(documentId: Id): Promise<{ state: SettlementState; items: OpenItemBalance[] } | undefined> {
     const r = await this.store.loadDocument(documentId);
-    if (!r || r.status !== "approved") return undefined;
+    // Spend money, receive money and transfers leave nothing to settle.
+    if (!r || r.status !== "approved" || r.kind === "cash" || r.kind === "transfer") return undefined;
     const owed = new Map<Id, bigint>();
     for (const id of r.journalIds) {
       for (const l of (await this.store.loadJournal(id))?.lines ?? []) {
@@ -239,7 +241,7 @@ export class DocumentService {
     const result = await this.engine.submit({
       mode: "post", key: `doc:${documentId}:${r.eventCount}:${event}`, keyScope: "natural", principalId,
       source: { type: `document.${r.kind}.${r.direction}`, id: documentId, version },
-      module: r.direction === "sales" ? "receivables" : "payables",
+      module: r.kind === "cash" || r.kind === "transfer" ? "bank" : r.direction === "sales" ? "receivables" : "payables",
       journals, taxEntries,
       documentEvent: { documentId, expect: { status: "approved", version, eventCount: r.eventCount }, status: to },
     });
@@ -307,6 +309,7 @@ export interface Plan {
 export function postingPlan(s: LedgerSetup, r: DocumentRecord, v: DocumentVersion): Plan | { errors: DocumentError[] } {
   const errors: DocumentError[] = [];
   const label = DOCUMENT_TYPES[r.kind][r.direction]!.label;
+  if (r.kind === "cash" || r.kind === "transfer") return cashPlan(s, r, v, label);
   if (r.kind === "quote" || r.kind === "order") {
     // A promise: approval issues the number and posts nothing (purchase-order commitments come later).
     return { lines: [], openItems: [], taxEntries: [], description: label, lineMap: () => undefined };
@@ -343,6 +346,68 @@ export function postingPlan(s: LedgerSetup, r: DocumentRecord, v: DocumentVersio
     lines, openItems: [item], taxEntries, description: `${label} · ${party.name}`,
     lineMap: (n) => (n <= 1 || n > v.lines.length + 1 ? undefined : n - 1),
   };
+}
+
+/**
+ * Spend money, receive money and transfers post straight to the bank, with
+ * no open item: nothing is left to settle (DOC-13). Spend and receive money
+ * carry line coding and tax like a bill or an invoice. A transfer moves an
+ * amount between two bank accounts; across currencies, both amounts are
+ * recorded and their ratio is the rate.
+ */
+function cashPlan(s: LedgerSetup, r: DocumentRecord, v: DocumentVersion, label: string): Plan | { errors: DocumentError[] } {
+  const entity = s.entity(r.entityId)!;
+  const fc = entity.functionalCurrency;
+  const party = v.header.partyId ? s.party(v.header.partyId) : undefined;
+  const description = party ? `${label} · ${party.name}` : label;
+  if (r.kind === "transfer") {
+    const from = s.account(v.header.bankAccountId ?? "")!, to = s.account(v.header.toBankAccountId ?? "")!;
+    const fromCur = v.header.currency, toCur = to.fixedCurrency ?? fc;
+    const out = toMinor(v.header.amount ?? "0", s.currency(fromCur)?.minorScale ?? 2)!;
+    const arrive = fromCur === toCur ? out : toMinor(v.header.toAmount ?? "0", s.currency(toCur)?.minorScale ?? 2)!;
+    if (fromCur === toCur && v.header.toAmount !== undefined && toMinor(v.header.toAmount, s.currency(toCur)?.minorScale ?? 2) !== out) {
+      return { errors: [{ code: "AMOUNT_INVALID", message: "In one currency, what arrives is what leaves", field: "toAmount" }] };
+    }
+    if (fromCur !== toCur && fromCur !== fc && toCur !== fc) {
+      return { errors: [{ code: "CURRENCY_NOT_ALLOWED", message: `A transfer between two foreign currencies isn't supported yet; one side must be in ${fc}`, field: "toBankAccountId" }] };
+    }
+    // The foreign side carries the transfer's own rate: the ratio of the two amounts.
+    const rateOf = (foreignAmount: bigint, foreignCur: string, homeAmount: bigint) =>
+      exactRatio(homeAmount, s.currency(fc)!.minorScale, foreignAmount, s.currency(foreignCur)!.minorScale);
+    const lines: DraftLine[] = [
+      { accountId: to.id, amount: arrive, currency: toCur, rate: toCur !== fc && fromCur === fc ? rateOf(arrive, toCur, out) : undefined, description: v.header.memo },
+      { accountId: from.id, amount: -out, currency: fromCur, rate: fromCur !== fc && toCur === fc ? rateOf(out, fromCur, arrive) : undefined },
+    ];
+    return { lines, openItems: [], taxEntries: [], description, lineMap: () => undefined };
+  }
+  const errors: DocumentError[] = [];
+  if (v.lines.length === 0 || v.subtotal === 0n) errors.push({ code: "DOCUMENT_EMPTY", message: "Add at least one line with an amount" });
+  for (const l of v.lines) if (!l.accountId) errors.push({ code: "ACCOUNT_REQUIRED", message: "Choose an account", line: l.lineNo, field: "accountId" });
+  if (errors.length) return { errors };
+  // Receive money debits the bank, like an invoice debits receivables; spend money credits it.
+  const sign = r.direction === "sales" ? 1n : -1n;
+  const taxed = taxLines(s, v, r.direction, sign, `${r.id}:${r.eventCount}`, r.id);
+  if (taxed.errors.length) return { errors: taxed.errors };
+  const lines: DraftLine[] = [
+    { accountId: v.header.bankAccountId!, amount: taxed.control, currency: v.header.currency, partyId: party?.id, description: v.header.reference },
+    ...taxed.lines.map((l) => ({ ...l, partyId: party?.id })),
+  ];
+  return {
+    lines, openItems: [], taxEntries: taxed.entries.map((e) => ({ ...e, id: derivedUuid(e.id) })), description,
+    lineMap: (n) => (n <= 1 || n > v.lines.length + 1 ? undefined : n - 1),
+  };
+}
+
+function isPositiveAmount(text: string, scale: number): boolean {
+  const m = toMinor(text, scale);
+  return m !== undefined && m > 0n;
+}
+
+/** The ratio to/from as an exact decimal string to 12 places. */
+function exactRatio(toMinorUnits: bigint, toScale: number, fromMinorUnits: bigint, fromScale: number): string {
+  const digits = roundDiv(toMinorUnits * pow10(fromScale) * pow10(12), fromMinorUnits * pow10(toScale));
+  const str = digits.toString().padStart(13, "0");
+  return `${str.slice(0, -12)}.${str.slice(-12)}`.replace(/\.?0+$/, "") || "0";
 }
 
 function abs(x: bigint): bigint { return x < 0n ? -x : x; }
@@ -407,7 +472,28 @@ export function build(s: LedgerSetup, req: SaveDraftRequest): { header: Document
   const header: DocumentHeader = {
     entityId: h.entityId, partyId: h.partyId, documentDate: h.documentDate, dueDate, currency,
     taxMode: h.taxMode ?? "exclusive", reference: h.reference, memo: h.memo,
+    bankAccountId: h.bankAccountId, toBankAccountId: h.toBankAccountId, amount: h.amount, toAmount: h.toAmount,
   };
+  if (req.kind === "cash" || req.kind === "transfer") {
+    const bank = (id: Id | undefined, field: string, what: string) => {
+      const a = id ? s.account(id) : undefined;
+      if (!a || a.controlSubledger || a.statistical || a.type !== "asset") fail({ code: "BANK_ACCOUNT_REQUIRED", message: `Choose the bank account ${what}`, field });
+      return a;
+    };
+    const from = bank(h.bankAccountId, "bankAccountId", req.kind === "transfer" ? "the money leaves" : "the money moves through");
+    const fromCurrency = from?.fixedCurrency ?? entity?.functionalCurrency;
+    if (from && fromCurrency !== currency) fail({ code: "CURRENCY_NOT_ALLOWED", message: `${from.name} holds ${fromCurrency}`, field: "currency" });
+    if (req.kind === "transfer") {
+      const to = bank(h.toBankAccountId, "toBankAccountId", "the money arrives in");
+      if (from && to && from.id === to.id) fail({ code: "TRANSFER_SAME_ACCOUNT", message: "A transfer moves money between two accounts", field: "toBankAccountId" });
+      if (req.lines.length) fail({ code: "TRANSFER_LINES", message: "A transfer has no lines; give the amount", field: "lines" });
+      const toCurrency = to?.fixedCurrency ?? entity?.functionalCurrency;
+      if (!h.amount || !isPositiveAmount(h.amount, scale ?? 2)) fail({ code: "AMOUNT_INVALID", message: "Enter how much leaves", field: "amount" });
+      if (toCurrency !== currency && (!h.toAmount || !isPositiveAmount(h.toAmount, s.currency(toCurrency ?? "")?.minorScale ?? 2))) {
+        fail({ code: "AMOUNT_INVALID", message: `Enter how much ${toCurrency} arrives`, field: "toAmount" });
+      }
+    }
+  }
 
   const lines = req.lines.map((input, i): DocumentLine => {
     const lineNo = i + 1;

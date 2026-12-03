@@ -19,7 +19,7 @@ import {
 import type { DocumentError, DocumentRecord, DocumentResult, DocumentVersion, SaveDraftRequest } from "./model";
 import { DOCUMENT_TYPES } from "./model";
 import { laterOf, pair, type Working } from "./payments";
-import { asDraft, build, derivedUuid, postingPlan } from "./service";
+import { asDraft, build, derivedUuid, postingPlan, type Plan } from "./service";
 import { reversingEntries } from "./tax";
 import { moveTaxDue, undoSettlementPostings } from "./tax-due";
 import type { DocumentStore } from "./store";
@@ -70,6 +70,7 @@ export async function prepareCorrection(
 
   const plan = postingPlan(s, record, next);
   if ("errors" in plan) return { result: { status: "refused", errors: plan.errors } };
+  if (record.kind === "cash" || record.kind === "transfer") return cashCorrection(store, record, next, kind, plan, req.principalId);
   const [oldBalance] = await store.openItemsFor(record.id).then((items) => items.filter((i) => i.open !== 0n || i.original !== 0n).slice(-1));
   if (!oldBalance) return refused({ code: "DOCUMENT_UNKNOWN", message: "This document has no open item to correct" });
   const oldItem = oldBalance.item;
@@ -192,6 +193,39 @@ export async function prepareCorrection(
   };
   // Engine line numbers count within each journal; only the replacement's map to document lines.
   return { record, next, kind, request, lineMap: plan.lineMap, releaseSentences };
+}
+
+/** Spend money, receive money and transfers have no open item: a reversal and a replacement, nothing to settle. */
+async function cashCorrection(
+  store: DocumentStore, record: DocumentRecord, next: DocumentVersion, kind: CorrectionKind, plan: Plan, principalId: Id,
+): Promise<PreparedCorrection> {
+  const journals: DraftJournal[] = [];
+  const taxEntries: TaxEntryDraft[] = [];
+  const prior = await store.taxEntriesFor(record.id);
+  for (const id of record.journalIds) {
+    const j = await store.loadJournal(id);
+    if (!j) continue;
+    taxEntries.push(...reversingEntries(prior.filter((e) => e.journalId === id).map(asDraft), journals.length, `${record.id}:${record.eventCount}:correct`)
+      .map((e) => ({ ...e, id: derivedUuid(e.id) })));
+    journals.push(reversalDraft(j));
+  }
+  const replacementIndex = journals.length;
+  journals.push({ entityId: record.entityId, effectiveDate: next.header.documentDate, description: plan.description, lines: plan.lines });
+  taxEntries.push(...plan.taxEntries.map((e) => ({ ...e, journal: e.lineNo === undefined ? undefined : replacementIndex })));
+  const type = DOCUMENT_TYPES[record.kind][record.direction]!;
+  return {
+    record, next, kind, lineMap: plan.lineMap, releaseSentences: [],
+    request: {
+      mode: "post", key: `doc:${record.id}:${record.eventCount}:correct`, keyScope: "natural", principalId,
+      source: { type: `document.${record.kind}.${record.direction}`, id: record.id, version: next.version },
+      module: "bank", correctionId: derivedUuid(`correction:${record.id}:${record.eventCount}`), journals, taxEntries,
+      documentEvent: {
+        documentId: record.id, expect: { status: "approved", version: record.currentVersion, eventCount: record.eventCount },
+        status: "approved", number: { key: type.prefix, prefix: type.prefix }, version: { number: next.version, payload: next },
+        documentJournals: [replacementIndex],
+      },
+    },
+  };
 }
 
 /** Which of the four kinds of change this is; the strongest wins. */
