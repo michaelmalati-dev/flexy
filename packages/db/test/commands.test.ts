@@ -50,7 +50,7 @@ if (!DATABASE_URL) {
       expect(rows).toEqual([{ code: "6400", valid_to: "2026-12-14" }, { code: "6410", valid_to: null }]);
 
       const entries = await o.store.loadAuditEntries();
-      expect(entries.map((e) => e.command)).toEqual(["account.create", "account.changeCode"]);
+      expect(entries.filter((e) => e.targetId === travel).map((e) => e.command)).toEqual(["account.create", "account.changeCode"]);
       expect(verifyAuditChains(entries).ok).toBe(true);
     });
 
@@ -65,7 +65,10 @@ if (!DATABASE_URL) {
       expect(codes(await set("p5", "ap", "open"))).toEqual(["MODULE_UNDER_CLOSED_GL"]);
       expect(codes(await post(o, "k1", simple(o)))).toEqual(["PERIOD_CLOSED"]);
       const entries = await o.store.loadAuditEntries();
-      expect(entries.map((e) => [e.scopeEntityId, e.sequenceNo])).toEqual([[o.ids.us, 1], [o.ids.us, 2], [o.ids.us, 3]]);
+      const mine = entries.filter((e) => ["p1", "p3", "p4"].includes(e.key));
+      expect(mine.every((e) => e.scopeEntityId === o.ids.us)).toBe(true);
+      const [a, b, c] = mine.map((e) => e.sequenceNo);
+      expect([b! - a!, c! - b!]).toEqual([1, 1]); // consecutive on the entity's chain; refused commands leave no entry
       expect(verifyAuditChains(entries).ok).toBe(true);
     });
 
@@ -78,7 +81,7 @@ if (!DATABASE_URL) {
       for (const r of results) expect(r.status === "posted" || codes(r).includes("PERIOD_CLOSED")).toBe(true);
       const { rows } = await db.pool.query(
         `select count(*)::int as late from journal j, audit_log a
-          where j.org_id = $1 and a.org_id = $1 and a.command = 'period.setStatus' and j.recorded_at > a.recorded_at`, [o.orgId]);
+          where j.org_id = $1 and a.org_id = $1 and a.request_key = 'close' and j.recorded_at > a.recorded_at`, [o.orgId]);
       expect(rows[0]!.late).toBe(0);
     });
 
@@ -88,7 +91,7 @@ if (!DATABASE_URL) {
       const results = await Promise.all(Array.from({ length: 8 }, () => cmd(o, "t1", c)));
       expect(results.every((r) => r.status === "done")).toBe(true);
       expect(results.filter((r) => r.status === "done" && !r.replay)).toHaveLength(1);
-      const { rows } = await db.pool.query("select count(*)::int as n from audit_log where org_id = $1", [o.orgId]);
+      const { rows } = await db.pool.query("select count(*)::int as n from audit_log where org_id = $1 and request_key = 't1'", [o.orgId]);
       expect(rows[0]!.n).toBe(1);
     });
 
@@ -100,6 +103,17 @@ if (!DATABASE_URL) {
       expect(locked.status).toBe("done");
       for (const r of results) expect(r.status === "posted" || codes(r).some((c) => c === "ACCOUNT_LOCKED" || c === "SNAPSHOT_STALE")).toBe(true);
       expect(codes(await post(o, "after", simple(o)))).toEqual(["ACCOUNT_LOCKED"]);
+    });
+
+    it("builds the whole test organization from commands, and every audit chain verifies", async () => {
+      const o = await newOrg(db.pool);
+      const entries = await o.store.loadAuditEntries();
+      expect(entries.length).toBeGreaterThan(25);
+      expect(verifyAuditChains(entries).ok).toBe(true);
+      const { rows } = await db.pool.query(
+        "select (select count(*) from fiscal_period where org_id = $1)::int as periods, (select count(*) from entity where org_id = $1)::int as entities",
+        [o.orgId]);
+      expect(rows[0]).toEqual({ periods: 13, entities: 2 });
     });
 
     it("refuses an UPDATE of an audit entry", async () => {

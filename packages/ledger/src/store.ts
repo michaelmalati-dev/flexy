@@ -1,5 +1,5 @@
 import type {
-  Account, AuditEntry, Book, BookLayer, Currency, Dimension, DimensionValue, Entity, FiscalPeriod, Id, IsoDate,
+  Account, AuditEntry, Book, BookLayer, Currency, Dimension, DimensionValue, Entity, FiscalCalendar, FiscalPeriod, Id, IsoDate,
   Organization, PeriodStatus, PostedJournal, PostingRecord, Principal, Proposal, Rate, SetupChange,
 } from "./model";
 
@@ -11,10 +11,15 @@ export interface LedgerSetup {
   organization(): Organization;
   currency(code: string): Currency | undefined;
   principal(id: Id): Principal | undefined;
+  principals(): readonly Principal[];
   entity(id: Id): Entity | undefined;
+  entities(): readonly Entity[];
+  calendar(id: Id): FiscalCalendar | undefined;
   layer(id: Id): BookLayer | undefined;
   baseLayerId(): Id;
+  layers(): readonly BookLayer[];
   book(id: Id): Book | undefined;
+  books(): readonly Book[];
   account(id: Id): Account | undefined;
   accountHasChildren(id: Id): boolean;
   dimension(id: Id): Dimension | undefined;

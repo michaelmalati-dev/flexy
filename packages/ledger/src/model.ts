@@ -99,6 +99,14 @@ export interface DimensionValue {
   version: number;
 }
 
+export interface FiscalCalendar {
+  id: Id;
+  name: string;
+  kind: "monthly";
+  /** 1 = the fiscal year is the calendar year; 7 = it starts in July. */
+  startMonth: number;
+}
+
 export interface FiscalPeriod {
   id: Id;
   calendarId: Id;
@@ -326,7 +334,15 @@ export type SetupCommand =
   | { type: "dimensionValue.update"; valueId: Id; changes: Partial<Pick<DimensionValue, "name" | "activeTo" | "acceptsPostings">> }
   | { type: "period.setStatus"; entityId: Id; periodId: Id; module: string; layerId?: Id | undefined; status: PeriodStatus }
   | { type: "rate.add"; rate: Rate }
-  | { type: "taxCode.create"; code: string; name: string };
+  | { type: "taxCode.create"; code: string; name: string }
+  /** Monthly calendars in M1; 4-4-5 and 13-period calendars come later. */
+  | { type: "calendar.create"; calendar: FiscalCalendar; fiscalYears: readonly number[] }
+  | { type: "calendar.addYear"; calendarId: Id; fiscalYear: number }
+  | { type: "entity.create"; entity: Entity }
+  | { type: "layer.create"; layer: BookLayer }
+  | { type: "book.create"; book: Book }
+  | { type: "principal.create"; principal: Principal }
+  | { type: "principal.setRoles"; principalId: Id; roles: readonly string[] };
 
 export interface CommandRequest {
   key: string;
@@ -343,7 +359,13 @@ export type SetupChange =
   | { kind: "dimensionValue"; value: DimensionValue }
   | { kind: "periodStatus"; entityId: Id; periodId: Id; module: string; layerId: Id; status: PeriodStatus }
   | { kind: "rate"; rate: Rate }
-  | { kind: "taxCode"; code: string; name: string };
+  | { kind: "taxCode"; code: string; name: string }
+  | { kind: "calendar"; calendar: FiscalCalendar }
+  | { kind: "period"; period: FiscalPeriod }
+  | { kind: "entity"; entity: Entity }
+  | { kind: "layer"; layer: BookLayer }
+  | { kind: "book"; book: Book }
+  | { kind: "principal"; principal: Principal };
 
 export interface AuditEntry {
   id: Id;
@@ -371,7 +393,8 @@ export type CommandErrorCode =
   | "CURRENCY_UNKNOWN" | "DIMENSION_UNKNOWN" | "DIMENSION_EXISTS" | "DIMENSION_VALUE_UNKNOWN"
   | "DIMENSION_VALUE_EXISTS" | "BALANCING_ACCOUNTS_MISSING" | "ENTITY_UNKNOWN" | "LAYER_UNKNOWN"
   | "PERIOD_NOT_FOUND" | "GL_CLOSES_LAST" | "MODULE_UNDER_CLOSED_GL" | "RATE_EXISTS" | "RATE_INVALID"
-  | "TAX_CODE_EXISTS";
+  | "TAX_CODE_EXISTS" | "CALENDAR_EXISTS" | "CALENDAR_UNKNOWN" | "PERIODS_EXIST" | "ENTITY_EXISTS"
+  | "LAYER_EXISTS" | "LAYER_KIND_UNSUPPORTED" | "BOOK_EXISTS" | "PRINCIPAL_EXISTS" | "PRINCIPAL_UNKNOWN_OWNER" | "LAST_ADMIN";
 
 export interface CommandError {
   code: CommandErrorCode;
