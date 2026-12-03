@@ -31,7 +31,7 @@ where `content` includes the previous journal's hash, so changing any journal br
 | `descriptionDigest` | SHA-256 of `salt:text`; the words and salt sit in a side table and can be redacted |
 | `lines` | In line-number order, each with: `lineNo`, `accountId`, `dimensionSetId`, `partyId`, `txCurrency`, `txScale`, `txAmount`, `functionalRate`, `functionalScale`, `functionalAmount`, `reportingRate`, `reportingScale`, `reportingAmount`, `taxCode`, `quantity`, `quantityScale`, `unit`, `descriptionDigest`, `engineLine` |
 
-Rates are the exact decimal strings used (e.g. `"0.8350"`).
+Rates are the exact decimals used, in shortest form: no trailing fractional zeros (`"0.835"` for a rate entered as `0.8350`), so a rate read back from a `numeric` column hashes the same.
 
 Review state, bank matches and payment status sit beside the line and are not hashed. A later version adds fields under a new `v`, so old hashes still verify.
 

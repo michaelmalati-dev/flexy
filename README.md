@@ -9,7 +9,7 @@ Start with [docs/BUILD_PLAN.md](docs/BUILD_PLAN.md). Product decisions and desig
 | Path | What it is |
 | --- | --- |
 | `packages/ledger` | The ledger kernel: posting engine, invariants, hash chain. Plain TypeScript, no database calls inside rules. |
-| `packages/db` | SQL migrations and database tests. Plain Postgres, so Netlify Database and Supabase both work. |
+| `packages/db` | SQL migrations, the Postgres store the engine posts through, and database tests. Plain Postgres, so Netlify Database and Supabase both work. |
 | `apps/` | Web app and API (from the first screens onward). |
 | `docs/` | Build plan and specs that the code follows. |
 
@@ -19,7 +19,7 @@ Start with [docs/BUILD_PLAN.md](docs/BUILD_PLAN.md). Product decisions and desig
 pnpm install
 pnpm typecheck
 pnpm lint
-pnpm test                                   # engine tests (Vitest)
+DATABASE_URL=postgres://... pnpm test       # engine tests, plus Postgres store tests when DATABASE_URL is set
 DATABASE_URL=postgres://... pnpm db:test    # migrations + database invariants on a scratch database
 DATABASE_URL=postgres://... pnpm db:migrate # apply migrations
 ```

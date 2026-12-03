@@ -3,7 +3,7 @@ import type {
   Account, Book, BookLayer, Currency, Dimension, DimensionValue, Entity, FiscalPeriod, Id, IsoDate,
   Organization, PeriodStatus, PostedJournal, PostingRecord, Principal, Proposal, Rate,
 } from "./model";
-import type { BalanceRow, ChainHead, CommitTx, LedgerStore } from "./store";
+import type { BalanceRow, ChainHead, CommitPlan, CommitTx, LedgerSetup, LedgerStore } from "./store";
 
 /**
  * An in-memory store for tests and for the engine's property tests. It
@@ -102,7 +102,16 @@ export class InMemoryLedgerStore implements LedgerStore {
   }
   taxCodeExists(code: string): boolean { return this.taxCodes.has(code); }
 
-  // ---- LedgerStore reads ----
+  // ---- LedgerStore (async) ----
+
+  async setup(): Promise<LedgerSetup> { return this; }
+  async loadPosting(keyScope: string, key: string) { return this.findPosting(keyScope, key); }
+  async loadProposalByKey(keyScope: string, key: string) { return this.findProposalByKey(keyScope, key); }
+  async loadProposal(id: Id) { return this.proposal(id); }
+  async loadJournal(id: Id) { return this.journal(id); }
+  async loadIsReversed(journalId: Id) { return this.isReversed(journalId); }
+
+  // ---- synchronous reads, for tests and the checker ----
 
   findPosting(keyScope: string, key: string): PostingRecord | undefined {
     return this.postings.get(`${keyScope}\u0000${key}`);
@@ -132,7 +141,7 @@ export class InMemoryLedgerStore implements LedgerStore {
 
   // ---- commit ----
 
-  async commit<T>(_entityIds: readonly Id[], work: (tx: CommitTx) => T): Promise<T> {
+  async commit<T>(_plan: CommitPlan, work: (tx: CommitTx) => T): Promise<T> {
     // One commit at a time, like holding every chain lock (simplest safe model).
     const run = this.commitQueue.then(() => this.runCommit(work));
     this.commitQueue = run.catch(() => undefined);
@@ -156,6 +165,12 @@ export class InMemoryLedgerStore implements LedgerStore {
       chainHead(entityId: Id) { return staged.heads.get(entityId) ?? store.chainHead(entityId); },
       isReversed(id: Id) { return staged.reversed.has(id) || store.isReversed(id); },
       journal(id: Id) { return staged.journals.find((j) => j.id === id) ?? store.journal(id); },
+      findProposalByKey(keyScope: string, key: string) {
+        for (const p of staged.proposals.values()) {
+          if (p.keyScope === keyScope && p.key === key && (p.status === "waiting" || p.status === "posted")) return p;
+        }
+        return store.findProposalByKey(keyScope, key);
+      },
       insertPosting(record: PostingRecord) {
         const k = `${record.keyScope}\u0000${record.key}`;
         if (this.findPosting(record.keyScope, record.key)) throw new Error(`Unique violation: request key ${record.key}`);

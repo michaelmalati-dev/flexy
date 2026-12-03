@@ -1,0 +1,531 @@
+// The Postgres store for the posting engine (LED-14).
+//
+// One posting is one transaction on one connection:
+//   1. BEGIN, scope row-level security to the organization
+//   2. take the organization lock in shared mode (a transaction advisory lock)
+//   3. lock each entity's chain row, in entity-ID order, held to COMMIT
+//   4. load setup, keys and journals under those locks
+//   5. run the engine's commit step against that loaded state
+//   6. insert what it wrote, update chain heads and the balance cache, COMMIT
+//
+// Unique constraints back up the locks: a duplicate request key or a second
+// reversal raises 23505, which this store reports as "Unique violation".
+// Plain Postgres only, so Netlify Database and Supabase both work.
+
+import {
+  InMemoryLedgerStore, normalizeDecimal,
+  type BalanceRow, type ChainHead, type CommitPlan, type CommitTx, type Id, type LedgerReader,
+  type LedgerSetup, type LedgerStore, type PostedJournal, type PostedLine, type PostingRecord,
+  type Proposal, type Rate,
+} from "@flexy/ledger";
+import { fromJson, toJson } from "./json";
+
+/** The part of node-postgres this store uses, so tests can swap the driver. */
+export interface SqlClient {
+  query(text: string, values?: unknown[]): Promise<{ rows: Row[]; rowCount: number | null }>;
+}
+export interface SqlPool extends SqlClient {
+  connect(): Promise<SqlClient & { release(err?: unknown): void }>;
+}
+type Row = Record<string, unknown>;
+
+export class PgLedgerStore implements LedgerStore {
+  constructor(private readonly pool: SqlPool, private readonly orgId: Id) {}
+
+  // ---- reads outside a commit --------------------------------------------
+
+  async setup(): Promise<LedgerSetup> {
+    return this.withClient((c) => loadSetup(c, this.orgId));
+  }
+
+  async loadPosting(keyScope: string, key: string): Promise<PostingRecord | undefined> {
+    return this.withClient((c) => loadPosting(c, this.orgId, keyScope, key));
+  }
+
+  async loadProposalByKey(keyScope: string, key: string): Promise<Proposal | undefined> {
+    return this.withClient((c) => loadProposalByKey(c, this.orgId, keyScope, key));
+  }
+
+  async loadProposal(id: Id): Promise<Proposal | undefined> {
+    return this.withClient(async (c) => {
+      const { rows } = await c.query(`${PROPOSAL_SELECT} where org_id = $1 and id = $2`, [this.orgId, id]);
+      return rows[0] ? toProposal(rows[0]) : undefined;
+    });
+  }
+
+  async loadJournal(id: Id): Promise<PostedJournal | undefined> {
+    return this.withClient(async (c) => (await loadJournals(c, this.orgId, [id]))[0]);
+  }
+
+  async loadIsReversed(journalId: Id): Promise<boolean> {
+    return this.withClient(async (c) => (await reversedAmong(c, this.orgId, [journalId])).has(journalId));
+  }
+
+  /** Every journal, line and cache row, for the invariant checker and reports. */
+  async reader(): Promise<LedgerReader> {
+    return this.withClient(async (c) => {
+      const { rows: ids } = await c.query(
+        "select id from journal where org_id = $1 order by entity_id, sequence_no", [this.orgId]);
+      const journals = await loadJournals(c, this.orgId, ids.map((r) => String(r.id)));
+      const { rows } = await c.query(
+        `select entity_id, book_layer_id, account_id, dimension_set_id, tx_currency, unit, period_id,
+                tx_debit, tx_credit, functional_debit, functional_credit, reporting_debit, reporting_credit,
+                quantity, line_count
+           from balance_cache where org_id = $1 and ledger_version = 'actual'`, [this.orgId]);
+      const cache: BalanceRow[] = rows.map((r) => ({
+        entityId: str(r.entity_id), layerId: str(r.book_layer_id), accountId: str(r.account_id),
+        dimensionSetId: str(r.dimension_set_id), txCurrency: str(r.tx_currency), unit: str(r.unit),
+        periodId: str(r.period_id),
+        txDebit: big(r.tx_debit), txCredit: big(r.tx_credit),
+        functionalDebit: big(r.functional_debit), functionalCredit: big(r.functional_credit),
+        reportingDebit: big(r.reporting_debit), reportingCredit: big(r.reporting_credit),
+        quantity: big(r.quantity), lineCount: Number(r.line_count),
+      }));
+      const sets = await loadDimensionSets(c, cache.map((r) => r.dimensionSetId));
+      return {
+        allJournals: () => journals,
+        balanceRows: () => cache,
+        dimensionSet: (id: string) => sets.get(id),
+      };
+    });
+  }
+
+  // ---- the commit --------------------------------------------------------
+
+  async commit<T>(plan: CommitPlan, work: (tx: CommitTx) => T): Promise<T> {
+    const client = await this.pool.connect();
+    let broken = false;
+    try {
+      await client.query("begin");
+      await client.query("select set_config('app.org_id', $1, true)", [this.orgId]);
+      await client.query("select pg_advisory_xact_lock_shared(hashtextextended($1, 0))", [`org:${this.orgId}`]);
+
+      // Lock the chains in entity-ID order so two postings can't deadlock.
+      const heads = new Map<Id, ChainHead>();
+      for (const entityId of [...plan.entityIds].sort()) {
+        await client.query(
+          "insert into entity_chain (entity_id, org_id) values ($1, $2) on conflict (entity_id) do nothing",
+          [entityId, this.orgId]);
+        const { rows } = await client.query(
+          "select last_sequence_no, last_hash from entity_chain where entity_id = $1 for update", [entityId]);
+        heads.set(entityId, { sequenceNo: Number(rows[0]!.last_sequence_no), hash: str(rows[0]!.last_hash) });
+      }
+
+      // Everything the work reads, loaded under the locks.
+      const setup = await loadSetup(client, this.orgId);
+      const postings = new Map<string, PostingRecord>();
+      const proposals = new Map<string, Proposal>();
+      for (const { keyScope, key } of plan.keys) {
+        const p = await loadPosting(client, this.orgId, keyScope, key);
+        if (p) postings.set(keyOf(keyScope, key), p);
+        const q = await loadProposalByKey(client, this.orgId, keyScope, key);
+        if (q) proposals.set(keyOf(keyScope, key), q);
+      }
+      const journals = new Map((await loadJournals(client, this.orgId, plan.journalIds)).map((j) => [j.id, j]));
+      const reversed = await reversedAmong(client, this.orgId, plan.journalIds);
+
+      // Run the engine's commit step, collecting its writes.
+      const writes = {
+        postings: [] as PostingRecord[],
+        journals: [] as PostedJournal[],
+        texts: [] as { digest: string; salt: string; body: string }[],
+        proposals: [] as Proposal[],
+      };
+      const tx: CommitTx = Object.assign(Object.create(setup) as LedgerSetup, {
+        findPosting: (keyScope: string, key: string) => postings.get(keyOf(keyScope, key)),
+        findProposalByKey: (keyScope: string, key: string) => proposals.get(keyOf(keyScope, key)),
+        chainHead: (entityId: Id) => {
+          const h = heads.get(entityId);
+          if (!h) throw new Error(`Entity ${entityId} was not locked for this commit`);
+          return h;
+        },
+        isReversed: (id: Id) => reversed.has(id),
+        journal: (id: Id) => journals.get(id),
+        insertPosting: (record: PostingRecord) => {
+          postings.set(keyOf(record.keyScope, record.key), record);
+          writes.postings.push(record);
+        },
+        appendJournal: (j: PostedJournal) => {
+          const head = heads.get(j.entityId);
+          if (!head || j.sequenceNo !== head.sequenceNo + 1 || j.prevHash !== head.hash) {
+            throw new Error("Chain violation: journal does not extend the entity's chain");
+          }
+          if (j.reversesJournalId) {
+            if (reversed.has(j.reversesJournalId)) throw new Error("Unique violation: journal already reversed");
+            reversed.add(j.reversesJournalId);
+          }
+          heads.set(j.entityId, { sequenceNo: j.sequenceNo, hash: j.hash });
+          writes.journals.push(j);
+        },
+        storeText: (digest: string, salt: string, body: string) => { writes.texts.push({ digest, salt, body }); },
+        saveProposal: (p: Proposal) => { writes.proposals.push(p); },
+      });
+
+      const result = work(tx);
+
+      // Write it all. The posting row goes first: its unique key is the
+      // backstop for two requests with the same key.
+      for (const p of writes.postings) await insertPosting(client, this.orgId, p);
+      for (const t of writes.texts) {
+        await client.query("insert into journal_text (digest, org_id, salt, body) values ($1, $2, $3, $4)",
+          [t.digest, this.orgId, t.salt, t.body]);
+      }
+      for (const j of writes.journals) await insertJournal(client, this.orgId, j);
+      for (const [entityId, h] of heads) {
+        await client.query("update entity_chain set last_sequence_no = $2, last_hash = $3 where entity_id = $1",
+          [entityId, h.sequenceNo, h.hash]);
+      }
+      await upsertBalances(client, this.orgId, writes.journals);
+      for (const p of writes.proposals) await saveProposal(client, this.orgId, p);
+
+      await client.query("commit");
+      return result;
+    } catch (e) {
+      try { await client.query("rollback"); } catch { broken = true; }
+      if (isPgError(e) && e.code === "23505") {
+        throw new Error(`Unique violation: ${e.constraint ?? e.message}`);
+      }
+      throw e;
+    } finally {
+      client.release(broken ? true : undefined);
+    }
+  }
+
+  private async withClient<T>(fn: (c: SqlClient) => Promise<T>): Promise<T> {
+    const c = await this.pool.connect();
+    try {
+      await c.query("begin read only");
+      await c.query("select set_config('app.org_id', $1, true)", [this.orgId]);
+      const r = await fn(c);
+      await c.query("commit");
+      return r;
+    } catch (e) {
+      try { await c.query("rollback"); } catch { /* connection gone */ }
+      throw e;
+    } finally {
+      c.release();
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Setup
+// ---------------------------------------------------------------------------
+
+/** Loads the organization's setup into an in-memory snapshot the engine reads. */
+export async function loadSetup(c: SqlClient, orgId: Id): Promise<InMemoryLedgerStore> {
+  const q = async (sql: string) => (await c.query(sql, [orgId])).rows;
+  const [org] = await q("select id, name, reporting_currency from organization where id = $1");
+  if (!org) throw new Error(`No organization ${orgId}`);
+  const s = new InMemoryLedgerStore({ id: str(org.id), name: str(org.name), reportingCurrency: str(org.reporting_currency) });
+
+  for (const r of (await c.query("select code, minor_scale from currency")).rows) {
+    s.addCurrency({ code: str(r.code), minorScale: Number(r.minor_scale) });
+  }
+  for (const r of await q("select id, kind, name, owner_principal_id, to_json(roles) as roles from principal where org_id = $1")) {
+    s.addPrincipal({ id: str(r.id), kind: r.kind as never, name: str(r.name), ownerPrincipalId: opt(r.owner_principal_id), roles: r.roles as string[] });
+  }
+  for (const r of await q("select id, code, kind from book_layer where org_id = $1 order by kind = 'base' desc, code")) {
+    s.addLayer({ id: str(r.id), code: str(r.code), kind: r.kind as never });
+  }
+  for (const r of await q(`select b.id, b.code, coalesce(json_agg(m.layer_id) filter (where m.layer_id is not null), '[]') as layers
+                             from book b left join book_layer_member m on m.book_id = b.id
+                            where b.org_id = $1 group by b.id, b.code`)) {
+    s.addBook({ id: str(r.id), code: str(r.code), layerIds: r.layers as string[] });
+  }
+  for (const r of await q(`select id, code, name, kind, functional_currency, fiscal_calendar_id, rounding_account_id
+                             from entity where org_id = $1`)) {
+    s.addEntity({
+      id: str(r.id), code: str(r.code), name: str(r.name), kind: r.kind as never,
+      functionalCurrency: str(r.functional_currency), calendarId: str(r.fiscal_calendar_id),
+      roundingAccountId: str(r.rounding_account_id ?? ""),
+    });
+  }
+  const rules = new Map<string, Record<string, "required" | "optional" | "not_allowed">>();
+  for (const r of await q(`select r.account_id, r.dimension_id, r.rule from account_dimension_rule r
+                             join account a on a.id = r.account_id where a.org_id = $1 and r.entity_id is null`)) {
+    const m = rules.get(str(r.account_id)) ?? {};
+    m[str(r.dimension_id)] = r.rule as never;
+    rules.set(str(r.account_id), m);
+  }
+  for (const r of await q(`select a.id, a.code, a.name, a.account_type, a.parent_id, a.control_subledger, a.fixed_currency,
+                                  a.statistical, a.active_from::text, a.active_to::text, a.locked_from::text, a.version,
+                                  (select json_agg(e.entity_id) from account_entity e where e.account_id = a.id) as entity_ids
+                             from account a where a.org_id = $1`)) {
+    s.addAccount({
+      id: str(r.id), code: str(r.code), name: str(r.name), type: r.account_type as never,
+      parentId: opt(r.parent_id), controlSubledger: opt(r.control_subledger), fixedCurrency: opt(r.fixed_currency),
+      statistical: r.statistical === true, activeFrom: str(r.active_from), activeTo: opt(r.active_to),
+      lockedFrom: opt(r.locked_from), entityIds: (r.entity_ids as string[] | null) ?? undefined,
+      dimensionRules: rules.get(str(r.id)) ?? {}, version: Number(r.version),
+    });
+  }
+  for (const r of await q(`select id, code, name, balancing, balancing_from::text, due_from_account_id, due_to_account_id
+                             from dimension where org_id = $1`)) {
+    s.addDimension({
+      id: str(r.id), code: str(r.code), name: str(r.name), balancing: r.balancing === true,
+      balancingFrom: opt(r.balancing_from), dueFromAccountId: opt(r.due_from_account_id), dueToAccountId: opt(r.due_to_account_id),
+    });
+  }
+  for (const r of await q(`select id, dimension_id, code, name, active_from::text, active_to::text, accepts_postings, version
+                             from dimension_value where org_id = $1`)) {
+    s.addDimensionValue({
+      id: str(r.id), dimensionId: str(r.dimension_id), code: str(r.code), name: str(r.name),
+      activeFrom: str(r.active_from), activeTo: opt(r.active_to), acceptsPostings: r.accepts_postings === true,
+      version: Number(r.version),
+    });
+  }
+  s.addPeriods((await q(`select id, calendar_id, fiscal_year, period_number, kind, start_date::text, end_date::text
+                           from fiscal_period where org_id = $1`)).map((r) => ({
+    id: str(r.id), calendarId: str(r.calendar_id), fiscalYear: Number(r.fiscal_year), number: Number(r.period_number),
+    kind: r.kind as never, start: str(r.start_date), end: str(r.end_date),
+  })));
+  for (const r of await q("select entity_id, period_id, module, book_layer_id, status from period_status where org_id = $1")) {
+    s.setPeriodStatus(str(r.entity_id), str(r.period_id), r.status as never, str(r.module), str(r.book_layer_id));
+  }
+  for (const r of await q(`select from_currency, to_currency, rate_date::text, rate_type, rate::text, source
+                             from currency_rate where org_id = $1`)) {
+    s.addRate({
+      from: str(r.from_currency), to: str(r.to_currency), date: str(r.rate_date), type: r.rate_type as never,
+      rate: normalizeDecimal(str(r.rate)), source: str(r.source),
+    });
+  }
+  for (const r of await q("select code from tax_code where org_id = $1")) s.addTaxCode(str(r.code));
+  return s;
+}
+
+// ---------------------------------------------------------------------------
+// Postings, proposals and journals
+// ---------------------------------------------------------------------------
+
+async function loadPosting(c: SqlClient, orgId: Id, keyScope: string, key: string): Promise<PostingRecord | undefined> {
+  const { rows } = await c.query(
+    `select id, key_scope, request_key, request_hash, principal_id, result,
+            to_char(committed_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') as committed_at
+       from posting where org_id = $1 and key_scope = $2 and request_key = $3`, [orgId, keyScope, key]);
+  const r = rows[0];
+  if (!r) return undefined;
+  return {
+    id: str(r.id), keyScope: str(r.key_scope), key: str(r.request_key), requestHash: str(r.request_hash),
+    principalId: str(r.principal_id), journalIds: (r.result as { journalIds: string[] }).journalIds,
+    committedAt: str(r.committed_at),
+  };
+}
+
+async function insertPosting(c: SqlClient, orgId: Id, p: PostingRecord): Promise<void> {
+  await c.query(
+    `insert into posting (id, org_id, key_scope, request_key, request_hash, principal_id, committed_at, result)
+     values ($1, $2, $3, $4, $5, $6, $7, $8)`,
+    [p.id, orgId, p.keyScope, p.key, p.requestHash, p.principalId, p.committedAt, JSON.stringify({ journalIds: p.journalIds })]);
+}
+
+const PROPOSAL_SELECT = `select id, key_scope, request_key, request_hash, request::text as request, snapshot_hash,
+                                proposed_by, status, to_json(approved_by) as approved_by from proposal`;
+
+async function loadProposalByKey(c: SqlClient, orgId: Id, keyScope: string, key: string): Promise<Proposal | undefined> {
+  const { rows } = await c.query(
+    `${PROPOSAL_SELECT} where org_id = $1 and key_scope = $2 and request_key = $3 and status in ('waiting', 'posted')`,
+    [orgId, keyScope, key]);
+  return rows[0] ? toProposal(rows[0]) : undefined;
+}
+
+function toProposal(r: Row): Proposal {
+  return {
+    id: str(r.id), keyScope: str(r.key_scope), key: str(r.request_key), requestHash: str(r.request_hash),
+    request: fromJson(str(r.request)), snapshotHash: str(r.snapshot_hash), proposedBy: str(r.proposed_by),
+    status: r.status as Proposal["status"], approvedBy: r.approved_by as string[],
+  };
+}
+
+async function saveProposal(c: SqlClient, orgId: Id, p: Proposal): Promise<void> {
+  await c.query(
+    `insert into proposal (id, org_id, key_scope, request_key, request_hash, request, snapshot_hash, proposed_by, status, approved_by)
+     values ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10::uuid[])
+     on conflict (id) do update set status = excluded.status, approved_by = excluded.approved_by, updated_at = now()`,
+    [p.id, orgId, p.keyScope, p.key, p.requestHash, toJson(p.request), p.snapshotHash, p.proposedBy, p.status, p.approvedBy]);
+}
+
+async function reversedAmong(c: SqlClient, orgId: Id, ids: readonly Id[]): Promise<Set<Id>> {
+  if (ids.length === 0) return new Set();
+  const { rows } = await c.query(
+    "select reverses_journal_id from journal where org_id = $1 and reverses_journal_id = any($2::uuid[])", [orgId, ids]);
+  return new Set(rows.map((r) => str(r.reverses_journal_id)));
+}
+
+async function loadDimensionSets(c: SqlClient, ids: readonly string[]): Promise<Map<string, Record<Id, Id>>> {
+  const sets = new Map<string, Record<Id, Id>>();
+  const unique = [...new Set(ids)];
+  for (const id of unique) sets.set(id, {});
+  if (unique.length === 0) return sets;
+  const { rows } = await c.query(
+    "select set_id, dimension_id, value_id from dimension_set_member where set_id = any($1::char(64)[])", [unique]);
+  for (const r of rows) sets.get(str(r.set_id))![str(r.dimension_id)] = str(r.value_id);
+  return sets;
+}
+
+async function loadJournals(c: SqlClient, orgId: Id, ids: readonly Id[]): Promise<PostedJournal[]> {
+  if (ids.length === 0) return [];
+  const { rows: heads } = await c.query(
+    `select id, posting_id, entity_id, book_layer_id, sequence_no, effective_date::text, period_id,
+            to_char(recorded_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') as recorded_at,
+            journal_type, module, source_type, source_id, source_version, posting_group_id, reverses_journal_id,
+            correction_id, posted_by, to_json(approved_by) as approved_by, functional_currency, reporting_currency,
+            description_digest, hash_version, prev_hash, hash
+       from journal where org_id = $1 and id = any($2::uuid[])`, [orgId, ids]);
+  const { rows: lineRows } = await c.query(
+    `select id, journal_id, line_no, account_id, dimension_set_id, party_id, tx_currency, tx_scale, tx_amount,
+            functional_rate::text, functional_rate_type, functional_rate_source, functional_rate_date::text,
+            functional_scale, functional_amount,
+            reporting_rate::text, reporting_rate_type, reporting_rate_source, reporting_rate_date::text,
+            reporting_scale, reporting_amount, tax_code, quantity, quantity_scale, unit, description_digest, engine_line
+       from journal_line where org_id = $1 and journal_id = any($2::uuid[]) order by journal_id, line_no`, [orgId, ids]);
+  const sets = await loadDimensionSets(c, lineRows.map((r) => str(r.dimension_set_id)));
+  const byJournal = new Map<Id, PostedLine[]>();
+  const head = new Map(heads.map((h) => [str(h.id), h]));
+  for (const r of lineRows) {
+    const j = head.get(str(r.journal_id))!;
+    const line: PostedLine = {
+      id: str(r.id), lineNo: Number(r.line_no), accountId: str(r.account_id),
+      dimensionSetId: str(r.dimension_set_id), dimensions: sets.get(str(r.dimension_set_id)) ?? {},
+      partyId: opt(r.party_id), txCurrency: str(r.tx_currency), txScale: Number(r.tx_scale), txAmount: big(r.tx_amount),
+      functionalRate: rateOf(r, "functional", str(r.tx_currency), str(j.functional_currency)),
+      functionalScale: Number(r.functional_scale), functionalAmount: big(r.functional_amount),
+      reportingRate: rateOf(r, "reporting", str(r.tx_currency), str(j.reporting_currency)),
+      reportingScale: Number(r.reporting_scale), reportingAmount: big(r.reporting_amount),
+      taxCode: str(r.tax_code),
+      quantity: r.quantity === null ? undefined : big(r.quantity),
+      quantityScale: r.quantity_scale === null ? undefined : Number(r.quantity_scale),
+      unit: opt(r.unit), descriptionDigest: opt(r.description_digest),
+      engineLine: opt(r.engine_line) as PostedLine["engineLine"],
+    };
+    byJournal.set(str(r.journal_id), [...(byJournal.get(str(r.journal_id)) ?? []), line]);
+  }
+  const byId = new Map(heads.map((h): [Id, PostedJournal] => [str(h.id), {
+    id: str(h.id), postingId: str(h.posting_id), entityId: str(h.entity_id), layerId: str(h.book_layer_id),
+    sequenceNo: Number(h.sequence_no), effectiveDate: str(h.effective_date), periodId: str(h.period_id),
+    recordedAt: str(h.recorded_at), type: h.journal_type as PostedJournal["type"], module: str(h.module),
+    source: stripUndefined({
+      type: str(h.source_type), id: opt(h.source_id),
+      version: h.source_version === null ? undefined : Number(h.source_version),
+    }) as PostedJournal["source"],
+    postingGroupId: opt(h.posting_group_id), reversesJournalId: opt(h.reverses_journal_id),
+    correctionId: opt(h.correction_id), postedBy: str(h.posted_by), approvedBy: h.approved_by as string[],
+    functionalCurrency: str(h.functional_currency), reportingCurrency: str(h.reporting_currency),
+    descriptionDigest: opt(h.description_digest), hashVersion: 1, prevHash: str(h.prev_hash), hash: str(h.hash),
+    lines: byJournal.get(str(h.id)) ?? [],
+  }]));
+  return ids.flatMap((id) => (byId.has(id) ? [byId.get(id)!] : []));
+}
+
+async function insertJournal(c: SqlClient, orgId: Id, j: PostedJournal): Promise<void> {
+  for (const l of j.lines) {
+    await c.query("insert into dimension_set (id, org_id) values ($1, $2) on conflict (id) do nothing", [l.dimensionSetId, orgId]);
+    for (const [dimensionId, valueId] of Object.entries(l.dimensions)) {
+      await c.query(
+        "insert into dimension_set_member (set_id, dimension_id, value_id) values ($1, $2, $3) on conflict do nothing",
+        [l.dimensionSetId, dimensionId, valueId]);
+    }
+  }
+  await c.query(
+    `insert into journal (id, org_id, posting_id, entity_id, book_layer_id, sequence_no, effective_date, period_id,
+                          recorded_at, journal_type, module, source_type, source_id, source_version, posting_group_id,
+                          reverses_journal_id, correction_id, posted_by, approved_by, functional_currency,
+                          reporting_currency, hash_version, prev_hash, hash, description_digest)
+     values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19::uuid[], $20, $21, $22, $23, $24, $25)`,
+    [j.id, orgId, j.postingId, j.entityId, j.layerId, j.sequenceNo, j.effectiveDate, j.periodId, j.recordedAt, j.type,
+     j.module, j.source.type, j.source.id ?? null, j.source.version ?? null, j.postingGroupId ?? null,
+     j.reversesJournalId ?? null, j.correctionId ?? null, j.postedBy, j.approvedBy, j.functionalCurrency,
+     j.reportingCurrency, j.hashVersion, j.prevHash, j.hash, j.descriptionDigest ?? null]);
+  for (const l of j.lines) {
+    await c.query(
+      `insert into journal_line (id, journal_id, line_no, org_id, entity_id, book_layer_id, period_id, effective_date,
+                                 account_id, dimension_set_id, party_id, tx_currency, tx_scale, tx_amount,
+                                 functional_rate, functional_rate_type, functional_rate_source, functional_rate_date,
+                                 functional_scale, functional_amount,
+                                 reporting_rate, reporting_rate_type, reporting_rate_source, reporting_rate_date,
+                                 reporting_scale, reporting_amount, tax_code, quantity, quantity_scale, unit,
+                                 description_digest, engine_line)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20,
+               $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32)`,
+      [l.id, j.id, l.lineNo, orgId, j.entityId, j.layerId, j.periodId, j.effectiveDate, l.accountId, l.dimensionSetId,
+       l.partyId ?? null, l.txCurrency, l.txScale, String(l.txAmount),
+       l.functionalRate?.rate ?? null, l.functionalRate?.type ?? null, l.functionalRate?.source ?? null, l.functionalRate?.date ?? null,
+       l.functionalScale, String(l.functionalAmount),
+       l.reportingRate?.rate ?? null, l.reportingRate?.type ?? null, l.reportingRate?.source ?? null, l.reportingRate?.date ?? null,
+       l.reportingScale, String(l.reportingAmount), l.taxCode,
+       l.quantity === undefined ? null : String(l.quantity), l.quantityScale ?? null, l.unit ?? null,
+       l.descriptionDigest ?? null, l.engineLine ?? null]);
+  }
+}
+
+/** Adds the posting's lines to the balance cache inside the same transaction (LED-14). */
+async function upsertBalances(c: SqlClient, orgId: Id, journals: readonly PostedJournal[]): Promise<void> {
+  const rows = new Map<string, { j: PostedJournal; l: PostedLine; v: bigint[] }>();
+  for (const j of journals) {
+    for (const l of j.lines) {
+      const key = [j.entityId, j.layerId, l.accountId, l.dimensionSetId, l.txCurrency, l.unit ?? "", j.periodId].join("|");
+      const r = rows.get(key) ?? { j, l, v: [0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n] };
+      const split = (x: bigint) => (x >= 0n ? [x, 0n] : [0n, -x]);
+      const [td, tc] = split(l.txAmount);
+      const [fd, fc] = split(l.functionalAmount);
+      const [rd, rc] = split(l.reportingAmount);
+      const add = [td!, tc!, fd!, fc!, rd!, rc!, l.quantity ?? 0n, 1n];
+      r.v = r.v.map((x, i) => x + add[i]!);
+      rows.set(key, r);
+    }
+  }
+  for (const { j, l, v } of rows.values()) {
+    await c.query(
+      `insert into balance_cache (org_id, entity_id, book_layer_id, account_id, dimension_set_id, tx_currency, unit, period_id,
+                                  tx_debit, tx_credit, functional_debit, functional_credit, reporting_debit, reporting_credit,
+                                  quantity, line_count)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+       on conflict (org_id, ledger_version, entity_id, book_layer_id, account_id, dimension_set_id, tx_currency, unit, period_id)
+       do update set tx_debit = balance_cache.tx_debit + excluded.tx_debit,
+                     tx_credit = balance_cache.tx_credit + excluded.tx_credit,
+                     functional_debit = balance_cache.functional_debit + excluded.functional_debit,
+                     functional_credit = balance_cache.functional_credit + excluded.functional_credit,
+                     reporting_debit = balance_cache.reporting_debit + excluded.reporting_debit,
+                     reporting_credit = balance_cache.reporting_credit + excluded.reporting_credit,
+                     quantity = balance_cache.quantity + excluded.quantity,
+                     line_count = balance_cache.line_count + excluded.line_count`,
+      [orgId, j.entityId, j.layerId, l.accountId, l.dimensionSetId, l.txCurrency, l.unit ?? "", j.periodId,
+       ...v.map(String)]);
+  }
+}
+
+// ---------------------------------------------------------------------------
+
+function rateOf(r: Row, prefix: "functional" | "reporting", from: string, to: string): Rate | undefined {
+  const rate = r[`${prefix}_rate`];
+  if (rate === null || rate === undefined) return undefined;
+  return {
+    from, to, rate: normalizeDecimal(str(rate)), type: r[`${prefix}_rate_type`] as Rate["type"],
+    source: str(r[`${prefix}_rate_source`]), date: str(r[`${prefix}_rate_date`]),
+  };
+}
+
+function keyOf(keyScope: string, key: string): string {
+  return `${keyScope}\u0000${key}`;
+}
+
+function str(v: unknown): string {
+  return v === null || v === undefined ? "" : String(v);
+}
+
+function opt(v: unknown): string | undefined {
+  return v === null || v === undefined ? undefined : String(v);
+}
+
+function big(v: unknown): bigint {
+  return BigInt(v as string | number);
+}
+
+function stripUndefined<T extends object>(o: T): T {
+  return Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined)) as T;
+}
+
+function isPgError(e: unknown): e is Error & { code?: string; constraint?: string } {
+  return e instanceof Error && "code" in e;
+}
+
