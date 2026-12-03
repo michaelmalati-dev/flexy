@@ -258,8 +258,8 @@ if (!DATABASE_URL) {
       const reader = await o.store.reader();
       const setup = await o.store.setup();
       expect(checkInvariants(Object.assign(reader, { account: (id: string) => setup.account(id) }))).toEqual([]);
-      const open = await docs.openItems({ ids: [cardPay.itemIds[1]!, ...cb.itemIds] });
-      expect(open.map((x) => x.open)).toEqual([0n, 0n, -1500n]);
+      const open = new Map((await docs.openItems({ ids: [cardPay.itemIds[1]!, ...cb.itemIds] })).map((x) => [x.item.id, x.open]));
+      expect([cardPay.itemIds[1]!, ...cb.itemIds].map((id) => open.get(id))).toEqual([0n, 0n, -1500n]);
     });
 
     it("refuses at the database a control-account line that names no item", async () => {
