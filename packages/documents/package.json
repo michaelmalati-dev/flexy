@@ -1,0 +1,13 @@
+{
+  "name": "@flexy/documents",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Documents, parties and items on top of the ledger engine (M2). Plain TypeScript; the engine stays the only writer of the ledger.",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@flexy/ledger": "workspace:*"
+  }
+}

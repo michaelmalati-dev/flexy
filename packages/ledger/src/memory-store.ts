@@ -1,7 +1,7 @@
 import { ZERO_HASH } from "./canonical";
 import type {
   Account, AuditEntry, Book, BookLayer, Currency, Dimension, DimensionValue, Entity, FiscalCalendar, FiscalPeriod, Id, IsoDate,
-  Organization, PeriodStatus, PostedJournal, PostingRecord, Principal, Proposal, Rate, ReopenRequest, SetupChange,
+  Item, Organization, Party, PeriodStatus, PostedJournal, PostingRecord, Principal, Proposal, Rate, ReopenRequest, SetupChange,
 } from "./model";
 import type { BalanceRow, ChainHead, CommitPlan, CommitTx, LedgerSetup, LedgerStore } from "./store";
 
@@ -24,6 +24,8 @@ export class InMemoryLedgerStore implements LedgerStore {
   private readonly statuses = new Map<string, PeriodStatus>();
   private readonly lockHolders = new Map<string, Id>();
   private readonly reopenRequests = new Map<Id, ReopenRequest>();
+  private readonly partyMap = new Map<Id, Party>();
+  private readonly itemMap = new Map<Id, Item>();
   private readonly rates: Rate[] = [];
   private readonly taxCodes = new Set<string>();
   /** Every code an account has ever had → that account (LED-13). */
@@ -81,6 +83,8 @@ export class InMemoryLedgerStore implements LedgerStore {
     return this;
   }
   addReopenRequest(r: ReopenRequest): this { this.reopenRequests.set(r.id, r); return this; }
+  addParty(p: Party): this { this.partyMap.set(p.id, p); return this; }
+  addItem(i: Item): this { this.itemMap.set(i.id, i); return this; }
   addRate(r: Rate): this { this.rates.push(r); return this; }
   addTaxCode(code: string): this { this.taxCodes.add(code); return this; }
 
@@ -124,6 +128,10 @@ export class InMemoryLedgerStore implements LedgerStore {
     return this.lockHolders.get(statusKey(entityId, periodId, module, layerId));
   }
   reopenRequest(id: Id): ReopenRequest | undefined { return this.reopenRequests.get(id); }
+  party(id: Id): Party | undefined { return this.partyMap.get(id); }
+  parties(): readonly Party[] { return [...this.partyMap.values()]; }
+  item(id: Id): Item | undefined { return this.itemMap.get(id); }
+  items(): readonly Item[] { return [...this.itemMap.values()]; }
   rate(from: string, to: string, date: IsoDate): Rate | undefined {
     let best: Rate | undefined;
     for (const r of this.rates) {
@@ -297,6 +305,8 @@ export class InMemoryLedgerStore implements LedgerStore {
       case "layer": this.addLayer(c.layer); break;
       case "book": this.addBook(c.book); break;
       case "principal": this.addPrincipal(c.principal); break;
+      case "party": this.addParty(c.party); break;
+      case "item": this.addItem(c.item); break;
     }
   }
 }

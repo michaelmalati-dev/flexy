@@ -142,6 +142,56 @@ export interface FiscalPeriod {
   end: IsoDate;
 }
 
+/** A role a party plays, with what that role needs (DOC-1). */
+export interface PartyRole {
+  role: "customer" | "supplier" | "employee";
+  /** Receivables, payables or employee claims. */
+  controlAccountId: Id;
+  /** Days until due. */
+  termsDays: number;
+  currency?: string | undefined;
+  /** New lines for this role start from these (the design's "Party default"). */
+  defaultAccountId?: Id | undefined;
+  defaultTaxCode?: string | undefined;
+  defaultDimensions?: Readonly<Record<Id, Id>> | undefined;
+}
+
+/**
+ * One record per counterparty, however many roles it plays (DOC-1). Bank
+ * details are not here: they change only by an approved command with a
+ * payment hold (CTL-7), which arrives with payments.
+ */
+export interface Party {
+  id: Id;
+  name: string;
+  roles: readonly PartyRole[];
+  taxId?: string | undefined;
+  email?: string | undefined;
+  parentId?: Id | undefined;
+  archived: boolean;
+  version: number;
+}
+
+/** A price-list entry that also carries coding (DOC-19). */
+export interface Item {
+  id: Id;
+  code: string;
+  name: string;
+  unit: string;
+  /** Exact decimals in the item's currency, such as "125.00" or "0.125". */
+  salePrice?: string | undefined;
+  purchasePrice?: string | undefined;
+  currency: string;
+  incomeAccountId?: Id | undefined;
+  expenseAccountId?: Id | undefined;
+  salesTaxCode?: string | undefined;
+  purchaseTaxCode?: string | undefined;
+  /** Stored now; tracked quantities wait for inventory (CLS-17). */
+  tracked: boolean;
+  archived: boolean;
+  version: number;
+}
+
 export interface Rate {
   from: string;
   to: string;
@@ -376,7 +426,11 @@ export type SetupCommand =
   | { type: "layer.create"; layer: BookLayer }
   | { type: "book.create"; book: Book }
   | { type: "principal.create"; principal: Principal }
-  | { type: "principal.setRoles"; principalId: Id; roles: readonly string[] };
+  | { type: "principal.setRoles"; principalId: Id; roles: readonly string[] }
+  | { type: "party.create"; party: Omit<Party, "version" | "archived"> }
+  | { type: "party.update"; partyId: Id; changes: Partial<Pick<Party, "name" | "roles" | "taxId" | "email" | "parentId" | "archived">> }
+  | { type: "item.create"; item: Omit<Item, "version" | "archived"> }
+  | { type: "item.update"; itemId: Id; changes: Partial<Omit<Item, "id" | "version">> };
 
 export interface CommandRequest {
   key: string;
@@ -400,7 +454,9 @@ export type SetupChange =
   | { kind: "entity"; entity: Entity }
   | { kind: "layer"; layer: BookLayer }
   | { kind: "book"; book: Book }
-  | { kind: "principal"; principal: Principal };
+  | { kind: "principal"; principal: Principal }
+  | { kind: "party"; party: Party }
+  | { kind: "item"; item: Item };
 
 export interface AuditEntry {
   id: Id;
@@ -431,7 +487,9 @@ export type CommandErrorCode =
   | "TAX_CODE_EXISTS" | "CALENDAR_EXISTS" | "CALENDAR_UNKNOWN" | "PERIODS_EXIST" | "ENTITY_EXISTS"
   | "LAYER_EXISTS" | "LAYER_KIND_UNSUPPORTED" | "BOOK_EXISTS" | "PRINCIPAL_EXISTS" | "PRINCIPAL_UNKNOWN_OWNER" | "LAST_ADMIN"
   | "LOCK_HOLDER_APPROVAL_REQUIRED" | "NOT_LOCK_HOLDER" | "PERIOD_NOT_CLOSED" | "REOPEN_REQUEST_EXISTS"
-  | "REOPEN_REQUEST_UNKNOWN" | "REOPEN_NOT_WAITING" | "SELF_APPROVAL" | "CALENDAR_INVALID";
+  | "REOPEN_REQUEST_UNKNOWN" | "REOPEN_NOT_WAITING" | "SELF_APPROVAL" | "CALENDAR_INVALID"
+  | "PARTY_EXISTS" | "PARTY_UNKNOWN" | "PARTY_INVALID" | "ITEM_EXISTS" | "ITEM_UNKNOWN" | "ITEM_INVALID"
+  | "ID_IN_USE";
 
 export interface CommandError {
   code: CommandErrorCode;

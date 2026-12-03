@@ -34,6 +34,10 @@ const ROLE_FOR: Record<SetupCommand["type"], string | null> = {
   "book.create": "manage_organization",
   "principal.create": "manage_access",
   "principal.setRoles": "manage_access",
+  "party.create": "manage_parties",
+  "party.update": "manage_parties",
+  "item.create": "manage_items",
+  "item.update": "manage_items",
 };
 
 export interface CommandEngineOptions {
@@ -100,6 +104,10 @@ export class CommandEngine {
       if (e instanceof Error && e.message.startsWith("Unique violation")) {
         const winner = await this.store.loadCommand(keyScope, request.key);
         if (winner) return replayOf(winner, requestHash);
+      }
+      // A caller-chosen ID that another organization already uses: nothing was written.
+      if (e instanceof Error && e.message.startsWith("ID_IN_USE")) {
+        return refused({ code: "ID_IN_USE", message: "That ID is already in use; choose another" });
       }
       throw e;
     }
@@ -433,6 +441,73 @@ function decide(s: LedgerSetup, c: SetupCommand, actorId: Id): Decision | { erro
       return {
         changes: [{ kind: "principal", principal }], targetType: "principal", targetId: old.id,
         oldValue: { roles: old.roles }, newValue: { roles: principal.roles },
+      };
+    }
+
+    case "party.create":
+    case "party.update": {
+      const old = c.type === "party.update" ? s.party(c.partyId) : undefined;
+      if (c.type === "party.update" && !old) return { errors: [{ code: "PARTY_UNKNOWN", message: "No such party", field: "partyId" }] };
+      if (c.type === "party.create" && s.party(c.party.id)) return { errors: [{ code: "PARTY_EXISTS", message: "A party with this ID exists", field: "id" }] };
+      const party = c.type === "party.create"
+        ? { ...c.party, archived: false, version: 1 }
+        : { ...old!, ...c.changes, version: old!.version + 1 };
+      if (!party.name.trim()) fail("PARTY_INVALID", "A party needs a name", "name");
+      const seen = new Set<string>();
+      for (const r of party.roles) {
+        if (seen.has(r.role)) fail("PARTY_INVALID", `The ${r.role} role is listed twice`, "roles");
+        seen.add(r.role);
+        const ctl = s.account(r.controlAccountId);
+        if (!ctl?.controlSubledger) fail("PARTY_INVALID", `The ${r.role} role needs a control account, such as receivables or payables`, "roles");
+        if (r.defaultAccountId && !s.account(r.defaultAccountId)) fail("ACCOUNT_UNKNOWN", "A default account doesn't exist", "roles");
+        if (r.defaultTaxCode && !s.taxCodeExists(r.defaultTaxCode)) fail("PARTY_INVALID", `Unknown tax code ${r.defaultTaxCode}`, "roles");
+        if (r.currency && !s.currency(r.currency)) fail("CURRENCY_UNKNOWN", `Unknown currency ${r.currency}`, "roles");
+        if (!(r.termsDays >= 0 && r.termsDays <= 3650)) fail("PARTY_INVALID", "Terms are 0 to 3,650 days", "roles");
+      }
+      if (party.parentId) {
+        let p: string | undefined = party.parentId;
+        if (!s.party(p)) fail("PARTY_UNKNOWN", "No such parent party", "parentId");
+        for (let i = 0; p && i < 1000; i++) {
+          if (p === party.id) { fail("PARTY_INVALID", "A party can't sit under itself", "parentId"); break; }
+          p = s.party(p)?.parentId;
+        }
+      }
+      if (errors.length) return { errors };
+      return {
+        changes: [{ kind: "party", party }], targetType: "party", targetId: party.id,
+        oldValue: old ? pick(old, Object.keys(c.type === "party.update" ? c.changes : {})) : undefined,
+        newValue: c.type === "party.update" ? pick(party, Object.keys(c.changes)) : party,
+      };
+    }
+
+    case "item.create":
+    case "item.update": {
+      const old = c.type === "item.update" ? s.item(c.itemId) : undefined;
+      if (c.type === "item.update" && !old) return { errors: [{ code: "ITEM_UNKNOWN", message: "No such item", field: "itemId" }] };
+      const item = c.type === "item.create"
+        ? { ...c.item, archived: false, version: 1 }
+        : { ...old!, ...c.changes, version: old!.version + 1 };
+      if (c.type === "item.create" && s.item(item.id)) fail("ITEM_EXISTS", "An item with this ID exists", "id");
+      if (s.items().some((x) => x.code === item.code && x.id !== item.id)) fail("ITEM_EXISTS", `Item code ${item.code} is taken`, "code");
+      if (!s.currency(item.currency)) fail("CURRENCY_UNKNOWN", `Unknown currency ${item.currency}`, "currency");
+      for (const [field, v] of [["salePrice", item.salePrice], ["purchasePrice", item.purchasePrice]] as const) {
+        if (v === undefined) continue;
+        let ok = false;
+        try { ok = parseDecimal(v).digits >= 0n; } catch { ok = false; }
+        if (!ok) fail("ITEM_INVALID", "A price is an exact decimal of zero or more, such as 125.00", field);
+      }
+      for (const [field, id] of [["incomeAccountId", item.incomeAccountId], ["expenseAccountId", item.expenseAccountId]] as const) {
+        if (id && !s.account(id)) fail("ACCOUNT_UNKNOWN", "The account doesn't exist", field);
+        if (id && s.account(id)?.controlSubledger) fail("ITEM_INVALID", "An item can't code to a control account", field);
+      }
+      for (const [field, code] of [["salesTaxCode", item.salesTaxCode], ["purchaseTaxCode", item.purchaseTaxCode]] as const) {
+        if (code && !s.taxCodeExists(code)) fail("ITEM_INVALID", `Unknown tax code ${code}`, field);
+      }
+      if (errors.length) return { errors };
+      return {
+        changes: [{ kind: "item", item }], targetType: "item", targetId: item.id,
+        oldValue: old ? pick(old, Object.keys(c.type === "item.update" ? c.changes : {})) : undefined,
+        newValue: c.type === "item.update" ? pick(item, Object.keys(c.changes)) : item,
       };
     }
 

@@ -1,0 +1,115 @@
+// M2 slice 1 on Postgres: parties and items round-trip, drafts keep every
+// version, a concurrent save loses cleanly, and numbers stay gapless.
+
+import { randomUUID } from "node:crypto";
+import { afterAll, describe, expect, it } from "vitest";
+import type { SetupCommand } from "@flexy/ledger";
+import { DocumentService } from "@flexy/documents";
+import { PgDocumentStore, allocateNumber } from "../src";
+import { DATABASE_URL, newOrg, scratchDatabase, type Org } from "./support";
+
+let ids: Record<"ap" | "acme" | "paperco" | "consult" | "widget", string>;
+
+/** Gives the org a payables account, two parties and two items, with IDs of its own. */
+async function withParties(o: Org) {
+  ids = { ap: randomUUID(), acme: randomUUID(), paperco: randomUUID(), consult: randomUUID(), widget: randomUUID() };
+  let n = 0;
+  const run = async (command: SetupCommand) => {
+    const r = await o.commands.execute({ key: `docs-${n++}`, principalId: o.ids.michael!, command });
+    if (r.status !== "done") throw new Error(`${command.type}: ${JSON.stringify(r)}`);
+  };
+  await run({ type: "account.create", account: { id: ids.ap, code: "2000", name: "Accounts payable", type: "liability", statistical: false, activeFrom: "2020-01-01", dimensionRules: {}, controlSubledger: "payables" } });
+  await run({ type: "party.create", party: { id: ids.acme, name: "Acme Corp", roles: [{ role: "customer", controlAccountId: o.ids.receivables!, termsDays: 30, defaultDimensions: { [o.ids.dept!]: o.ids.sales! } }] } });
+  await run({ type: "party.create", party: { id: ids.paperco, name: "PaperCo", taxId: "12-3456789", roles: [{ role: "supplier", controlAccountId: ids.ap, termsDays: 15, defaultAccountId: o.ids.supplies! }] } });
+  await run({ type: "item.create", item: { id: ids.consult, code: "CONSULT", name: "Consulting hour", unit: "hour", salePrice: "125.00", currency: "USD", incomeAccountId: o.ids.software!, tracked: false } });
+  await run({ type: "item.create", item: { id: ids.widget, code: "WIDGET", name: "Widget", unit: "each", salePrice: "0.125", currency: "USD", incomeAccountId: o.ids.software!, tracked: true } });
+}
+
+if (!DATABASE_URL) {
+  describe("Documents on Postgres", () => {
+    it("is skipped: set DATABASE_URL to run it", () => {});
+  });
+} else {
+  const db = await scratchDatabase();
+  afterAll(() => db.drop());
+
+  describe("Documents on Postgres", () => {
+    it("round-trips parties and items exactly", async () => {
+      const o = await newOrg(db.pool);
+      await withParties(o);
+      const s = await o.store.setup();
+      expect(s.party(ids.acme)!.roles[0]).toMatchObject({ role: "customer", termsDays: 30, defaultDimensions: { [o.ids.dept!]: o.ids.sales! } });
+      expect(s.party(ids.paperco)).toMatchObject({ taxId: "12-3456789", archived: false, version: 1 });
+      expect(s.item(ids.widget)!.salePrice).toBe("0.125");
+      expect(s.item(ids.consult)!.salePrice).toBe("125.00");
+    });
+
+    it("saves drafts with defaults, keeps every version, and posts nothing", async () => {
+      const o = await newOrg(db.pool);
+      await withParties(o);
+      const docs = new PgDocumentStore(db.pool, o.orgId);
+      const service = new DocumentService(docs);
+      const header = { entityId: o.ids.us!, partyId: ids.acme, documentDate: "2026-12-03" };
+      const v1 = await service.saveDraft({ kind: "invoice", direction: "sales", principalId: o.ids.michael!, header, lines: [{ itemId: ids.consult, quantity: "3" }, { itemId: ids.widget, quantity: "2.5" }] });
+      if (v1.status !== "saved") throw new Error(JSON.stringify(v1));
+      const stored = (await docs.loadVersion(v1.documentId, 1))!;
+      expect(stored.lines.map((l) => l.amount)).toEqual([37500n, 31n]);
+      expect(stored.lines[0]!.sources).toMatchObject({ accountId: "item", unitPrice: "item", [`dimensions.${o.ids.dept}`]: "party" });
+      expect(stored.header.dueDate).toBe("2027-01-02");
+      expect((await docs.loadDocument(v1.documentId))).toMatchObject({ status: "draft", currentVersion: 1, number: undefined });
+
+      const edit = (qty: string) => service.saveDraft({ documentId: v1.documentId, expectedVersion: 1, kind: "invoice", direction: "sales", principalId: o.ids.michael!, header, lines: [{ itemId: ids.consult, quantity: qty }] });
+      const [a, b] = await Promise.all([edit("4"), edit("5")]);
+      expect([a.status, b.status].sort()).toEqual(["refused", "saved"]);
+      expect((await docs.loadDocument(v1.documentId))!.currentVersion).toBe(2);
+      expect((await docs.loadVersion(v1.documentId, 1))!.subtotal).toBe(37531n);
+
+      const { rows } = await db.pool.query("select count(*)::int as n from journal where org_id = $1", [o.orgId]);
+      expect(rows[0]!.n).toBe(0);
+    });
+
+    it("never changes a version or removes a document, even at the database", async () => {
+      const o = await newOrg(db.pool);
+      await withParties(o);
+      const docs = new PgDocumentStore(db.pool, o.orgId);
+      const service = new DocumentService(docs);
+      const d = await service.saveDraft({ kind: "invoice", direction: "purchase", principalId: o.ids.michael!, header: { entityId: o.ids.us!, partyId: ids.paperco, documentDate: "2026-12-03" }, lines: [{ description: "Paper", quantity: "1", unitPrice: "20" }] });
+      if (d.status !== "saved") throw new Error(JSON.stringify(d));
+      expect((await service.deleteDraft(d.documentId, 1)).status).toBe("saved");
+      for (const sql of ["update document_version set subtotal = 1 where document_id = $1", "delete from document where id = $1"]) {
+        let error = "";
+        try { await db.pool.query(sql, [d.documentId]); } catch (e) { error = (e as Error).message; }
+        expect(error).toMatch(/APPEND_ONLY/);
+      }
+      expect((await docs.loadVersion(d.documentId, 1))!.subtotal).toBe(2000n);
+    });
+
+    it("refuses an ID another organization uses, and leaves that organization's row alone", async () => {
+      const a = await newOrg(db.pool);
+      await withParties(a);
+      const b = await newOrg(db.pool);
+      const r = await b.commands.execute({ key: "steal", principalId: b.ids.michael!, command: { type: "party.create", party: {
+        id: ids.acme, name: "Not Acme", roles: [{ role: "customer", controlAccountId: b.ids.receivables!, termsDays: 7 }] } } });
+      expect(r.status === "refused" && r.errors.map((e) => e.code)).toEqual(["ID_IN_USE"]);
+      const { rows } = await db.pool.query("select org_id, name from party where id = $1", [ids.acme]);
+      expect(rows).toEqual([{ org_id: a.orgId, name: "Acme Corp" }]);
+      const audit = await db.pool.query("select count(*)::int as n from audit_log where org_id = $1 and request_key = 'steal'", [b.orgId]);
+      expect(audit.rows[0]!.n).toBe(0);
+    });
+
+    it("numbers gaplessly under concurrency, and a rollback leaves no gap", async () => {
+      const o = await newOrg(db.pool);
+      const docs = new PgDocumentStore(db.pool, o.orgId);
+      const got = await Promise.all(Array.from({ length: 25 }, () => docs.allocateNumber(o.ids.us!, "INV")));
+      expect([...got].sort((a, b) => a - b)).toEqual(Array.from({ length: 25 }, (_, i) => i + 1));
+
+      const c = await db.pool.connect();
+      await c.query("begin");
+      expect(await allocateNumber(c, o.orgId, o.ids.us!, "INV")).toBe(26);
+      await c.query("rollback");
+      c.release();
+      expect(await docs.allocateNumber(o.ids.us!, "INV")).toBe(26);
+      expect(await docs.allocateNumber(o.ids.uk!, "INV")).toBe(1);
+    });
+  });
+}

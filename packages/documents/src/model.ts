@@ -1,0 +1,123 @@
+// One document model (DOC-3): every document is a header, lines and a status.
+// A kind and a direction say which document it is. Spec: "One document model"
+// in claude/gl-erp-documents-payments-design.md.
+
+import type { Id, IsoDate } from "@flexy/ledger";
+
+export type DocumentKind = "invoice" | "credit_note" | "quote" | "order" | "expense_claim";
+/** Sales goes out to a customer; purchase comes in from a supplier or employee. */
+export type Direction = "sales" | "purchase";
+
+/**
+ * The kinds this slice supports, by direction. Sales orders are left out on
+ * purpose: "core documents (sales orders)" is still an open decision.
+ */
+export const DOCUMENT_TYPES: Readonly<Record<DocumentKind, Partial<Record<Direction, { label: string; prefix: string }>>>> = {
+  invoice: { sales: { label: "Sales invoice", prefix: "INV" }, purchase: { label: "Bill", prefix: "BILL" } },
+  credit_note: { sales: { label: "Credit note", prefix: "CN" }, purchase: { label: "Supplier credit", prefix: "SC" } },
+  quote: { sales: { label: "Quote", prefix: "QU" } },
+  order: { purchase: { label: "Purchase order", prefix: "PO" } },
+  expense_claim: { purchase: { label: "Expense claim", prefix: "EXP" } },
+};
+
+/** Where a filled-in field's value came from, shown beside the field. */
+export type FieldSource = "entered" | "item" | "party";
+
+export interface DocumentHeader {
+  entityId: Id;
+  partyId?: Id | undefined;
+  documentDate: IsoDate;
+  dueDate?: IsoDate | undefined;
+  currency: string;
+  /** Prices exclude tax, include it, or carry none (LED-16). Tax itself is computed at approval. */
+  taxMode: "exclusive" | "inclusive" | "none";
+  reference?: string | undefined;
+  memo?: string | undefined;
+}
+
+export interface DocumentLine {
+  lineNo: number;
+  itemId?: Id | undefined;
+  accountId?: Id | undefined;
+  description: string;
+  /** Exact decimals, such as "3" or "2.5". */
+  quantity: string;
+  /** Exact decimal in the document currency, such as "125.00" or "0.125". */
+  unitPrice: string;
+  /** quantity × unit price, rounded half away from zero to the currency's minor unit. Never typed. */
+  amount: bigint;
+  taxCode?: string | undefined;
+  dimensions: Readonly<Record<Id, Id>>;
+  /** The source of every field the system filled (design: "Each field remembers its source"). */
+  sources: Readonly<Record<string, FieldSource>>;
+}
+
+/** The full document as saved. A version never changes. */
+export interface DocumentVersion {
+  documentId: Id;
+  version: number;
+  header: DocumentHeader;
+  lines: readonly DocumentLine[];
+  /** Worked out from the lines and never typed. Tax totals arrive with approval. */
+  subtotal: bigint;
+  savedBy: Id;
+  savedAt: string;
+}
+
+/** Approval status. Paid is worked out from open items; sent, disputed and on hold are flags (DOC-3). */
+export type DocumentStatus = "draft" | "submitted" | "approved" | "voided" | "deleted";
+
+export interface DocumentRecord {
+  id: Id;
+  kind: DocumentKind;
+  direction: Direction;
+  entityId: Id;
+  status: DocumentStatus;
+  /** Issued at approval, gapless per entity and type. A draft has none. */
+  number?: string | undefined;
+  currentVersion: number;
+  flags: { sent: boolean; disputed: boolean; onHold: boolean };
+  createdBy: Id;
+  createdAt: string;
+}
+
+// ---------------------------------------------------------------------------
+
+export interface DraftLineInput {
+  itemId?: Id | undefined;
+  accountId?: Id | undefined;
+  description?: string | undefined;
+  quantity?: string | undefined;
+  unitPrice?: string | undefined;
+  taxCode?: string | undefined;
+  dimensions?: Readonly<Record<Id, Id>> | undefined;
+}
+
+export interface SaveDraftRequest {
+  /** Omit to create a document. */
+  documentId?: Id | undefined;
+  /** Required when saving over an existing document: the version the editor started from. */
+  expectedVersion?: number | undefined;
+  kind: DocumentKind;
+  direction: Direction;
+  principalId: Id;
+  header: Omit<DocumentHeader, "currency" | "taxMode"> & { currency?: string | undefined; taxMode?: DocumentHeader["taxMode"] | undefined };
+  lines: readonly DraftLineInput[];
+}
+
+export type DocumentErrorCode =
+  | "PRINCIPAL_UNKNOWN" | "TYPE_UNSUPPORTED" | "ENTITY_UNKNOWN" | "PARTY_UNKNOWN" | "PARTY_ARCHIVED" | "PARTY_ROLE_MISSING"
+  | "CURRENCY_UNKNOWN" | "ITEM_UNKNOWN" | "ITEM_ARCHIVED" | "ACCOUNT_UNKNOWN" | "CONTROL_ACCOUNT" | "TAX_CODE_UNKNOWN"
+  | "DIMENSION_VALUE_UNKNOWN" | "NUMBER_INVALID" | "DATE_INVALID" | "DOCUMENT_UNKNOWN" | "VERSION_STALE"
+  | "NOT_A_DRAFT" | "NOT_SUBMITTED" | "DOCUMENT_CHANGED_TYPE";
+
+export interface DocumentError {
+  code: DocumentErrorCode;
+  message: string;
+  line?: number | undefined;
+  field?: string | undefined;
+}
+
+export type DocumentResult =
+  | { status: "saved"; documentId: Id; version: number; record: DocumentRecord; current: DocumentVersion }
+  | { status: "refused"; errors: DocumentError[] };
