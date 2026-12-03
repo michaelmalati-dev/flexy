@@ -8,6 +8,7 @@ import { A, DEPT, MICHAEL, SALES_DEPT, US, setup } from "../../ledger/test/fixtu
 export const AP = "acct-2000";
 export const DISCOUNTS = "acct-4900", FX = "acct-7900", TRANSIT = "acct-1050", BADDEBT = "acct-6900";
 export const RECEIPTS_TRANSIT = "acct-1060", FEES = "acct-6950";
+export const DEPOSITS = "acct-2300", REFUNDABLE = "acct-2310", ADVANCES = "acct-1400";
 export const ACME = "party-acme", PAPERCO = "party-paperco", BOTH = "party-both", ANN = "party-ann";
 export const CONSULT = "item-consult", WIDGET = "item-widget";
 
@@ -21,7 +22,7 @@ export async function world() {
     if (r.status !== "done") throw new Error(`${command.type}: ${JSON.stringify(r)}`);
   };
   await must({ type: "account.create", account: { id: AP, code: "2000", name: "Accounts payable", type: "liability", statistical: false, activeFrom: "2020-01-01", dimensionRules: {}, controlSubledger: "payables" } });
-  const acct = (id: string, code: string, name: string, type: "asset" | "expense", extra: object = {}) =>
+  const acct = (id: string, code: string, name: string, type: "asset" | "expense" | "liability", extra: object = {}) =>
     must({ type: "account.create", account: { id, code, name, type, statistical: false, activeFrom: "2020-01-01", dimensionRules: {}, ...extra } });
   await acct(DISCOUNTS, "4900", "Discounts allowed", "expense");
   await acct(FX, "7900", "Realized currency gains and losses", "expense");
@@ -29,6 +30,9 @@ export async function world() {
   await acct(TRANSIT, "1050", "Payments in transit", "asset", { controlSubledger: "payments_in_transit" });
   await acct(RECEIPTS_TRANSIT, "1060", "Receipts in transit", "asset", { controlSubledger: "receipts_in_transit" });
   await acct(FEES, "6950", "Processing fees", "expense");
+  await acct(DEPOSITS, "2300", "Customer deposits", "liability", { controlSubledger: "customer_deposits" });
+  await acct(REFUNDABLE, "2310", "Refundable customer deposits", "liability", { controlSubledger: "customer_deposits_refundable" });
+  await acct(ADVANCES, "1400", "Supplier advances", "asset", { controlSubledger: "supplier_advances" });
   await must({ type: "party.create", party: { id: ACME, name: "Acme Corp", email: "ap@acme.example", roles: [
     { role: "customer", controlAccountId: A.receivables, termsDays: 30, defaultDimensions: { [DEPT]: SALES_DEPT } },
   ] } });

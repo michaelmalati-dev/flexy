@@ -50,6 +50,26 @@ export interface MoneyRequest {
   applications?: Application[] | undefined;
   discountAccountId?: Id | undefined;
   reference?: string | undefined;
+  /**
+   * A deposit or advance: post to this control account instead of the
+   * party's receivables or payables (DOC-14). Customer deposits, refundable
+   * customer deposits and supplier advances each have their own.
+   */
+  depositAccountId?: Id | undefined;
+}
+
+/** Control accounts that hold deposits and advances, by the subledger that owns them. */
+export const DEPOSIT_SUBLEDGERS = ["customer_deposits", "customer_deposits_refundable", "supplier_advances"] as const;
+
+export interface ApplyDepositRequest {
+  key: string;
+  principalId: Id;
+  /** The deposit's or advance's own item. */
+  depositItemId: Id;
+  /** The invoice's or bill's item. */
+  targetItemId: Id;
+  amount: string;
+  date: IsoDate;
 }
 
 export interface ApplyRequest {
@@ -165,9 +185,13 @@ export class PaymentService {
     const entity = s.entity(req.entityId);
     const party = s.party(req.partyId);
     const role = party?.roles.find((r) => r.role === req.role);
-    const control = role ? s.account(role.controlAccountId) : undefined;
+    const deposit = req.depositAccountId ? s.account(req.depositAccountId) : undefined;
+    const control = deposit ?? (role ? s.account(role.controlAccountId) : undefined);
     const via = s.account(req.via.accountId);
     const errors: DocumentError[] = [];
+    if (req.depositAccountId && !DEPOSIT_SUBLEDGERS.includes(deposit?.controlSubledger as never)) {
+      errors.push({ code: "ACCOUNT_REQUIRED", message: "Choose a deposit or advance account", field: "depositAccountId" });
+    }
     if (!entity) errors.push({ code: "ENTITY_UNKNOWN", message: "No such entity", field: "entityId" });
     if (!party) errors.push({ code: "PARTY_REQUIRED", message: "Choose who the money is from or to", field: "partyId" });
     else if (!role || !control?.controlSubledger) errors.push({ code: "PARTY_ROLE_MISSING", message: `${party.name} isn't set up as a ${req.role}`, field: "partyId" });
@@ -200,7 +224,9 @@ export class PaymentService {
     };
 
     const sign = req.direction === "in" ? -1n : 1n; // money in credits the control account
-    const kind = req.direction === "in" ? (req.role === "customer" ? "receipt" : "refund") : (req.role === "customer" ? "refund" : "payment");
+    const kind = deposit
+      ? (req.direction === "in" ? (req.role === "customer" ? "deposit" : "advance_refund") : (req.role === "customer" ? "deposit_refund" : "advance"))
+      : req.direction === "in" ? (req.role === "customer" ? "receipt" : "refund") : (req.role === "customer" ? "refund" : "payment");
     const moneyItem: OpenItem = {
       id: derivedUuid(`money:${req.principalId}:${req.key}`), entityId: entity.id, partyId: party.id, controlAccountId: control.id,
       subledger: control.controlSubledger!, currency: req.currency, openedOn: req.date, kind, reference: req.reference,
@@ -252,9 +278,86 @@ export class PaymentService {
     return this.submit({
       mode: "post", key: req.key, principalId: req.principalId,
       source: { type: `money.${req.direction}`, id: moneyItem.id },
-      module: control.controlSubledger === "receivables" ? "receivables" : "payables",
+      module: control.controlSubledger === "receivables" || control.controlSubledger?.startsWith("customer_") ? "receivables" : "payables",
       journals, openItems: items, settlements,
     }, items.map((x) => x.id), settlements.map((x) => x.id));
+  }
+
+  /**
+   * Applies a deposit or advance to an invoice or bill (DOC-14). They sit on
+   * different control accounts, so the application posts the move: the
+   * deposit's item closes, and an item it opens on receivables or payables
+   * settles the invoice. The deposit keeps the rate of the day it was paid.
+   * Dated on or before the document, that rate applies to the covered share
+   * and the gap adjusts the document's own income or expense line (IFRIC 22,
+   * decision 5, review finding 16); dated after, the gap is a currency
+   * difference, as with any payment.
+   */
+  async applyDeposit(req: ApplyDepositRequest): Promise<MoneyResult> {
+    const s = await this.store.setup();
+    const w = await this.workingItems([req.depositItemId, req.targetItemId]);
+    const dep = w.get(req.depositItemId);
+    const target = w.get(req.targetItemId);
+    if (!dep || !DEPOSIT_SUBLEDGERS.includes(dep.item.subledger as never)) return refusedOne("ITEM_UNKNOWN", "That isn't a deposit or advance with anything left", "depositItemId");
+    if (!target || target.tx === 0n) return refusedOne("ITEM_UNKNOWN", "That invoice or bill has nothing open", "targetItemId");
+    if (dep.item.partyId !== target.item.partyId || dep.item.entityId !== target.item.entityId || dep.item.currency !== target.item.currency) {
+      return refusedOne("SETTLEMENT_INVALID", "A deposit applies to the same party's documents, in its own entity and currency", "targetItemId");
+    }
+    // A customer deposit (a credit) pays an invoice (a debit); a supplier advance (a debit) pays a bill (a credit).
+    if (!((dep.tx < 0n && target.tx > 0n) || (dep.tx > 0n && target.tx < 0n))) return refusedOne("SETTLEMENT_INVALID", "That deposit doesn't offset that document", "targetItemId");
+    const a = toMinor(req.amount, s.currency(dep.item.currency)?.minorScale ?? 2);
+    if (a === undefined || a <= 0n) return refusedOne("AMOUNT_INVALID", "Enter a positive amount", "amount");
+    if (a > abs(dep.tx) || a > abs(target.tx)) return refusedOne("SETTLEMENT_EXCEEDS_OPEN", "That is more than is open", "amount");
+
+    const entity = s.entity(dep.item.entityId)!;
+    const foreign = dep.item.currency !== entity.functionalCurrency;
+    const depShare = share(dep, a);
+    const sign = dep.tx < 0n ? 1n : -1n; // the line that closes the deposit
+    const control = s.account(target.item.controlAccountId)!;
+    const moved: OpenItem = {
+      id: derivedUuid(`deposit-applied:${req.principalId}:${req.key}`), entityId: entity.id, partyId: dep.item.partyId,
+      controlAccountId: control.id, subledger: control.controlSubledger!, currency: dep.item.currency, openedOn: req.date, kind: "deposit_applied",
+    };
+    // Both lines carry the deposit's own rate, so the deposit closes at exactly its value.
+    const rate = foreign ? ratio(abs(depShare), s.currency(entity.functionalCurrency)!.minorScale, a, s.currency(dep.item.currency)!.minorScale) : undefined;
+    const date = laterOf(req.date, dep.item.openedOn, target.item.openedOn);
+    const journals: DraftJournal[] = [{
+      entityId: entity.id, effectiveDate: date, description: "Deposit applied",
+      lines: [
+        { accountId: dep.item.controlAccountId, amount: sign * a, currency: dep.item.currency, rate, partyId: dep.item.partyId, subledgerRecordId: dep.item.id },
+        { accountId: control.id, amount: -sign * a, currency: dep.item.currency, rate, partyId: dep.item.partyId, subledgerRecordId: moved.id },
+      ],
+    }];
+    // The moved item carries the deposit's share, with the deposit's sign.
+    const source: Working = { item: moved, tx: -sign * a, functional: depShare };
+    // Where a rate gap goes: the document's own line when the deposit came first, otherwise currency differences.
+    let differenceAccountId: Id | undefined;
+    if (foreign && dep.item.openedOn <= target.item.openedOn) {
+      differenceAccountId = await this.documentLineAccount(target.item);
+      if (!differenceAccountId) return refusedOne("ACCOUNT_REQUIRED", "The document has no income or expense line to adjust", "targetItemId");
+    }
+    const p = pair(s, this.options, target, source, a, "deposit", date, `${moved.id}:apply`, journals, differenceAccountId);
+    if ("error" in p) return { status: "refused", errors: [p.error] };
+    return this.submit({
+      mode: "post", key: req.key, principalId: req.principalId, source: { type: "settlement.deposit", id: dep.item.id },
+      module: moduleOf(target.item), journals, openItems: [moved], settlements: [p.settlement],
+    }, [moved.id], [p.settlement.id]);
+  }
+
+  /** The largest income or expense line on the document's current journal. */
+  private async documentLineAccount(item: OpenItem): Promise<Id | undefined> {
+    if (!item.documentId) return undefined;
+    const doc = await this.store.loadDocument(item.documentId);
+    const s = await this.store.setup();
+    let best: { accountId: Id; size: bigint } | undefined;
+    for (const id of doc?.journalIds ?? []) {
+      for (const l of (await this.store.loadJournal(id))?.lines ?? []) {
+        if (l.subledgerRecordId || s.account(l.accountId)?.controlSubledger) continue;
+        const size = abs(l.txAmount);
+        if (!best || size > best.size) best = { accountId: l.accountId, size };
+      }
+    }
+    return best?.accountId;
   }
 
   /** Applies a payment, receipt or credit to an invoice or bill, later than the money arrived. */
@@ -547,7 +650,7 @@ function share(w: Working, a: bigint): bigint {
  */
 export function pair(
   s: LedgerSetup, options: PaymentServiceOptions, target: Working, source: Working, a: bigint, type: SettlementType,
-  date: IsoDate, seed: string, journals: DraftJournal[],
+  date: IsoDate, seed: string, journals: DraftJournal[], differenceAccountId?: Id,
 ): { settlement: SettlementDraft } | { error: DocumentError } {
   const t = target.item;
   const src = source.item;
@@ -565,11 +668,12 @@ export function pair(
   const diff = targetIsDebit ? moved - share(target, a) : -share(target, a) - moved;
   let differenceJournal: number | undefined;
   if (diff !== 0n) {
-    const fx = options.realizedFxAccountId;
+    const fx = differenceAccountId ?? options.realizedFxAccountId;
     if (!fx || !s.account(fx)) return { error: { code: "ACCOUNT_REQUIRED", message: "Set the realized currency gain and loss account" } };
     differenceJournal = journals.length;
     journals.push({
-      entityId: t.entityId, effectiveDate: date, type: "settlement", description: "Realized currency difference",
+      entityId: t.entityId, effectiveDate: date, type: "settlement",
+      description: differenceAccountId ? "Deposit rate applied to the covered share" : "Realized currency difference",
       lines: [
         { accountId: fx, amount: 0n, functionalAmount: -diff, partyId: t.partyId },
         { accountId: t.controlAccountId, amount: 0n, currency: t.currency, functionalAmount: diff, partyId: t.partyId, subledgerRecordId: t.id },
