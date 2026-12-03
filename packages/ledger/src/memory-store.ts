@@ -1,7 +1,7 @@
 import { ZERO_HASH } from "./canonical";
 import type {
-  Account, Book, BookLayer, Currency, Dimension, DimensionValue, Entity, FiscalPeriod, Id, IsoDate,
-  Organization, PeriodStatus, PostedJournal, PostingRecord, Principal, Proposal, Rate,
+  Account, AuditEntry, Book, BookLayer, Currency, Dimension, DimensionValue, Entity, FiscalPeriod, Id, IsoDate,
+  Organization, PeriodStatus, PostedJournal, PostingRecord, Principal, Proposal, Rate, SetupChange,
 } from "./model";
 import type { BalanceRow, ChainHead, CommitPlan, CommitTx, LedgerSetup, LedgerStore } from "./store";
 
@@ -23,6 +23,8 @@ export class InMemoryLedgerStore implements LedgerStore {
   private readonly statuses = new Map<string, PeriodStatus>();
   private readonly rates: Rate[] = [];
   private readonly taxCodes = new Set<string>();
+  /** Every code an account has ever had → that account (LED-13). */
+  private readonly codes = new Map<string, Id>();
   private baseLayer: Id | undefined;
 
   private readonly postings = new Map<string, PostingRecord>();
@@ -34,11 +36,13 @@ export class InMemoryLedgerStore implements LedgerStore {
   private readonly texts = new Map<string, { salt: string; body: string }>();
   private readonly cache = new Map<string, BalanceRow>();
   private readonly dimensionSets = new Map<string, Readonly<Record<Id, Id>>>();
+  private readonly audit: AuditEntry[] = [];
+  private readonly auditHeads = new Map<string, ChainHead>();
   private commitQueue: Promise<unknown> = Promise.resolve();
 
   constructor(private readonly org: Organization) {}
 
-  // ---- setup writes (commands with audit come in a later step) ----
+  // ---- direct setup writes, for building fixtures. Live changes go through CommandEngine. ----
 
   addCurrency(c: Currency): this { this.currencies.set(c.code, c); return this; }
   addPrincipal(p: Principal): this { this.principals.set(p.id, p); return this; }
@@ -49,7 +53,13 @@ export class InMemoryLedgerStore implements LedgerStore {
     return this;
   }
   addBook(b: Book): this { this.books.set(b.id, b); return this; }
-  addAccount(a: Account): this { this.accounts.set(a.id, a); return this; }
+  addAccount(a: Account): this {
+    this.accounts.set(a.id, a);
+    if (!this.codes.has(a.code)) this.codes.set(a.code, a.id);
+    return this;
+  }
+  /** Records a historical code for an account, as loaded from account_code_history. */
+  reserveCode(code: string, accountId: Id): this { this.codes.set(code, accountId); return this; }
   updateAccount(id: Id, change: Partial<Account>): this {
     const a = this.accounts.get(id);
     if (!a) throw new Error(`No account ${id}`);
@@ -101,6 +111,17 @@ export class InMemoryLedgerStore implements LedgerStore {
     return best;
   }
   taxCodeExists(code: string): boolean { return this.taxCodes.has(code); }
+  codeOwner(code: string): Id | undefined { return this.codes.get(code); }
+  periodStatuses(entityId: Id, periodId: Id, layerId: Id): readonly { module: string; status: PeriodStatus }[] {
+    const prefix = `${entityId}|${periodId}|`;
+    const out: { module: string; status: PeriodStatus }[] = [];
+    for (const [k, status] of this.statuses) {
+      if (!k.startsWith(prefix)) continue;
+      const [, , module, layer] = k.split("|");
+      if (layer === layerId) out.push({ module: module!, status });
+    }
+    return out;
+  }
 
   // ---- LedgerStore (async) ----
 
@@ -110,6 +131,7 @@ export class InMemoryLedgerStore implements LedgerStore {
   async loadProposal(id: Id) { return this.proposal(id); }
   async loadJournal(id: Id) { return this.journal(id); }
   async loadIsReversed(journalId: Id) { return this.isReversed(journalId); }
+  async loadCommand(keyScope: string, key: string) { return this.findCommand(keyScope, key); }
 
   // ---- synchronous reads, for tests and the checker ----
 
@@ -127,6 +149,13 @@ export class InMemoryLedgerStore implements LedgerStore {
   isReversed(journalId: Id): boolean { return this.reversed.has(journalId); }
   allJournals(): readonly PostedJournal[] { return this.journalOrder.map((id) => this.journals.get(id)!); }
   chainHead(entityId: Id): ChainHead { return this.heads.get(entityId) ?? { sequenceNo: 0, hash: ZERO_HASH }; }
+  findCommand(keyScope: string, key: string): AuditEntry | undefined {
+    return this.audit.find((a) => a.keyScope === keyScope && a.key === key);
+  }
+  auditHead(scopeEntityId: Id | undefined): ChainHead {
+    return this.auditHeads.get(scopeEntityId ?? "") ?? { sequenceNo: 0, hash: ZERO_HASH };
+  }
+  allAuditEntries(): readonly AuditEntry[] { return this.audit; }
   text(digest: string): { salt: string; body: string } | undefined { return this.texts.get(digest); }
 
   balanceRows(): readonly BalanceRow[] { return [...this.cache.values()]; }
@@ -156,6 +185,9 @@ export class InMemoryLedgerStore implements LedgerStore {
       texts: new Map<string, { salt: string; body: string }>(),
       proposals: new Map<Id, Proposal>(),
       reversed: new Set<Id>(),
+      audit: [] as AuditEntry[],
+      auditHeads: new Map<string, ChainHead>(),
+      setup: [] as SetupChange[],
     };
     const store = this;
     const tx: CommitTx = Object.assign(Object.create(this) as InMemoryLedgerStore, {
@@ -190,6 +222,20 @@ export class InMemoryLedgerStore implements LedgerStore {
       },
       storeText(digest: string, salt: string, body: string) { staged.texts.set(digest, { salt, body }); },
       saveProposal(p: Proposal) { staged.proposals.set(p.id, structuredClone(p)); },
+      findCommand(keyScope: string, key: string) {
+        return staged.audit.find((a) => a.keyScope === keyScope && a.key === key) ?? store.findCommand(keyScope, key);
+      },
+      auditHead(scope: Id | undefined) { return staged.auditHeads.get(scope ?? "") ?? store.auditHead(scope); },
+      appendAudit(a: AuditEntry) {
+        const head = this.auditHead(a.scopeEntityId);
+        if (a.sequenceNo !== head.sequenceNo + 1 || a.prevHash !== head.hash) {
+          throw new Error("Chain violation: audit entry does not extend its chain");
+        }
+        if (this.findCommand(a.keyScope, a.key)) throw new Error(`Unique violation: command key ${a.key}`);
+        staged.audit.push(deepFreeze(structuredClone(a)));
+        staged.auditHeads.set(a.scopeEntityId ?? "", { sequenceNo: a.sequenceNo, hash: a.hash });
+      },
+      applySetup(change: SetupChange) { staged.setup.push(structuredClone(change)); },
     });
 
     const result = work(tx);
@@ -208,7 +254,22 @@ export class InMemoryLedgerStore implements LedgerStore {
     for (const [k, v] of staged.texts) this.texts.set(k, v);
     for (const [k, v] of staged.proposals) this.proposals.set(k, v);
     for (const id of staged.reversed) this.reversed.add(id);
+    for (const a of staged.audit) this.audit.push(a);
+    for (const [k, v] of staged.auditHeads) this.auditHeads.set(k, v);
+    for (const c of staged.setup) this.applyChange(c);
     return result;
+  }
+
+  private applyChange(c: SetupChange): void {
+    switch (c.kind) {
+      case "account": this.accounts.set(c.account.id, c.account); break;
+      case "accountCode": this.codes.set(c.code, c.accountId); break;
+      case "dimension": this.dims.set(c.dimension.id, c.dimension); break;
+      case "dimensionValue": this.dimValues.set(c.value.id, c.value); break;
+      case "periodStatus": this.statuses.set(statusKey(c.entityId, c.periodId, c.module, c.layerId), c.status); break;
+      case "rate": this.rates.push(c.rate); break;
+      case "taxCode": this.taxCodes.add(c.code); break;
+    }
   }
 }
 

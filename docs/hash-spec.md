@@ -37,8 +37,13 @@ Review state, bank matches and payment status sit beside the line and are not ha
 
 Reference implementation: `journalHash()` in `packages/ledger/src/engine.ts`; verifier: `verifyChains()` in `packages/ledger/src/verify.ts`.
 
+## Audit entries (hash version 1)
+
+Setup commands (CTL-6) write one audit entry each, chained the same way: the organization has one chain for the chart, dimensions, rates and tax codes, and each entity has its own for period status. The hashed content is `v`, `prevHash`, `id`, `scopeEntityId`, `sequenceNo`, `principalId`, `command`, `targetType`, `targetId`, `oldValue`, `newValue`, `recordedAt`, `keyScope`, `key` and `requestHash`, in canonical JSON as above.
+
+Reference implementation: `auditHash()` in `packages/ledger/src/commands.ts`; verifier: `verifyAuditChains()` in `packages/ledger/src/verify.ts`.
+
 ## Not yet built
 
 - Copying chain heads to an append-only log outside the database, and timestamping them.
-- The audit-log chain (the table exists in migration 0001; writes arrive with setup commands).
 - A standalone verifier script that reads an export.

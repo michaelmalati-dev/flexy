@@ -6,7 +6,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
-import { buildMonthlyCalendar, PostingEngine } from "@flexy/ledger";
+import { buildMonthlyCalendar, CommandEngine, PostingEngine } from "@flexy/ledger";
 import { PgLedgerStore, type SqlPool } from "../src";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -47,6 +47,7 @@ export interface Org {
   engine: PostingEngine;
   ids: Record<string, string>;
   closePeriod(entity: "US" | "UK", period: "nov" | "dec"): Promise<void>;
+  commands: CommandEngine;
 }
 
 /** One organization with two entities, a chart, a department dimension, December open. */
@@ -65,7 +66,7 @@ export async function newOrg(pool: SqlPool): Promise<Org> {
   const q = (sql: string, values: unknown[]) => pool.query(sql, values);
   await q("insert into organization (id, name, reporting_currency) values ($1, 'Test Org', 'USD')", [ids.org]);
   await q(`insert into principal (id, org_id, kind, name, owner_principal_id, roles) values
-           ($1, $4, 'person', 'Michael', null, '{soft_close}'),
+           ($1, $4, 'person', 'Michael', null, '{soft_close,admin}'),
            ($2, $4, 'person', 'Controller', null, '{}'),
            ($3, $4, 'ai_agent', 'Categorizer', $1, '{}')`, [ids.michael, ids.controller, ids.bot, ids.org]);
   await q("insert into fiscal_calendar (id, org_id, name, kind) values ($1, $2, 'Calendar', 'monthly')", [ids.cal, ids.org]);
@@ -112,7 +113,7 @@ export async function newOrg(pool: SqlPool): Promise<Org> {
 
   const store = new PgLedgerStore(pool, ids.org!);
   return {
-    orgId: ids.org!, store, engine: new PostingEngine(store), ids,
+    orgId: ids.org!, store, engine: new PostingEngine(store), commands: new CommandEngine(store), ids,
     closePeriod: async (entity, period) => {
       await q("update period_status set status = 'closed' where entity_id = $1 and period_id = $2",
         [entity === "US" ? ids.us : ids.uk, period === "nov" ? ids.nov : ids.dec]);

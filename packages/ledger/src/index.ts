@@ -6,5 +6,7 @@ export { canonicalJson, hashOf, sha256Hex, uuidv7, ZERO_HASH } from "./canonical
 export { PostingEngine, OUT_OF_SCOPE, journalHash, requestHashOf } from "./engine";
 export type { EngineOptions } from "./engine";
 export { InMemoryLedgerStore } from "./memory-store";
-export { checkInvariants, trialBalance, verifyChains } from "./verify";
+export { checkInvariants, trialBalance, verifyAuditChains, verifyChains } from "./verify";
+export { CommandEngine, auditHash } from "./commands";
+export type { CommandEngineOptions } from "./commands";
 export type { ChainVerification, LedgerReader, TrialBalanceQuery, TrialBalanceRow } from "./verify";
