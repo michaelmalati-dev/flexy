@@ -11,3 +11,5 @@ export type {
   AdjustRequest, Application, ApplyDepositRequest, ApplyRequest, ChargebackRequest, ClearRequest, MoneyRequest, MoneyResult, NettingRequest,
   PaymentServiceOptions, PayoutRequest, ReleaseRequest,
 } from "./payments";
+export { allocate, describeTaxCode, rateOn, taxLines } from "./tax";
+export type { TaxResult } from "./tax";

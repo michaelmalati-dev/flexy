@@ -288,6 +288,39 @@ if (!DATABASE_URL) {
       expect(checkInvariants(Object.assign(reader, { account: (id: string) => setup.account(id) }))).toEqual([]);
     });
 
+    it("taxes an invoice on Postgres: tax lines, entries per authority, and a dated rate change that leaves it alone", async () => {
+      const o = await newOrg(db.pool);
+      await withParties(o);
+      const tax = randomUUID();
+      const run = async (key: string, command: SetupCommand) => {
+        const r = await o.commands.execute({ key, principalId: o.ids.michael!, command });
+        if (r.status !== "done") throw new Error(JSON.stringify(r));
+      };
+      await run("acct-tax", { type: "account.create", account: { id: tax, code: "2200", name: "Sales tax payable", type: "liability", statistical: false, activeFrom: "2020-01-01", dimensionRules: {} } });
+      await run("tc", { type: "taxCode.create", code: "SALES", name: "State and city", kind: "taxable", components: [
+        { id: "state", name: "State", authority: "State", accountId: tax, rates: [{ from: "2026-01-01", rate: "0.0625" }] },
+        { id: "city", name: "City", authority: "City", accountId: tax, rates: [{ from: "2026-01-01", rate: "0.02" }] }] });
+      const docs = new PgDocumentStore(db.pool, o.orgId);
+      const service = new DocumentService(docs, o.engine);
+      const d = await service.saveDraft({ kind: "invoice", direction: "sales", principalId: o.ids.michael!, header: { entityId: o.ids.us!, partyId: ids.acme, documentDate: "2026-12-03" }, lines: [{ accountId: o.ids.software!, description: "Work", quantity: "1", unitPrice: "5000.00", taxCode: "SALES" }] });
+      if (d.status !== "saved") throw new Error(JSON.stringify(d));
+      const a = await service.approve(d.documentId, 1, o.ids.michael!);
+      if (a.status !== "saved") throw new Error(JSON.stringify(a));
+      expect((await docs.loadJournal(a.record.journalIds[0]!))!.lines.map((l) => [l.accountId, l.functionalAmount])).toEqual([
+        [o.ids.receivables, 541250n], [o.ids.software, -500000n], [tax, -31250n], [tax, -10000n]]);
+      const entries = (await docs.taxEntriesFor(d.documentId)).map((e) => [e.authority, e.base, e.tax, e.rate]).sort((x, y) => String(x[0]).localeCompare(String(y[0])));
+      expect(entries).toEqual([["City", -500000n, -10000n, "0.02"], ["State", -500000n, -31250n, "0.0625"]]);
+      await run("rate", { type: "taxCode.addRate", code: "SALES", componentId: "state", from: "2026-12-15", rate: "0.07" });
+      expect((await o.store.setup()).taxCode("SALES")!.components[0]!.rates.map((r) => r.rate)).toEqual(["0.0625", "0.07"]);
+      const v = await service.void(d.documentId, 1, o.ids.michael!);
+      expect(v.status).toBe("saved");
+      const { rows } = await db.pool.query("select sum(tax)::text as t, count(*)::int as n from tax_entry where org_id = $1", [o.orgId]);
+      expect(rows[0]).toEqual({ t: "0", n: 4 });
+      const reader = await o.store.reader();
+      const setup = await o.store.setup();
+      expect(checkInvariants(Object.assign(reader, { account: (id: string) => setup.account(id) }))).toEqual([]);
+    });
+
     it("refuses at the database a control-account line that names no item", async () => {
       const o = await newOrg(db.pool);
       const { rows } = await db.pool.query("select prosrc from pg_proc where proname = 'check_subledger_line'");

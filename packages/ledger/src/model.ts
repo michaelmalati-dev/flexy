@@ -332,6 +332,77 @@ export interface ItemBalance {
   functional: bigint;
 }
 
+// ---------------------------------------------------------------------------
+// Tax (LED-15, LED-16; documents design, "Tax codes and returns")
+// ---------------------------------------------------------------------------
+
+/**
+ * Taxable charges each component at the rate in force on the tax date.
+ * Zero-rated and exempt post a base line that still counts in a return.
+ * Out of scope posts a base line and reaches no return. Self-assessed: the
+ * buyer owes the tax, as with use tax and reverse-charge VAT.
+ */
+export type TaxCodeKind = "taxable" | "zero_rated" | "exempt" | "out_of_scope" | "self_assessed";
+
+/** One authority's tax inside a code. */
+export interface TaxComponent {
+  id: Id;
+  name: string;
+  /** The government that taxes, such as "Texas" or "HMRC". */
+  authority: string;
+  /** Where the tax posts: tax payable, or tax recoverable on purchases. */
+  accountId: Id;
+  /** The share of purchase tax that can be recovered, "0" to "1". Defaults to "1". */
+  recoverable?: string | undefined;
+  /** Dated rates, oldest first, as fractions such as "0.0625". */
+  rates: readonly { from: IsoDate; rate: string }[];
+  /** The return boxes its base and tax go to. */
+  boxes?: { base?: string | undefined; tax?: string | undefined } | undefined;
+}
+
+export interface TaxCode {
+  code: string;
+  name: string;
+  kind: TaxCodeKind;
+  components: readonly TaxComponent[];
+  version: number;
+}
+
+/**
+ * One row of the tax sub-ledger per document, code and component, written in
+ * the same commit as the journal. Returns are built from these (LED-16).
+ */
+export interface TaxEntryDraft {
+  id: Id;
+  entityId: Id;
+  documentId?: Id | undefined;
+  taxCode: string;
+  componentId?: Id | undefined;
+  authority?: string | undefined;
+  /** Sales tax charged, purchase tax recovered, or self-assessed output and input. */
+  direction: "sales" | "purchase" | "self_assessed_output" | "self_assessed_input";
+  kind: TaxCodeKind;
+  /** The rate used, kept so a later rate change can't alter what posted. */
+  rate?: string | undefined;
+  currency: string;
+  /** The base taxed, in the document's currency. Signed like the base lines. */
+  base: bigint;
+  /** Tax posted to the tax account, in the document's currency, signed as posted. */
+  tax: bigint;
+  /** Tax that couldn't be recovered and joined the cost of the lines. */
+  nonRecoverable?: bigint | undefined;
+  taxDate: IsoDate;
+  /** Index of the request's journal holding the tax line, and that line's number. */
+  journal?: number | undefined;
+  lineNo?: number | undefined;
+  boxes?: { base?: string | undefined; tax?: string | undefined } | undefined;
+}
+
+export interface TaxEntry extends Omit<TaxEntryDraft, "journal"> {
+  postingId: Id;
+  journalId?: Id | undefined;
+}
+
 export interface DraftJournal {
   entityId: Id;
   /** Defaults to the organization's base layer. */
@@ -364,6 +435,8 @@ export interface PostingRequest {
   openItems?: readonly OpenItem[] | undefined;
   /** Settlements and releases written in the same commit. */
   settlements?: readonly SettlementDraft[] | undefined;
+  /** Tax sub-ledger rows written in the same commit (LED-16). */
+  taxEntries?: readonly TaxEntryDraft[] | undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -494,7 +567,7 @@ export type ErrorCode =
   | "JOURNAL_UNKNOWN" | "JOURNAL_ALREADY_REVERSED"
   | "NOT_AUTHORIZED" | "AI_PROPOSE_ONLY" | "SELF_APPROVAL" | "PROPOSAL_NOT_WAITING"
   | "SUBLEDGER_RECORD_MISSING" | "SUBLEDGER_RECORD_UNEXPECTED" | "SUBLEDGER_MISMATCH" | "DOCUMENT_STALE"
-  | "SETTLEMENT_INVALID" | "SETTLEMENT_EXCEEDS_OPEN" | "SETTLEMENT_UNBALANCED" | "SETTLEMENT_RELEASE_INVALID";
+  | "SETTLEMENT_INVALID" | "SETTLEMENT_EXCEEDS_OPEN" | "SETTLEMENT_UNBALANCED" | "SETTLEMENT_RELEASE_INVALID" | "TAX_ENTRY_MISMATCH";
 
 export interface LedgerError {
   code: ErrorCode;
@@ -535,7 +608,14 @@ export type SetupCommand =
   | { type: "period.requestReopen"; requestId: Id; entityId: Id; periodId: Id; module: string; layerId?: Id | undefined; status: "open" | "soft_closed"; reason: string }
   | { type: "period.decideReopen"; requestId: Id; decision: "approve" | "reject" }
   | { type: "rate.add"; rate: Rate }
-  | { type: "taxCode.create"; code: string; name: string }
+  | {
+    type: "taxCode.create"; code: string; name: string;
+    /** Defaults to out of scope, with no components. */
+    kind?: TaxCodeKind | undefined;
+    components?: readonly TaxComponent[] | undefined;
+  }
+  /** Rates are dated and never edited: a change adds a rate from a later date (LED-15). */
+  | { type: "taxCode.addRate"; code: string; componentId: Id; from: IsoDate; rate: string }
   /** Monthly calendars in M1; 4-4-5 and 13-period calendars come later. */
   /** Monthly calendars take fiscalYears; week-based calendars take weekYears. */
   | { type: "calendar.create"; calendar: FiscalCalendar; fiscalYears?: readonly number[] | undefined; weekYears?: readonly WeekYear[] | undefined }
@@ -567,7 +647,7 @@ export type SetupChange =
   | { kind: "periodStatus"; entityId: Id; periodId: Id; module: string; layerId: Id; status: PeriodStatus; lockHolderId?: Id | undefined }
   | { kind: "reopenRequest"; request: ReopenRequest }
   | { kind: "rate"; rate: Rate }
-  | { kind: "taxCode"; code: string; name: string }
+  | { kind: "taxCode"; code: string; name: string; taxCode?: TaxCode | undefined }
   | { kind: "calendar"; calendar: FiscalCalendar }
   | { kind: "period"; period: FiscalPeriod }
   | { kind: "entity"; entity: Entity }
@@ -602,7 +682,7 @@ export type CommandErrorCode =
   | "CODE_IN_USE" | "ACCOUNT_UNKNOWN" | "ACCOUNT_EXISTS" | "PARENT_UNKNOWN" | "PARENT_CYCLE"
   | "CURRENCY_UNKNOWN" | "DIMENSION_UNKNOWN" | "DIMENSION_EXISTS" | "DIMENSION_VALUE_UNKNOWN"
   | "DIMENSION_VALUE_EXISTS" | "BALANCING_ACCOUNTS_MISSING" | "ENTITY_UNKNOWN" | "LAYER_UNKNOWN"
-  | "PERIOD_NOT_FOUND" | "GL_CLOSES_LAST" | "MODULE_UNDER_CLOSED_GL" | "RATE_EXISTS" | "RATE_INVALID"
+  | "PERIOD_NOT_FOUND" | "GL_CLOSES_LAST" | "MODULE_UNDER_CLOSED_GL" | "RATE_EXISTS" | "RATE_INVALID" | "TAX_CODE_UNKNOWN" | "TAX_COMPONENT_UNKNOWN" | "TAX_RATE_DATE" | "TAX_RATE_INVALID" | "TAX_CODE_INVALID"
   | "TAX_CODE_EXISTS" | "CALENDAR_EXISTS" | "CALENDAR_UNKNOWN" | "PERIODS_EXIST" | "ENTITY_EXISTS"
   | "LAYER_EXISTS" | "LAYER_KIND_UNSUPPORTED" | "BOOK_EXISTS" | "PRINCIPAL_EXISTS" | "PRINCIPAL_UNKNOWN_OWNER" | "LAST_ADMIN"
   | "LOCK_HOLDER_APPROVAL_REQUIRED" | "NOT_LOCK_HOLDER" | "PERIOD_NOT_CLOSED" | "REOPEN_REQUEST_EXISTS"

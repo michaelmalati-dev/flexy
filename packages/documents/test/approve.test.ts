@@ -74,13 +74,17 @@ describe("approval posts, numbers and opens what is owed, in one commit", () => 
 
   it("refuses a document that isn't ready, naming the line", async () => {
     const { cmd, service, draft } = await world();
-    await cmd({ type: "taxCode.create", code: "STATE", name: "State sales tax" });
+    await cmd({ type: "taxCode.create", code: "STATE", name: "State sales tax", kind: "taxable", components: [
+      { id: "state", name: "State", authority: "State", accountId: A.supplies, rates: [{ from: "2027-01-01", rate: "0.0625" }] }] });
     const d = saved(await draft("invoice", "sales", { lines: [
       { description: "No account", quantity: "1", unitPrice: "5" },
       { accountId: A.software, description: "Taxed", quantity: "1", unitPrice: "5", taxCode: "STATE" },
     ] }));
     const r = await service.approve(d.documentId, 1, MICHAEL);
-    expect(r.status === "refused" && r.errors.map((e) => [e.code, e.line])).toEqual([["ACCOUNT_REQUIRED", 1], ["TAX_NOT_READY", 2]]);
+    expect(r.status === "refused" && r.errors.map((e) => [e.code, e.line])).toEqual([["ACCOUNT_REQUIRED", 1]]);
+    const noRate = saved(await draft("invoice", "sales", { lines: [{ accountId: A.software, description: "Taxed", quantity: "1", unitPrice: "5", taxCode: "STATE" }] }));
+    const r2 = await service.approve(noRate.documentId, 1, MICHAEL);
+    expect(r2.status === "refused" && r2.errors.map((e) => [e.code, e.line])).toEqual([["TAX_RATE_MISSING", 1]]);
     const noParty = saved(await draft("invoice", "sales", { header: { entityId: US, documentDate: "2026-12-03" } }));
     expect(codes(await service.approve(noParty.documentId, 1, MICHAEL))).toEqual(["PARTY_REQUIRED"]);
   });

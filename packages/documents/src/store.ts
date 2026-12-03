@@ -1,4 +1,4 @@
-import type { Id, InMemoryLedgerStore, LedgerSetup, OpenItem, PostedJournal, Settlement } from "@flexy/ledger";
+import type { Id, InMemoryLedgerStore, LedgerSetup, OpenItem, PostedJournal, Settlement, TaxEntry } from "@flexy/ledger";
 import type { DocumentRecord, DocumentStatus, DocumentVersion } from "./model";
 
 /** An open item with what was owed and what is still open, worked out from the ledger lines that name it. */
@@ -49,6 +49,8 @@ export interface DocumentStore {
   loadSettlement(id: Id): Promise<Settlement | undefined>;
   /** Every settlement and release naming an item, oldest first. */
   settlementsFor(itemId: Id): Promise<Settlement[]>;
+  /** The tax entries a document's postings wrote, oldest first. */
+  taxEntriesFor(documentId: Id): Promise<TaxEntry[]>;
 }
 
 type StaticPart = Omit<DocumentRecord, "status" | "currentVersion" | "number" | "journalIds" | "eventCount">;
@@ -108,6 +110,8 @@ export class InMemoryDocumentStore implements DocumentStore {
   }
 
   async loadSettlement(id: Id) { return this.ledger.settlement(id); }
+
+  async taxEntriesFor(documentId: Id) { return this.ledger.allTaxEntries().filter((e) => e.documentId === documentId); }
 
   async settlementsFor(itemId: Id) {
     return this.ledger.allSettlements().filter((x) => x.debitItemId === itemId || x.creditItemId === itemId);

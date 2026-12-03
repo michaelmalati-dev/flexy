@@ -1,6 +1,6 @@
 import { ZERO_HASH } from "./canonical";
 import type {
-  Account, AuditEntry, Book, DocumentState, ItemBalance, OpenItem, Settlement, BookLayer, Currency, Dimension, DimensionValue, Entity, FiscalCalendar, FiscalPeriod, Id, IsoDate,
+  Account, AuditEntry, Book, DocumentState, ItemBalance, OpenItem, Settlement, TaxCode, TaxEntry, BookLayer, Currency, Dimension, DimensionValue, Entity, FiscalCalendar, FiscalPeriod, Id, IsoDate,
   Item, Organization, Party, PeriodStatus, PostedJournal, PostingRecord, Principal, Proposal, Rate, ReopenRequest, SetupChange,
 } from "./model";
 import type { BalanceRow, ChainHead, CommitPlan, CommitTx, LedgerSetup, LedgerStore } from "./store";
@@ -27,7 +27,8 @@ export class InMemoryLedgerStore implements LedgerStore {
   private readonly partyMap = new Map<Id, Party>();
   private readonly itemMap = new Map<Id, Item>();
   private readonly rates: Rate[] = [];
-  private readonly taxCodes = new Set<string>();
+  private readonly taxCodes = new Map<string, TaxCode>();
+  private readonly taxEntryList: TaxEntry[] = [];
   /** Every code an account has ever had → that account (LED-13). */
   private readonly codes = new Map<string, Id>();
   private baseLayer: Id | undefined;
@@ -95,7 +96,10 @@ export class InMemoryLedgerStore implements LedgerStore {
   addParty(p: Party): this { this.partyMap.set(p.id, p); return this; }
   addItem(i: Item): this { this.itemMap.set(i.id, i); return this; }
   addRate(r: Rate): this { this.rates.push(r); return this; }
-  addTaxCode(code: string): this { this.taxCodes.add(code); return this; }
+  addTaxCode(code: string, setup?: Omit<TaxCode, "code" | "version"> & { version?: number }): this {
+    this.taxCodes.set(code, { code, name: setup?.name ?? code, kind: setup?.kind ?? (code === "EXEMPT" ? "exempt" : "out_of_scope"), components: setup?.components ?? [], version: setup?.version ?? 1 });
+    return this;
+  }
 
   // ---- LedgerSetup ----
 
@@ -149,6 +153,8 @@ export class InMemoryLedgerStore implements LedgerStore {
     return best;
   }
   taxCodeExists(code: string): boolean { return this.taxCodes.has(code); }
+  taxCode(code: string): TaxCode | undefined { return this.taxCodes.get(code); }
+  allTaxEntries(): readonly TaxEntry[] { return this.taxEntryList; }
   codeOwner(code: string): Id | undefined { return this.codes.get(code); }
   periodStatuses(entityId: Id, periodId: Id, layerId: Id): readonly { module: string; status: PeriodStatus }[] {
     const prefix = `${entityId}|${periodId}|`;
@@ -249,6 +255,7 @@ export class InMemoryLedgerStore implements LedgerStore {
       settlements: [] as Settlement[],
       totals: new Map<Id, ItemBalance>(),
       versions: new Map<string, unknown>(),
+      taxEntries: [] as TaxEntry[],
     };
     const bump = (id: Id, tx: bigint, functional: bigint) => {
       const t = staged.totals.get(id) ?? store.itemBalance(id);
@@ -304,6 +311,10 @@ export class InMemoryLedgerStore implements LedgerStore {
       applySetup(change: SetupChange) { staged.setup.push(structuredClone(change)); },
       documentState(id: Id) { return staged.docStates.get(id) ?? store.docStates.get(id); },
       setDocumentState(state: DocumentState) { staged.docStates.set(state.id, structuredClone(state)); },
+      addTaxEntry(entry: TaxEntry) {
+        if (staged.taxEntries.some((x) => x.id === entry.id) || store.taxEntryList.some((x) => x.id === entry.id)) throw new Error(`Unique violation: tax entry ${entry.id}`);
+        staged.taxEntries.push(deepFreeze(structuredClone(entry)));
+      },
       saveDocumentVersion(id: Id, version: number, payload: unknown) {
         const k = `${id}#${version}`;
         if (staged.versions.has(k) || store.docVersions.has(k)) throw new Error(`Unique violation: document version ${k}`);
@@ -361,6 +372,7 @@ export class InMemoryLedgerStore implements LedgerStore {
     }
     for (const [k, v] of staged.totals) this.itemTotals.set(k, v);
     for (const [k, v] of staged.versions) this.docVersions.set(k, v);
+    for (const e of staged.taxEntries) this.taxEntryList.push(e);
     return result;
   }
 
@@ -373,7 +385,7 @@ export class InMemoryLedgerStore implements LedgerStore {
       case "periodStatus": this.setPeriodStatus(c.entityId, c.periodId, c.status, c.module, c.layerId, c.lockHolderId); break;
       case "reopenRequest": this.addReopenRequest(c.request); break;
       case "rate": this.rates.push(c.rate); break;
-      case "taxCode": this.taxCodes.add(c.code); break;
+      case "taxCode": this.taxCodes.set(c.code, c.taxCode ?? { code: c.code, name: c.name, kind: c.code === "EXEMPT" ? "exempt" : "out_of_scope", components: [], version: 1 }); break;
       case "calendar": this.addCalendar(c.calendar); break;
       case "period": this.addPeriods([c.period]); break;
       case "entity": this.addEntity(c.entity); break;
