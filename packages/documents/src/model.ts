@@ -4,7 +4,7 @@
 
 import type { Id, IsoDate } from "@flexy/ledger";
 
-export type DocumentKind = "invoice" | "credit_note" | "quote" | "order" | "expense_claim";
+export type DocumentKind = "invoice" | "credit_note" | "quote" | "order" | "expense_claim" | "cash" | "transfer";
 /** Sales goes out to a customer; purchase comes in from a supplier or employee. */
 export type Direction = "sales" | "purchase";
 
@@ -18,6 +18,9 @@ export const DOCUMENT_TYPES: Readonly<Record<DocumentKind, Partial<Record<Direct
   quote: { sales: { label: "Quote", prefix: "QU" } },
   order: { purchase: { label: "Purchase order", prefix: "PO" } },
   expense_claim: { purchase: { label: "Expense claim", prefix: "EXP" } },
+  // Money that moves straight through the bank, with no invoice to pay (DOC-13, BNK-4).
+  cash: { sales: { label: "Receive money", prefix: "RCV" }, purchase: { label: "Spend money", prefix: "SPD" } },
+  transfer: { purchase: { label: "Transfer", prefix: "TRF" } },
 };
 
 /** Where a filled-in field's value came from, shown beside the field. */
@@ -33,6 +36,12 @@ export interface DocumentHeader {
   taxMode: "exclusive" | "inclusive" | "none";
   reference?: string | undefined;
   memo?: string | undefined;
+  /** Spend and receive money: the bank account the money moves through. A transfer: the account it leaves. */
+  bankAccountId?: Id | undefined;
+  /** A transfer: the account it arrives in, how much leaves, and how much arrives when the currencies differ. */
+  toBankAccountId?: Id | undefined;
+  amount?: string | undefined;
+  toAmount?: string | undefined;
 }
 
 export interface DocumentLine {

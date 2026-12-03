@@ -42,9 +42,14 @@ describe("one document shape, every type (DOC-3)", () => {
   it("saves a draft of every supported type, with no number and nothing posted", async () => {
     const { store, draft } = await world();
     const kinds = Object.entries(DOCUMENT_TYPES).flatMap(([kind, dirs]) => Object.keys(dirs).map((d) => [kind, d] as [DocumentKind, Direction]));
-    expect(kinds).toHaveLength(7);
+    expect(kinds).toHaveLength(10);
     for (const [kind, direction] of kinds) {
-      const r = await draft(kind, direction, { lines: [{ accountId: A.software, description: "Line", quantity: "1", unitPrice: "10.00" }] });
+      const header = { entityId: US, documentDate: "2026-12-03" };
+      const r = kind === "transfer"
+        ? await draft(kind, direction, { header: { ...header, bankAccountId: A.cash, toBankAccountId: A.eurBank, amount: "10.00", toAmount: "9.40" }, lines: [] })
+        : kind === "cash"
+          ? await draft(kind, direction, { header: { ...header, bankAccountId: A.cash }, lines: [{ accountId: A.software, description: "Line", quantity: "1", unitPrice: "10.00" }] })
+          : await draft(kind, direction, { lines: [{ accountId: A.software, description: "Line", quantity: "1", unitPrice: "10.00" }] });
       expect(r.status).toBe("saved");
       if (r.status === "saved") {
         expect(r.record.status).toBe("draft");
