@@ -5,9 +5,10 @@
 --    journal are of the settlement's own entity. 0021 checked only the
 --    organization for these three; every other key on settlement checks the
 --    entity too. The engine already refuses a release of another entity's
---    settlement, and builds both journals in the entity of the item they
---    move. These keys are the database's own check: (org_id, entity_id, x)
---    to the parent's (org_id, entity_id, id).
+--    settlement; a difference journal moves the settlement's own item, so it
+--    is of that item's entity; and the services build the tax journal in the
+--    same entity. These keys are the database's own check: (org_id,
+--    entity_id, x) to the parent's (org_id, entity_id, id).
 -- 2. audit_log.scope_entity_id kept its single-column key from 0001, so an
 --    audit entry of one organization could be scoped to another's entity,
 --    and 0022's trigger would keep a chain head for it. It now points at

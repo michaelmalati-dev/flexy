@@ -13,8 +13,8 @@
 --    pinned as in 0013, temp schema last.
 -- 2. The same function now checks the party too: a line on a control account
 --    names an open item and carries that item's party. Another party, or none,
---    is refused. The engine checks this at commit (#107); this is the
---    database's backstop for any other writer. A reversal copies its
+--    is refused. #107 adds the same check to the engine's commit; this is
+--    the database's backstop for any other writer. A reversal copies its
 --    original's lines, so it passes when the original did.
 -- 3. The other functions with no pinned search path, all from before 0013:
 --    refuse_change (0001), journal_text_redact_only (0001),
