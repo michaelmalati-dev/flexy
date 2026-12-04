@@ -329,6 +329,51 @@ describe("re-review of #43: a settlement journal posts exactly its settlement's 
   });
 });
 
+describe("re-review 3 of #43: a release posts no currency difference of its own", () => {
+  const FX = "acct-7900";
+  const eur = (id: string): OpenItem => ({ id, entityId: UK, partyId: "party-1", controlAccountId: A.receivables, subledger: "receivables", currency: "EUR", openedOn: "2026-12-01" });
+  const eurLine = (amount: bigint, extra: object = {}) => line(A.receivables, amount, { currency: "EUR", partyId: "party-1", ...extra });
+  const diffJ = (itemId: string, fn: bigint, other = FX) => journal([
+    line(other, 0n, { functionalAmount: -fn, partyId: "party-1" }), eurLine(0n, { functionalAmount: fn, subledgerRecordId: itemId }),
+  ], { type: "settlement", entityId: UK });
+  const st = (o: Partial<SettlementDraft>): SettlementDraft => ({ id: "st", entityId: UK, type: "cash", debitItemId: "d", creditItemId: "c", amount: 10000n, functionalAmount: 8333n, date: "2026-12-03", ...o });
+
+  it("N1: refuses a release that carries a settlement journal, on sales or on the FX account", async () => {
+    const s = setup();
+    s.store.addAccount({ id: FX, code: "7900", name: "FX", type: "expense", statistical: false, activeFrom: "1900-01-01", dimensionRules: {}, version: 1 });
+    // A correct EUR settlement first: invoice at 0.8350, receipt at 0.8333, difference 0.17.
+    posted(await s.engine.submit(post("a", [
+      journal([eurLine(10000n, { subledgerRecordId: "d" }), line(A.sales, -10000n, { currency: "EUR" })], { entityId: UK }),
+      journal([line(A.eurBank, 10000n, { currency: "EUR", rate: "0.8333" }), eurLine(-10000n, { subledgerRecordId: "c", rate: "0.8333" })], { entityId: UK }),
+      diffJ("d", -17n),
+    ], { principalId: CLERK, source: { type: "money.in" }, openItems: [eur("d"), eur("c")], settlements: [st({ id: "st1", differenceJournal: 2 })] })));
+    const count = s.store.allJournals().length;
+    const release = (key: string, other: string) => s.engine.submit(post(key, [diffJ("d", 500000n, other)], {
+      principalId: CLERK, source: { type: "settlement.release" },
+      settlements: [st({ id: `rel-${key}`, amount: -10000n, functionalAmount: -8333n, releasesSettlementId: "st1", differenceJournal: 0 })],
+    }));
+    expect(codes(await release("sales", A.sales))).toContain("JOURNAL_TYPE_NOT_ALLOWED");
+    expect(codes(await release("fx", FX))).toContain("JOURNAL_TYPE_NOT_ALLOWED");
+    expect(s.store.allJournals()).toHaveLength(count);
+    expect(checkInvariants(s.store)).toEqual([]);
+  });
+
+  it("refuses a release that names a difference or tax journal, even a standard one", async () => {
+    const s = setup();
+    const usd = (id: string): OpenItem => ({ id, entityId: US, partyId: "party-1", controlAccountId: A.receivables, subledger: "receivables", currency: "USD", openedOn: "2026-12-01" });
+    posted(await s.engine.submit(post("a", [journal([
+      line(A.receivables, 100n, { subledgerRecordId: "d", partyId: "party-1" }), line(A.receivables, -100n, { subledgerRecordId: "c", partyId: "party-1" }),
+    ])], { principalId: CLERK, source: { type: "money.in" }, openItems: [usd("d"), usd("c")],
+      settlements: [{ id: "st1", entityId: US, type: "cash", debitItemId: "d", creditItemId: "c", amount: 100n, functionalAmount: 100n, date: "2026-12-03" }] })));
+    const rel = { id: "rel", entityId: US, type: "cash" as const, debitItemId: "d", creditItemId: "c", amount: -100n, functionalAmount: -100n, date: "2026-12-03", releasesSettlementId: "st1" };
+    const other = journal([line(A.supplies, 5n), line(A.cash, -5n)]);
+    for (const extra of [{ taxJournal: 0 }, { differenceJournal: 0 }]) {
+      const r = await s.engine.submit(post(`rel-${Object.keys(extra)[0]}`, [other], { principalId: CLERK, source: { type: "settlement.release" }, settlements: [{ ...rel, ...extra }] }));
+      expect(codes(r)).toContain("SETTLEMENT_RELEASE_INVALID");
+    }
+  });
+});
+
 describe("re-review of #43: reversal chains", () => {
   it("a reversal of a reversal of a migration is fund-exempt too", async () => {
     const { store, engine } = setup({ withFunds: true });

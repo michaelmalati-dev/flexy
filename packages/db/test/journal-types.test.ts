@@ -58,6 +58,27 @@ if (!DATABASE_URL) {
       expect((await o.store.reader()).allJournals()).toHaveLength(0);
     });
 
+    it("refuses a release that carries a settlement journal (re-review 3, N1)", async () => {
+      const o = await newOrg(db.pool);
+      const i = o.ids;
+      const party = crypto.randomUUID();
+      expect((await o.commands.execute({ key: "party", principalId: i.michael!, command: { type: "party.create", party: { id: party, name: "Acme", roles: [{ role: "customer", controlAccountId: i.receivables!, termsDays: 30 }] } } })).status).toBe("done");
+      const item = (id: string) => ({ id, entityId: i.us!, partyId: party, controlAccountId: i.receivables!, subledger: "receivables", currency: "USD", openedOn: "2026-12-01" });
+      const d = crypto.randomUUID(), c = crypto.randomUUID(), s1 = crypto.randomUUID();
+      const first = await o.engine.submit({ mode: "post", key: "a", principalId: i.controller!, source: { type: "money.in" }, openItems: [item(d), item(c)],
+        settlements: [{ id: s1, entityId: i.us!, type: "cash", debitItemId: d, creditItemId: c, amount: 100n, functionalAmount: 100n, date: "2026-12-03" }],
+        journals: [{ entityId: i.us!, effectiveDate: "2026-12-03", lines: [{ accountId: i.receivables!, amount: 100n, subledgerRecordId: d, partyId: party }, { accountId: i.receivables!, amount: -100n, subledgerRecordId: c, partyId: party }] }] });
+      expect(first.status).toBe("posted");
+      const r = await o.engine.submit({ mode: "post", key: "rel", principalId: i.controller!, source: { type: "money.in" },
+        settlements: [{ id: crypto.randomUUID(), entityId: i.us!, type: "cash", debitItemId: d, creditItemId: c, amount: -100n, functionalAmount: -100n, date: "2026-12-03", releasesSettlementId: s1, differenceJournal: 0 }],
+        journals: [{ entityId: i.us!, effectiveDate: "2026-12-03", type: "settlement", lines: [
+          { accountId: i.receivables!, amount: 0n, functionalAmount: 500000n, subledgerRecordId: d, partyId: party },
+          { accountId: i.software!, amount: 0n, functionalAmount: -500000n }] }] });
+      expect(codes(r)).toContain("JOURNAL_TYPE_NOT_ALLOWED");
+      expect((await o.store.reader()).allJournals()).toHaveLength(1);
+      expect(checkInvariants(await o.store.reader())).toEqual([]);
+    });
+
     it("refuses a caller-chosen reversal, opening or migration type", async () => {
       const o = await newOrg(db.pool);
       const stated = simple(o, 100000n, { type: "reversal" });

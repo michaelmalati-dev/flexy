@@ -800,6 +800,10 @@ function checkSettlements(
       return bad("SETTLEMENT_RELEASE_INVALID", "That settlement is already released");
     }
     if (seen.has(st.id) || tx.settlement(st.id)) return bad("SETTLEMENT_INVALID", "That settlement already exists");
+    // A release undoes a settlement exactly; its currency difference and tax are reversed by reversal journals.
+    if (st.releasesSettlementId && (st.differenceJournal !== undefined || st.taxJournal !== undefined)) {
+      return bad("SETTLEMENT_RELEASE_INVALID", "A release names no difference or tax journal of its own; it reverses the original's");
+    }
     if (st.differenceJournal !== undefined && snapshot.journals[st.differenceJournal]?.type !== "settlement") {
       return bad("SETTLEMENT_INVALID", "A settlement's currency difference must be a settlement journal in the same request");
     }
@@ -924,6 +928,7 @@ function settlementJournalProblems(s: LedgerSetup, j: SnapshotJournal, ji: numbe
       : "A settlement journal belongs to one settlement only"];
   }
   const st = owners[0]!;
+  if (st.releasesSettlementId) return ["A release posts no currency difference of its own; it reverses the original's"];
   const own = j.lines.filter((l) => l.engineLine === undefined);
   const item = own.filter((l) => l.subledgerRecordId !== undefined);
   const other = own.filter((l) => l.subledgerRecordId === undefined);
