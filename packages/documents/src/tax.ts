@@ -12,7 +12,7 @@
 //   Out of scope         base lines, no entry
 
 import {
-  convert, parseDecimal, pow10, ratio, roundDiv,
+  convert, parseDecimal, pow10, ratio, registrationFor, roundDiv,
   type DraftLine, type Id, type IsoDate, type LedgerSetup, type PostedJournal, type TaxCode, type TaxComponent, type TaxEntry, type TaxEntryDraft,
 } from "@flexy/ledger";
 import type { DocumentError, DocumentVersion } from "./model";
@@ -98,6 +98,29 @@ export function taxLines(
     }
     if (rates.length !== tc.components.length) continue;
 
+    // A code charges only an authority the entity is registered with on the tax date, unless it is
+    // self-assessed; and the registration says whether its tax falls due on the invoice or on payment.
+    // Due on payment, the tax waits in the component's own not-yet-due account, or the registration's (LED-15).
+    const waitsIn = new Map<Id, Id>();
+    if (tc.kind === "taxable") {
+      let registered = true;
+      for (const c of tc.components) {
+        const at = { line: v.lines[idx[0]!]!.lineNo, field: "taxCode" };
+        const reg = registrationFor(s, v.header.entityId, c.authority, date);
+        if (!reg) {
+          registered = false;
+          errors.push({ code: "TAX_NOT_REGISTERED", message: `${s.entity(v.header.entityId)?.name ?? "The entity"} isn't registered with ${s.taxAuthority(c.authority)?.name ?? c.authority} on ${date}, so ${tc.name} can't charge its tax`, ...at });
+        } else if (reg.dueOn === "payment") {
+          const account = c.notYetDueAccountId ?? reg.notYetDueAccountId;
+          if (account === undefined) {
+            registered = false;
+            errors.push({ code: "TAX_CODE_INVALID", message: `${tc.name}: ${c.name}'s tax falls due on payment, and neither it nor its registration has a not-yet-due account`, ...at });
+          } else waitsIn.set(c.id, account);
+        }
+      }
+      if (!registered) continue;
+    }
+
     // Inclusive prices hold the tax already: split the total so base + tax = what was typed.
     const inclusive = mode === "inclusive" && tc.kind === "taxable";
     const sumR = rates.reduce((t, x) => t + x.r, 0n);
@@ -119,8 +142,8 @@ export function taxLines(
       if (tc.kind === "taxable") {
         taxTotal += tax;
         // Due on payment: the tax waits in not-yet-due until a settlement moves it (LED-15).
-        const onPayment = c.dueOn === "payment" && c.notYetDueAccountId !== undefined;
-        const account = onPayment ? c.notYetDueAccountId! : c.accountId;
+        const onPayment = waitsIn.has(c.id);
+        const account = waitsIn.get(c.id) ?? c.accountId;
         const at = recoverable !== 0n ? taxLines.push({ accountId: account, amount: -sign * recoverable, currency, taxCode: code, description: onPayment ? `${c.name} (due on payment)` : c.name }) - 1 : undefined;
         pending.push({
           ...common, id: entryId(seed, code, c.id, direction), direction: direction === "sales" ? "sales" : "purchase",

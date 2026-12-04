@@ -15,6 +15,7 @@ import { EMPLOYEE_CLAIMS_SUBLEDGER } from "./model";
 import { AMOUNT_MAX, QUANTITY_MAX_SCALE, RATE_MAX_SCALE, abs, convert, isFraction, normalizeDecimal, parseDecimal, pow10, rateProblem, ratio, roundDiv, sum, withinAmountCap } from "./money";
 import { checkRevaluation, mayRevalue, revaluationJournalProblems, revaluationRequestProblems, revaluationScope, REVALUATION_JOBS, REVALUATION_ROLES } from "./revaluation";
 import { dimensionSetId, isActiveOn } from "./setup";
+import { authoritiesFiledBy, unregisteredTaxEntries } from "./tax-setup";
 import type { CommitPlan, CommitTx, LedgerSetup, LedgerStore, TaxEntryScope } from "./store";
 
 export const OUT_OF_SCOPE = "OUT_OF_SCOPE";
@@ -383,6 +384,12 @@ export class PostingEngine {
           if (tx.taxReturn(tr.taxReturn.id)) recheck.push({ code: "TAX_RETURN_INVALID", message: "That return is already filed" });
           if (new Set(tr.taxReturn.authorities).size !== tr.taxReturn.authorities.length) {
             recheck.push({ code: "TAX_RETURN_INVALID", message: "A return names each authority once" });
+          }
+          // A return filed for a registration is its entity's, for authorities it files for (LED-16).
+          const reg = tr.taxReturn.registrationId === undefined ? undefined : tx.taxRegistration(tr.taxReturn.registrationId);
+          if (tr.taxReturn.registrationId !== undefined && (!reg || reg.entityId !== tr.taxReturn.entityId || !tr.taxReturn.authorities.includes(reg.authority)
+            || !tr.taxReturn.authorities.every((a) => authoritiesFiledBy(tx, reg, tr.taxReturn.from, tr.taxReturn.to).includes(a)))) {
+            recheck.push({ code: "TAX_RETURN_INVALID", message: "A return is filed for a registration of its own entity, for authorities that registration files for" });
           }
           for (const id of tr.taxReturn.entryIds) {
             if (!tx.taxEntryExists(id)) recheck.push({ code: "TAX_RETURN_INVALID", message: `Tax entry ${id} doesn't exist` });
@@ -1060,6 +1067,8 @@ function validate(s: LedgerSetup, snapshot: Snapshot, principal: Principal, reve
       errors.push({ code: "RATE_INVALID", message: `A tax entry's rate is a decimal fraction with at most ${RATE_MAX_SCALE} decimals, such as 0.0625`, field: `taxEntries.${i}` });
     }
   });
+  // A code charges only an authority the entity is registered with, unless it is self-assessed (LED-15).
+  errors.push(...unregisteredTaxEntries(s, request.taxEntries));
   // The other numbers a posting stores, checked here so that no store meets
   // one its column can't hold, and every store refuses it alike (LED-9).
   const version = snapshot.source.version;

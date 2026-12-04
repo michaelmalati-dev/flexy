@@ -6,7 +6,7 @@ import { randomUUID } from "node:crypto";
 import { afterAll, describe, expect, it } from "vitest";
 import { CommandEngine, verifyAuditChains, type CommandResult, type SetupCommand } from "@flexy/ledger";
 import { PgLedgerStore } from "../src";
-import { DATABASE_URL, newOrg, scratchDatabase, type Org } from "./support";
+import { DATABASE_URL, newOrg, scratchDatabase, taxSetup, type Org } from "./support";
 
 function codes(r: CommandResult): string[] {
   return r.status === "refused" ? r.errors.map((e) => e.code) : [];
@@ -324,6 +324,7 @@ if (!DATABASE_URL) {
   describe("Postgres tax-code rates (#55)", () => {
     it("refuses 13 decimals and reads back a stored rate exactly as the memory store holds it", async () => {
       const o = await newOrg(db.pool);
+      await taxSetup(o);
       const run = (key: string, command: SetupCommand) => o.commands.execute({ key, principalId: o.ids.michael!, command });
       const create = (code: string, rate: string): SetupCommand => ({ type: "taxCode.create", code, name: code, kind: "taxable", components: [{ id: "c", name: "C", authority: "State", accountId: o.ids.software!, rates: [{ from: "2026-01-01", rate }] }] });
       expect(codes(await run("t1", create("T13", "0.0625000000001")))).toEqual(["TAX_CODE_INVALID"]);

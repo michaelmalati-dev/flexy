@@ -20,7 +20,7 @@
 
 import {
   InMemoryLedgerStore, inTaxEntryScope, isMonetary, normalizeDecimal, taxEntryScopeKey, withinAmountCap,
-  type AuditChainHead, type AuditEntry, type BalanceRow, type ChainHead, type CommitPlan, type CommitTx, type DocumentState, type EntityChainHead, type Id, type ItemBalance, type ItemDueDate, type LedgerReader, type OpenItem, type Settlement, type TaxCode, type TaxEntry, type TaxReturn,
+  type AuditChainHead, type AuditEntry, type BalanceRow, type ChainHead, type CommitPlan, type CommitTx, type DocumentState, type EntityChainHead, type Id, type ItemBalance, type ItemDueDate, type LedgerReader, type OpenItem, type Settlement, type TaxAuthority, type TaxCode, type TaxEntry, type TaxRegistration, type TaxReturn,
   type LedgerSetup, type LedgerStore, type PostedJournal, type PostedLine, type PostingRecord,
   type PartyRole, type Proposal, type Rate, type RevaluationJob, type RevaluationRead, type RevaluationRun, type RevaluationScope, type SetupChange, type TaxEntryScope,
 } from "@flexy/ledger";
@@ -560,9 +560,10 @@ export class PgLedgerStore implements LedgerStore {
       }
       for (const r of writes.returns) {
         await client.query(
-          `insert into tax_return (id, org_id, entity_id, authorities, period_from, period_to, status, amount_due, figures, filed_by, filed_on, reference)
-           values ($1, $2, $3, $4::text[], $5, $6, 'filed', $7, $8::jsonb, $9, $10, $11)`,
-          [r.id, this.orgId, r.entityId, [...r.authorities], r.from, r.to, String(r.amountDue), JSON.stringify(r.figures), r.filedBy, r.filedOn, r.reference ?? null]);
+          `insert into tax_return (id, org_id, entity_id, authorities, period_from, period_to, status, amount_due, figures, filed_by, filed_on, reference, registration_id)
+           values ($1, $2, $3, $4::text[], $5, $6, 'filed', $7, $8::jsonb, $9, $10, $11, $12)`,
+          [r.id, this.orgId, r.entityId, [...r.authorities], r.from, r.to, String(r.amountDue), JSON.stringify(r.figures), r.filedBy, r.filedOn, r.reference ?? null,
+           r.registrationId ?? null]);
         for (const e of r.entryIds) {
           await client.query("insert into tax_return_entry (entry_id, return_id, org_id) values ($1, $2, $3)", [e, r.id, this.orgId]);
         }
@@ -767,6 +768,20 @@ export async function loadSetup(c: SqlClient, orgId: Id): Promise<InMemoryLedger
   }
   for (const r of await q("select code, name, kind, components::text as components, version from tax_code where org_id = $1")) {
     s.addTaxCode(str(r.code), { name: str(r.name), kind: str(r.kind) as TaxCode["kind"], components: fromJson(str(r.components)), version: Number(r.version) });
+  }
+  for (const r of await q("select code, name, level, parent_code, currency, version from tax_authority where org_id = $1")) {
+    s.addTaxAuthority({
+      code: str(r.code), name: str(r.name), level: opt(r.level) as TaxAuthority["level"], parent: opt(r.parent_code),
+      currency: opt(r.currency)?.trim(), version: Number(r.version),
+    });
+  }
+  for (const r of await q(`select id, entity_id, authority, number, valid_from::text, valid_to::text, filing_frequency, due_on, not_yet_due_account_id, version
+                             from tax_registration where org_id = $1`)) {
+    s.addTaxRegistration({
+      id: str(r.id), entityId: str(r.entity_id), authority: str(r.authority), number: opt(r.number), validFrom: str(r.valid_from), validTo: opt(r.valid_to),
+      filingFrequency: opt(r.filing_frequency) as TaxRegistration["filingFrequency"], dueOn: r.due_on as TaxRegistration["dueOn"],
+      notYetDueAccountId: opt(r.not_yet_due_account_id), version: Number(r.version),
+    });
   }
   for (const r of await q("select code, account_id from account_code_history where org_id = $1")) {
     s.reserveCode(str(r.code), str(r.account_id));
@@ -1020,7 +1035,7 @@ export async function loadTaxEntries(c: SqlClient, orgId: Id, where: string, par
 export async function loadTaxReturns(c: SqlClient, orgId: Id, where: string, params: unknown[]): Promise<TaxReturn[]> {
   const { rows } = await c.query(
     `select id, entity_id, to_json(authorities) as authorities, period_from::text, period_to::text, status, amount_due, figures::text as figures,
-            filed_by, filed_on::text, reference, remittance_posting_id,
+            filed_by, filed_on::text, reference, remittance_posting_id, registration_id,
             (select to_json(coalesce(array_agg(entry_id order by entry_id), '{}')) from tax_return_entry e where e.return_id = tax_return.id) as entry_ids,
             (select to_json(coalesce(array_agg(distinct entry_id order by entry_id), '{}')) from tax_return_reported e where e.return_id = tax_return.id) as reported_ids,
             (select coalesce(json_object_agg(x.entry_id, x.authorities), '{}'::json)
@@ -1030,7 +1045,7 @@ export async function loadTaxReturns(c: SqlClient, orgId: Id, where: string, par
             (select to_json(coalesce(array_agg(carried_return_id order by carried_return_id), '{}')) from tax_return_carried e where e.return_id = tax_return.id) as carried_ids
        from tax_return where org_id = $1 ${where}`, [orgId, ...params]);
   return rows.map((r): TaxReturn => ({
-    id: str(r.id), entityId: str(r.entity_id), authorities: r.authorities as string[], from: str(r.period_from), to: str(r.period_to),
+    id: str(r.id), entityId: str(r.entity_id), registrationId: opt(r.registration_id), authorities: r.authorities as string[], from: str(r.period_from), to: str(r.period_to),
     status: r.status as TaxReturn["status"], entryIds: r.entry_ids as string[],
     reportedEntryIds: (r.reported_ids as string[]).length ? (r.reported_ids as string[]) : undefined, amountDue: big(r.amount_due), figures: fromJson(str(r.figures)),
     filedBy: str(r.filed_by), filedOn: str(r.filed_on), reference: opt(r.reference), remittancePostingId: opt(r.remittance_posting_id),
@@ -1257,6 +1272,29 @@ async function applySetup(c: SqlClient, orgId: Id, change: SetupChange): Promise
         `insert into tax_code (org_id, code, name, kind, components, version) values ($1, $2, $3, $4, $5::jsonb, $6)
          on conflict (org_id, code) do update set name = excluded.name, kind = excluded.kind, components = excluded.components, version = excluded.version`,
         [orgId, change.code, change.name, t?.kind ?? (change.code === "EXEMPT" ? "exempt" : "out_of_scope"), toJson(t?.components ?? []), t?.version ?? 1]);
+      return;
+    }
+    case "taxAuthority": {
+      const a = change.authority;
+      // Keyed by organization and code, so no other organization's row is ever in the way.
+      await c.query(
+        `insert into tax_authority (org_id, code, name, level, parent_code, currency, version) values ($1, $2, $3, $4, $5, $6, $7)
+         on conflict (org_id, code) do update set name = excluded.name, level = excluded.level, parent_code = excluded.parent_code,
+           currency = excluded.currency, version = excluded.version`,
+        [orgId, a.code, a.name, a.level ?? null, a.parent ?? null, a.currency ?? null, a.version]);
+      return;
+    }
+    case "taxRegistration": {
+      const r = change.registration;
+      // Its entity, authority and basis never change, so an update sets only the rest.
+      await own(c, "tax registration", `insert into tax_registration (id, org_id, entity_id, authority, number, valid_from, valid_to, filing_frequency, due_on,
+                                                not_yet_due_account_id, version)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+         on conflict (id) do update set number = excluded.number, valid_from = excluded.valid_from, valid_to = excluded.valid_to,
+           filing_frequency = excluded.filing_frequency, not_yet_due_account_id = excluded.not_yet_due_account_id, version = excluded.version
+         where tax_registration.org_id = excluded.org_id`,
+        [r.id, orgId, r.entityId, r.authority, r.number ?? null, r.validFrom, r.validTo ?? null, r.filingFrequency ?? null, r.dueOn,
+         r.notYetDueAccountId ?? null, r.version]);
       return;
     }
     case "calendar":

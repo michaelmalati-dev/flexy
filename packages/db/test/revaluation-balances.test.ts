@@ -9,7 +9,7 @@ import { randomUUID } from "node:crypto";
 import { afterAll, describe, expect, it } from "vitest";
 import { RevaluationService, checkInvariants, revaluationPartKey, type Id, type RevaluationResult, type SetupCommand } from "@flexy/ledger";
 import type { SqlPool } from "../src";
-import { DATABASE_URL, newOrg, scratchDatabase } from "./support";
+import { DATABASE_URL, newOrg, scratchDatabase, taxSetup } from "./support";
 
 const JOB = "revaluation.balances";
 const show = (x: unknown) => JSON.stringify(x, (_, v) => (typeof v === "bigint" ? String(v) : v));
@@ -46,6 +46,7 @@ if (!DATABASE_URL) {
     await acct(ids.unrealized, "7910", "expense");
     await run({ type: "account.update", accountId: ids.eurBank!, changes: { detailType: "bank" } });
     await run({ type: "entity.update", entityId: ids.us!, changes: { unrealizedFxAccountId: ids.unrealized } });
+    await taxSetup(o);
     await run({ type: "taxCode.create", code: "VAT20", name: "VAT 20%", kind: "taxable", components: [{ id: "vat", name: "VAT", authority: "HMRC", accountId: ids.vat, rates: [{ from: "2020-01-01", rate: "0.2" }] }] });
     await run({ type: "rate.add", rate: { from: "EUR", to: "USD", date: "2026-12-31", type: "daily", rate: "1.0700", source: "test" } });
     await run({ type: "rate.add", rate: { from: "EUR", to: "USD", date: "2027-01-31", type: "daily", rate: "1.0800", source: "test" } });

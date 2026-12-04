@@ -8,7 +8,7 @@ import { afterAll, describe, expect, it } from "vitest";
 import { CommandEngine, checkInvariants, standingMileageRates, verifyAuditChains, type CommandResult, type PostingResult, type SetupCommand } from "@flexy/ledger";
 import { DocumentService, PaymentService, type DocumentResult, type DraftLineInput, type MoneyRequest, type MoneyResult } from "@flexy/documents";
 import { PgDocumentStore, type SqlPool } from "../src";
-import { DATABASE_URL, newOrg, scratchDatabase, type Org } from "./support";
+import { DATABASE_URL, newOrg, scratchDatabase, taxSetup, type Org } from "./support";
 
 function saved(r: DocumentResult): Extract<DocumentResult, { status: "saved" }> {
   if (r.status !== "saved") throw new Error(show(r));
@@ -51,6 +51,7 @@ async function claims(o: Org, pool: SqlPool) {
   await account(c.vatIn, "1500", "VAT recoverable", "asset");
   await must({ type: "party.create", party: { id: c.ann, name: "Ann Lee", roles: [{ role: "employee", controlAccountId: c.claims, termsDays: 14, principalId: c.annLogin }] } });
   await must({ type: "party.create", party: { id: c.bob, name: "Bob Ray", roles: [{ role: "employee", controlAccountId: c.claims, termsDays: 14, noSignIn: true }] } });
+  await taxSetup(o);
   await must({ type: "taxCode.create", code: "VAT20", name: "VAT 20%", kind: "taxable", components: [
     { id: "vat", name: "VAT", authority: "HMRC", accountId: c.vatIn, rates: [{ from: "2020-01-01", rate: "0.20" }] }] });
   await must({ type: "mileageRate.add", rate: { entityId: o.ids.us!, unit: "mi", currency: "USD", rate: "0.655", from: "2026-01-01" } });

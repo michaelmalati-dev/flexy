@@ -8,7 +8,7 @@ import { describe, expect, it } from "vitest";
 import { checkInvariants, trialBalance, type SetupCommand } from "@flexy/ledger";
 import type { DocumentResult, MoneyResult } from "../src";
 import { A, CLERK, MICHAEL, UK, US } from "../../ledger/test/fixtures";
-import { ACME, AP, BADDEBT, DEPOSITS, DISCOUNTS, FX, PAPERCO, TRANSIT, world } from "./world";
+import { ACME, AP, BADDEBT, DEPOSITS, DISCOUNTS, FX, PAPERCO, TRANSIT, dueOnPayment, world } from "./world";
 
 type World = Awaited<ReturnType<typeof world>>;
 const show = (x: unknown) => JSON.stringify(x, (_, v) => (typeof v === "bigint" ? String(v) : v));
@@ -118,7 +118,8 @@ describe("voiding a document with payments applied releases them (#36 M7)", () =
       await run({ type: "account.create", account: { id, code, name, type: "liability", statistical: false, activeFrom: "2020-01-01", dimensionRules: {} } });
     }
     await run({ type: "taxCode.create", code: "VAT_CASH", name: "VAT 20%, cash accounting", kind: "taxable", components: [
-      { id: "vat", name: "VAT", authority: "HMRC", accountId: VAT, dueOn: "payment", notYetDueAccountId: PENDING, rates: [{ from: "2026-01-01", rate: "0.2" }] }] });
+      { id: "vat", name: "VAT", authority: "HMRC", accountId: VAT, rates: [{ from: "2026-01-01", rate: "0.2" }] }] });
+    await dueOnPayment(w, "HMRC", PENDING);
     const d = saved(await w.draft("invoice", "sales", { header: { entityId: US, partyId: ACME, documentDate: "2026-12-02" }, lines: [{ accountId: A.software, description: "Work", quantity: "1", unitPrice: "1000.00", taxCode: "VAT_CASH" }] }));
     saved(await w.service.approve(d.documentId, 1, MICHAEL));
     const item = (await w.docs.openItemsFor(d.documentId))[0]!.item.id;

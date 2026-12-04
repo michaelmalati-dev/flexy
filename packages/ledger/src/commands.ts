@@ -6,14 +6,15 @@
 
 import { canonicalJson, hashOf, sha256Hex, uuidv7 } from "./canonical";
 import type {
-  Account, AuditEntry, Entity, Party, PartyRole, FiscalCalendar, FiscalPeriod, ReopenRequest, CommandError, CommandRequest, CommandResult, Id, IsoDate, MileageRate, MileageUnit, PeriodStatus, Principal,
-  SetupChange, SetupCommand, TaxCode, TaxComponent,
+  Account, AuditEntry, Entity, Party, PartyRole, FiscalCalendar, FiscalPeriod, ReopenRequest, CommandError, CommandRequest, CommandResult, FilingFrequency, Id, IsoDate, MileageRate, MileageUnit, PeriodStatus, Principal,
+  SetupChange, SetupCommand, TaxAuthority, TaxAuthorityLevel, TaxCode, TaxComponent, TaxRegistration,
 } from "./model";
 import { EMPLOYEE_CLAIMS_SUBLEDGER } from "./model";
 import { standingMileageRates } from "./mileage";
 import { isFraction, normalizeDecimal, parseDecimal, RATE_MAX_SCALE, rateProblem } from "./money";
 import { checkPartyDetails } from "./party-contacts";
 import { buildMonthlyCalendar, buildWeekCalendar } from "./setup";
+import { authorityLineage, withdrawn } from "./tax-setup";
 import { isStorableText } from "./text";
 import type { CommitPlan, CommitTx, LedgerSetup, LedgerStore } from "./store";
 
@@ -36,6 +37,11 @@ const ROLE_FOR: Record<SetupCommand["type"], string | null> = {
   "mileageRate.withdraw": "manage_rates",
   "taxCode.create": "manage_chart",
   "taxCode.addRate": "manage_chart",
+  // Tax authorities and registrations are tax setup, like the codes that name them (LED-15).
+  "taxAuthority.create": "manage_chart",
+  "taxAuthority.update": "manage_chart",
+  "taxRegistration.create": "manage_chart",
+  "taxRegistration.update": "manage_chart",
   "calendar.create": "manage_organization",
   "calendar.addYear": "manage_organization",
   "entity.create": "manage_organization",
@@ -763,7 +769,174 @@ function decide(s: LedgerSetup, c: SetupCommand, actorId: Id, today: IsoDate): D
         oldValue: { componentId: comp.id, rates: comp.rates }, newValue: { componentId: comp.id, from: c.from, rate: c.rate },
       };
     }
+
+    case "taxAuthority.create": {
+      const a = c.authority ?? ({} as Partial<TaxAuthority>);
+      const bad = (message: string, field: string) => fail("TAX_AUTHORITY_INVALID", message, field);
+      if (!isStorableText(a.code, TAX_CODE_MAX)) bad(`An authority's code is plain text on one line, up to ${TAX_CODE_MAX} characters, such as TX or HMRC`, "code");
+      else if (s.taxAuthority(a.code)) fail("TAX_AUTHORITY_EXISTS", `Authority ${a.code} exists`, "code");
+      if (!isStorableText(a.name, TAX_NAME_MAX)) bad(`An authority needs a name: plain text on one line, up to ${TAX_NAME_MAX} characters`, "name");
+      if (!TAX_LEVELS.includes(a.level as TaxAuthorityLevel)) bad(`An authority is a ${TAX_LEVELS.join(", ")}`, "level");
+      if (a.currency === undefined) bad("Give the currency its tax is owed in", "currency");
+      else if (!s.currency(a.currency)) fail("CURRENCY_UNKNOWN", `Unknown currency ${a.currency}`, "currency");
+      // Left undefined or null, it sits under no other.
+      const parent = (a.parent as string | null | undefined) ?? undefined;
+      if (parent !== undefined) {
+        if (parent === a.code) bad("An authority can't sit under itself", "parent");
+        else if (!s.taxAuthority(parent)) fail("TAX_AUTHORITY_UNKNOWN", `No authority ${parent} to sit under`, "parent");
+      }
+      if (errors.length) return { errors };
+      const authority = compact<TaxAuthority>({ code: a.code!, name: a.name!, level: a.level, parent, currency: a.currency, version: 1 });
+      return { changes: [{ kind: "taxAuthority", authority }], targetType: "taxAuthority", targetId: authority.code, newValue: authority };
+    }
+
+    case "taxAuthority.update": {
+      const old = s.taxAuthority(c.code);
+      if (!old) return { errors: [{ code: "TAX_AUTHORITY_UNKNOWN", message: `No authority ${c.code}`, field: "code" }] };
+      const changes = (c.changes ?? {}) as Record<string, unknown>;
+      const keys = Object.keys(changes);
+      const bad = (message: string, field: string) => fail("TAX_AUTHORITY_INVALID", message, field);
+      for (const k of keys) if (!AUTHORITY_CHANGEABLE.includes(k)) bad(`An authority's ${k} can't be changed; only its name, level, parent and a missing currency can`, k);
+      if (!keys.length) bad("Name what to change", "changes");
+      const next: TaxAuthority = { ...old, version: old.version + 1 };
+      if ("name" in changes) {
+        if (!isStorableText(changes.name, TAX_NAME_MAX)) bad(`An authority needs a name: plain text on one line, up to ${TAX_NAME_MAX} characters`, "name");
+        else next.name = changes.name;
+      }
+      if ("level" in changes) {
+        if (!TAX_LEVELS.includes(changes.level as TaxAuthorityLevel)) bad(`An authority is a ${TAX_LEVELS.join(", ")}`, "level");
+        else next.level = changes.level as TaxAuthorityLevel;
+      }
+      if ("parent" in changes) {
+        const parent = changes.parent ?? undefined;
+        if (parent === undefined) delete next.parent;
+        else if (typeof parent !== "string" || !s.taxAuthority(parent)) fail("TAX_AUTHORITY_UNKNOWN", `No authority ${String(parent)} to sit under`, "parent");
+        // Under itself, or under an authority that sits under it.
+        else if (authorityLineage(s, parent).includes(old.code)) bad("An authority can't sit under itself, or under one that sits under it", "parent");
+        else next.parent = parent;
+      }
+      if ("currency" in changes && changes.currency !== old.currency) {
+        // Tax owed to it is kept in its currency, so the currency never changes once set (#105).
+        if (old.currency !== undefined) bad(`${old.name}'s currency is fixed once set`, "currency");
+        else if (typeof changes.currency !== "string" || !s.currency(changes.currency)) fail("CURRENCY_UNKNOWN", `Unknown currency ${String(changes.currency)}`, "currency");
+        else next.currency = changes.currency;
+      }
+      if (errors.length) return { errors };
+      const authority = compact(next);
+      return {
+        changes: [{ kind: "taxAuthority", authority }], targetType: "taxAuthority", targetId: old.code,
+        oldValue: recorded(old, keys), newValue: recorded(authority, keys),
+      };
+    }
+
+    case "taxRegistration.create": {
+      const r = (c.registration ?? {}) as Partial<TaxRegistration>;
+      if (typeof r.id !== "string" || !r.id) return { errors: [{ code: "TAX_REGISTRATION_INVALID", message: "A registration needs an ID", field: "id" }] };
+      if (s.taxRegistration(r.id)) return { errors: [{ code: "TAX_REGISTRATION_EXISTS", message: "A registration with this ID exists", field: "id" }] };
+      if (!s.entity(r.entityId ?? "")) fail("ENTITY_UNKNOWN", "No such entity", "entityId");
+      if (!s.taxAuthority(r.authority ?? "")) fail("TAX_AUTHORITY_UNKNOWN", `No authority ${String(r.authority)}; add it first`, "authority");
+      if (r.dueOn !== "invoice" && r.dueOn !== "payment") fail("TAX_REGISTRATION_INVALID", "Tax falls due on the invoice or on payment", "dueOn");
+      if (!FILING_FREQUENCIES.includes(r.filingFrequency as FilingFrequency)) fail("TAX_REGISTRATION_INVALID", `A registration files ${FILING_FREQUENCIES.join(", ")}`, "filingFrequency");
+      const registration = compact<TaxRegistration>({
+        id: r.id, entityId: r.entityId!, authority: r.authority!, number: r.number ?? undefined, validFrom: r.validFrom!, validTo: r.validTo ?? undefined,
+        filingFrequency: r.filingFrequency, dueOn: r.dueOn!, notYetDueAccountId: r.notYetDueAccountId ?? undefined, version: 1,
+      });
+      if (errors.length) return { errors };
+      for (const e of registrationProblems(s, registration)) fail(e.code, e.message, e.field);
+      if (errors.length) return { errors };
+      return { changes: [{ kind: "taxRegistration", registration }], targetType: "taxRegistration", targetId: registration.id, newValue: registration };
+    }
+
+    case "taxRegistration.update": {
+      const old = s.taxRegistration(c.registrationId);
+      if (!old) return { errors: [{ code: "TAX_REGISTRATION_UNKNOWN", message: "No such registration", field: "registrationId" }] };
+      const changes = (c.changes ?? {}) as Record<string, unknown>;
+      const keys = Object.keys(changes);
+      for (const k of keys) {
+        if (REGISTRATION_CHANGEABLE.includes(k)) continue;
+        fail("TAX_REGISTRATION_INVALID", k === "dueOn"
+          ? "A registration's basis is fixed: end it, and register again from the day tax falls due the other way"
+          : `A registration's ${k} is fixed; only its number, dates, filing frequency and not-yet-due account change`, k);
+      }
+      if (!keys.length) fail("TAX_REGISTRATION_INVALID", "Name what to change", "changes");
+      if ("filingFrequency" in changes && !FILING_FREQUENCIES.includes(changes.filingFrequency as FilingFrequency)) {
+        fail("TAX_REGISTRATION_INVALID", `A registration files ${FILING_FREQUENCIES.join(", ")}`, "filingFrequency");
+      }
+      if (errors.length) return { errors };
+      const next: Record<string, unknown> = { ...old, version: old.version + 1 };
+      // Left undefined or null, a number, an end date or a not-yet-due account is removed.
+      for (const k of keys) next[k] = changes[k] ?? undefined;
+      const registration = compact(next as unknown as TaxRegistration);
+      const problems = registrationProblems(s, registration);
+      if (problems.length) return { errors: problems };
+      return {
+        changes: [{ kind: "taxRegistration", registration }], targetType: "taxRegistration", targetId: old.id,
+        oldValue: recorded(old, keys), newValue: recorded(registration, keys),
+      };
+    }
   }
+}
+
+/** The longest authority code and name kept. */
+const TAX_CODE_MAX = 64;
+const TAX_NAME_MAX = 200;
+const TAX_LEVELS: readonly TaxAuthorityLevel[] = ["country", "state", "county", "city", "district"];
+const FILING_FREQUENCIES: readonly FilingFrequency[] = ["monthly", "quarterly", "semiannual", "annual"];
+/** What taxAuthority.update and taxRegistration.update may change. */
+const AUTHORITY_CHANGEABLE = ["name", "level", "parent", "currency"];
+const REGISTRATION_CHANGEABLE = ["number", "validFrom", "validTo", "filingFrequency", "notYetDueAccountId"];
+
+/**
+ * What a registration must be, made or changed (LED-15): whole dates, an end
+ * no earlier than the day before it starts (that day withdraws it), no other
+ * registration of its entity and authority in force on any of its days, and
+ * for tax due on payment an account of its own for the tax to wait in.
+ */
+function registrationProblems(s: LedgerSetup, r: TaxRegistration): CommandError[] {
+  const errors: CommandError[] = [];
+  const bad = (message: string, field: string) => errors.push({ code: "TAX_REGISTRATION_INVALID", message, field });
+  if (r.number !== undefined && !isStorableText(r.number, TAX_NAME_MAX)) bad(`A registration number is plain text on one line, up to ${TAX_NAME_MAX} characters`, "number");
+  if (!isIsoDate(r.validFrom)) bad("A registration starts on a calendar date, such as 2027-01-01", "validFrom");
+  else if (r.validTo !== undefined && (!isIsoDate(r.validTo) || r.validTo < dayBefore(r.validFrom))) {
+    bad(`A registration ends on a calendar date from ${dayBefore(r.validFrom)}, the day before it starts, which withdraws it`, "validTo");
+  }
+  if (r.dueOn === "payment") {
+    const a = r.notYetDueAccountId === undefined ? undefined : s.account(r.notYetDueAccountId);
+    if (!a || a.controlSubledger || a.statistical) bad("Tax due on payment waits in a not-yet-due account of its own, not a control account", "notYetDueAccountId");
+    else {
+      // Never an account a component it covers posts its due tax to: moving the tax would move nothing.
+      const clash = componentsCovered(s, r.authority).find((x) => x.notYetDueAccountId === undefined && x.accountId === a.id);
+      if (clash) bad(`${clash.name}'s tax posts to ${a.name}; tax not yet due waits in an account of its own`, "notYetDueAccountId");
+    }
+  } else if (r.notYetDueAccountId !== undefined) {
+    bad("Only tax due on payment waits in a not-yet-due account", "notYetDueAccountId");
+  }
+  if (errors.length) return errors;
+  const clash = s.taxRegistrations(r.entityId).find((x) => x.id !== r.id && x.authority === r.authority && !withdrawn(x) && !withdrawn(r)
+    && x.validFrom <= (r.validTo ?? "9999-12-31") && r.validFrom <= (x.validTo ?? "9999-12-31"));
+  if (clash) {
+    errors.push({
+      code: "TAX_REGISTRATION_OVERLAP", field: "validFrom",
+      message: `The entity is already registered with ${r.authority} from ${clash.validFrom}${clash.validTo ? ` to ${clash.validTo}` : ""}; one registration is in force on any day`,
+    });
+  }
+  return errors;
+}
+
+/** The taxable components whose tax a registration with an authority covers: the authority's own and those under it. */
+function componentsCovered(s: LedgerSetup, authority: string): TaxComponent[] {
+  return s.allTaxCodes().filter((t) => t.kind === "taxable").flatMap((t) => t.components)
+    .filter((x) => authorityLineage(s, x.authority).includes(authority));
+}
+
+/** A record's fields as the audit log keeps them: one left out reads as null, so both stores keep the same value. */
+function recorded(o: object, keys: string[]): Record<string, unknown> {
+  return Object.fromEntries(keys.map((k) => [k, (o as Record<string, unknown>)[k] ?? null]));
+}
+
+/** A copy without the keys whose value is undefined, as both stores read a row back. */
+function compact<T extends object>(o: T): T {
+  return Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined)) as T;
 }
 
 /** A year of periods with IDs derived from the calendar, year and number, so a retry builds the same rows. */
@@ -938,11 +1111,16 @@ export function normalizeTaxComponents(components: readonly TaxComponent[]): Tax
   const norm = (text: string): string => {
     try { return normalizeDecimal(text); } catch { return text; }
   };
-  return components.map((x) => ({
-    ...x,
-    rates: x.rates.map((r) => ({ ...r, rate: norm(r.rate) })),
-    ...(x.recoverable !== undefined ? { recoverable: norm(x.recoverable) } : {}),
-  }));
+  return components.map((c) => {
+    // A component stored before registrations (migration 0044) may still say whether its tax fell due on
+    // payment. Its registration says so now, so both stores read it without that (LED-15).
+    const { dueOn: _carriedOver, ...x } = c as TaxComponent & { dueOn?: unknown };
+    return {
+      ...x,
+      rates: x.rates.map((r) => ({ ...r, rate: norm(r.rate) })),
+      ...(x.recoverable !== undefined ? { recoverable: norm(x.recoverable) } : {}),
+    };
+  });
 }
 
 function checkComponents(s: LedgerSetup, kind: TaxCode["kind"], components: readonly TaxComponent[]): CommandError[] {
@@ -965,10 +1143,21 @@ function checkComponents(s: LedgerSetup, kind: TaxCode["kind"], components: read
       prev = r.from;
     }
     if (x.recoverable !== undefined && !isFraction(x.recoverable)) fail(`Component ${x.name}: the recoverable share is from 0 to 1`);
-    if (x.dueOn === "payment") {
-      const n = x.notYetDueAccountId ? s.account(x.notYetDueAccountId) : undefined;
-      if (!n || n.controlSubledger || n.id === x.accountId) fail(`Component ${x.name}: tax due on payment needs its own tax-not-yet-due account`);
-      if (kind === "self_assessed") fail(`Component ${x.name}: self-assessed tax falls due on the invoice`);
+    // A component names an authority that exists (LED-15).
+    if (!s.taxAuthority(x.authority)) {
+      errors.push({ code: "TAX_AUTHORITY_UNKNOWN", message: `Component ${x.name}: no authority ${String(x.authority)}; add it first`, field: "components" });
+    }
+    // Whether tax falls due on payment is the registration's to say, never the component's.
+    if ((x as { dueOn?: unknown }).dueOn !== undefined) {
+      fail(`Component ${x.name}: whether its tax falls due on the invoice or on payment is set on the registration, not the component`);
+    }
+    if (x.notYetDueAccountId !== undefined) {
+      const n = s.account(x.notYetDueAccountId);
+      if (!n || n.controlSubledger || n.statistical || n.id === x.accountId) fail(`Component ${x.name}: tax not yet due waits in an account of its own, not a control account`);
+      if (kind === "self_assessed") fail(`Component ${x.name}: self-assessed tax falls due on the invoice, so it has no not-yet-due account`);
+    } else if (kind === "taxable" && a && s.taxRegistrations().some((r) => r.dueOn === "payment" && r.notYetDueAccountId === a.id && authorityLineage(s, x.authority).includes(r.authority))) {
+      // Its due tax would post to where a registration covering it keeps tax not yet due: moving that tax would move nothing.
+      fail(`Component ${x.name}: ${a.name} is where a registration keeps tax not yet due; post the tax elsewhere, or give the component a not-yet-due account of its own`);
     }
   }
   return errors;
