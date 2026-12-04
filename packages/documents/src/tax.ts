@@ -152,18 +152,27 @@ export function rateOn(c: TaxComponent, date: IsoDate): string | undefined {
   return found;
 }
 
-/** Splits a total across weights so the parts add up exactly (largest remainder). */
+/**
+ * Splits a total across weights so the parts add up exactly (largest
+ * remainder). Each part is its exact share rounded down or up, and the parts
+ * rounded up are those with the largest fractions, whatever the signs: a
+ * negative weight is never pushed a unit past its share.
+ */
 export function allocate(total: bigint, weights: readonly bigint[]): bigint[] {
   const sum = weights.reduce((t, w) => t + w, 0n);
   if (sum === 0n) return weights.map((_, i) => (i === weights.length - 1 ? total : 0n));
-  const parts = weights.map((w) => (total * w) / sum);
+  // A negative total is split as its opposite, so ties fall to the same parts.
+  if (total < 0n) return allocate(-total, weights).map((p) => -p);
+  // Share i is nums[i] / den exactly, with den > 0.
+  const den = sum < 0n ? -sum : sum;
+  const nums = weights.map((w) => (sum < 0n ? -total * w : total * w));
+  const parts = nums.map((n) => (n % den < 0n ? n / den - 1n : n / den));
   let left = total - parts.reduce((t, p) => t + p, 0n);
-  const order = weights.map((w, i) => ({ i, rem: abs((total * w) % sum) })).sort((a, b) => (b.rem > a.rem ? 1 : b.rem < a.rem ? -1 : a.i - b.i));
-  const step = left < 0n ? -1n : 1n;
+  const order = nums.map((n, i) => ({ i, rem: n - parts[i]! * den })).sort((a, b) => (b.rem > a.rem ? 1 : b.rem < a.rem ? -1 : a.i - b.i));
   for (const { i } of order) {
     if (left === 0n) break;
-    parts[i]! += step;
-    left -= step;
+    parts[i]! += 1n;
+    left -= 1n;
   }
   return parts;
 }
@@ -244,8 +253,6 @@ function scaled(rate: string): bigint {
 function entryId(seed: string, code: string, component: string, what: string): string {
   return `${seed}:tax:${code}:${component}:${what}`;
 }
-
-function abs(x: bigint): bigint { return x < 0n ? -x : x; }
 
 /** What `functionalBaseOf` reads: journals by ID and by posting. */
 export interface BaseSource {

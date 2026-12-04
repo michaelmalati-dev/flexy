@@ -278,6 +278,7 @@ export class PostingEngine {
       openItemIds: [...new Set([
         ...snapshot.journals.flatMap((j) => j.lines.flatMap((l) => (l.subledgerRecordId ? [l.subledgerRecordId] : []))),
         ...settlements.flatMap((x) => [x.debitItemId, x.creditItemId]),
+        ...(ev?.dueDates ?? []).map((d) => d.itemId),
       ])].sort(),
       // Each settlement's own ID too: the commit checks it isn't already taken.
       settlementIds: [...new Set(settlements.flatMap((x) => (x.releasesSettlementId ? [x.id, x.releasesSettlementId] : [x.id])))],
@@ -327,6 +328,12 @@ export class PostingEngine {
         if (ev && (!doc || doc.status !== ev.expect.status || doc.version !== ev.expect.version || doc.eventCount !== ev.expect.eventCount
           || (ev.version && ev.version.number !== doc.version + 1))) {
           recheck.push({ code: "DOCUMENT_STALE", message: "The document changed while this was being posted; open it again" });
+        }
+        // A due date changes only on an item of this document, together with the version that says so.
+        for (const d of ev?.dueDates ?? []) {
+          if (!ev?.version || tx.openItem(d.itemId)?.documentId !== ev.documentId) {
+            recheck.push({ code: "SUBLEDGER_RECORD_MISSING", message: "A due date changes only on an item of this document, with a new version" });
+          }
         }
         // Every control line names a record of the subledger that owns the account (invariant 10).
         const opened = new Map(newItems.map((i) => [i.id, i]));
@@ -421,6 +428,9 @@ export class PostingEngine {
         if (ev && doc) {
           number = doc.number ?? (ev.number ? `${ev.number.prefix}-${String(tx.allocateNumber(doc.entityId, ev.number.key)).padStart(6, "0")}` : undefined);
           if (ev.version) tx.saveDocumentVersion(doc.id, ev.version.number, ev.version.payload);
+          for (const d of ev.dueDates ?? []) {
+            if (ev.version) tx.setItemDueDate({ itemId: d.itemId, dueDate: d.dueDate, documentVersion: ev.version.number, postingId, recordedAt });
+          }
           const own = ev.keepJournals ? doc.journalIds : ev.documentJournals ? ev.documentJournals.map((i) => journalIds[i]!).filter(Boolean) : journalIds;
           tx.setDocumentState({ ...doc, status: ev.status, number, journalIds: own, eventCount: doc.eventCount + 1, version: ev.version?.number ?? doc.version });
         }

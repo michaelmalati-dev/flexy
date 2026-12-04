@@ -5,7 +5,7 @@
 import {
   AMOUNT_MAX, hashOf, parseDecimal, pow10, reversalDraft, roundDiv, uuidv7, withinAmountCap,
   type DraftLine, type Id, type LedgerError, type LedgerSetup, type OpenItem, type Party, type PartyRole,
-  type PostingEngine, type PostingRequest, type PostingResult, type TaxEntry, type TaxEntryDraft,
+  type PostingEngine, type PostingRequest, type PostingResult, type Settlement, type SettlementDraft, type TaxEntry, type TaxEntryDraft,
 } from "@flexy/ledger";
 import {
   DOCUMENT_TYPES,
@@ -15,6 +15,7 @@ import {
 import { expectedStateOf, type DocumentStore, type OpenItemBalance } from "./store";
 import { prepareCorrection, type CorrectionKind } from "./corrections";
 import { reversingEntries, taxLines, untaxedReversals, withFunctionalBases } from "./tax";
+import { activeSettlements, firstOpenDay, releaseAll } from "./release";
 import { canonicalDecimal, formatMinor, toMinor } from "./payments";
 import { derivedUuid } from "./ids";
 import { resolveAddresses, type PriorVersion } from "./addresses";
@@ -204,7 +205,7 @@ export class DocumentService {
     return this.reverse(documentId, version, principalId, "draft", "unapprove");
   }
 
-  /** Approved → voided, for good. Reverses the journal and keeps the number. */
+  /** Approved → voided, for good. Reverses the journal, releases any settlements and keeps the number. */
   async void(documentId: Id, version: number, principalId: Id): Promise<DocumentResult> {
     return this.reverse(documentId, version, principalId, "voided", "void");
   }
@@ -275,13 +276,36 @@ export class DocumentService {
       journals.push(reversalDraft(j));
     }
     taxEntries.push(...untaxedReversals(prior, `${r.id}:${r.eventCount}:${event}`));
+    const module = r.kind === "cash" || r.kind === "transfer" ? "bank" : r.direction === "sales" ? "receivables" : "payables";
+    // Void is final, so it releases every settlement still applied, in this commit (DOC-3), by the
+    // same path as a release: the money goes back to its own item as a credit with the party, and
+    // what each settlement posted (a currency difference, tax made due) is reversed. Each release
+    // is dated as its settlement was; a date in a closed period moves to the first open day.
+    let settlements: SettlementDraft[] = [];
+    if (event === "void") {
+      const active = new Map<Id, Settlement>();
+      for (const { item } of await this.store.openItemsFor(documentId)) {
+        for (const st of activeSettlements(await this.store.settlementsFor(item.id))) active.set(st.id, st);
+      }
+      const s = await this.store.setup();
+      const poster = s.principal(principalId);
+      const on = new Map<Id, string>();
+      for (const st of active.values()) {
+        const day = poster && firstOpenDay(s, st.entityId, st.date, module, poster);
+        if (!day) {
+          return refused({ code: "PERIOD_CLOSED", message: `A settlement of this document is dated ${st.date}, and no period from then on is open to release it in` });
+        }
+        on.set(st.id, day);
+      }
+      settlements = await releaseAll(this.store, [...active.values()], (st) => on.get(st.id)!, journals, taxEntries);
+    }
     // A person's unapprove or void returns an AI agent's proposal waiting under the key: the person wins.
     const result = await this.submitEvent(r, {
       mode: "post", key: `doc:${documentId}:${r.eventCount}:${event}`, keyScope: "natural", returnAgentProposal: true, principalId,
       intentHash: eventIntent(event, documentId, version, principalId),
       source: { type: `document.${r.kind}.${r.direction}`, id: documentId, version },
-      module: r.kind === "cash" || r.kind === "transfer" ? "bank" : r.direction === "sales" ? "receivables" : "payables",
-      journals, taxEntries,
+      module, journals, settlements, taxEntries,
+      // The document's own journals come first; the rest undo what its settlements posted.
       documentEvent: { documentId, expect: { status: "approved", version, eventCount: r.eventCount }, status: to },
     });
     return this.afterPosting(documentId, result, (n) => n);
@@ -310,9 +334,7 @@ export class DocumentService {
   /** Whether any item the document opened still has a settlement that hasn't been released. */
   private async hasActiveSettlement(documentId: Id): Promise<boolean> {
     for (const { item } of await this.store.openItemsFor(documentId)) {
-      const all = await this.store.settlementsFor(item.id);
-      const released = new Set(all.flatMap((x) => (x.releasesSettlementId ? [x.releasesSettlementId] : [])));
-      if (all.some((x) => !x.releasesSettlementId && !released.has(x.id))) return true;
+      if (activeSettlements(await this.store.settlementsFor(item.id)).length) return true;
     }
     return false;
   }
@@ -381,6 +403,8 @@ export function postingPlan(s: LedgerSetup, r: DocumentRecord, v: DocumentVersio
   if (r.kind === "cash" || r.kind === "transfer") return cashPlan(s, r, v, label);
   if (r.kind === "quote" || r.kind === "order") {
     // A promise: approval issues the number and posts nothing (purchase-order commitments come later).
+    // A negative one could never become an invoice or a bill, so it is refused like them.
+    if (v.subtotal < 0n) return { errors: [wrongSign(r)] };
     return { lines: [], openItems: [], taxEntries: [], description: label, lineMap: () => undefined };
   }
   const party = v.header.partyId ? s.party(v.header.partyId) : undefined;
@@ -388,7 +412,8 @@ export function postingPlan(s: LedgerSetup, r: DocumentRecord, v: DocumentVersio
   const wanted = r.direction === "sales" ? "customer" : r.kind === "expense_claim" ? "employee" : "supplier";
   const role = party?.roles.find((x) => x.role === wanted);
   if (party && !role) errors.push({ code: "PARTY_ROLE_MISSING", message: `${party.name} isn't set up as a ${wanted}`, field: "partyId" });
-  if (v.lines.length === 0 || v.subtotal === 0n) errors.push({ code: "DOCUMENT_EMPTY", message: "Add at least one line with an amount" });
+  // Lines that net to zero before tax can still owe tax: the total with tax is checked below.
+  if (v.lines.length === 0) errors.push({ code: "DOCUMENT_EMPTY", message: "Add at least one line with an amount" });
   for (const l of v.lines) {
     if (!l.accountId) errors.push({ code: "ACCOUNT_REQUIRED", message: "Choose an account or an item", line: l.lineNo, field: "accountId" });
   }
@@ -409,7 +434,8 @@ export function postingPlan(s: LedgerSetup, r: DocumentRecord, v: DocumentVersio
     { accountId: control.id, amount: taxed.control, currency: v.header.currency, partyId: party.id, subledgerRecordId: item.id, taxCode: "OUT_OF_SCOPE" },
     ...taxed.lines,
   ];
-  if (taxed.control === 0n) return { errors: [{ code: "DOCUMENT_EMPTY", message: "Add at least one line with an amount" }] };
+  if (taxed.control === 0n) return { errors: [zeroTotal()] };
+  if ((taxed.control > 0n) !== (sign > 0n)) return { errors: [wrongSign(r)] };
   const taxEntries = taxed.entries.map((e) => ({ ...e, id: derivedUuid(e.id) }));
   return {
     lines, openItems: [item], taxEntries, description: `${label} · ${party.name}`,
@@ -450,13 +476,15 @@ function cashPlan(s: LedgerSetup, r: DocumentRecord, v: DocumentVersion, label: 
     return { lines, openItems: [], taxEntries: [], description, lineMap: () => undefined };
   }
   const errors: DocumentError[] = [];
-  if (v.lines.length === 0 || v.subtotal === 0n) errors.push({ code: "DOCUMENT_EMPTY", message: "Add at least one line with an amount" });
+  if (v.lines.length === 0) errors.push({ code: "DOCUMENT_EMPTY", message: "Add at least one line with an amount" });
   for (const l of v.lines) if (!l.accountId) errors.push({ code: "ACCOUNT_REQUIRED", message: "Choose an account", line: l.lineNo, field: "accountId" });
   if (errors.length) return { errors };
   // Receive money debits the bank, like an invoice debits receivables; spend money credits it.
   const sign = r.direction === "sales" ? 1n : -1n;
   const taxed = taxLines(s, v, r.direction, sign, `${r.id}:${r.eventCount}`, r.id);
   if (taxed.errors.length) return { errors: taxed.errors };
+  if (taxed.control === 0n) return { errors: [zeroTotal()] };
+  if ((taxed.control > 0n) !== (sign > 0n)) return { errors: [wrongSign(r)] };
   const lines: DraftLine[] = [
     { accountId: v.header.bankAccountId!, amount: taxed.control, currency: v.header.currency, partyId: party?.id, description: v.header.reference },
     ...taxed.lines.map((l) => ({ ...l, partyId: party?.id })),
@@ -465,6 +493,30 @@ function cashPlan(s: LedgerSetup, r: DocumentRecord, v: DocumentVersion, label: 
     lines, openItems: [], taxEntries: taxed.entries.map((e) => ({ ...e, id: derivedUuid(e.id) })), description,
     lineMap: (n) => (n <= 1 || n > v.lines.length + 1 ? undefined : n - 1),
   };
+}
+
+/**
+ * What to enter in place of a negative line or total: the opposite document
+ * in the same direction, or for money through the bank, the opposite direction.
+ */
+function remedyFor(kind: DocumentRecord["kind"], direction: DocumentRecord["direction"]): string | undefined {
+  if (kind === "cash") return `enter it as ${DOCUMENT_TYPES.cash[direction === "sales" ? "purchase" : "sales"]!.label.toLowerCase()} instead`;
+  const opposite = kind === "invoice" ? "credit_note" : kind === "credit_note" ? "invoice" : undefined;
+  const label = opposite && DOCUMENT_TYPES[opposite][direction]?.label;
+  return label ? `issue a ${label.toLowerCase()} instead` : undefined;
+}
+
+/** Lines whose total with tax is zero: nothing is owed either way. */
+function zeroTotal(): DocumentError {
+  return { code: "DOCUMENT_EMPTY", message: "The total comes to zero, so there is nothing to approve" };
+}
+
+/** A total on the wrong side for the document's kind: a negative invoice is a credit note. */
+function wrongSign(r: DocumentRecord): DocumentError {
+  const label = DOCUMENT_TYPES[r.kind][r.direction]!.label;
+  const subject = r.kind === "cash" ? label : `${/^[aeiou]/i.test(label) ? "An" : "A"} ${label.toLowerCase()}`;
+  const remedy = remedyFor(r.kind, r.direction);
+  return { code: "TOTAL_WRONG_SIGN", message: `${subject} can't have a negative total${remedy ? `; ${remedy}` : ""}`, field: "lines" };
 }
 
 function isPositiveAmount(text: string, scale: number): boolean {
@@ -634,7 +686,8 @@ export function build(s: LedgerSetup, req: SaveDraftRequest, prior?: PriorVersio
     try {
       const q = parseDecimal(quantity);
       const p = parseDecimal(unitPrice);
-      if (p.digits < 0n) lf("NUMBER_INVALID", "A unit price can't be negative; use a credit note", "unitPrice");
+      // A line may be negative, such as a discount line. The document's total may not be on the
+      // wrong side for its kind: that is refused when it would post (TOTAL_WRONG_SIGN).
       if (scale !== undefined) amount = roundDiv(q.digits * p.digits * pow10(scale), pow10(q.scale + p.scale));
     } catch {
       lf("NUMBER_INVALID", "Quantity and unit price are numbers, such as 3 or 125.00", "quantity");
