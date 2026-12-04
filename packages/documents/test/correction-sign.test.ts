@@ -1,7 +1,5 @@
 // A correction can't turn a document's total to the other side (review of
 // #56, S1): a negative invoice is a credit note, refused before it posts.
-// Since #36 L4 the negative quantity itself is refused, with the same remedy;
-// TOTAL_CHANGES_SIDE stays in the correction as a backstop behind it.
 
 import { describe, expect, it } from "vitest";
 import { A, MICHAEL, US } from "../../ledger/test/fixtures";
@@ -19,7 +17,7 @@ describe("corrections keep the document's side", () => {
       documentId: d.documentId, expectedVersion: 1, kind: "invoice", direction: "sales", principalId: MICHAEL, header,
       lines: [{ ...lines[0]!, quantity: "-1", unitPrice: "50.00" }],
     });
-    expect(r.status === "refused" ? r.errors.map((e) => e.code) : r.status).toEqual(["NUMBER_INVALID"]);
+    expect(r.status === "refused" ? r.errors.map((e) => e.code) : r.status).toEqual(["TOTAL_CHANGES_SIDE"]);
     expect(r.status === "refused" ? r.errors[0]!.message : "").toContain("issue a credit note");
   });
 
@@ -39,7 +37,7 @@ describe("corrections keep the document's side", () => {
         documentId: d.documentId, expectedVersion: 1, kind, direction, principalId: MICHAEL, header,
         lines: [{ ...lines[0]!, quantity: "-1" }],
       });
-      expect(r.status === "refused" ? r.errors.map((e) => e.code) : r.status).toEqual(["NUMBER_INVALID"]);
+      expect(r.status === "refused" ? r.errors.map((e) => e.code) : r.status).toEqual(["TOTAL_CHANGES_SIDE"]);
       const message = r.status === "refused" ? r.errors[0]!.message : "";
       expect(message).toContain(remedy.toLowerCase());
       expect(await w.docs.loadDocument(d.documentId)).toMatchObject({ currentVersion: 1, status: "approved" });

@@ -58,7 +58,10 @@ export class PostingEngine {
     const keyScope = scopeOf(request);
     const requestHash = requestHashOf(request);
 
-    if (request.mode !== "validate") {
+    // A person's request may outrank an AI agent's waiting proposal under the same key (see `returnAgentProposal`).
+    const outranked = request.mode === "post" && !(await this.store.loadPosting(keyScope, request.key))
+      && outranks(request, requestHash, principal, await this.store.loadProposalByKey(keyScope, request.key), (id) => setup.principal(id));
+    if (request.mode !== "validate" && !outranked) {
       const replay = await this.replay(keyScope, request.key, requestHash);
       if (replay) return replay;
     }
@@ -75,7 +78,8 @@ export class PostingEngine {
 
     // ---- 6. Authorize ----------------------------------------------------
     errors.push(...authorize(principal));
-    if (errors.length > 0) return (await this.replayBeforeRefusal(request, keyScope, requestHash)) ?? { status: "refused", errors };
+    // A request that outranks a waiting proposal is told its own errors, not that the key is taken.
+    if (errors.length > 0) return (outranked ? undefined : await this.replayBeforeRefusal(request, keyScope, requestHash)) ?? { status: "refused", errors };
 
     if (request.token !== undefined && request.token !== token) {
       return (await this.replayBeforeRefusal(request, keyScope, requestHash))
@@ -278,6 +282,11 @@ export class PostingEngine {
           return { status: "posted", postingId: existing.id, journalIds: existing.journalIds, token, replay: true, response: existing.response } as const;
         }
 
+        // An AI agent's proposal waiting under this key for something else goes back to the agent: the person wins.
+        const waiting = proposal ? undefined : tx.findProposalByKey(keyScope, request.key);
+        const poster = tx.principal(postedBy);
+        const returned = waiting && poster && outranks(request, requestHash, poster, waiting, (id) => tx.principal(id)) ? waiting : undefined;
+
         // Repeat every state-dependent check under the locks.
         const recheck = recheckUnderLock(tx, snapshot, postedBy);
         // Approvers as of now: each must still be a person (AI-6, CTL-4).
@@ -356,6 +365,8 @@ export class PostingEngine {
         if (proposal) {
           tx.saveProposal({ ...proposal, status: "posted", approvedBy: [...proposal.approvedBy, ...approvedBy] });
         }
+        // Returned in the same commit as the posting that replaces it, which frees its key.
+        if (returned) tx.saveProposal({ ...returned, status: "returned" });
         // Open items go in before the settlements that pair them.
         for (const item of newItems) tx.addOpenItem(item);
         // The journals are appended above, so item balances already include their lines.
@@ -1131,6 +1142,18 @@ function storeText(tx: CommitTx, body: string): string {
 }
 
 /** The draft that reverses a posted journal at its original amounts, naming the same subledger items. */
+/**
+ * Whether a posting may go ahead over a proposal waiting under its key
+ * (`PostingRequest.returnAgentProposal`): the service asked for it, a person
+ * is posting, and the proposal is an AI agent's, still waiting, for something else.
+ */
+function outranks(
+  request: PostingRequest, requestHash: string, poster: Principal, proposal: Proposal | undefined, principalOf: (id: Id) => Principal | undefined,
+): boolean {
+  return request.returnAgentProposal === true && poster.kind === "person" && proposal?.status === "waiting"
+    && proposal.requestHash !== requestHash && principalOf(proposal.proposedBy)?.kind === "ai_agent";
+}
+
 export function reversalDraft(original: PostedJournal, effectiveDate?: string): DraftJournal {
   return {
     entityId: original.entityId,

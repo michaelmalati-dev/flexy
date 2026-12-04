@@ -2,7 +2,8 @@
 // A kind and a direction say which document it is. Spec: "One document model"
 // in claude/gl-erp-documents-payments-design.md.
 
-import type { Id, IsoDate } from "@flexy/ledger";
+import type { Id, IsoDate, PostalAddress } from "@flexy/ledger";
+import type { AddressInputs } from "./addresses";
 
 export type DocumentKind = "invoice" | "credit_note" | "quote" | "order" | "expense_claim" | "cash" | "transfer";
 /** Sales goes out to a customer; purchase comes in from a supplier or employee. */
@@ -42,6 +43,21 @@ export interface DocumentHeader {
   toBankAccountId?: Id | undefined;
   amount?: string | undefined;
   toAmount?: string | undefined;
+  /**
+   * The addresses the document carries, as copies (DOC-25): a later change to
+   * the party never changes a saved version. On a sales document, bill-to and
+   * ship-to are the customer's. On a purchase document they are ours, and the
+   * supplier's own address is supplierAddress. Null means deliberately none;
+   * absent means never set. The ship-to will drive destination sales-tax
+   * sourcing once tax jurisdictions exist.
+   */
+  billTo?: PostalAddress | null | undefined;
+  shipTo?: PostalAddress | null | undefined;
+  supplierAddress?: PostalAddress | null | undefined;
+  /** The customer's shipping address the ship-to was copied from, when one was chosen. The copy is what counts. */
+  shipToAddressId?: Id | undefined;
+  /** Where each filled header field came from, as lines record theirs. Only addresses so far. */
+  sources?: Readonly<Record<string, FieldSource>> | undefined;
 }
 
 export interface DocumentLine {
@@ -114,7 +130,8 @@ export interface SaveDraftRequest {
   kind: DocumentKind;
   direction: Direction;
   principalId: Id;
-  header: Omit<DocumentHeader, "currency" | "taxMode"> & { currency?: string | undefined; taxMode?: DocumentHeader["taxMode"] | undefined };
+  header: Omit<DocumentHeader, "currency" | "taxMode" | "billTo" | "shipTo" | "supplierAddress" | "shipToAddressId" | "sources">
+    & { currency?: string | undefined; taxMode?: DocumentHeader["taxMode"] | undefined } & AddressInputs;
   lines: readonly DraftLineInput[];
 }
 
@@ -124,7 +141,8 @@ export type DocumentErrorCode =
   | "DIMENSION_VALUE_UNKNOWN" | "NUMBER_INVALID" | "DATE_INVALID" | "DOCUMENT_UNKNOWN" | "VERSION_STALE"
   | "NOT_A_DRAFT" | "NOT_SUBMITTED" | "DOCUMENT_CHANGED_TYPE"
   | "PARTY_REQUIRED" | "ACCOUNT_REQUIRED" | "DOCUMENT_EMPTY" | "NOT_APPROVED" | "SETTLED" | "TAX_RATE_MISSING" | "TAX_CODE_INVALID"
-  | "POSTING_REFUSED" | "TOTAL_CHANGES_SIDE" | "TOTAL_WRONG_SIGN";
+  | "POSTING_REFUSED" | "TOTAL_CHANGES_SIDE" | "TOTAL_WRONG_SIGN"
+  | "ADDRESS_INVALID" | "ADDRESS_UNKNOWN" | "ADDRESS_NOT_APPLICABLE" | "COUNTRY_UNKNOWN";
 
 export interface DocumentError {
   /** A document code, or the posting engine's own code where the engine refused. */

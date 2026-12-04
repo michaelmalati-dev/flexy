@@ -7,8 +7,8 @@
 import { describe, expect, it } from "vitest";
 import { checkInvariants } from "@flexy/ledger";
 import type { DocumentResult, MoneyResult, SaveDraftRequest } from "../src";
-import { A, CLERK, MICHAEL, US } from "../../ledger/test/fixtures";
-import { ACME, FEES, RECEIPTS_TRANSIT, world } from "./world";
+import { A, BOT, CLERK, CONTROLLER, DEPT, MICHAEL, OPS_DEPT, SALES_DEPT, US } from "../../ledger/test/fixtures";
+import { ACME, CONSULT, DISCOUNTS, FEES, RECEIPTS_TRANSIT, world } from "./world";
 
 type World = Awaited<ReturnType<typeof world>>;
 const show = (x: unknown) => JSON.stringify(x, (_, v) => (typeof v === "bigint" ? String(v) : v));
@@ -17,7 +17,9 @@ function posted(r: MoneyResult): Extract<MoneyResult, { status: "posted" }> { if
 const refusal = (r: DocumentResult | MoneyResult) => (r.status === "refused" ? r.errors.map((e) => [e.code, e.message]) : [[r.status]]);
 
 const header = { entityId: US, partyId: ACME, documentDate: "2026-12-03", dueDate: "2027-01-02" };
-const line = (unitPrice: string, quantity: string | undefined = "1") => ({ accountId: A.software, description: "Work", quantity, unitPrice });
+const line = (unitPrice: string) => ({ accountId: A.software, description: "Work", quantity: "1", unitPrice });
+/** The same line with the quantity really left out. */
+const noQuantity = (unitPrice: string) => ({ accountId: A.software, description: "Work", unitPrice });
 
 async function invoice(w: World, unitPrice = "500.00") {
   const d = saved(await w.service.saveDraft({ kind: "invoice", direction: "sales", principalId: MICHAEL, header, lines: [line(unitPrice)] }));
@@ -91,7 +93,8 @@ describe("canonical intents: the same request written differently replays (#61)"
     const w = await world();
     const inv = await invoice(w);
     const first = saved(await w.service.correct(edit(inv.id, { lines: [line("400.00")] })));
-    const retry = await w.service.correct(edit(inv.id, { lines: [line("400", undefined)], header: { ...header, taxMode: "exclusive" } }));
+    const retry = await w.service.correct(edit(inv.id, { lines: [noQuantity("400")], header: { ...header, taxMode: "exclusive" } }));
+    expect("quantity" in noQuantity("400")).toBe(false);
     expect(saved(retry).record).toEqual(first.record);
     expect(first.record).toMatchObject({ currentVersion: 2, eventCount: 2 });
     // A different edit of the same version is still told the document changed.
@@ -174,5 +177,239 @@ describe("words-only corrections replay (#61)", () => {
     const inv = await invoice(w);
     w.store.setPeriodStatus(US, "cal:2026:12", "closed");
     expect(saved(await w.service.correct(words(inv.id, "Filed"))).version).toBe(2);
+  });
+});
+
+describe("canonical intents: each default and each money field (#61, review of #67)", () => {
+  const stale = (r: DocumentResult) => refusal(r).map((e) => e[0]);
+
+  it("correction: dimensions left out are no dimensions, and a typed dimension is another edit", async () => {
+    const w = await world();
+    const inv = await invoice(w);
+    // ACME's default department fills in either way; the edit itself is the same.
+    const first = saved(await w.service.correct(edit(inv.id, { lines: [{ ...line("400.00"), dimensions: {} }] })));
+    expect(saved(await w.service.correct(edit(inv.id, { lines: [line("400.00")] }))).record).toEqual(first.record);
+    expect(first.current.lines[0]!.dimensions).toEqual({ [DEPT]: SALES_DEPT });
+    expect(stale(await w.service.correct(edit(inv.id, { lines: [{ ...line("400.00"), dimensions: { [DEPT]: OPS_DEPT } }] })))).toEqual(["VERSION_STALE"]);
+  });
+
+  it("correction: a blank tax code, account or price is one left out", async () => {
+    const w = await world();
+    const d = saved(await w.service.saveDraft({ kind: "invoice", direction: "sales", principalId: MICHAEL, header, lines: [{ itemId: CONSULT, quantity: "3" }] }));
+    saved(await w.service.approve(d.documentId, 1, MICHAEL));
+    const change = (l: SaveDraftRequest["lines"][number]) => w.service.correct(edit(d.documentId, { lines: [l] }));
+    const first = saved(await change({ itemId: CONSULT, quantity: "4" }));
+    expect(saved(await change({ itemId: CONSULT, quantity: "4.0", accountId: "", description: "", unitPrice: "", taxCode: "" })).record).toEqual(first.record);
+    expect(first.current.subtotal).toBe(50000n);
+  });
+
+  it("correction: the words of a line are part of the edit, so other words don't replay it", async () => {
+    const w = await world();
+    const inv = await invoice(w);
+    const describe = (description: string) => w.service.correct(edit(inv.id, { lines: [{ ...line("500.00"), description }] }));
+    const first = saved(await describe("Design work"));
+    expect(first.current.lines[0]!.description).toBe("Design work");
+    expect(saved(await describe("Design work")).record).toEqual(first.record);
+    expect(stale(await describe("Build work"))).toEqual(["VERSION_STALE"]);
+    expect((await w.docs.loadVersion(inv.id, 2))!.lines[0]!.description).toBe("Design work");
+  });
+
+  it("correction of a transfer: the header amounts written with other zeros", async () => {
+    const w = await world();
+    const SAVINGS = "acct-1020";
+    const made = await w.cmd({ type: "account.create", account: { id: SAVINGS, code: "1020", name: "Savings", type: "asset", statistical: false, activeFrom: "2020-01-01", dimensionRules: {} } });
+    expect(made.status).toBe("done");
+    const transfer = (amount: string, extra: Partial<SaveDraftRequest> = {}): SaveDraftRequest => ({
+      kind: "transfer", direction: "purchase", principalId: MICHAEL, lines: [],
+      header: { entityId: US, documentDate: "2026-12-03", bankAccountId: A.cash, toBankAccountId: SAVINGS, amount }, ...extra,
+    });
+    const d = saved(await w.service.saveDraft(transfer("500.00")));
+    saved(await w.service.approve(d.documentId, 1, MICHAEL));
+    const first = saved(await w.service.correct(transfer("600.00", { documentId: d.documentId, expectedVersion: 1 })));
+    expect(saved(await w.service.correct(transfer("600", { documentId: d.documentId, expectedVersion: 1 }))).record).toEqual(first.record);
+    expect(stale(await w.service.correct(transfer("601", { documentId: d.documentId, expectedVersion: 1 })))).toEqual(["VERSION_STALE"]);
+  });
+
+  it("record: a discount written with other zeros; another discount is another request", async () => {
+    const w = await world();
+    const inv = await invoice(w);
+    const receive = (discount: string) => w.payments.record({
+      key: "disc", principalId: MICHAEL, entityId: US, partyId: ACME, role: "customer", direction: "in", date: "2026-12-05", currency: "USD", amount: "490.00",
+      via: { accountId: A.cash }, applications: [{ itemId: inv.item, amount: "490.00", discount }], discountAccountId: DISCOUNTS,
+    });
+    const first = posted(await receive("10.00"));
+    expect(await receive("10")).toEqual(first);
+    expect(refusal(await receive("9.00")).map((e) => e[0])).toEqual(["IDEMPOTENCY_CONFLICT"]);
+  });
+
+  it("chargeback: a fee written with other zeros, and no fee as a fee of 0; payout: no fees as fees of 0", async () => {
+    const w = await world();
+    const card = async (key: string) => {
+      const inv = await invoice(w);
+      return posted(await w.payments.record({
+        key, principalId: MICHAEL, entityId: US, partyId: ACME, role: "customer", direction: "in", date: "2026-12-05", currency: "USD", amount: "500.00",
+        via: { accountId: RECEIPTS_TRANSIT }, applications: [{ itemId: inv.item, amount: "500.00" }],
+      }));
+    };
+    const [a, b, c] = [await card("c1"), await card("c2"), await card("c3")];
+    const chargeback = (key: string, receipt: string, fee?: string) => w.payments.chargeback({ key, principalId: MICHAEL, receiptItemId: receipt, transitAccountId: RECEIPTS_TRANSIT, date: "2026-12-20", fee, feeAccountId: FEES });
+    const first = posted(await chargeback("cb", a.itemIds[0]!, "15.00"));
+    expect(await chargeback("cb", a.itemIds[0]!, "15")).toEqual(first);
+    expect(refusal(await chargeback("cb", a.itemIds[0]!, "16")).map((e) => e[0])).toEqual(["IDEMPOTENCY_CONFLICT"]);
+    const free = posted(await chargeback("cb-free", b.itemIds[0]!));
+    expect(await chargeback("cb-free", b.itemIds[0]!, "0")).toEqual(free);
+
+    const payout = (fees?: string) => w.payments.payout({ key: "po", principalId: MICHAEL, entityId: US, itemIds: [c.itemIds[1]!], bankAccountId: A.cash, bankAmount: "500.00", fees, date: "2026-12-06" });
+    const paid = posted(await payout());
+    expect(await payout("0.00")).toEqual(paid);
+    // A malformed number is hashed as sent: it never matches a good one, not even a zero.
+    for (const bad of ["abc", "0.", "+0", "0e0", ""]) expect([bad, refusal(await payout(bad)).map((e) => e[0])]).toEqual([bad, ["IDEMPOTENCY_CONFLICT"]]);
+    expect(checkInvariants(w.store)).toEqual([]);
+  });
+
+  it("a currency with no decimals: a JPY receipt of 500 retried as 500.00", async () => {
+    const w = await world();
+    const receive = (amount: string) => w.payments.record({
+      key: "yen", principalId: MICHAEL, entityId: US, partyId: ACME, role: "customer", direction: "in", date: "2026-12-05", currency: "JPY", amount,
+      via: { accountId: A.cash, amount: "3.30" },
+    });
+    const first = posted(await receive("500"));
+    expect(await receive("500.00")).toEqual(first);
+    expect(await receive("0500")).toEqual(first);
+    expect(refusal(await receive("500.5")).map((e) => e[0])).toEqual(["IDEMPOTENCY_CONFLICT"]);
+    expect(w.store.itemBalance(first.itemIds[0]!).tx).toBe(-500n);
+  });
+});
+
+describe("races between two different events of one document (review of #67, B1)", () => {
+  const STALE = [["VERSION_STALE", "The document changed since you opened it"]];
+  type Event = (w: World, id: string, who: string) => Promise<DocumentResult>;
+  const EVENTS: Record<string, Event> = {
+    void: (w, id, who) => w.service.void(id, 1, who),
+    unapprove: (w, id, who) => w.service.unapprove(id, 1, who),
+    words: (w, id, who) => w.service.correct(edit(id, { principalId: who, header: { ...header, memo: `memo by ${who}` } })),
+    amount: (w, id, who) => w.service.correct(edit(id, { principalId: who, lines: [line(who === MICHAEL ? "90.00" : "80.00")] })),
+    coding: (w, id, who) => w.service.correct(edit(id, { principalId: who, lines: [{ ...line("500.00"), accountId: who === MICHAEL ? A.supplies : A.rent, dimensions: { [DEPT]: OPS_DEPT } }] })),
+  };
+  /** Runs `twin` once, after the loser's own reads and before the engine looks at its request. */
+  function beforeEngine(w: World, twin: () => Promise<{ status: string }>) {
+    const submit = w.engine.submit.bind(w.engine);
+    let raced = false;
+    w.engine.submit = async (req) => {
+      if (!raced && req.mode !== "validate") { raced = true; expect((await twin()).status).toBe("saved"); }
+      return submit(req);
+    };
+  }
+
+  for (const [loser, lose] of Object.entries(EVENTS)) for (const [winner, win] of Object.entries(EVENTS)) {
+    it(`${winner} lands first; ${loser} by someone else is told the document changed, at both points`, async () => {
+      for (const hook of [beforeEngine, interleave]) {
+        const w = await world();
+        const inv = await invoice(w);
+        hook(w, () => win(w, inv.id, MICHAEL));
+        expect([hook.name, refusal(await lose(w, inv.id, CLERK))]).toEqual([hook.name, STALE]);
+        // Exactly one event landed.
+        expect((await w.docs.loadDocument(inv.id))!.eventCount).toBe(2);
+        expect(checkInvariants(w.store)).toEqual([]);
+      }
+    });
+  }
+
+  it("a refusal on a document that has not moved keeps the engine's own code", async () => {
+    const w = await world();
+    const inv = await invoice(w);
+    w.store.setPeriodStatus(US, "cal:2026:12", "closed");
+    expect(refusal(await w.service.void(inv.id, 1, MICHAEL)).map((e) => e[0])).toEqual(["PERIOD_CLOSED"]);
+  });
+
+  // One test for each thing that can move: the event count, the version, the status.
+  it("moved by its event count alone: unapproved and approved again by someone else", async () => {
+    const w = await world();
+    const inv = await invoice(w);
+    interleave(w, async () => {
+      saved(await w.service.unapprove(inv.id, 1, MICHAEL));
+      return w.service.approve(inv.id, 1, MICHAEL);
+    });
+    expect(refusal(await w.service.void(inv.id, 1, CLERK))).toEqual(STALE);
+    expect(await w.docs.loadDocument(inv.id)).toMatchObject({ status: "approved", currentVersion: 1, eventCount: 3 });
+  });
+
+  it("moved by its version alone: a draft saved again while it was being approved", async () => {
+    const w = await world();
+    const d = saved(await w.service.saveDraft({ kind: "invoice", direction: "sales", principalId: MICHAEL, header, lines: [line("100.00")] }));
+    interleave(w, () => w.service.saveDraft({ documentId: d.documentId, expectedVersion: 1, kind: "invoice", direction: "sales", principalId: MICHAEL, header, lines: [line("120.00")] }));
+    expect(refusal(await w.service.approve(d.documentId, 1, CLERK))).toEqual(STALE);
+    expect(await w.docs.loadDocument(d.documentId)).toMatchObject({ status: "draft", currentVersion: 2, eventCount: 0 });
+    expect(w.store.allJournals()).toHaveLength(0);
+  });
+
+  it("moved by its status alone: a draft submitted while it was being approved", async () => {
+    const w = await world();
+    const d = saved(await w.service.saveDraft({ kind: "invoice", direction: "sales", principalId: MICHAEL, header, lines: [line("100.00")] }));
+    interleave(w, () => w.service.submit(d.documentId, 1));
+    expect(refusal(await w.service.approve(d.documentId, 1, CLERK))).toEqual(STALE);
+    expect(await w.docs.loadDocument(d.documentId)).toMatchObject({ status: "submitted", currentVersion: 1, eventCount: 0 });
+  });
+});
+
+describe("an AI agent's words-only correction waits for a person, and a person's correction wins (review of #67, S2)", () => {
+  const words = (id: string, who: string, memo: string) => edit(id, { principalId: who, header: { ...header, memo } });
+  const proposalOf = (r: DocumentResult) => { if (r.status !== "proposed") throw new Error(show(r)); return r.proposalId; };
+
+  it("the agent's memo edit is proposed, saves nothing, and saves when a person approves it", async () => {
+    const w = await world();
+    const inv = await invoice(w);
+    const proposalId = proposalOf(await w.service.correct(words(inv.id, BOT, "Agent memo")));
+    expect(await w.docs.loadDocument(inv.id)).toMatchObject({ currentVersion: 1, eventCount: 1 });
+    // The same proposal again is the same proposal.
+    expect(proposalOf(await w.service.correct(words(inv.id, BOT, "Agent memo")))).toBe(proposalId);
+    // The agent's owner can't release it; another person can.
+    expect((await w.engine.approve(proposalId, MICHAEL)).status).toBe("refused");
+    expect((await w.engine.approve(proposalId, CONTROLLER)).status).toBe("posted");
+    expect(await w.docs.loadDocument(inv.id)).toMatchObject({ status: "approved", currentVersion: 2, eventCount: 2 });
+    expect((await w.docs.loadVersion(inv.id, 2))!).toMatchObject({ subtotal: 50000n, header: { memo: "Agent memo" } });
+    expect(w.store.allJournals()).toHaveLength(1);
+  });
+
+  for (const [name, change] of [
+    ["memo", (id: string) => words(id, MICHAEL, "Michael's memo")],
+    ["amount", (id: string) => edit(id, { lines: [line("450.00")] })],
+  ] as const) {
+    it(`a person's ${name} correction goes ahead, and the agent's waiting proposal goes back to it`, async () => {
+      const w = await world();
+      const inv = await invoice(w);
+      const proposalId = proposalOf(await w.service.correct(words(inv.id, BOT, "Agent memo")));
+      const r = saved(await w.service.correct(change(inv.id)));
+      expect(r.record).toMatchObject({ currentVersion: 2, eventCount: 2 });
+      expect((await w.store.loadProposal(proposalId))!.status).toBe("returned");
+      // It can no longer be approved, and the person's retry still replays.
+      const late = await w.engine.approve(proposalId, CONTROLLER);
+      expect(late.status === "refused" && late.errors.map((e) => e.code)).toEqual(["PROPOSAL_NOT_WAITING"]);
+      expect(saved(await w.service.correct(change(inv.id))).record).toEqual(r.record);
+      expect((await w.docs.loadVersion(inv.id, 2))!.header.memo).toBe(name === "memo" ? "Michael's memo" : undefined);
+      // The agent proposes again on the new version.
+      const again = proposalOf(await w.service.correct({ ...words(inv.id, BOT, "Agent memo"), expectedVersion: 2, lines: (name === "amount" ? [line("450.00")] : [line("500.00")]) }));
+      expect(again).not.toBe(proposalId);
+      expect((await w.engine.approve(again, CONTROLLER)).status).toBe("posted");
+      expect((await w.docs.loadVersion(inv.id, 3))!.header.memo).toBe("Agent memo");
+      expect(checkInvariants(w.store)).toEqual([]);
+    });
+  }
+
+  it("a refused person's correction leaves the agent's proposal waiting", async () => {
+    const w = await world();
+    const inv = await invoice(w);
+    const proposalId = proposalOf(await w.service.correct(words(inv.id, BOT, "Agent memo")));
+    w.store.setPeriodStatus(US, "cal:2026:12", "closed");
+    expect(refusal(await w.service.correct(edit(inv.id, { lines: [line("450.00")] }))).map((e) => e[0])).toEqual(["PERIOD_CLOSED"]);
+    expect((await w.store.loadProposal(proposalId))!.status).toBe("waiting");
+  });
+
+  it("an agent's other correction doesn't displace its waiting proposal", async () => {
+    const w = await world();
+    const inv = await invoice(w);
+    const proposalId = proposalOf(await w.service.correct(words(inv.id, BOT, "Agent memo")));
+    expect(refusal(await w.service.correct(words(inv.id, BOT, "Another memo"))).map((e) => e[0])).toEqual(["IDEMPOTENCY_CONFLICT"]);
+    expect((await w.store.loadProposal(proposalId))!.status).toBe("waiting");
   });
 });

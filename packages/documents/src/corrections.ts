@@ -59,7 +59,8 @@ export async function prepareCorrection(
   }
   const s = await store.setup();
   const old = (await store.loadVersion(record.id, record.currentVersion))!;
-  const built = build(s, req);
+  // The issued version's addresses stay unless the correction names new ones (DOC-25).
+  const built = build(s, req, { version: old, issued: true });
   if (built.errors.length) return { result: { status: "refused", errors: built.errors } };
   const next: DocumentVersion = {
     documentId: record.id, version: record.currentVersion + 1, header: built.header, lines: built.lines,
@@ -73,7 +74,7 @@ export async function prepareCorrection(
     return {
       record, next, kind: "words", lineMap: () => undefined, releaseSentences: [],
       request: {
-        mode: "post", key: `doc:${record.id}:${record.eventCount}:correct`, keyScope: "natural", principalId: req.principalId,
+        mode: "post", key: `doc:${record.id}:${record.eventCount}:correct`, keyScope: "natural", returnAgentProposal: true, principalId: req.principalId,
         source: { type: `document.${record.kind}.${record.direction}`, id: record.id, version: next.version },
         module: moduleOf(record), intentHash: correctionIntent(req), journals: [],
         documentEvent: {
@@ -84,17 +85,8 @@ export async function prepareCorrection(
     };
   }
 
-  const plan = postingPlan(s, record, next);
-  if ("errors" in plan) return { result: { status: "refused", errors: plan.errors } };
-  // The total is what the control account takes, tax included: a change of tax code or tax mode can
-  // move it with the subtotal unchanged, and then settlements must give way as for any amount change.
-  const newControl = plan.lines.filter((l) => l.subledgerRecordId).reduce((t, l) => t + l.amount, 0n);
-  let oldControl = 0n;
-  for (const id of record.journalIds) {
-    for (const l of (await store.loadJournal(id))?.lines ?? []) if (l.subledgerRecordId) oldControl += l.txAmount;
-  }
   // A correction keeps the document on its side: an invoice corrected below zero is a credit note.
-  if (oldControl !== 0n && newControl !== 0n && (newControl > 0n) !== (oldControl > 0n)) {
+  const changesSide = () => {
     // The remedy is the opposite document in the same direction; expense claims have none.
     const opposite = record.kind === "credit_note" ? "invoice" : record.kind === "invoice" ? "credit_note" : undefined;
     const remedy = opposite ? DOCUMENT_TYPES[opposite][record.direction]?.label : undefined;
@@ -106,7 +98,19 @@ export async function prepareCorrection(
         : `A correction can't take this ${label}'s total past zero; void it and enter the right document instead`,
       field: "lines",
     });
+  };
+  const plan = postingPlan(s, record, next);
+  // The approved version was on the right side, so a new total on the wrong side has crossed zero.
+  if ("errors" in plan && plan.errors.length > 0 && plan.errors.every((e) => e.code === "TOTAL_WRONG_SIGN")) return changesSide();
+  if ("errors" in plan) return { result: { status: "refused", errors: plan.errors } };
+  // The total is what the control account takes, tax included: a change of tax code or tax mode can
+  // move it with the subtotal unchanged, and then settlements must give way as for any amount change.
+  const newControl = plan.lines.filter((l) => l.subledgerRecordId).reduce((t, l) => t + l.amount, 0n);
+  let oldControl = 0n;
+  for (const id of record.journalIds) {
+    for (const l of (await store.loadJournal(id))?.lines ?? []) if (l.subledgerRecordId) oldControl += l.txAmount;
   }
+  if (oldControl !== 0n && newControl !== 0n && (newControl > 0n) !== (oldControl > 0n)) return changesSide();
   if (kind === "coding" && newControl !== oldControl) kind = "amount";
   if (record.kind === "cash" || record.kind === "transfer") return cashCorrection(store, record, next, kind, plan, req.principalId, correctionIntent(req));
   const [oldBalance] = await store.openItemsFor(record.id).then((items) => items.filter((i) => i.open !== 0n || i.original !== 0n).slice(-1));
@@ -219,7 +223,7 @@ export async function prepareCorrection(
 
   const type = DOCUMENT_TYPES[record.kind][record.direction]!;
   const request: PostingRequest = {
-    mode: "post", key: `doc:${record.id}:${record.eventCount}:correct`, keyScope: "natural", principalId: req.principalId,
+    mode: "post", key: `doc:${record.id}:${record.eventCount}:correct`, keyScope: "natural", returnAgentProposal: true, principalId: req.principalId,
     source: { type: `document.${record.kind}.${record.direction}`, id: record.id, version: next.version },
     module: record.direction === "sales" ? "receivables" : "payables",
     correctionId: derivedUuid(`correction:${record.id}:${record.eventCount}`), intentHash: correctionIntent(req),
@@ -260,7 +264,7 @@ async function cashCorrection(
   return {
     record, next, kind, lineMap: plan.lineMap, releaseSentences: [],
     request: {
-      mode: "post", key: `doc:${record.id}:${record.eventCount}:correct`, keyScope: "natural", principalId,
+      mode: "post", key: `doc:${record.id}:${record.eventCount}:correct`, keyScope: "natural", returnAgentProposal: true, principalId,
       source: { type: `document.${record.kind}.${record.direction}`, id: record.id, version: next.version },
       module: "bank", correctionId: derivedUuid(`correction:${record.id}:${record.eventCount}`), intentHash: intent, journals, taxEntries,
       documentEvent: {

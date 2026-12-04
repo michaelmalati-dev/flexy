@@ -227,10 +227,9 @@ describe("re-review of the return figures (LED-16, #36 M4)", () => {
     expect([p.figures["sales.base.taxable"], p.figures["box.1"]]).toEqual(["10000", "10000"]);
   });
 
-  it("refuses a correction that turns a taxed line negative, so a reversal and a replacement never share a base and a sign", async () => {
-    // 100.00 SALES + 300.00 ZERO corrected to -1 x 100.00 SALES + 300.00 ZERO would keep the total positive and give
-    // the SALES reversal and replacement the same base of -100.00 in one posting. A negative quantity is refused
-    // (#36 L4), so the case can't arise: the return still shows the invoice as approved.
+  it("counts a correction's reversal and replacement once each when their bases are equal", async () => {
+    // 100.00 SALES + 300.00 ZERO corrected to -1 x 100.00 SALES + 300.00 ZERO: the total stays positive,
+    // and the SALES reversal and replacement both carry a base of 100.00 in one posting.
     const w = await setup();
     const d = saved(await w.draft("invoice", "sales", { header: { entityId: US, partyId: ACME, documentDate: "2026-12-02" }, lines: [
       { accountId: A.software, description: "Taxed", quantity: "1", unitPrice: "100.00", taxCode: "SALES" },
@@ -238,16 +237,15 @@ describe("re-review of the return figures (LED-16, #36 M4)", () => {
     ] }));
     saved(await w.service.approve(d.documentId, 1, MICHAEL));
     const v = (await w.docs.loadVersion(d.documentId, 1))!;
-    const r = await w.service.correct({
+    saved(await w.service.correct({
       documentId: d.documentId, expectedVersion: 1, kind: "invoice", direction: "sales", principalId: MICHAEL, header: { ...v.header },
       lines: [
         { accountId: A.software, description: "Taxed", quantity: "-1", unitPrice: "100.00", taxCode: "SALES" },
         { accountId: A.software, description: "Export", quantity: "1", unitPrice: "300.00", taxCode: "ZERO" },
       ],
-    });
-    expect(r.status === "refused" && r.errors.map((e) => [e.code, e.field])).toEqual([["NUMBER_INVALID", "quantity"]]);
+    }));
     const p = await both(w, "2026-12-01", "2026-12-10");
-    expect([p.figures["sales.base.taxable"], p.figures["box.1"]]).toEqual(["10000", "10000"]);
+    expect([p.figures["sales.base.taxable"], p.figures["box.1"]]).toEqual(["-10000", "-10000"]);
   });
 
   it("counts a base once when State is due on the invoice and City on payment", async () => {
