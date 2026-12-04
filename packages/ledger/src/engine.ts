@@ -6,8 +6,9 @@
 // document event rules of step 2 arrive with M2, routing rules with M3.
 
 import { canonicalJson, hashOf, randomSalt, sha256Hex, uuidv7 } from "./canonical";
+import { auditHash } from "./commands";
 import type {
-  DraftJournal, DraftLine, Id, ItemBalance, JournalType, LedgerError, ErrorCode, OpenItem, SettlementDraft, TaxEntryDraft, TaxReturn, PostedJournal, PostedLine, PostingRequest,
+  AuditEntry, DraftJournal, DraftLine, Id, ItemBalance, JournalType, LedgerError, ErrorCode, OpenItem, SettlementDraft, TaxEntryDraft, TaxReturn, PostedJournal, PostedLine, PostingRequest,
   PostingResult, Principal, Proposal, Rate, Snapshot, SnapshotJournal, SnapshotLine, TaxReturnEvent,
 } from "./model";
 import { AMOUNT_MAX, QUANTITY_MAX_SCALE, RATE_MAX_SCALE, abs, convert, isFraction, normalizeDecimal, parseDecimal, pow10, rateProblem, ratio, roundDiv, sum, withinAmountCap } from "./money";
@@ -70,8 +71,12 @@ export class PostingEngine {
     const keyScope = scopeOf(request);
     const requestHash = requestHashOf(request, setup);
 
+    // A person's request may outrank an AI agent's waiting proposal under the same key (see
+    // `returnAgentProposal`). Each replay check judges the proposal it reads itself, so a proposal
+    // that lands between two reads is judged too.
+    const outranked = (p: Proposal) => request.mode === "post" && outranks(request, requestHash, principal, p, (id) => setup.principal(id));
     if (request.mode !== "validate") {
-      const replay = await this.replay(keyScope, request.key, requestHash);
+      const replay = await this.replay(keyScope, request.key, requestHash, outranked);
       if (replay) return replay;
     }
 
@@ -87,10 +92,11 @@ export class PostingEngine {
 
     // ---- 6. Authorize ----------------------------------------------------
     errors.push(...authorize(principal));
-    if (errors.length > 0) return (await this.replayBeforeRefusal(request, keyScope, requestHash)) ?? { status: "refused", errors };
+    // A request that outranks a waiting proposal is told its own errors, not that the key is taken.
+    if (errors.length > 0) return (await this.replayBeforeRefusal(request, keyScope, requestHash, outranked)) ?? { status: "refused", errors };
 
     if (request.token !== undefined && request.token !== token) {
-      return (await this.replayBeforeRefusal(request, keyScope, requestHash))
+      return (await this.replayBeforeRefusal(request, keyScope, requestHash, outranked))
         ?? refused({ code: "SNAPSHOT_STALE", message: "The ledger or setup changed since this was validated; validate again" });
     }
     if (request.mode === "validate") return { status: "valid", snapshot, token };
@@ -192,7 +198,8 @@ export class PostingEngine {
 
   // =========================================================================
 
-  private async replay(keyScope: string, key: string, requestHash: string): Promise<PostingResult | undefined> {
+  /** `outranked`: a waiting proposal this request may return instead (see `returnAgentProposal`), so it doesn't answer. */
+  private async replay(keyScope: string, key: string, requestHash: string, outranked?: (p: Proposal) => boolean): Promise<PostingResult | undefined> {
     const posted = await this.store.loadPosting(keyScope, key);
     if (posted) {
       if (posted.requestHash !== requestHash) {
@@ -201,7 +208,7 @@ export class PostingEngine {
       return { status: "posted", postingId: posted.id, journalIds: posted.journalIds, token: "", replay: true, response: posted.response };
     }
     const proposal = await this.store.loadProposalByKey(keyScope, key);
-    if (proposal) {
+    if (proposal && !outranked?.(proposal)) {
       if (proposal.requestHash !== requestHash) {
         return refused({ code: "IDEMPOTENCY_CONFLICT", message: "This request key was used for different content" });
       }
@@ -224,9 +231,11 @@ export class PostingEngine {
    * 1, so validation saw its effects (an original already reversed, an item
    * already settled). The retry gets the twin's result, not a refusal (LED-12).
    */
-  private async replayBeforeRefusal(request: PostingRequest, keyScope: string, requestHash: string): Promise<PostingResult | undefined> {
+  private async replayBeforeRefusal(
+    request: PostingRequest, keyScope: string, requestHash: string, outranked?: (p: Proposal) => boolean,
+  ): Promise<PostingResult | undefined> {
     if (request.mode === "validate") return undefined;
-    return this.replay(keyScope, request.key, requestHash);
+    return this.replay(keyScope, request.key, requestHash, outranked);
   }
 
   private async reversalFacts(snapshot: Snapshot): Promise<ReversalFacts> {
@@ -243,11 +252,20 @@ export class PostingEngine {
     return facts;
   }
 
-  /** Step 8: the only code that writes journals. One transaction. */
+  /**
+   * Step 8: the only code that writes journals. One transaction.
+   *
+   * A posting that may return an AI agent's proposal (`returnAgentProposal`)
+   * logs the return in the organization's audit chain. It locks that chain
+   * only when a proposal holds its key as the commit starts; if one lands
+   * after that, the commit runs once more with the chain locked (`logReturn`).
+   */
   private async commit(
     request: PostingRequest, snapshot: Snapshot, token: string, keyScope: string, requestHash: string,
-    postedBy: Id, approvedBy: Id[], proposal?: Proposal,
+    postedBy: Id, approvedBy: Id[], proposal?: Proposal, logReturn?: boolean,
   ): Promise<PostingResult> {
+    const mayReturn = !proposal && request.returnAgentProposal === true;
+    const lockAudit = mayReturn && (logReturn ?? (await this.store.loadProposalByKey(keyScope, request.key)) !== undefined);
     const ev = request.documentEvent;
     const settlements = request.settlements ?? [];
     const newItems = [...(ev?.openItems ?? []), ...(request.openItems ?? [])];
@@ -273,6 +291,7 @@ export class PostingEngine {
       taxReturnIds: !request.taxReturn ? [] : request.taxReturn.action === "file"
         ? [request.taxReturn.taxReturn.id, ...(request.taxReturn.taxReturn.carriedReturnIds ?? [])]
         : [request.taxReturn.returnId, ...(request.taxReturn.carriedReturnIds ?? [])],
+      ...(lockAudit ? { auditScopes: [null], commandKey: returnKeyOf(keyScope, request.key) } : {}),
     };
     // A return locks its entity's tax, so it takes the entity's chain lock even when nothing posts.
     const returnEntity = request.taxReturn?.action === "file" ? request.taxReturn.taxReturn.entityId : request.taxReturn?.entityId;
@@ -283,15 +302,23 @@ export class PostingEngine {
         const existing = tx.findPosting(keyScope, request.key);
         if (existing) {
           if (existing.requestHash !== requestHash) {
-            return refused({ code: "IDEMPOTENCY_CONFLICT", message: "This request key was used for different content" });
+            // Under a released proposal's key, only the posting that returned it can differ.
+            return refused(proposal
+              ? { code: "PROPOSAL_NOT_WAITING", message: "This proposal is no longer waiting: a person posted in its place, and it went back to its proposer" }
+              : { code: "IDEMPOTENCY_CONFLICT", message: "This request key was used for different content" });
           }
           return { status: "posted", postingId: existing.id, journalIds: existing.journalIds, token, replay: true, response: existing.response } as const;
         }
         // One key names one outcome (LED-12): a live proposal under this key,
         // other than the one being released, holds it. The catch below
         // answers with that proposal, or a conflict if its content differs.
+        // The one exception: an AI agent's proposal waiting under this key for
+        // something else goes back to the agent, because the person wins.
         const held = tx.findProposalByKey(keyScope, request.key);
-        if (held && held.id !== proposal?.id) throw new Error("Unique violation: request key");
+        const poster = tx.principal(postedBy);
+        const returned = !proposal && held && poster && outranks(request, requestHash, poster, held, (id) => tx.principal(id)) ? held : undefined;
+        if (held && held.id !== proposal?.id && !returned) throw new Error("Unique violation: request key");
+        if (returned && !lockAudit) throw new ReturnNotLogged();
 
         // Repeat every state-dependent check under the locks.
         const recheck = recheckUnderLock(tx, snapshot, postedBy);
@@ -397,6 +424,11 @@ export class PostingEngine {
         if (proposal) {
           tx.saveProposal({ ...proposal, status: "posted", approvedBy: [...proposal.approvedBy, ...approvedBy] });
         }
+        // Returned in the same commit as the posting that replaces it, which frees its key, and logged.
+        if (returned) {
+          tx.saveProposal({ ...returned, status: "returned" });
+          tx.appendAudit(returnEntry(tx, returned, keyScope, request.key, requestHash, postedBy, postingId, recordedAt));
+        }
         // Open items go in before the settlements that pair them.
         for (const item of newItems) tx.addOpenItem(item);
         // The journals are appended above, so item balances already include their lines.
@@ -418,12 +450,15 @@ export class PostingEngine {
         if (ev && doc) {
           number = doc.number ?? (ev.number ? `${ev.number.prefix}-${String(tx.allocateNumber(doc.entityId, ev.number.key)).padStart(6, "0")}` : undefined);
           if (ev.version) tx.saveDocumentVersion(doc.id, ev.version.number, ev.version.payload);
-          const own = ev.documentJournals ? ev.documentJournals.map((i) => journalIds[i]!).filter(Boolean) : journalIds;
+          const own = ev.keepJournals ? doc.journalIds : ev.documentJournals ? ev.documentJournals.map((i) => journalIds[i]!).filter(Boolean) : journalIds;
           tx.setDocumentState({ ...doc, status: ev.status, number, journalIds: own, eventCount: doc.eventCount + 1, version: ev.version?.number ?? doc.version });
         }
         return { status: "posted", postingId, journalIds, token, replay: false, number, response: request.response } as const;
       });
     } catch (e) {
+      if (e instanceof ReturnNotLogged && !lockAudit) {
+        return this.commit(request, snapshot, token, keyScope, requestHash, postedBy, approvedBy, proposal, true);
+      }
       const answer = await this.afterUniqueViolation(e, keyScope, request.key, requestHash);
       if (answer) return answer;
       const tooLarge = outOfRange(e);
@@ -1649,6 +1684,46 @@ function storeText(tx: CommitTx, body: string): string {
   const digest = sha256Hex(`${salt}:${body}`);
   tx.storeText(digest, salt, body);
   return digest;
+}
+
+/**
+ * Whether a posting may go ahead over a proposal waiting under its key
+ * (`PostingRequest.returnAgentProposal`): the service asked for it, a person
+ * is posting, and the proposal is an AI agent's, still waiting, for something
+ * else. The same intent is the same request: it replays the proposal.
+ */
+function outranks(
+  request: PostingRequest, requestHash: string, poster: Principal, proposal: Proposal | undefined, principalOf: (id: Id) => Principal | undefined,
+): boolean {
+  return request.returnAgentProposal === true && poster.kind === "person" && proposal?.status === "waiting"
+    && proposal.requestHash !== requestHash && principalOf(proposal.proposedBy)?.kind === "ai_agent";
+}
+
+/** A commit found a proposal to return with the audit chain unlocked: it runs again with the chain locked. */
+class ReturnNotLogged extends Error {}
+
+/** The key of the audit entry that logs a return. A posting key returns at most one proposal, so it is unique. */
+function returnKeyOf(keyScope: string, key: string): { keyScope: string; key: string } {
+  return { keyScope, key: `proposal.return:${key}` };
+}
+
+/**
+ * The audit entry for a returned proposal, in the organization's chain
+ * (CTL-6): who returned it, the agent who proposed it, the posting that
+ * replaced it, and why.
+ */
+function returnEntry(
+  tx: CommitTx, returned: Proposal, keyScope: string, key: string, requestHash: string, postedBy: Id, postingId: Id, recordedAt: string,
+): AuditEntry {
+  const head = tx.auditHead(undefined);
+  const unhashed: Omit<AuditEntry, "hash"> = {
+    id: uuidv7(), scopeEntityId: undefined, sequenceNo: head.sequenceNo + 1, principalId: postedBy,
+    command: "proposal.return", targetType: "proposal", targetId: returned.id,
+    oldValue: { status: returned.status, proposedBy: returned.proposedBy },
+    newValue: { status: "returned", postingId, reason: "A person posted under the same request key, so the AI agent's proposal went back to the agent" },
+    recordedAt, ...returnKeyOf(keyScope, key), requestHash, hashVersion: 1, prevHash: head.hash,
+  };
+  return { ...unhashed, hash: auditHash(unhashed) };
 }
 
 /** The draft that reverses a posted journal at its original amounts, naming the same subledger items. */
