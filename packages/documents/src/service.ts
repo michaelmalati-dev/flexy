@@ -3,9 +3,9 @@
 // its value came from. Approval, posting and open items arrive in slice 2.
 
 import {
-  hashOf, parseDecimal, pow10, reversalDraft, roundDiv, uuidv7,
+  AMOUNT_MAX, hashOf, parseDecimal, pow10, reversalDraft, roundDiv, uuidv7, withinAmountCap,
   type DraftLine, type Id, type LedgerError, type LedgerSetup, type OpenItem, type Party, type PartyRole,
-  type PostingEngine, type PostingResult, type TaxEntry, type TaxEntryDraft,
+  type PostingEngine, type PostingRequest, type PostingResult, type Settlement, type SettlementDraft, type TaxEntry, type TaxEntryDraft,
 } from "@flexy/ledger";
 import {
   DOCUMENT_TYPES,
@@ -15,7 +15,8 @@ import {
 import { expectedStateOf, type DocumentStore, type OpenItemBalance } from "./store";
 import { prepareCorrection, type CorrectionKind } from "./corrections";
 import { reversingEntries, taxLines, untaxedReversals } from "./tax";
-import { formatMinor, toMinor } from "./payments";
+import { activeSettlements, firstOpenDay, releaseAll } from "./release";
+import { canonicalDecimal, formatMinor, toMinor } from "./payments";
 import { derivedUuid } from "./ids";
 import { resolveAddresses, type PriorVersion } from "./addresses";
 
@@ -29,8 +30,6 @@ export function asDraft(e: TaxEntry): TaxEntryDraft {
 
 export interface DocumentServiceOptions {
   now?: () => string;
-  /** Where currency differences post when a correction applies settlements again. */
-  realizedFxAccountId?: Id | undefined;
 }
 
 export class DocumentService {
@@ -56,26 +55,15 @@ export class DocumentService {
   private async correctNow(req: SaveDraftRequest): Promise<DocumentResult> {
     const c = await this.prepareCorrection(req);
     if ("result" in c) return c.result;
-    if (!c.request) {
-      // Words only: a new version, nothing posts.
-      try {
-        // Saved only if it is still approved at the same version and event: a void or another correction landing first wins.
-        await this.store.saveVersion({ ...c.record, currentVersion: c.next.version }, c.next, expectedStateOf(c.record));
-      } catch (e) {
-        if (e instanceof Error && e.message.startsWith("Stale version")) return refused({ code: "VERSION_STALE", message: "The document changed since you opened it" });
-        throw e;
-      }
-      const record = (await this.store.loadDocument(c.record.id))!;
-      return { status: "saved", documentId: record.id, version: record.currentVersion, record, current: c.next };
-    }
-    return this.afterPosting(c.record.id, await this.engine.submit(c.request), c.lineMap);
+    // Words only posts nothing, but it is still one keyed commit through the engine, so a retry replays it.
+    return this.afterPosting(c.record.id, await this.submitEvent(c.record, c.request), c.lineMap);
   }
 
   /** What a correction will do, in plain words, before anything is saved. Exactly what will post. */
   async previewCorrection(req: SaveDraftRequest): Promise<CorrectionPreview | { status: "refused"; errors: DocumentError[] }> {
     const c = await this.prepareCorrection(req);
     if ("result" in c) return c.result.status === "refused" ? c.result : { status: "refused", errors: [] };
-    if (!c.request) return { status: "preview", kind: c.kind, changes: [], sentences: ["Nothing posts. A new version of the document is saved."] };
+    if (c.request.journals.length === 0) return { status: "preview", kind: c.kind, changes: [], sentences: ["Nothing posts. A new version of the document is saved."] };
     const r = await this.engine.submit({ ...c.request, mode: "validate" });
     if (r.status === "refused") return { status: "refused", errors: r.errors.map((e) => ({ code: e.code, message: e.message, field: e.field })) };
     if (r.status !== "valid") return { status: "refused", errors: [] };
@@ -98,7 +86,7 @@ export class DocumentService {
   }
 
   private async prepareCorrection(req: SaveDraftRequest) {
-    return prepareCorrection(this.store, req, this.now(), this.options.realizedFxAccountId);
+    return prepareCorrection(this.store, req, this.now());
   }
 
   /** Creates a draft, or saves a new version of one. */
@@ -196,8 +184,9 @@ export class DocumentService {
     const plan = postingPlan(s, r, v);
     if ("errors" in plan) return { status: "refused", errors: plan.errors };
 
-    const result = await this.engine.submit({
-      mode: "post", key: `doc:${documentId}:${r.eventCount}:approve`, keyScope: "natural", principalId,
+    // A person's approval returns an AI agent's proposal waiting under the key (Michael, Dec 3): the person wins.
+    const result = await this.submitEvent(r, {
+      mode: "post", key: `doc:${documentId}:${r.eventCount}:approve`, keyScope: "natural", returnAgentProposal: true, principalId,
       intentHash: eventIntent("approve", documentId, version, principalId),
       source: { type: `document.${r.kind}.${r.direction}`, id: documentId, version },
       module: r.kind === "cash" || r.kind === "transfer" ? "bank" : r.direction === "sales" ? "receivables" : "payables",
@@ -216,7 +205,7 @@ export class DocumentService {
     return this.reverse(documentId, version, principalId, "draft", "unapprove");
   }
 
-  /** Approved → voided, for good. Reverses the journal and keeps the number. */
+  /** Approved → voided, for good. Reverses the journal, releases any settlements and keeps the number. */
   async void(documentId: Id, version: number, principalId: Id): Promise<DocumentResult> {
     return this.reverse(documentId, version, principalId, "voided", "void");
   }
@@ -286,34 +275,76 @@ export class DocumentService {
       journals.push(reversalDraft(j));
     }
     taxEntries.push(...untaxedReversals(await this.store.taxEntriesFor(r.id), `${r.id}:${r.eventCount}:${event}`));
-    const result = await this.engine.submit({
-      mode: "post", key: `doc:${documentId}:${r.eventCount}:${event}`, keyScope: "natural", principalId,
+    const module = r.kind === "cash" || r.kind === "transfer" ? "bank" : r.direction === "sales" ? "receivables" : "payables";
+    // Void is final, so it releases every settlement still applied, in this commit (DOC-3), by the
+    // same path as a release: the money goes back to its own item as a credit with the party, and
+    // what each settlement posted (a currency difference, tax made due) is reversed. Each release
+    // is dated as its settlement was; a date in a closed period moves to the first open day.
+    let settlements: SettlementDraft[] = [];
+    if (event === "void") {
+      const active = new Map<Id, Settlement>();
+      for (const { item } of await this.store.openItemsFor(documentId)) {
+        for (const st of activeSettlements(await this.store.settlementsFor(item.id))) active.set(st.id, st);
+      }
+      const s = await this.store.setup();
+      const poster = s.principal(principalId);
+      const on = new Map<Id, string>();
+      for (const st of active.values()) {
+        const day = poster && firstOpenDay(s, st.entityId, st.date, module, poster);
+        if (!day) {
+          return refused({ code: "PERIOD_CLOSED", message: `A settlement of this document is dated ${st.date}, and no period from then on is open to release it in` });
+        }
+        on.set(st.id, day);
+      }
+      settlements = await releaseAll(this.store, [...active.values()], (st) => on.get(st.id)!, journals, taxEntries);
+    }
+    // A person's unapprove or void returns an AI agent's proposal waiting under the key: the person wins.
+    const result = await this.submitEvent(r, {
+      mode: "post", key: `doc:${documentId}:${r.eventCount}:${event}`, keyScope: "natural", returnAgentProposal: true, principalId,
       intentHash: eventIntent(event, documentId, version, principalId),
       source: { type: `document.${r.kind}.${r.direction}`, id: documentId, version },
-      module: r.kind === "cash" || r.kind === "transfer" ? "bank" : r.direction === "sales" ? "receivables" : "payables",
-      journals, taxEntries,
+      module, journals, settlements, taxEntries,
+      // The document's own journals come first; the rest undo what its settlements posted.
       documentEvent: { documentId, expect: { status: "approved", version, eventCount: r.eventCount }, status: to },
     });
     return this.afterPosting(documentId, result, (n) => n);
   }
 
+  /**
+   * Posts a document event built on `built`, the record as this request read
+   * it. Its key counts the document's events, so when another tab or person
+   * lands a different event on the same document first, the engine refuses:
+   * the key is taken by other content, the document moved under the lock, or
+   * its journal is already reversed. Whatever the engine said, if the
+   * document has moved the person is told that: the document changed
+   * (LED-12). A refusal while the document has not moved (a closed period, a
+   * payment that landed first, a proposal waiting under the key) stays the
+   * engine's own.
+   */
+  private async submitEvent(built: DocumentRecord, request: PostingRequest): Promise<PostingResult | Refusal> {
+    const result = await this.engine.submit(request);
+    if (result.status !== "refused" || !result.errors.length) return result;
+    const stale: Refusal = { status: "refused", errors: [{ code: "VERSION_STALE", message: "The document changed since you opened it" }] };
+    const now = await this.store.loadDocument(built.id);
+    const moved = !now || now.eventCount !== built.eventCount || now.currentVersion !== built.currentVersion || now.status !== built.status;
+    return moved ? stale : result;
+  }
+
   /** Whether any item the document opened still has a settlement that hasn't been released. */
   private async hasActiveSettlement(documentId: Id): Promise<boolean> {
     for (const { item } of await this.store.openItemsFor(documentId)) {
-      const all = await this.store.settlementsFor(item.id);
-      const released = new Set(all.flatMap((x) => (x.releasesSettlementId ? [x.releasesSettlementId] : [])));
-      if (all.some((x) => !x.releasesSettlementId && !released.has(x.id))) return true;
+      if (activeSettlements(await this.store.settlementsFor(item.id)).length) return true;
     }
     return false;
   }
 
   /** @internal */
-  async afterPosting(documentId: Id, result: PostingResult, lineMap: (journalLine: number) => number | undefined): Promise<DocumentResult> {
+  async afterPosting(documentId: Id, result: PostingResult | Refusal, lineMap: (journalLine: number) => number | undefined): Promise<DocumentResult> {
     if (result.status === "refused") {
       return {
         status: "refused",
         // A rule broken by several journals of one posting, such as a closed period, is said once.
-        errors: result.errors.map((e: LedgerError) => ({
+        errors: result.errors.map((e: LedgerError | DocumentError) => ({
           code: e.code, message: e.message, field: e.field,
           line: e.line === undefined ? undefined : lineMap(e.line),
         })).filter((e, i, all) => all.findIndex((x) => x.code === e.code && x.message === e.message && x.line === e.line && x.field === e.field) === i),
@@ -371,6 +402,8 @@ export function postingPlan(s: LedgerSetup, r: DocumentRecord, v: DocumentVersio
   if (r.kind === "cash" || r.kind === "transfer") return cashPlan(s, r, v, label);
   if (r.kind === "quote" || r.kind === "order") {
     // A promise: approval issues the number and posts nothing (purchase-order commitments come later).
+    // A negative one could never become an invoice or a bill, so it is refused like them.
+    if (v.subtotal < 0n) return { errors: [wrongSign(r)] };
     return { lines: [], openItems: [], taxEntries: [], description: label, lineMap: () => undefined };
   }
   const party = v.header.partyId ? s.party(v.header.partyId) : undefined;
@@ -378,7 +411,8 @@ export function postingPlan(s: LedgerSetup, r: DocumentRecord, v: DocumentVersio
   const wanted = r.direction === "sales" ? "customer" : r.kind === "expense_claim" ? "employee" : "supplier";
   const role = party?.roles.find((x) => x.role === wanted);
   if (party && !role) errors.push({ code: "PARTY_ROLE_MISSING", message: `${party.name} isn't set up as a ${wanted}`, field: "partyId" });
-  if (v.lines.length === 0 || v.subtotal === 0n) errors.push({ code: "DOCUMENT_EMPTY", message: "Add at least one line with an amount" });
+  // Lines that net to zero before tax can still owe tax: the total with tax is checked below.
+  if (v.lines.length === 0) errors.push({ code: "DOCUMENT_EMPTY", message: "Add at least one line with an amount" });
   for (const l of v.lines) {
     if (!l.accountId) errors.push({ code: "ACCOUNT_REQUIRED", message: "Choose an account or an item", line: l.lineNo, field: "accountId" });
   }
@@ -399,7 +433,8 @@ export function postingPlan(s: LedgerSetup, r: DocumentRecord, v: DocumentVersio
     { accountId: control.id, amount: taxed.control, currency: v.header.currency, partyId: party.id, subledgerRecordId: item.id, taxCode: "OUT_OF_SCOPE" },
     ...taxed.lines,
   ];
-  if (taxed.control === 0n) return { errors: [{ code: "DOCUMENT_EMPTY", message: "Add at least one line with an amount" }] };
+  if (taxed.control === 0n) return { errors: [zeroTotal()] };
+  if ((taxed.control > 0n) !== (sign > 0n)) return { errors: [wrongSign(r)] };
   const taxEntries = taxed.entries.map((e) => ({ ...e, id: derivedUuid(e.id) }));
   return {
     lines, openItems: [item], taxEntries, description: `${label} · ${party.name}`,
@@ -440,13 +475,15 @@ function cashPlan(s: LedgerSetup, r: DocumentRecord, v: DocumentVersion, label: 
     return { lines, openItems: [], taxEntries: [], description, lineMap: () => undefined };
   }
   const errors: DocumentError[] = [];
-  if (v.lines.length === 0 || v.subtotal === 0n) errors.push({ code: "DOCUMENT_EMPTY", message: "Add at least one line with an amount" });
+  if (v.lines.length === 0) errors.push({ code: "DOCUMENT_EMPTY", message: "Add at least one line with an amount" });
   for (const l of v.lines) if (!l.accountId) errors.push({ code: "ACCOUNT_REQUIRED", message: "Choose an account", line: l.lineNo, field: "accountId" });
   if (errors.length) return { errors };
   // Receive money debits the bank, like an invoice debits receivables; spend money credits it.
   const sign = r.direction === "sales" ? 1n : -1n;
   const taxed = taxLines(s, v, r.direction, sign, `${r.id}:${r.eventCount}`, r.id);
   if (taxed.errors.length) return { errors: taxed.errors };
+  if (taxed.control === 0n) return { errors: [zeroTotal()] };
+  if ((taxed.control > 0n) !== (sign > 0n)) return { errors: [wrongSign(r)] };
   const lines: DraftLine[] = [
     { accountId: v.header.bankAccountId!, amount: taxed.control, currency: v.header.currency, partyId: party?.id, description: v.header.reference },
     ...taxed.lines.map((l) => ({ ...l, partyId: party?.id })),
@@ -455,6 +492,30 @@ function cashPlan(s: LedgerSetup, r: DocumentRecord, v: DocumentVersion, label: 
     lines, openItems: [], taxEntries: taxed.entries.map((e) => ({ ...e, id: derivedUuid(e.id) })), description,
     lineMap: (n) => (n <= 1 || n > v.lines.length + 1 ? undefined : n - 1),
   };
+}
+
+/**
+ * What to enter in place of a negative line or total: the opposite document
+ * in the same direction, or for money through the bank, the opposite direction.
+ */
+function remedyFor(kind: DocumentRecord["kind"], direction: DocumentRecord["direction"]): string | undefined {
+  if (kind === "cash") return `enter it as ${DOCUMENT_TYPES.cash[direction === "sales" ? "purchase" : "sales"]!.label.toLowerCase()} instead`;
+  const opposite = kind === "invoice" ? "credit_note" : kind === "credit_note" ? "invoice" : undefined;
+  const label = opposite && DOCUMENT_TYPES[opposite][direction]?.label;
+  return label ? `issue a ${label.toLowerCase()} instead` : undefined;
+}
+
+/** Lines whose total with tax is zero: nothing is owed either way. */
+function zeroTotal(): DocumentError {
+  return { code: "DOCUMENT_EMPTY", message: "The total comes to zero, so there is nothing to approve" };
+}
+
+/** A total on the wrong side for the document's kind: a negative invoice is a credit note. */
+function wrongSign(r: DocumentRecord): DocumentError {
+  const label = DOCUMENT_TYPES[r.kind][r.direction]!.label;
+  const subject = r.kind === "cash" ? label : `${/^[aeiou]/i.test(label) ? "An" : "A"} ${label.toLowerCase()}`;
+  const remedy = remedyFor(r.kind, r.direction);
+  return { code: "TOTAL_WRONG_SIGN", message: `${subject} can't have a negative total${remedy ? `; ${remedy}` : ""}`, field: "lines" };
 }
 
 function isPositiveAmount(text: string, scale: number): boolean {
@@ -476,9 +537,25 @@ function eventIntent(event: string, documentId: Id, version: number, principalId
   return hashOf({ event: `document.${event}`, documentId, version, principalId });
 }
 
-/** What a person asked for in a correction: the whole edit, as sent. */
+/**
+ * What a person asked for in a correction: the whole edit, in one canonical
+ * form, so a retry that means the same thing is the same intent (LED-12).
+ * Numbers take their shortest form ("400.00" is "400"), and the defaults
+ * `build` fills without reading setup are filled here too: quantity 1, tax
+ * mode exclusive, no dimensions, and a blank field as one left out.
+ */
 export function correctionIntent(req: SaveDraftRequest): string {
-  return hashOf({ event: "document.correct", req });
+  const blank = <T>(v: T | undefined): T | undefined => (v === "" ? undefined : v);
+  const number = (v: string | undefined) => (blank(v) === undefined ? undefined : canonicalDecimal(v!));
+  const canonical = {
+    ...req,
+    header: { ...req.header, taxMode: req.header.taxMode ?? "exclusive", amount: number(req.header.amount), toAmount: number(req.header.toAmount) },
+    lines: req.lines.map((l) => ({
+      ...l, accountId: blank(l.accountId), description: blank(l.description), taxCode: blank(l.taxCode),
+      quantity: number(l.quantity) ?? "1", unitPrice: number(l.unitPrice), dimensions: l.dimensions ?? {},
+    })),
+  };
+  return hashOf({ event: "document.correct", req: canonical });
 }
 
 /** A refusal from the service's own reading of the document, which a twin that committed first can cause. */
@@ -531,6 +608,9 @@ export function build(s: LedgerSetup, req: SaveDraftRequest, prior?: PriorVersio
   const currency = h.currency ?? role?.currency ?? entity?.functionalCurrency ?? "";
   const scale = s.currency(currency)?.minorScale;
   if (scale === undefined) fail({ code: "CURRENCY_UNKNOWN", message: `Unknown currency ${currency}`, field: "currency" });
+  // Every amount a document keeps is capped like the amounts it posts, so a
+  // draft that could never be approved is refused when it is saved (LED-9).
+  const cap = (cur: string) => `${formatMinor(AMOUNT_MAX, s.currency(cur)?.minorScale ?? 2)} ${cur}`;
   const dueDate = h.dueDate ?? (role && isDate(h.documentDate) ? addDays(h.documentDate, role.termsDays) : undefined);
   const header: DocumentHeader = {
     entityId: h.entityId, partyId: h.partyId, documentDate: h.documentDate, dueDate, currency,
@@ -553,8 +633,12 @@ export function build(s: LedgerSetup, req: SaveDraftRequest, prior?: PriorVersio
       if (req.lines.length) fail({ code: "TRANSFER_LINES", message: "A transfer has no lines; give the amount", field: "lines" });
       const toCurrency = to?.fixedCurrency ?? entity?.functionalCurrency;
       if (!h.amount || !isPositiveAmount(h.amount, scale ?? 2)) fail({ code: "AMOUNT_INVALID", message: "Enter how much leaves", field: "amount" });
-      if (toCurrency !== currency && (!h.toAmount || !isPositiveAmount(h.toAmount, s.currency(toCurrency ?? "")?.minorScale ?? 2))) {
+      else if (!withinAmountCap(toMinor(h.amount, scale ?? 2)!)) fail({ code: "AMOUNT_TOO_LARGE", message: `A transfer can't be more than ${cap(currency)}`, field: "amount" });
+      const toScale = s.currency(toCurrency ?? "")?.minorScale ?? 2;
+      if (toCurrency !== currency && (!h.toAmount || !isPositiveAmount(h.toAmount, toScale))) {
         fail({ code: "AMOUNT_INVALID", message: `Enter how much ${toCurrency} arrives`, field: "toAmount" });
+      } else if (h.toAmount && isPositiveAmount(h.toAmount, toScale) && !withinAmountCap(toMinor(h.toAmount, toScale)!)) {
+        fail({ code: "AMOUNT_TOO_LARGE", message: `A transfer can't be more than ${cap(toCurrency ?? currency)}`, field: "toAmount" });
       }
     }
   }
@@ -601,18 +685,25 @@ export function build(s: LedgerSetup, req: SaveDraftRequest, prior?: PriorVersio
     try {
       const q = parseDecimal(quantity);
       const p = parseDecimal(unitPrice);
-      if (p.digits < 0n) lf("NUMBER_INVALID", "A unit price can't be negative; use a credit note", "unitPrice");
+      // A line may be negative, such as a discount line. The document's total may not be on the
+      // wrong side for its kind: that is refused when it would post (TOTAL_WRONG_SIGN).
       if (scale !== undefined) amount = roundDiv(q.digits * p.digits * pow10(scale), pow10(q.scale + p.scale));
     } catch {
       lf("NUMBER_INVALID", "Quantity and unit price are numbers, such as 3 or 125.00", "quantity");
     }
+    if (!withinAmountCap(amount)) lf("AMOUNT_TOO_LARGE", `A line can't come to more than ${cap(currency)}, either way`, "amount");
     return {
       lineNo, itemId: input.itemId, accountId, description, quantity, unitPrice, amount, taxCode, dimensions, sources,
     };
   });
+  if (lines.every((l) => withinAmountCap(l.amount)) && !withinAmountCap(lines.reduce((t, l) => t + l.amount, 0n))) {
+    fail({ code: "AMOUNT_TOO_LARGE", message: `The lines can't come to more than ${cap(currency)} together, either way`, field: "subtotal" });
+  }
 
   return { header, lines, errors };
 }
+
+type Refusal = Extract<DocumentResult, { status: "refused" }>;
 
 function refused(e: DocumentError): DocumentResult {
   return { status: "refused", errors: [e] };
