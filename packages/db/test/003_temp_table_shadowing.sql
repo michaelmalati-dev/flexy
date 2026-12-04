@@ -58,3 +58,25 @@ $$;
 rollback;
 
 \echo 'balance check shadowing: refused'
+
+-- The tax entry guard (0024) likewise reads the real entity: a temp table
+-- that says the entity keeps its books in another currency can't let in an
+-- entry in the entity's own currency whose functional base isn't its base.
+begin;
+create temp table entity as select * from public.entity where false;
+insert into pg_temp.entity select * from public.entity where id = '00000000-0000-0000-0000-0000000002e1';
+update pg_temp.entity set functional_currency = case functional_currency when 'EUR' then 'GBP' else 'EUR' end;
+insert into public.tax_code (org_id, code, name, kind) values ('00000000-0000-0000-0000-000000000002', 'ZERO-SHADOW', 'Zero-rated', 'zero_rated');
+do $$
+begin
+  insert into public.tax_entry (id, org_id, entity_id, posting_id, tax_code, direction, kind, currency, base, tax, tax_date, functional_base)
+  select gen_random_uuid(), e.org_id, e.id, '00000000-0000-0000-0000-0000000002d1', 'ZERO-SHADOW', 'sales', 'zero_rated', e.functional_currency, -100000, 0, '2026-12-15', -1
+    from public.entity e where e.id = '00000000-0000-0000-0000-0000000002e1';
+  raise exception 'FAILED S3: a temp entity table let in a functional base that isn''t the base';
+exception when others then
+  if sqlerrm not like 'TAX_ENTRY_MISMATCH%' then raise exception 'FAILED S3: %', sqlerrm; end if;
+end;
+$$;
+rollback;
+
+\echo 'tax entry guard shadowing: refused'

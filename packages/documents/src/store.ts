@@ -44,6 +44,8 @@ export interface DocumentStore {
   /** The next number in a gapless sequence per entity and key, outside a posting. */
   allocateNumber(entityId: Id, key: string): Promise<number>;
   loadJournal(id: Id): Promise<PostedJournal | undefined>;
+  /** The journals one posting wrote, in the order it wrote them. */
+  postingJournals(postingId: Id): Promise<PostedJournal[]>;
   /** Every journal with a line that names an open item, oldest first. */
   journalsNaming(itemId: Id): Promise<PostedJournal[]>;
   /** The open items a document opened, with their balances. */
@@ -71,6 +73,8 @@ export interface DocumentStore {
   /** Zero-rated and exempt entries filed returns reported without locking, with the authorities each was reported to. */
   reportedTaxEntries(entityId: Id): Promise<Map<Id, Set<string>>>;
   loadTaxReturn(id: Id): Promise<TaxReturn | undefined>;
+  /** Every return filed for an entity, by period end. */
+  taxReturnsForEntity(entityId: Id): Promise<TaxReturn[]>;
   /** An account's net balance in the entity's own currency, debit positive. */
   accountBalance(entityId: Id, accountId: Id): Promise<bigint>;
 }
@@ -144,6 +148,7 @@ export class InMemoryDocumentStore implements DocumentStore {
   async allocateNumber(entityId: Id, key: string) { return this.ledger.allocateNumberNow(entityId, key); }
 
   async loadJournal(id: Id) { return this.ledger.journal(id); }
+  async postingJournals(postingId: Id) { return this.ledger.allJournals().filter((j) => j.postingId === postingId); }
   async journalsNaming(itemId: Id) { return this.ledger.allJournals().filter((j) => j.lines.some((l) => l.subledgerRecordId === itemId)); }
 
   async openItemsFor(documentId: Id): Promise<OpenItemBalance[]> { return this.openItems({ documentId }); }
@@ -186,6 +191,9 @@ export class InMemoryDocumentStore implements DocumentStore {
     return out;
   }
   async loadTaxReturn(id: Id) { return this.ledger.taxReturn(id); }
+  async taxReturnsForEntity(entityId: Id) {
+    return this.ledger.allTaxReturns().filter((r) => r.entityId === entityId).sort((a, b) => (a.to + a.id < b.to + b.id ? -1 : 1));
+  }
   async accountBalance(entityId: Id, accountId: Id) {
     return this.ledger.balanceRows().filter((r) => r.entityId === entityId && r.accountId === accountId)
       .reduce((t, r) => t + r.functionalDebit - r.functionalCredit, 0n);

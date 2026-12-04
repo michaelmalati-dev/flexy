@@ -8,12 +8,12 @@
 import { canonicalJson, hashOf, randomSalt, sha256Hex, uuidv7 } from "./canonical";
 import { auditHash } from "./commands";
 import type {
-  AuditEntry, DraftJournal, DraftLine, Id, ItemBalance, JournalType, LedgerError, ErrorCode, OpenItem, SettlementDraft, TaxEntryDraft, PostedJournal, PostedLine, PostingRequest,
+  AuditEntry, DraftJournal, DraftLine, Id, ItemBalance, JournalType, LedgerError, ErrorCode, OpenItem, SettlementDraft, TaxEntryDraft, TaxReturn, PostedJournal, PostedLine, PostingRequest,
   PostingResult, Principal, Proposal, Rate, Snapshot, SnapshotJournal, SnapshotLine, TaxReturnEvent,
 } from "./model";
-import { AMOUNT_MAX, QUANTITY_MAX_SCALE, RATE_MAX_SCALE, abs, convert, isFraction, normalizeDecimal, parseDecimal, pow10, rateProblem, roundDiv, sum, withinAmountCap } from "./money";
+import { AMOUNT_MAX, QUANTITY_MAX_SCALE, RATE_MAX_SCALE, abs, convert, isFraction, normalizeDecimal, parseDecimal, pow10, rateProblem, ratio, roundDiv, sum, withinAmountCap } from "./money";
 import { dimensionSetId, isActiveOn } from "./setup";
-import type { CommitPlan, CommitTx, LedgerSetup, LedgerStore } from "./store";
+import type { CommitPlan, CommitTx, LedgerSetup, LedgerStore, TaxEntryScope } from "./store";
 
 export const OUT_OF_SCOPE = "OUT_OF_SCOPE";
 const STATED_AMOUNT_TYPES: readonly JournalType[] = ["opening", "migration", "reversal"];
@@ -283,14 +283,24 @@ export class PostingEngine {
       // Each settlement's own ID too: the commit checks it isn't already taken.
       settlementIds: [...new Set(settlements.flatMap((x) => (x.releasesSettlementId ? [x.id, x.releasesSettlementId] : [x.id])))],
       depositItemIds: [...new Set(settlements.flatMap((x) => (x.type === "deposit" && x.differenceJournal !== undefined ? [x.debitItemId, x.creditItemId] : [])))].sort(),
-      taxEntryIds: request.taxReturn?.action === "file" ? [...request.taxReturn.taxReturn.entryIds, ...(request.taxReturn.taxReturn.reportedEntryIds ?? [])] : [],
-      taxReturnIds: request.taxReturn ? [request.taxReturn.action === "file" ? request.taxReturn.taxReturn.id : request.taxReturn.returnId] : [],
+      taxEntryIds: [
+        ...(request.taxReturn?.action === "file" ? [...request.taxReturn.taxReturn.entryIds, ...(request.taxReturn.taxReturn.reportedEntryIds ?? [])] : []),
+        // The stored entries that this posting's entries undo, read under the locks.
+        ...(request.taxEntries ?? []).flatMap((x) => x.reverses ?? []),
+      ],
+      // The return itself, and the returns whose credit it carries or settles with it.
+      taxReturnIds: !request.taxReturn ? [] : request.taxReturn.action === "file"
+        ? [request.taxReturn.taxReturn.id, ...(request.taxReturn.taxReturn.carriedReturnIds ?? [])]
+        : [request.taxReturn.returnId, ...(request.taxReturn.carriedReturnIds ?? [])],
       ...(lockAudit ? { auditScopes: [null], commandKey: returnKeyOf(keyScope, request.key) } : {}),
     };
     // A return locks its entity's tax, so it takes the entity's chain lock even when nothing posts.
-    if (request.taxReturn?.action === "file" && !plan.entityIds.includes(request.taxReturn.taxReturn.entityId)) {
-      plan.entityIds = [...plan.entityIds, request.taxReturn.taxReturn.entityId].sort();
+    const returnEntity = request.taxReturn?.action === "file" ? request.taxReturn.taxReturn.entityId : request.taxReturn?.entityId;
+    // So does any posting that writes tax entries: a return being filed counts them under that lock.
+    for (const id of [returnEntity, ...(request.taxEntries ?? []).map((e) => e.entityId)]) {
+      if (id && !plan.entityIds.includes(id)) plan.entityIds = [...plan.entityIds, id].sort();
     }
+    if (request.taxReturn?.action === "file" && request.taxReturn.taxEntryCount !== undefined) plan.taxEntryScopes = [entryScopeOf(request.taxReturn.taxReturn)];
     try {
       return await this.store.commit(plan, (tx) => {
         // The request key goes in first, under a unique constraint.
@@ -348,6 +358,7 @@ export class PostingEngine {
         recheck.push(...checkDifferenceAccounts(tx, snapshot, settlements, opened, ev));
         recheck.push(...checkItemsPastZero(tx, snapshot, settlements, opened));
         recheck.push(...checkTaxEntries(snapshot, request.taxEntries ?? []));
+        const functionalBases = functionalBasesOf(tx, snapshot, request.taxEntries ?? [], recheck);
         const tr = request.taxReturn;
         if (tr?.action === "file") {
           if (tx.taxReturn(tr.taxReturn.id)) recheck.push({ code: "TAX_RETURN_INVALID", message: "That return is already filed" });
@@ -363,15 +374,59 @@ export class PostingEngine {
           for (const id of tr.taxReturn.reportedEntryIds ?? []) {
             if (!tx.taxEntryExists(id)) recheck.push({ code: "TAX_ENTRY_UNKNOWN", message: `Tax entry ${id} doesn't exist` });
             else if (tx.taxEntryEntity(id) !== tr.taxReturn.entityId) recheck.push({ code: "TAX_RETURN_INVALID", message: `Tax entry ${id} belongs to another entity` });
-            else if (tr.taxReturn.authorities.every((a) => tx.reportedTo(id).has(a))) {
-              recheck.push({ code: "TAX_ENTRY_REPORTED", message: "An entry this return reports was reported to its authorities by another return while it was prepared; prepare it again" });
+            else {
+              // Never twice to one authority: the return reports an entry to the authorities it names for it
+              // (all of its own, unless it says fewer), and none of those may have had it.
+              const to = tr.taxReturn.reportedAuthorities?.[id] ?? tr.taxReturn.authorities;
+              if (!to.length || new Set(to).size !== to.length || to.some((a) => !tr.taxReturn.authorities.includes(a))) {
+                recheck.push({ code: "TAX_RETURN_INVALID", message: "A return reports an entry to one or more of its own authorities, each once" });
+              } else if (to.some((a) => tx.reportedTo(id).has(a))) {
+                recheck.push({ code: "TAX_ENTRY_REPORTED", message: "An entry this return reports was reported to one of the same authorities by another return while it was prepared; prepare it again" });
+              }
+            }
+          }
+          if (Object.keys(tr.taxReturn.reportedAuthorities ?? {}).some((id) => !(tr.taxReturn.reportedEntryIds ?? []).includes(id))) {
+            recheck.push({ code: "TAX_RETURN_INVALID", message: "A return names authorities only for entries it reports" });
+          }
+          // Prepared from the tax entries that can join it as they stand now (an approval reaches here later than its proposal).
+          if (tr.taxEntryCount !== undefined && tr.taxEntryCount !== tx.taxEntryCount(entryScopeOf(tr.taxReturn))) {
+            recheck.push({ code: "TAX_RETURN_STALE", message: "Tax entries that join this return have been added since it was prepared; prepare it again and check the figures" });
+          }
+          // A credit carried from an earlier return: owed back, unsettled, for the same registration, carried once.
+          const carried = tr.taxReturn.carriedReturnIds ?? [];
+          if (new Set(carried).size !== carried.length || carried.includes(tr.taxReturn.id)) {
+            recheck.push({ code: "TAX_RETURN_INVALID", message: "A return carries each earlier credit once" });
+          }
+          for (const id of carried) {
+            const c = tx.taxReturn(id);
+            if (!c || c.entityId !== tr.taxReturn.entityId || !sameAuthorities(c.authorities, tr.taxReturn.authorities)) {
+              recheck.push({ code: "TAX_RETURN_INVALID", message: `Return ${id} isn't an earlier return for the same entity and authorities` });
+            } else if (c.status !== "filed" || c.amountDue >= 0n || tx.carriedInto(id)) {
+              recheck.push({ code: "TAX_RETURN_INVALID", message: "A credit this return carries was refunded or carried by another return while it was prepared; prepare it again" });
             }
           }
         } else if (tr?.action === "remit") {
           const r = tx.taxReturn(tr.returnId);
           if (!r || r.status !== "filed") recheck.push({ code: "TAX_RETURN_INVALID", message: r ? "That return is already paid" : "No such return" });
+          else if (tr.entityId !== undefined && tr.entityId !== r.entityId) recheck.push({ code: "TAX_RETURN_INVALID", message: "That return belongs to another entity" });
+          else if (tx.carriedInto(r.id)) recheck.push({ code: "TAX_RETURN_INVALID", message: "That return's credit was carried into a later return, which settles it" });
+          else {
+            // Settling a return settles every return whose credit it carried: the request must name exactly those.
+            const named = new Set(tr.carriedReturnIds ?? []);
+            const chain = carriedChain(tx, r, named);
+            if (chain === undefined || chain.length !== named.size || chain.some((c) => !named.has(c.id))) {
+              recheck.push({ code: "TAX_RETURN_INVALID", message: "The returns settled with this one aren't the ones whose credit it carried; try again" });
+            } else if (chain.some((c) => c.status !== "filed")) {
+              recheck.push({ code: "TAX_RETURN_INVALID", message: "A return whose credit this one carried is already paid" });
+            }
+          }
         }
-        if (recheck.length > 0) return { status: "refused", errors: recheck } as const;
+        if (recheck.length > 0) {
+          // A proposed filing that no longer matches the ledger can never be approved as it is: it
+          // returns to its proposer, which frees its request key so the return can be prepared and filed again.
+          if (proposal && tr?.action === "file" && recheck.some((e) => RETURNS_A_FILING.includes(e.code))) tx.saveProposal({ ...proposal, status: "returned" });
+          return { status: "refused", errors: recheck } as const;
+        }
 
         const postingId = uuidv7();
         const recordedAt = this.now();
@@ -407,11 +462,13 @@ export class PostingEngine {
         // Open items go in before the settlements that pair them.
         for (const item of newItems) tx.addOpenItem(item);
         // The journals are appended above, so item balances already include their lines.
-        if (request.taxReturn?.action === "file") tx.addTaxReturn(request.taxReturn.taxReturn);
-        if (request.taxReturn?.action === "remit") tx.markTaxReturnPaid(request.taxReturn.returnId, postingId);
-        for (const { journal, ...e } of request.taxEntries ?? []) {
-          tx.addTaxEntry({ ...e, postingId, journalId: journal === undefined ? undefined : journalIds[journal] });
+        if (request.taxReturn?.action === "file") tx.addTaxReturn(withReportedAuthorities(request.taxReturn.taxReturn));
+        if (request.taxReturn?.action === "remit") {
+          for (const id of [request.taxReturn.returnId, ...(request.taxReturn.carriedReturnIds ?? [])]) tx.markTaxReturnPaid(id, postingId);
         }
+        (request.taxEntries ?? []).forEach(({ journal, reverses: _reverses, ...e }, i) => {
+          tx.addTaxEntry({ ...e, functionalBase: functionalBases[i], postingId, journalId: journal === undefined ? undefined : journalIds[journal] });
+        });
         for (const { differenceJournal, taxJournal, ...st } of settlements) {
           tx.addSettlement({
             ...st, postingId, recordedAt,
@@ -940,7 +997,7 @@ function validate(s: LedgerSetup, snapshot: Snapshot, principal: Principal, reve
     }
   });
   request.taxEntries.forEach((e, i) => {
-    if (!withinAmountCap(e.base) || !withinAmountCap(e.tax) || !withinAmountCap(e.nonRecoverable ?? 0n)) {
+    if (!withinAmountCap(e.base) || !withinAmountCap(e.tax) || !withinAmountCap(e.nonRecoverable ?? 0n) || !withinAmountCap(e.functionalBase ?? 0n)) {
       errors.push({ code: "AMOUNT_TOO_LARGE", message: `An amount can't be more than ${AMOUNT_MAX} minor units`, field: `taxEntries.${i}` });
     }
     // The rate a tax code gave it, held to the same rule as the code's rates.
@@ -1198,11 +1255,109 @@ function checkTaxEntries(snapshot: Snapshot, entries: readonly TaxEntryDraft[]):
       return;
     }
     const line = snapshot.journals[e.journal]?.lines.find((l) => l.lineNo === e.lineNo);
-    if (!line || line.txAmount !== e.tax || line.taxCode !== e.taxCode) {
+    if (!line || line.txAmount !== e.tax || line.taxCode !== e.taxCode || line.txCurrency !== e.currency) {
       errors.push({ code: "TAX_ENTRY_MISMATCH", message: "A tax entry must match the tax line it records", field: `taxEntries.${i}` });
     }
   });
   return errors;
+}
+
+/**
+ * The return as stored: authorities are listed only for a reported entry
+ * that goes to fewer than all of the return's, in a fixed order, so both
+ * stores hold and give back the same thing.
+ */
+function withReportedAuthorities(r: TaxReturn): TaxReturn {
+  const some = Object.entries(r.reportedAuthorities ?? {}).filter(([, to]) => to.length < r.authorities.length)
+    .map(([id, to]) => [id, [...to].sort()] as const).sort(([a], [b]) => (a < b ? -1 : 1));
+  return { ...r, reportedAuthorities: some.length ? Object.fromEntries(some) : undefined };
+}
+
+/**
+ * Refusals that mean a proposed tax-return filing can never be approved as it stands, not that
+ * something can be fixed and approved: it is out of date, or it names what can't come back (a
+ * carried credit refunded or carried by another return since, a return filed since, a malformed
+ * return). Each frees the key, so the return can be prepared and filed again.
+ */
+const RETURNS_A_FILING: readonly ErrorCode[] = ["TAX_RETURN_STALE", "TAX_ENTRY_FILED", "TAX_ENTRY_REPORTED", "TAX_RETURN_INVALID"];
+
+/** The entries a return is built from (`TaxEntryScope`). */
+function entryScopeOf(r: TaxReturn): TaxEntryScope {
+  return { entityId: r.entityId, to: r.to, authorities: r.authorities };
+}
+
+function sameAuthorities(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((x) => b.includes(x));
+}
+
+/**
+ * The returns whose credit a return carried, directly or through another.
+ * Undefined when the request didn't name one of them: only named returns
+ * are loaded under the lock, so it isn't read.
+ */
+function carriedChain(tx: CommitTx, r: TaxReturn, named: ReadonlySet<Id>): TaxReturn[] | undefined {
+  const out: TaxReturn[] = [];
+  const queue = [...(r.carriedReturnIds ?? [])];
+  for (let id = queue.shift(); id !== undefined; id = queue.shift()) {
+    if (!named.has(id)) return undefined;
+    const c = tx.taxReturn(id);
+    if (!c) return undefined;
+    if (out.some((x) => x.id === c.id)) continue;
+    out.push(c);
+    queue.push(...(c.carriedReturnIds ?? []));
+  }
+  return out;
+}
+
+/**
+ * Each tax entry's base in its entity's own currency, which returns add up
+ * (LED-16, #36 M5). In the entity's currency it is the base.
+ *
+ * An entry that undoes stored entries gets the negation of what they stored,
+ * so the pair cancels exactly. Where one of them was stored before
+ * functional bases were, the caller states what it worked out for it.
+ *
+ * Any other entry is converted at the rate of its own tax line, or, with no
+ * tax line, at the rate of the first rated line in the currency among the
+ * posting's journals, or the day's rate on the tax date. Nothing else may
+ * state a functional base.
+ */
+function functionalBasesOf(tx: CommitTx, snapshot: Snapshot, entries: readonly TaxEntryDraft[], errors: LedgerError[]): bigint[] {
+  return entries.map((e, i) => {
+    const bad = (message: string) => { errors.push({ code: "TAX_ENTRY_MISMATCH", message, field: `taxEntries.${i}` }); return e.base; };
+    const home = tx.entity(e.entityId)?.functionalCurrency;
+    if (!home) return bad("A tax entry names an entity that doesn't exist");
+    const undone = e.reverses?.length ? e.reverses.map((id) => tx.taxEntry(id)) : undefined;
+    if (undone) {
+      if (new Set(e.reverses).size !== undone.length || undone.some((o) => !o || o.entityId !== e.entityId || o.currency !== e.currency || o.taxCode !== e.taxCode)) {
+        return bad("A tax entry can only undo stored entries of the same entity, tax code and currency");
+      }
+      if (sum(undone.map((o) => o!.base)) !== -e.base) return bad("A tax entry that undoes others must carry the negation of their bases");
+    }
+    if (e.currency === home) {
+      return e.functionalBase !== undefined && e.functionalBase !== e.base ? bad(`In ${home}, a tax entry's functional base is its base`) : e.base;
+    }
+    if (undone) {
+      if (undone.every((o) => o!.functionalBase !== undefined)) {
+        const stored = -sum(undone.map((o) => o!.functionalBase!));
+        return e.functionalBase !== undefined && e.functionalBase !== stored ? bad("A tax entry that undoes others takes the negation of the functional bases they stored") : stored;
+      }
+      // An entry from before functional bases were stored: the caller worked out what it stood at.
+      if (e.functionalBase === undefined) return bad("State the functional base of an entry that undoes one stored without it");
+      if (e.functionalBase !== 0n && e.base !== 0n && (e.functionalBase > 0n) !== (e.base > 0n)) return bad("A tax entry's functional base has the sign of its base");
+      return e.functionalBase;
+    }
+    if (e.functionalBase !== undefined) return bad("Only a tax entry that undoes earlier ones states its functional base");
+    const fromScale = tx.currency(e.currency)?.minorScale ?? 2;
+    const toScale = tx.currency(home)?.minorScale ?? 2;
+    const own = e.journal === undefined ? undefined : snapshot.journals[e.journal]?.lines.find((l) => l.lineNo === e.lineNo);
+    if (own?.functionalRate) return convert(e.base, fromScale, own.functionalRate.rate, toScale);
+    // A tax line with stated amounts has no rate of its own: use the one its amounts imply.
+    if (own && own.txAmount !== 0n) return ratio(e.base, own.functionalAmount, own.txAmount);
+    const rate = snapshot.journals.filter((j) => j.entityId === e.entityId).flatMap((j) => j.lines)
+      .find((l) => l.txCurrency === e.currency && l.functionalRate)?.functionalRate ?? tx.rate(e.currency, home, e.taxDate);
+    return rate ? convert(e.base, fromScale, rate.rate, toScale) : bad(`No ${e.currency}→${home} rate to state the tax base in ${home}`);
+  });
 }
 
 /**

@@ -3,7 +3,7 @@
 
 import { randomUUID } from "node:crypto";
 import { afterAll, describe, expect, it } from "vitest";
-import { checkInvariants, verifyChains, type SetupCommand } from "@flexy/ledger";
+import { checkInvariants, verifyChains, type PostingRequest, type SetupCommand } from "@flexy/ledger";
 import { DocumentService, PaymentService, TaxReturnService } from "@flexy/documents";
 import { PgDocumentStore, allocateNumber } from "../src";
 import { DATABASE_URL, newOrg, scratchDatabase, type Org } from "./support";
@@ -40,6 +40,17 @@ class RacyPgStore extends PgDocumentStore {
   override async loadDocument(...args: Parameters<PgDocumentStore["loadDocument"]>): ReturnType<PgDocumentStore["loadDocument"]> {
     await this.fire("loadDocument");
     return super.loadDocument(...args);
+  }
+}
+
+/** A Postgres store where a twin request commits just before this one reads the entity's tax entries (#92). */
+class RacyTaxStore extends PgDocumentStore {
+  before: (() => Promise<unknown>) | undefined = undefined;
+  override async taxEntriesForEntity(...args: Parameters<PgDocumentStore["taxEntriesForEntity"]>): ReturnType<PgDocumentStore["taxEntriesForEntity"]> {
+    const f = this.before;
+    this.before = undefined;
+    if (f) await f();
+    return super.taxEntriesForEntity(...args);
   }
 }
 
@@ -485,6 +496,287 @@ if (!DATABASE_URL) {
       expect(rows[0]!.n).toBe(2);
     });
 
+    it("states return bases in the entity's currency on Postgres: GBP and EUR sales of a GBP entity add up as pounds (#36 M5)", async () => {
+      const o = await newOrg(db.pool);
+      await withParties(o);
+      const vat = randomUUID();
+      const run = async (key: string, command: SetupCommand) => {
+        const r = await o.commands.execute({ key, principalId: o.ids.michael!, command });
+        if (r.status !== "done") throw new Error(JSON.stringify(r));
+      };
+      await run("acct-vat", { type: "account.create", account: { id: vat, code: "2210", name: "VAT payable", type: "liability", statistical: false, activeFrom: "2020-01-01", dimensionRules: {} } });
+      await run("vat", { type: "taxCode.create", code: "VAT20", name: "VAT 20%", kind: "taxable", components: [
+        { id: "vat", name: "VAT", authority: "HMRC", accountId: vat, rates: [{ from: "2026-01-01", rate: "0.2" }], boxes: { base: "6", tax: "1" } }] });
+      await run("zero", { type: "taxCode.create", code: "ZERO", name: "Zero-rated", kind: "zero_rated" });
+      const docs = new PgDocumentStore(db.pool, o.orgId);
+      const service = new DocumentService(docs, o.engine);
+      const returns = new TaxReturnService(docs, o.engine);
+      const invoice = async (currency: string, amount: string, taxCode: string) => {
+        const d = await service.saveDraft({ kind: "invoice", direction: "sales", principalId: o.ids.michael!, header: { entityId: o.ids.uk!, partyId: ids.acme, documentDate: "2026-12-15", currency }, lines: [{ accountId: o.ids.software!, description: "Goods", quantity: "1", unitPrice: amount, taxCode }] });
+        if (d.status !== "saved") throw new Error(JSON.stringify(d));
+        const a = await service.approve(d.documentId, 1, o.ids.michael!);
+        if (a.status !== "saved") throw new Error(JSON.stringify(a));
+        return d.documentId;
+      };
+      const hmrc = async () => {
+        const p = await returns.prepare({ entityId: o.ids.uk!, authorities: ["HMRC"], from: "2026-12-01", to: "2026-12-31" });
+        if (p.status !== "prepared") throw new Error(JSON.stringify(p));
+        return p;
+      };
+      await invoice("GBP", "1000.00", "VAT20");
+      await invoice("EUR", "1000.00", "VAT20"); // 0.8333 on Dec 15
+      const zero = await invoice("EUR", "500.00", "ZERO");
+      const p = await hmrc();
+      expect([p.figures, p.amountDue, p.problems]).toEqual([
+        { "box.1": "36666", "box.6": "183330", "sales.base.taxable": "183330", "sales.base.zero_rated": "41665", "sales.tax.HMRC.vat": "36666" }, 36666n, []]);
+      const stored = async () => (await db.pool.query("select currency, base::text, functional_base::text from tax_entry where org_id = $1 order by currency desc, base", [o.orgId])).rows.map((r) => [String(r.currency), r.base, r.functional_base]);
+      expect(await stored()).toEqual([["GBP", "-100000", "-100000"], ["EUR", "-100000", "-83330"], ["EUR", "-50000", "-41665"]]);
+      // Voiding undoes exactly what was stored.
+      expect((await service.void(zero, 1, o.ids.michael!)).status).toBe("saved");
+      expect((await hmrc()).figures["sales.base.zero_rated"]).toBe("0");
+      expect((await stored()).at(-1)).toEqual(["EUR", "50000", "41665"]);
+      // The database refuses a new entry with no functional base, and one in pounds that isn't its base.
+      const insert = (currency: string, functional: string | null) => db.pool.query(
+        `insert into tax_entry (id, org_id, entity_id, posting_id, tax_code, direction, kind, currency, base, tax, tax_date, functional_base)
+         select gen_random_uuid(), org_id, entity_id, posting_id, tax_code, direction, kind, $2, base, 0, tax_date, $3::bigint from tax_entry where org_id = $1 limit 1`, [o.orgId, currency, functional]);
+      await expect(insert("EUR", null)).rejects.toThrow(/tax_entry_functional_base_stated/);
+      await expect(insert("GBP", "-1")).rejects.toThrow(/TAX_ENTRY_MISMATCH/);
+    });
+
+    it("undoes rows from before 0024 exactly on Postgres: a voided EUR bill and credit note, and a sale unapproved before the migration (review of #70)", async () => {
+      const o = await newOrg(db.pool);
+      await withParties(o);
+      const vat = randomUUID();
+      const run = async (key: string, command: SetupCommand) => {
+        const r = await o.commands.execute({ key, principalId: o.ids.michael!, command });
+        if (r.status !== "done") throw new Error(JSON.stringify(r));
+      };
+      await run("acct-vat", { type: "account.create", account: { id: vat, code: "2210", name: "VAT payable", type: "liability", statistical: false, activeFrom: "2020-01-01", dimensionRules: {} } });
+      await run("vat", { type: "taxCode.create", code: "VAT20", name: "VAT 20%", kind: "taxable", components: [
+        { id: "vat", name: "VAT", authority: "HMRC", accountId: vat, rates: [{ from: "2026-01-01", rate: "0.2" }], boxes: { base: "6", tax: "1" } }] });
+      await run("zero", { type: "taxCode.create", code: "ZERO", name: "Zero-rated", kind: "zero_rated" });
+      const docs = new PgDocumentStore(db.pool, o.orgId);
+      const service = new DocumentService(docs, o.engine);
+      const returns = new TaxReturnService(docs, o.engine);
+      const post = async (kind: "invoice" | "credit_note", direction: "sales" | "purchase", amount: string, taxCode = "VAT20", date = "2026-12-15") => {
+        const d = await service.saveDraft({ kind, direction, principalId: o.ids.michael!, header: { entityId: o.ids.uk!, partyId: direction === "sales" ? ids.acme : ids.paperco, documentDate: date, currency: "EUR" },
+          lines: [{ accountId: direction === "sales" ? o.ids.software! : o.ids.supplies!, description: "Goods", quantity: "1", unitPrice: amount, taxCode }] });
+        if (d.status !== "saved") throw new Error(JSON.stringify(d));
+        const a = await service.approve(d.documentId, 1, o.ids.michael!);
+        if (a.status !== "saved") throw new Error(JSON.stringify(a));
+        return d.documentId;
+      };
+      const figures = async () => {
+        const p = await returns.prepare({ entityId: o.ids.uk!, authorities: ["HMRC"], from: "2026-12-01", to: "2026-12-31" });
+        if (p.status !== "prepared") throw new Error(JSON.stringify(p));
+        return [p.figures, p.problems];
+      };
+      const saved = async (r: Promise<{ status: string }>) => { const x = await r; if (x.status !== "saved") throw new Error(JSON.stringify(x)); };
+      const bill = await post("invoice", "purchase", "600.01");
+      const credit = await post("credit_note", "sales", "100.01");
+      const undone = await post("invoice", "sales", "333.33");
+      await saved(service.unapprove(undone, 1, o.ids.michael!));
+      const zero = await post("invoice", "sales", "300.00", "ZERO", "2026-12-02"); // 0.8350
+      const fresh = await figures();
+      expect(fresh).toEqual([{ "box.1": "-11667", "box.6": "41665", "purchases.base.taxable": "49999", "purchases.tax.HMRC.vat": "-10000", "sales.base.taxable": "-8334", "sales.base.zero_rated": "25050", "sales.tax.HMRC.vat": "-1667" }, []]);
+      // Make them rows from before 0024: no functional base. Only the migration's own role can do this.
+      const stored = (await db.pool.query("select id, functional_base::text as fb from tax_entry where org_id = $1", [o.orgId])).rows;
+      const c = await db.pool.connect();
+      try {
+        await c.query("begin");
+        await c.query("alter table tax_entry drop constraint tax_entry_functional_base_stated");
+        await c.query("set local session_replication_role = replica");
+        await c.query("update tax_entry set functional_base = null where org_id = $1", [o.orgId]);
+        await c.query("set local session_replication_role = origin");
+        await c.query("alter table tax_entry add constraint tax_entry_functional_base_stated check (functional_base is not null) not valid");
+        await c.query("commit");
+      } finally {
+        c.release();
+      }
+      // The return works each old row out to what it would have stored: the same figures, and the old unapproved pair cancels.
+      expect(await figures()).toEqual(fresh);
+      // Voiding and correcting old documents posts, and each reversal stores exactly the negation of its original.
+      await saved(service.void(bill, 1, o.ids.michael!));
+      await saved(service.void(credit, 1, o.ids.michael!));
+      const v = (await docs.loadVersion(zero, 1))!;
+      await saved(service.correct({ documentId: zero, expectedVersion: 1, kind: "invoice", direction: "sales", principalId: o.ids.michael!,
+        header: { ...v.header, documentDate: "2026-12-15" }, lines: [{ accountId: o.ids.software!, description: "Goods", quantity: "1", unitPrice: "300.00", taxCode: "ZERO" }] }));
+      expect((await figures())[0]).toEqual({ "box.1": "0", "box.6": "0", "purchases.base.taxable": "0", "purchases.tax.HMRC.vat": "0", "sales.base.taxable": "0", "sales.base.zero_rated": "24999", "sales.tax.HMRC.vat": "0" });
+      const old = new Map(stored.map((r) => [String(r.id), BigInt(String(r.fb))]));
+      const now = (await db.pool.query("select id, functional_base::text as fb from tax_entry where org_id = $1", [o.orgId])).rows;
+      expect(now.filter((r) => !old.has(String(r.id))).every((r) => r.fb !== null)).toBe(true);
+      // Old rows at what they stood at, plus the new rows: only the corrected zero-rated sale is left, at Dec 15's rate.
+      expect(now.reduce((t, r) => t + (r.fb === null ? old.get(String(r.id))! : BigInt(String(r.fb))), 0n)).toBe(-24999n);
+    });
+
+    it("carries tax owed back into the next return on Postgres, once, and settles both with one remittance; a refund closes another (#36 M3)", async () => {
+      const o = await newOrg(db.pool);
+      await withParties(o);
+      const tax = randomUUID();
+      const run = async (key: string, command: SetupCommand) => {
+        const r = await o.commands.execute({ key, principalId: o.ids.michael!, command });
+        if (r.status !== "done") throw new Error(JSON.stringify(r));
+      };
+      await run("acct-tax", { type: "account.create", account: { id: tax, code: "2200", name: "Sales tax payable", type: "liability", statistical: false, activeFrom: "2020-01-01", dimensionRules: {} } });
+      await run("tc", { type: "taxCode.create", code: "STATE", name: "State", kind: "taxable", components: [
+        { id: "state", name: "State", authority: "State", accountId: tax, rates: [{ from: "2026-01-01", rate: "0.0825" }] }] });
+      const docs = new PgDocumentStore(db.pool, o.orgId);
+      const service = new DocumentService(docs, o.engine);
+      const returns = new TaxReturnService(docs, o.engine);
+      const sell = async (kind: "invoice" | "credit_note", date: string, amount: string) => {
+        const d = await service.saveDraft({ kind, direction: "sales", principalId: o.ids.michael!, header: { entityId: o.ids.us!, partyId: ids.acme, documentDate: date }, lines: [{ accountId: o.ids.software!, description: "Work", quantity: "1", unitPrice: amount, taxCode: "STATE" }] });
+        if (d.status !== "saved") throw new Error(JSON.stringify(d));
+        expect((await service.approve(d.documentId, 1, o.ids.michael!)).status).toBe("saved");
+      };
+      const prep = async (from: string, to: string) => {
+        const p = await returns.prepare({ entityId: o.ids.us!, authorities: ["State"], from, to });
+        if (p.status !== "prepared") throw new Error(JSON.stringify(p));
+        return p;
+      };
+      const file = async (p: Awaited<ReturnType<typeof prep>>) => (await returns.file({ prepared: p, principalId: o.ids.michael!, filedOn: "2026-12-31" })).status;
+      const taxBalance = () => docs.accountBalance(o.ids.us!, tax);
+      const statusOf = async (id: string) => (await docs.loadTaxReturn(id))!.status;
+
+      await sell("credit_note", "2026-12-02", "100.00");
+      const credit = await prep("2026-12-01", "2026-12-05");
+      expect([credit.amountDue, await file(credit), await taxBalance()]).toEqual([-825n, "filed", 825n]);
+      await sell("invoice", "2026-12-07", "1000.00");
+      await sell("invoice", "2026-12-12", "1000.00");
+      // Two returns prepared at once both see the credit; filed at once, only one carries it.
+      const [a, b] = [await prep("2026-12-06", "2026-12-10"), await prep("2026-12-06", "2026-12-15")];
+      expect([a.carried, a.amountDue, b.amountDue]).toEqual([[{ returnId: credit.id, credit: 825n }], 7425n, 15675n]);
+      expect((await Promise.all([file(a), file(b)])).sort()).toEqual(["filed", "refused"]);
+      const { rows } = await db.pool.query("select carried_return_id, return_id from tax_return_carried where org_id = $1", [o.orgId]);
+      expect(rows.length).toBe(1);
+      const winner = String(rows[0]!.return_id) === a.id ? a : b;
+      expect([(await docs.loadTaxReturn(winner.id))!.carriedReturnIds, (await prep("2026-12-16", "2026-12-31")).carried]).toEqual([[credit.id], []]);
+      // The winner's remittance pays its amount due and clears the credit's entries with its own.
+      const remit = await returns.remit({ key: "remit", principalId: o.ids.michael!, returnId: winner.id, date: "2026-12-31", viaAccountId: o.ids.cash! });
+      expect(remit.status).toBe("posted");
+      const [c, w] = [(await docs.loadTaxReturn(credit.id))!, (await docs.loadTaxReturn(winner.id))!];
+      expect([c.status, w.status, c.remittancePostingId === w.remittancePostingId]).toEqual(["paid", "paid", true]);
+      // What is left on the tax account is exactly what no return has settled yet.
+      const rest = await prep("2026-12-06", "2026-12-31");
+      expect([rest.problems, -(await taxBalance())]).toEqual([[], rest.amountDue]);
+
+      // A refund closes a return that is owed back; then there is nothing to carry.
+      expect(await file(rest)).toBe("filed");
+      expect((await returns.remit({ key: "remit-rest", principalId: o.ids.michael!, returnId: rest.id, date: "2026-12-31", viaAccountId: o.ids.cash! })).status).toBe("posted");
+      await sell("credit_note", "2026-12-20", "200.00");
+      const owed = await prep("2026-12-16", "2026-12-31");
+      expect([owed.amountDue, await file(owed)]).toEqual([-1650n, "filed"]);
+      const refund = { key: "refund", principalId: o.ids.michael!, returnId: owed.id, date: "2026-12-31", viaAccountId: o.ids.cash! };
+      const [r1, r2] = await Promise.all([returns.refund(refund), returns.refund({ ...refund, key: "refund-twin" })]);
+      expect([r1.status, r2.status].sort()).toEqual(["posted", "refused"]);
+      // The winner's retry replays its answer.
+      expect(await returns.refund(r1.status === "posted" ? refund : { ...refund, key: "refund-twin" })).toEqual(r1.status === "posted" ? r1 : r2);
+      expect([await statusOf(owed.id), await taxBalance()]).toEqual(["paid", 0n]);
+      const reader = await o.store.reader();
+      const setup = await o.store.setup();
+      expect(checkInvariants(Object.assign(reader, { account: (id: string) => setup.account(id) }))).toEqual([]);
+    });
+
+    it("reports a zero-rated sale once to each authority on Postgres when a combined return and a single one are filed at the same moment (#63)", async () => {
+      const o = await newOrg(db.pool);
+      await withParties(o);
+      const run = async (key: string, command: SetupCommand) => {
+        const r = await o.commands.execute({ key, principalId: o.ids.michael!, command });
+        if (r.status !== "done") throw new Error(JSON.stringify(r));
+      };
+      await run("zero", { type: "taxCode.create", code: "ZERO", name: "Zero-rated", kind: "zero_rated" });
+      const docs = new PgDocumentStore(db.pool, o.orgId);
+      const service = new DocumentService(docs, o.engine);
+      const returns = new TaxReturnService(docs, o.engine);
+      const sell = async (date: string, amount: string) => {
+        const d = await service.saveDraft({ kind: "invoice", direction: "sales", principalId: o.ids.michael!, header: { entityId: o.ids.us!, partyId: ids.acme, documentDate: date }, lines: [{ accountId: o.ids.software!, description: "Export", quantity: "1", unitPrice: amount, taxCode: "ZERO" }] });
+        if (d.status !== "saved") throw new Error(JSON.stringify(d));
+        expect((await service.approve(d.documentId, 1, o.ids.michael!)).status).toBe("saved");
+      };
+      const prep = async (authorities: string[]) => {
+        const p = await returns.prepare({ entityId: o.ids.us!, authorities, from: "2026-12-01", to: "2026-12-10" });
+        if (p.status !== "prepared") throw new Error(JSON.stringify(p));
+        return p;
+      };
+      const file = async (p: Awaited<ReturnType<typeof prep>>) => (await returns.file({ prepared: p, principalId: o.ids.michael!, filedOn: "2026-12-12" })).status;
+      await sell("2026-12-03", "400.00");
+      expect(await file(await prep(["State"]))).toBe("filed");
+      await sell("2026-12-05", "100.00"); // late: no authority has had it
+      // [State, City] reports the first sale to City only and the late one to both; [City] reports both to City.
+      const [combined, city] = [await prep(["State", "City"]), await prep(["City"])];
+      expect(combined.reported.map((l) => [l.entry.base, l.authorities])).toEqual([[-40000n, ["City"]], [-10000n, ["State", "City"]]]);
+      expect([combined.figures["sales.base.zero_rated"], combined.figures["sales.base.zero_rated.State"], combined.figures["sales.base.zero_rated.City"]]).toEqual(["50000", "10000", "50000"]);
+      // Filed at once, both would report to City: one is refused.
+      expect((await Promise.all([file(combined), file(city)])).sort()).toEqual(["filed", "refused"]);
+      // Prepared again, the loser reports only what is still missing, and files.
+      const won = (await docs.loadTaxReturn(combined.id)) ? combined : city;
+      const again = await prep(won === combined ? ["City"] : ["State", "City"]);
+      expect(again.reported.map((l) => [l.entry.base, l.authorities])).toEqual(won === combined ? [] : [[-10000n, ["State"]]]);
+      expect(await file(again)).toBe("filed");
+      // Each sale reached each authority exactly once.
+      const { rows } = await db.pool.query(
+        `select e.base::text as base, r.authority, count(*)::int as n from tax_return_reported r join tax_entry e on e.id = r.entry_id
+          where r.org_id = $1 group by 1, 2 order by 1, 2`, [o.orgId]);
+      expect(rows.map((r) => [r.base, r.authority, r.n])).toEqual([["-10000", "City", 1], ["-10000", "State", 1], ["-40000", "City", 1], ["-40000", "State", 1]]);
+      // The stored return gives back which authorities a partly reported entry went to.
+      const partly = (await docs.loadTaxReturn(won === combined ? combined.id : again.id))!;
+      const [first, late] = combined.reported.map((l) => l.entry.id) as [string, string];
+      expect(partly.reportedAuthorities).toEqual(won === combined ? { [first]: ["City"] } : { [late]: ["State"] });
+    });
+
+    it("carries a credit once on Postgres when two returns that carry it are filed together, and never settles a carried credit alone (review of #76)", async () => {
+      const o = await newOrg(db.pool);
+      await withParties(o);
+      const tax = randomUUID();
+      const run = async (key: string, command: SetupCommand) => {
+        const r = await o.commands.execute({ key, principalId: o.ids.michael!, command });
+        if (r.status !== "done") throw new Error(JSON.stringify(r));
+      };
+      await run("acct-tax", { type: "account.create", account: { id: tax, code: "2200", name: "Sales tax payable", type: "liability", statistical: false, activeFrom: "2020-01-01", dimensionRules: {} } });
+      await run("tc", { type: "taxCode.create", code: "STATE", name: "State", kind: "taxable", components: [
+        { id: "state", name: "State", authority: "State", accountId: tax, rates: [{ from: "2026-01-01", rate: "0.0825" }] }] });
+      const docs = new PgDocumentStore(db.pool, o.orgId);
+      const service = new DocumentService(docs, o.engine);
+      const returns = new TaxReturnService(docs, o.engine);
+      // Each filing waits at the engine until the other gets there: neither has committed when the other prepares again,
+      // so the engine's check under the lock decides, every time.
+      let waiting: (() => void)[] = [];
+      const meet = () => new Promise<void>((resolve) => { waiting.push(resolve); if (waiting.length === 2) { waiting.forEach((f) => f()); waiting = []; } });
+      const gated = new Proxy(o.engine, { get: (t, p) => (p === "submit" ? async (r: PostingRequest) => { await meet(); return t.submit(r); }
+        : typeof Reflect.get(t, p) === "function" ? (Reflect.get(t, p) as (...a: unknown[]) => unknown).bind(t) : Reflect.get(t, p)) });
+      const together = new TaxReturnService(docs, gated);
+      const sell = async (kind: "invoice" | "credit_note", date: string, amount: string) => {
+        const d = await service.saveDraft({ kind, direction: "sales", principalId: o.ids.michael!, header: { entityId: o.ids.us!, partyId: ids.acme, documentDate: date }, lines: [{ accountId: o.ids.software!, description: "Work", quantity: "1", unitPrice: amount, taxCode: "STATE" }] });
+        if (d.status !== "saved") throw new Error(JSON.stringify(d));
+        expect((await service.approve(d.documentId, 1, o.ids.michael!)).status).toBe("saved");
+      };
+      const prep = async (from: string, to: string) => {
+        const p = await returns.prepare({ entityId: o.ids.us!, authorities: ["State"], from, to });
+        if (p.status !== "prepared") throw new Error(JSON.stringify(p));
+        return p;
+      };
+      const codes = (r: { status: string; errors?: { code: string }[] }) => (r.status === "refused" ? r.errors!.map((e) => e.code).join() : r.status);
+
+      await sell("credit_note", "2026-12-02", "100.00");
+      const credit = await prep("2026-12-01", "2026-12-05");
+      expect([credit.amountDue, codes(await returns.file({ prepared: credit, principalId: o.ids.michael!, filedOn: "2026-12-06" }))]).toEqual([-825n, "filed"]);
+      await sell("invoice", "2026-12-12", "1000.00");
+      // A return with no entries of its own and one for a later period both carry the credit; nothing else is shared.
+      const [a, b] = [await prep("2026-12-06", "2026-12-10"), await prep("2026-12-11", "2026-12-15")];
+      expect([a.lines.length, a.carried, a.amountDue, b.carried, b.amountDue]).toEqual([0, [{ returnId: credit.id, credit: 825n }], -825n, [{ returnId: credit.id, credit: 825n }], 7425n]);
+      const both = await Promise.all([a, b].map((p) => together.file({ prepared: p, principalId: o.ids.michael!, filedOn: "2026-12-16" })));
+      expect(both.map(codes).sort()).toEqual(["TAX_RETURN_INVALID", "filed"]);
+      const { rows } = await db.pool.query("select return_id from tax_return_carried where org_id = $1 and carried_return_id = $2", [o.orgId, credit.id]);
+      expect(rows.length).toBe(1);
+
+      // In the engine itself: carrying the credit again, and settling it alone, are refused before anything is written.
+      const raw = (key: string, req: Pick<PostingRequest, "source" | "taxReturn">) => o.engine.submit({ mode: "post", key, principalId: o.ids.michael!, journals: [], ...req });
+      expect(codes(await raw("carry-again", { source: { type: "tax.return.file" }, taxReturn: { action: "file", taxReturn: {
+        id: randomUUID(), entityId: o.ids.us!, authorities: ["State"], from: "2027-01-01", to: "2027-01-31", status: "filed", entryIds: [], carriedReturnIds: [credit.id],
+        amountDue: -825n, figures: {}, filedBy: o.ids.michael!, filedOn: "2027-01-31" } } }))).toBe("TAX_RETURN_INVALID");
+      expect(codes(await raw("settle-alone", { source: { type: "tax.return.remit" }, taxReturn: { action: "remit", returnId: credit.id, entityId: o.ids.us! } }))).toBe("TAX_RETURN_INVALID");
+      expect([(await docs.loadTaxReturn(credit.id))!.status, (await db.pool.query("select 1 from tax_return_carried where org_id = $1", [o.orgId])).rows.length]).toEqual(["filed", 1]);
+    });
+
     it("keeps base groups and reported zero-rated sales on Postgres: State and City file separately, each counting a base once", async () => {
       const o = await newOrg(db.pool);
       await withParties(o);
@@ -535,9 +827,109 @@ if (!DATABASE_URL) {
       if (proposal.status !== "proposed") throw new Error(JSON.stringify(proposal));
       const mine = await returns.file({ prepared: next, principalId: o.ids.michael!, filedOn: "2026-12-21" });
       expect(mine.status === "refused" && [mine.errors.map((e) => e.code), mine.proposalId]).toEqual([["TAX_RETURN_PROPOSED"], proposal.proposalId]);
+      // A sale lands in the period while the proposal waits: approving it is refused as stale, the
+      // proposal returns to the agent, and its key is free for the return as the ledger gives it now (#63).
+      const late = await service.saveDraft({ kind: "invoice", direction: "sales", principalId: o.ids.michael!, header: { entityId: o.ids.us!, partyId: ids.acme, documentDate: "2026-12-15" }, lines: [{ accountId: o.ids.software!, description: "Work", quantity: "1", unitPrice: "200.00", taxCode: "SALES" }] });
+      if (late.status !== "saved") throw new Error(JSON.stringify(late));
+      expect((await service.approve(late.documentId, 1, o.ids.michael!)).status).toBe("saved");
+      expect(codes(await o.engine.approve(proposal.proposalId, o.ids.controller!))).toEqual(["TAX_RETURN_STALE"]);
+      expect((await db.pool.query("select status from proposal where id = $1", [proposal.proposalId])).rows[0]!.status).toBe("returned");
+      expect(await docs.loadTaxReturn(next.id)).toBeUndefined();
+      const fresh = await prep(["State"], "2026-12-11", "2026-12-20");
+      const refiled = await returns.file({ prepared: fresh, principalId: o.ids.michael!, filedOn: "2026-12-21" });
+      expect(refiled.status === "filed" && refiled.taxReturn.amountDue).toBe(1250n);
       let error = "";
       try { await db.owner.query("delete from tax_return_reported where org_id = $1", [o.orgId]); } catch (e) { error = (e as Error).message; }
       expect(error).toMatch(/APPEND_ONLY/);
+    });
+
+    it("answers both of two filings of one prepared return when the first commits while the second prepares it again (#92)", async () => {
+      const o = await newOrg(db.pool);
+      await withParties(o);
+      const tax = randomUUID();
+      const run = async (key: string, command: SetupCommand) => {
+        const r = await o.commands.execute({ key, principalId: o.ids.michael!, command });
+        if (r.status !== "done") throw new Error(JSON.stringify(r));
+      };
+      await run("acct-tax", { type: "account.create", account: { id: tax, code: "2200", name: "Sales tax payable", type: "liability", statistical: false, activeFrom: "2020-01-01", dimensionRules: {} } });
+      await run("tc", { type: "taxCode.create", code: "STATE", name: "State", kind: "taxable", components: [
+        { id: "state", name: "State", authority: "State", accountId: tax, rates: [{ from: "2026-01-01", rate: "0.0625" }] }] });
+      const docs = new PgDocumentStore(db.pool, o.orgId);
+      const service = new DocumentService(docs, o.engine);
+      const returns = new TaxReturnService(docs, o.engine);
+      const d = await service.saveDraft({ kind: "invoice", direction: "sales", principalId: o.ids.michael!, header: { entityId: o.ids.us!, partyId: ids.acme, documentDate: "2026-12-03" }, lines: [{ accountId: o.ids.software!, description: "Work", quantity: "1", unitPrice: "1000.00", taxCode: "STATE" }] });
+      if (d.status !== "saved") throw new Error(JSON.stringify(d));
+      expect((await service.approve(d.documentId, 1, o.ids.michael!)).status).toBe("saved");
+      const p = await returns.prepare({ entityId: o.ids.us!, authorities: ["State"], from: "2026-12-01", to: "2026-12-10" });
+      if (p.status !== "prepared") throw new Error(JSON.stringify(p));
+      const req = { prepared: p, principalId: o.ids.michael!, filedOn: "2026-12-11", reference: "ST-1" };
+      // The second filing has looked and found the return unfiled; the first commits just before it prepares the return again.
+      const racy = new RacyTaxStore(db.pool, o.orgId);
+      let first: Awaited<ReturnType<typeof returns.file>> | undefined;
+      racy.before = async () => { first = await returns.file(req); };
+      const twin = await new TaxReturnService(racy, o.engine).file(req);
+      expect(first!.status).toBe("filed");
+      expect(twin).toEqual(first);
+      // The same moment with another reference isn't a twin: it is told the return is filed, not that its copy is stale.
+      const other = new RacyTaxStore(db.pool, o.orgId);
+      const p2 = await returns.prepare({ entityId: o.ids.us!, authorities: ["State"], from: "2026-12-11", to: "2026-12-20" });
+      if (p2.status !== "prepared") throw new Error(JSON.stringify(p2));
+      other.before = async () => { expect((await returns.file({ ...req, prepared: p2, filedOn: "2026-12-21" })).status).toBe("filed"); };
+      const late = await new TaxReturnService(other, o.engine).file({ ...req, prepared: p2, filedOn: "2026-12-21", reference: "ST-2" });
+      expect(late.status === "refused" && late.errors.map((e) => e.code)).toEqual(["TAX_RETURN_FILED"]);
+      const { rows } = await db.pool.query("select count(*)::int as n from tax_return where org_id = $1", [o.orgId]);
+      expect(rows[0]!.n).toBe(2);
+    });
+
+    it("counts on Postgres only the tax entries that can join an agent's waiting filing (review of #80, S2)", async () => {
+      const o = await newOrg(db.pool);
+      await withParties(o);
+      const tax = randomUUID(), pending = randomUUID();
+      const run = async (key: string, command: SetupCommand) => {
+        const r = await o.commands.execute({ key, principalId: o.ids.michael!, command });
+        if (r.status !== "done") throw new Error(JSON.stringify(r));
+      };
+      await run("acct-tax", { type: "account.create", account: { id: tax, code: "2200", name: "Sales tax payable", type: "liability", statistical: false, activeFrom: "2020-01-01", dimensionRules: {} } });
+      await run("acct-pending", { type: "account.create", account: { id: pending, code: "2201", name: "Sales tax not yet due", type: "liability", statistical: false, activeFrom: "2020-01-01", dimensionRules: {} } });
+      await run("tc-state", { type: "taxCode.create", code: "STATE", name: "State", kind: "taxable", components: [
+        { id: "state", name: "State", authority: "State", accountId: tax, rates: [{ from: "2026-01-01", rate: "0.0625" }] }] });
+      await run("tc-city", { type: "taxCode.create", code: "CITY", name: "City", kind: "taxable", components: [
+        { id: "city", name: "City", authority: "City", accountId: tax, rates: [{ from: "2026-01-01", rate: "0.02" }] }] });
+      await run("tc-later", { type: "taxCode.create", code: "LATER", name: "State, due on payment", kind: "taxable", components: [
+        { id: "state", name: "State", authority: "State", accountId: tax, dueOn: "payment", notYetDueAccountId: pending, rates: [{ from: "2026-01-01", rate: "0.0625" }] }] });
+      const docs = new PgDocumentStore(db.pool, o.orgId);
+      const service = new DocumentService(docs, o.engine);
+      const returns = new TaxReturnService(docs, o.engine);
+      const sell = async (date: string, amount: string, taxCode = "STATE") => {
+        const d = await service.saveDraft({ kind: "invoice", direction: "sales", principalId: o.ids.michael!, header: { entityId: o.ids.us!, partyId: ids.acme, documentDate: date }, lines: [{ accountId: o.ids.software!, description: "Work", quantity: "1", unitPrice: amount, taxCode }] });
+        if (d.status !== "saved") throw new Error(JSON.stringify(d));
+        expect((await service.approve(d.documentId, 1, o.ids.michael!)).status).toBe("saved");
+      };
+      const prep = async (from: string, to: string) => {
+        const p = await returns.prepare({ entityId: o.ids.us!, authorities: ["State"], from, to });
+        if (p.status !== "prepared") throw new Error(JSON.stringify(p));
+        return p;
+      };
+      const propose = async (p: Awaited<ReturnType<typeof prep>>) => {
+        const r = await returns.file({ prepared: p, principalId: o.ids.bot!, filedOn: "2026-12-21" });
+        if (r.status !== "proposed") throw new Error(JSON.stringify(r));
+        return r.proposalId;
+      };
+      const codes = (r: { status: string; errors?: { code: string }[] }) => (r.status === "refused" ? r.errors!.map((e) => e.code) : [r.status]);
+
+      await sell("2026-12-03", "1000.00");
+      const p = await prep("2026-12-01", "2026-12-10");
+      const first = await propose(p);
+      await sell("2026-12-20", "50.00"); // after the period
+      await sell("2026-12-04", "70.00", "CITY"); // another authority's
+      await sell("2026-12-05", "80.00", "LATER"); // State's, but not due until it is paid
+      expect((await prep("2026-12-01", "2026-12-10")).figures).toEqual(p.figures);
+      expect(codes(await o.engine.approve(first, o.ids.controller!))).toEqual(["posted"]);
+      // A sale dated in the filed period joins the next return as an adjustment: that return's waiting filing goes back.
+      const second = await propose(await prep("2026-12-11", "2026-12-20"));
+      await sell("2026-12-06", "10.00");
+      expect(codes(await o.engine.approve(second, o.ids.controller!))).toEqual(["TAX_RETURN_STALE"]);
+      expect((await db.pool.query("select status from proposal where id = $1", [second])).rows[0]!.status).toBe("returned");
     });
 
     it("makes tax due on payment on Postgres, and moves it back when the payment is released", async () => {
