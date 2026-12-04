@@ -6,7 +6,7 @@
 // reverses what the first one posted.
 
 import {
-  abs, convert, normalizeDecimal, parseDecimal, pow10, roundDiv,
+  abs, convert, hashOf, normalizeDecimal, parseDecimal, pow10, roundDiv,
   type DraftJournal, type DraftLine, type Id, type IsoDate, type LedgerError, type LedgerSetup, type OpenItem,
   type PostingEngine, type PostingRequest, type PostingResult, type SettlementDraft, type SettlementType, type TaxEntryDraft,
 } from "@flexy/ledger";
@@ -177,11 +177,74 @@ export class PaymentService {
     private readonly options: PaymentServiceOptions = {},
   ) {}
 
+  // Every keyed request is answered first from its key (LED-12): the checks
+  // below read balances a twin with the same key may already have moved, so
+  // the engine is asked for the key's posting before anything else. The same
+  // intent replays the original answer; another intent is IDEMPOTENCY_CONFLICT.
+
+  /** Records a receipt or payment, and applies it in the same commit when the person picked what it pays. */
+  record(req: MoneyRequest): Promise<MoneyResult> {
+    return this.keyed(intentOf("record", req), req, () => this.recordNow(req));
+  }
+
+  /** Applies a deposit or advance to an invoice or bill (DOC-14). */
+  applyDeposit(req: ApplyDepositRequest): Promise<MoneyResult> {
+    return this.keyed(intentOf("applyDeposit", req), req, () => this.applyDepositNow(req));
+  }
+
+  /** Applies a payment, receipt or credit to an invoice or bill, later than the money arrived. */
+  apply(req: ApplyRequest): Promise<MoneyResult> {
+    return this.keyed(intentOf("apply", req), req, () => this.applyNow(req));
+  }
+
+  /** Settles part of an item with a discount or a write-off. */
+  adjust(req: AdjustRequest): Promise<MoneyResult> {
+    return this.keyed(intentOf("adjust", req), req, () => this.adjustNow(req));
+  }
+
+  /** Undoes a settlement. */
+  release(req: ReleaseRequest): Promise<MoneyResult> {
+    return this.keyed(intentOf("release", req), req, () => this.releaseNow(req));
+  }
+
+  /** Clears an in-transit item against the bank line. */
+  clear(req: ClearRequest): Promise<MoneyResult> {
+    return this.keyed(intentOf("clear", req), req, () => this.clearNow(req));
+  }
+
+  /** A processor's payout matched to its bank line. */
+  payout(req: PayoutRequest): Promise<MoneyResult> {
+    return this.keyed(intentOf("payout", req), req, () => this.payoutNow(req));
+  }
+
+  /** A card receipt reversed by the customer's bank. */
+  chargeback(req: ChargebackRequest): Promise<MoneyResult> {
+    return this.keyed(intentOf("chargeback", req), req, () => this.chargebackNow(req));
+  }
+
+  /** Nets one party's receivables against its payables (DOC-2). */
+  netting(req: NettingRequest): Promise<MoneyResult> {
+    return this.keyed(intentOf("netting", req), req, () => this.nettingNow(req));
+  }
+
+  private async keyed(intent: string, req: { key: string; principalId: Id }, run: () => Promise<MoneyResult>): Promise<MoneyResult> {
+    // Money requests take the principal's key scope.
+    const prior = await this.engine.replayOf(req.principalId, req.key, intent);
+    if (prior) return this.answer(prior, [], []);
+    const r = await run();
+    if (r.status !== "refused") return r;
+    // A twin may have committed between that look and the reads its checks made. Asking
+    // again is exact: only the same intent replays, and any other is a conflict.
+    const twin = await this.engine.replayOf(req.principalId, req.key, intent);
+    return twin ? this.answer(twin, [], []) : r;
+  }
+
+
   /**
    * Records a receipt or payment, and applies it in the same commit when the
    * person picked what it pays ("usually settled at once means one commit").
    */
-  async record(req: MoneyRequest): Promise<MoneyResult> {
+  private async recordNow(req: MoneyRequest): Promise<MoneyResult> {
     const s = await this.store.setup();
     const entity = s.entity(req.entityId);
     const party = s.party(req.partyId);
@@ -279,7 +342,7 @@ export class PaymentService {
       }
     }
 
-    return this.submit({
+    return this.submit(intentOf("record", req), {
       mode: "post", key: req.key, principalId: req.principalId,
       source: { type: `money.${req.direction}`, id: moneyItem.id },
       module: control.controlSubledger === "receivables" || control.controlSubledger?.startsWith("customer_") ? "receivables" : "payables",
@@ -297,7 +360,7 @@ export class PaymentService {
    * decision 5, review finding 16); dated after, the gap is a currency
    * difference, as with any payment.
    */
-  async applyDeposit(req: ApplyDepositRequest): Promise<MoneyResult> {
+  private async applyDepositNow(req: ApplyDepositRequest): Promise<MoneyResult> {
     const s = await this.store.setup();
     const w = await this.workingItems([req.depositItemId, req.targetItemId]);
     const dep = w.get(req.depositItemId);
@@ -345,7 +408,7 @@ export class PaymentService {
     if ("error" in p) return { status: "refused", errors: [p.error] };
     const taxEntries: TaxEntryDraft[] = [];
     p.settlement.taxJournal = await moveTaxDue(this.store, s, target, a, openBefore, "deposit", date, p.settlement.id, journals, taxEntries);
-    return this.submit({
+    return this.submit(intentOf("applyDeposit", req), {
       mode: "post", key: req.key, principalId: req.principalId, source: { type: "settlement.deposit", id: dep.item.id },
       module: moduleOf(target.item), journals, openItems: [moved], settlements: [p.settlement], taxEntries,
     }, [moved.id], [p.settlement.id]);
@@ -368,7 +431,7 @@ export class PaymentService {
   }
 
   /** Applies a payment, receipt or credit to an invoice or bill, later than the money arrived. */
-  async apply(req: ApplyRequest): Promise<MoneyResult> {
+  private async applyNow(req: ApplyRequest): Promise<MoneyResult> {
     const s = await this.store.setup();
     const w = await this.workingItems([req.targetItemId, req.sourceItemId]);
     const target = w.get(req.targetItemId);
@@ -384,14 +447,14 @@ export class PaymentService {
     if ("error" in r) return { status: "refused", errors: [r.error] };
     const taxEntries: TaxEntryDraft[] = [];
     r.settlement.taxJournal = await moveTaxDue(this.store, s, target, a, openBefore, req.type ?? "cash", date, r.settlement.id, journals, taxEntries);
-    return this.submit({
+    return this.submit(intentOf("apply", req), {
       mode: "post", key: req.key, principalId: req.principalId, source: { type: "settlement", id: r.settlement.id },
       module: moduleOf(target.item), journals, settlements: [r.settlement], taxEntries,
     }, [], [r.settlement.id]);
   }
 
   /** Settles part of an item with a discount or a write-off, which posts against an income or expense account. */
-  async adjust(req: AdjustRequest): Promise<MoneyResult> {
+  private async adjustNow(req: AdjustRequest): Promise<MoneyResult> {
     const s = await this.store.setup();
     if (req.type === "write_off" && !req.reason?.trim()) return refusedOne("REASON_REQUIRED", "A write-off needs a reason", "reason");
     if (!s.account(req.accountId)) return refusedOne("ACCOUNT_REQUIRED", "Choose the account it posts to", "accountId");
@@ -409,7 +472,7 @@ export class PaymentService {
     if (req.type === "write_off") {
       await cancelTaxDue(this.store, s, target, a, openBefore, date, `${adj.settlement.id}:cancel`, journals, taxEntries, req.accountId);
     }
-    return this.submit({
+    return this.submit(intentOf("adjust", req), {
       mode: "post", key: req.key, principalId: req.principalId, source: { type: `settlement.${req.type}`, id: adj.settlement.id },
       module: moduleOf(target.item), journals, openItems: [adj.item], settlements: [adj.settlement], taxEntries,
     }, [adj.item.id], [adj.settlement.id]);
@@ -419,7 +482,7 @@ export class PaymentService {
    * Undoes a settlement: a second record with the amounts negated, and a
    * reversal of what the settlement posted, both dated the day it is made.
    */
-  async release(req: ReleaseRequest): Promise<MoneyResult> {
+  private async releaseNow(req: ReleaseRequest): Promise<MoneyResult> {
     const st = await this.store.loadSettlement(req.settlementId);
     if (!st || st.releasesSettlementId) return refusedOne("SETTLEMENT_UNKNOWN", "No such settlement", "settlementId");
     const journals: DraftJournal[] = [];
@@ -430,7 +493,7 @@ export class PaymentService {
       amount: -st.amount, functionalAmount: -st.functionalAmount, date: laterOf(req.date, st.date), releasesSettlementId: st.id,
     };
     const [item] = await this.store.openItems({ ids: [st.debitItemId] });
-    return this.submit({
+    return this.submit(intentOf("release", req), {
       mode: "post", key: req.key, principalId: req.principalId, source: { type: "settlement.release", id: st.id },
       module: item ? moduleOf(item.item) : "gl", journals, settlements: [release], taxEntries,
     }, [], [release.id]);
@@ -440,7 +503,7 @@ export class PaymentService {
    * The bank line arrives for money in transit: clears the in-transit item
    * against the bank, and posts any gap, such as the bank's own rate (example 3).
    */
-  async clear(req: ClearRequest): Promise<MoneyResult> {
+  private async clearNow(req: ClearRequest): Promise<MoneyResult> {
     const s = await this.store.setup();
     const w = (await this.workingItems([req.itemId])).get(req.itemId);
     if (!w || w.item.kind !== "in_transit") return refusedOne("ITEM_UNKNOWN", "That isn't money in transit", "itemId");
@@ -468,7 +531,7 @@ export class PaymentService {
       if (!diff || !s.account(diff)) return refusedOne("ACCOUNT_REQUIRED", "Choose where the difference posts", "differenceAccountId");
       lines.splice(1, 0, { accountId: diff, amount: gap, currency: bankCurrency, partyId: w.item.partyId });
     }
-    return this.submit({
+    return this.submit(intentOf("clear", req), {
       mode: "post", key: req.key, principalId: req.principalId, source: { type: "bank.match", id: w.item.id },
       module: "bank", journals: [{ entityId: w.item.entityId, effectiveDate: laterOf(req.date, w.item.openedOn), lines }],
     }, [], []);
@@ -479,7 +542,7 @@ export class PaymentService {
    * receipt it pays out and every chargeback or fee it deducts clears, the
    * fees post, and the bank takes the rest. It must add up exactly.
    */
-  async payout(req: PayoutRequest): Promise<MoneyResult> {
+  private async payoutNow(req: PayoutRequest): Promise<MoneyResult> {
     const s = await this.store.setup();
     const entity = s.entity(req.entityId);
     const bank = s.account(req.bankAccountId);
@@ -507,7 +570,7 @@ export class PaymentService {
     if (fees > 0n) lines.push({ accountId: req.feeAccountId!, amount: fees });
     for (const x of w.values()) lines.push({ accountId: x.item.controlAccountId, amount: -x.tx, partyId: x.item.partyId, subledgerRecordId: x.item.id });
     const date = laterOf(req.date, ...[...w.values()].map((x) => x.item.openedOn));
-    return this.submit({
+    return this.submit(intentOf("payout", req), {
       mode: "post", key: req.key, principalId: req.principalId, source: { type: "bank.payout" }, module: "bank",
       journals: [{ entityId: entity.id, effectiveDate: date, description: "Processor payout", lines }],
     }, [], []);
@@ -518,7 +581,7 @@ export class PaymentService {
    * settlements release, so what it paid reopens with its original due date;
    * the processor takes the money back out of transit, with any fee.
    */
-  async chargeback(req: ChargebackRequest): Promise<MoneyResult> {
+  private async chargebackNow(req: ChargebackRequest): Promise<MoneyResult> {
     const s = await this.store.setup();
     const receipt = (await this.workingItems([req.receiptItemId])).get(req.receiptItemId);
     if (!receipt || receipt.item.kind !== "receipt") return refusedOne("ITEM_UNKNOWN", "That isn't a receipt", "receiptItemId");
@@ -566,7 +629,7 @@ export class PaymentService {
         ],
       });
     }
-    return this.submit({
+    return this.submit(intentOf("chargeback", req), {
       mode: "post", key: req.key, principalId: req.principalId, source: { type: "money.chargeback", id: receipt.item.id },
       module: moduleOf(receipt.item), journals, openItems: items, settlements, taxEntries,
     }, items.map((x) => x.id), settlements.map((x) => x.id));
@@ -577,7 +640,7 @@ export class PaymentService {
    * in one currency; posts a debit to payables and a credit to receivables,
    * and settles every item listed. Routes for approval like a payment.
    */
-  async netting(req: NettingRequest): Promise<MoneyResult> {
+  private async nettingNow(req: NettingRequest): Promise<MoneyResult> {
     const s = await this.store.setup();
     const party = s.party(req.partyId);
     const customer = party?.roles.find((r) => r.role === "customer");
@@ -630,7 +693,7 @@ export class PaymentService {
       p.settlement.taxJournal = await moveTaxDue(this.store, s, r.w!, a, openBefore, "netting", p.settlement.date, p.settlement.id, journals, taxEntries);
       settlements.push(p.settlement);
     }
-    return this.submit({
+    return this.submit(intentOf("netting", req), {
       mode: "post", key: req.key, principalId: req.principalId, source: { type: "netting", id: arItem.id }, module: "receivables",
       journals, openItems: [arItem, apItem], settlements, taxEntries,
     }, [arItem.id, apItem.id], settlements.map((x) => x.id));
@@ -642,13 +705,21 @@ export class PaymentService {
     return new Map(rows.map((r) => [r.item.id, { item: r.item, tx: r.open, functional: r.openFunctional }]));
   }
 
-  private async submit(request: PostingRequest, itemIds: Id[], settlementIds: Id[]): Promise<MoneyResult> {
-    const r: PostingResult = await this.engine.submit(request);
-    if (r.status === "posted") return { status: "posted", itemIds, settlementIds, journalIds: [...r.journalIds] };
+  private async submit(intent: string, request: PostingRequest, itemIds: Id[], settlementIds: Id[]): Promise<MoneyResult> {
+    const r: PostingResult = await this.engine.submit({ ...request, intentHash: intent, response: { itemIds, settlementIds } });
+    return this.answer(r, itemIds, settlementIds);
+  }
+
+  /** The engine's result as the service's answer; a replay answers exactly what the original did. */
+  private answer(r: PostingResult, itemIds: Id[], settlementIds: Id[]): MoneyResult {
+    if (r.status === "posted") {
+      return { status: "posted", itemIds: [...(r.response?.itemIds ?? itemIds)], settlementIds: [...(r.response?.settlementIds ?? settlementIds)], journalIds: [...r.journalIds] };
+    }
     if (r.status === "proposed") return { status: "proposed", proposalId: r.proposalId };
     if (r.status === "refused") return { status: "refused", errors: r.errors.map((e: LedgerError) => ({ code: e.code, message: e.message, field: e.field })) };
     return refusedOne("POSTING_REFUSED", "Nothing was posted");
   }
+
 }
 
 // ---------------------------------------------------------------------------
@@ -746,6 +817,11 @@ function adjustment(
 }
 
 // ---------------------------------------------------------------------------
+
+/** What the caller asked for, as a hash: the method and its request, nothing read from the ledger. */
+export function intentOf(method: string, req: unknown): string {
+  return hashOf({ method: `payments.${method}`, req });
+}
 
 function refusedOne(code: string, message: string, field?: string): MoneyResult {
   return { status: "refused", errors: [{ code, message, field }] };
