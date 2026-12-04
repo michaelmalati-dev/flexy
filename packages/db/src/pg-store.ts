@@ -574,7 +574,7 @@ async function loadPosting(c: SqlClient, orgId: Id, keyScope: string, key: strin
   return {
     id: str(r.id), keyScope: str(r.key_scope), key: str(r.request_key), requestHash: str(r.request_hash),
     principalId: str(r.principal_id), journalIds: (r.result as { journalIds: string[] }).journalIds,
-    committedAt: str(r.committed_at),
+    committedAt: str(r.committed_at), response: (r.result as { response?: PostingRecord["response"] }).response,
   };
 }
 
@@ -582,7 +582,7 @@ async function insertPosting(c: SqlClient, orgId: Id, p: PostingRecord): Promise
   await c.query(
     `insert into posting (id, org_id, key_scope, request_key, request_hash, principal_id, committed_at, result)
      values ($1, $2, $3, $4, $5, $6, $7, $8)`,
-    [p.id, orgId, p.keyScope, p.key, p.requestHash, p.principalId, p.committedAt, JSON.stringify({ journalIds: p.journalIds })]);
+    [p.id, orgId, p.keyScope, p.key, p.requestHash, p.principalId, p.committedAt, JSON.stringify({ journalIds: p.journalIds, response: p.response })]);
 }
 
 const PROPOSAL_SELECT = `select id, key_scope, request_key, request_hash, request::text as request, snapshot_hash,

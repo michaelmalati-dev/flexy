@@ -178,7 +178,7 @@ export class PostingEngine {
       if (posted.requestHash !== requestHash) {
         return refused({ code: "IDEMPOTENCY_CONFLICT", message: "This request key was used for different content" });
       }
-      return { status: "posted", postingId: posted.id, journalIds: posted.journalIds, token: "", replay: true };
+      return { status: "posted", postingId: posted.id, journalIds: posted.journalIds, token: "", replay: true, response: posted.response };
     }
     const proposal = await this.store.loadProposalByKey(keyScope, key);
     if (proposal) {
@@ -188,6 +188,15 @@ export class PostingEngine {
       return { status: "proposed", proposalId: proposal.id, token: proposal.snapshotHash, replay: true };
     }
     return undefined;
+  }
+
+  /**
+   * What a request key already holds for this intent (LED-12): its replay, a
+   * conflict if the key was used for another intent, or nothing. Services call
+   * this before their own checks, which read state a twin may have moved.
+   */
+  async replayOf(keyScope: string, key: string, intentHash: string): Promise<PostingResult | undefined> {
+    return this.replay(keyScope, key, intentRequestHash(intentHash));
   }
 
   /**
@@ -247,7 +256,7 @@ export class PostingEngine {
           if (existing.requestHash !== requestHash) {
             return refused({ code: "IDEMPOTENCY_CONFLICT", message: "This request key was used for different content" });
           }
-          return { status: "posted", postingId: existing.id, journalIds: existing.journalIds, token, replay: true } as const;
+          return { status: "posted", postingId: existing.id, journalIds: existing.journalIds, token, replay: true, response: existing.response } as const;
         }
 
         // Repeat every state-dependent check under the locks.
@@ -293,7 +302,7 @@ export class PostingEngine {
         const recordedAt = this.now();
         const postingGroupId = snapshot.journals.length > 1 ? postingId : undefined;
         const journalIds: Id[] = [];
-        tx.insertPosting({ id: postingId, keyScope, key: request.key, requestHash, principalId: postedBy, journalIds, committedAt: recordedAt });
+        tx.insertPosting({ id: postingId, keyScope, key: request.key, requestHash, principalId: postedBy, journalIds, committedAt: recordedAt, response: request.response });
         for (const sj of snapshot.journals) {
           const head = tx.chainHead(sj.entityId);
           const id = uuidv7();
@@ -337,7 +346,7 @@ export class PostingEngine {
           const own = ev.documentJournals ? ev.documentJournals.map((i) => journalIds[i]!).filter(Boolean) : journalIds;
           tx.setDocumentState({ ...doc, status: ev.status, number, journalIds: own, eventCount: doc.eventCount + 1, version: ev.version?.number ?? doc.version });
         }
-        return { status: "posted", postingId, journalIds, token, replay: false, number } as const;
+        return { status: "posted", postingId, journalIds, token, replay: false, number, response: request.response } as const;
       });
     } catch (e) {
       // A concurrent request with the same key, or a second reversal, lost the race.
@@ -862,8 +871,14 @@ function uuidFromHash(hex: string): string {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
 }
 
+function intentRequestHash(intentHash: string): string {
+  return hashOf({ intentHash });
+}
+
 /** The request's content, without mode or token, so validate→post keeps one key. */
 export function requestHashOf(request: PostingRequest): string {
+  // A service's intent stands for the request: what it builds depends on state that moves.
+  if (request.intentHash !== undefined) return intentRequestHash(request.intentHash);
   const { mode: _mode, token: _token, ...content } = request;
   return hashOf(content);
 }
