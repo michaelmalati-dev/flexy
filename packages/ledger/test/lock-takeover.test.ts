@@ -5,7 +5,7 @@
 
 import { describe, expect, it } from "vitest";
 import { CommandEngine, verifyAuditChains, type CommandResult, type SetupCommand } from "../src";
-import { BOT, CLERK, CONTROLLER, DEC, MICHAEL, US, setup } from "./fixtures";
+import { BOT, CLERK, CONTROLLER, DEC, MICHAEL, TAXADJ, UK, US, setup } from "./fixtures";
 
 const BASE = "layer-base";
 function codes(r: CommandResult): string[] {
@@ -76,7 +76,7 @@ describe("period.reassignLock (CLS-2)", () => {
     await cmd(close(), CONTROLLER);
     store.addPrincipal({ id: "p-norole", kind: "person", name: "No role", roles: [] });
     expect(codes(await cmd(take("p-norole")))).toEqual(["NOT_AUTHORIZED"]);
-    expect(codes(await cmd(take(BOT)))).toEqual(["PRINCIPAL_UNKNOWN"]);
+    expect(codes(await cmd(take(BOT)))).toEqual(["LOCK_HOLDER_NOT_PERSON"]); // it exists, but can't hold a lock (#98)
     expect(codes(await cmd(take("p-nobody")))).toEqual(["PRINCIPAL_UNKNOWN"]);
     expect(codes(await cmd(take("")))).toEqual(["PRINCIPAL_UNKNOWN"]);
     expect(codes(await cmd(take(CONTROLLER)))).toEqual(["LOCK_HOLDER_UNCHANGED"]);
@@ -141,5 +141,77 @@ describe("period.reassignLock (CLS-2)", () => {
     const nov = { ...take("p-new"), periodId: "cal:2026:11" } as SetupCommand;
     expect((await s.cmd(nov)).status).toBe("done");
     expect(s.store.periodLockHolder(US, "cal:2026:11", "gl", BASE)).toBe("p-new");
+  });
+
+  // ---- Follow-ups from the review of #89 (#98) ----
+  it("answers IDEMPOTENCY_CONFLICT when a takeover's key comes back with another reason or another new holder", async () => {
+    const s = world();
+    const commands = new CommandEngine(s.store);
+    await s.cmd(close(), CONTROLLER);
+    expect((await commands.execute({ key: "take-1", principalId: MICHAEL, command: take("p-new") })).status).toBe("done");
+    expect(codes(await commands.execute({ key: "take-1", principalId: MICHAEL, command: take("p-new", "Another reason") }))).toEqual(["IDEMPOTENCY_CONFLICT"]);
+    expect(codes(await commands.execute({ key: "take-1", principalId: MICHAEL, command: take(CLERK) }))).toEqual(["IDEMPOTENCY_CONFLICT"]);
+    expect(s.store.periodLockHolder(US, DEC, "gl", BASE)).toBe("p-new");
+    expect(s.store.allAuditEntries().filter((e) => e.command === "period.reassignLock")).toHaveLength(1);
+  });
+
+  it("keeps the reason trimmed in the audit entry", async () => {
+    const { store, cmd } = world();
+    await cmd(close(), CONTROLLER);
+    expect((await cmd(take("p-new", "  The controller has left \n"))).status).toBe("done");
+    expect(store.allAuditEntries().at(-1)!.newValue).toEqual({ status: "closed", lockHolderId: "p-new", reason: "The controller has left" });
+  });
+
+  it("refuses a reason with no visible characters, and takes one with some", async () => {
+    const { store, cmd } = world();
+    await cmd(close(), CONTROLLER);
+    // A zero-width space; joiners and a byte-order mark among spaces; a word joiner and a soft hyphen; a Hangul filler; a Mongolian vowel separator.
+    for (const reason of ["\u200b", " \u200b\u200d\ufeff ", "\u2060\u00ad", "\u3164", "\u180e"]) {
+      const r = await cmd(take("p-new", reason));
+      expect([JSON.stringify(reason), codes(r), r.status === "refused" ? r.errors[0]!.field : undefined]).toEqual([JSON.stringify(reason), ["REASON_REQUIRED"], "reason"]);
+    }
+    expect(store.periodLockHolder(US, DEC, "gl", BASE)).toBe(CONTROLLER);
+    expect((await cmd(take("p-new", "\u200bLeft\u200b"))).status).toBe("done");
+  });
+
+  it("refuses an admin that is an app, an API client, a rule or a system job, and an admin AI agent", async () => {
+    const { store, cmd } = world();
+    await cmd(close(), CONTROLLER);
+    for (const kind of ["app", "api_client", "rule", "system_job"] as const) {
+      store.addPrincipal({ id: `admin-${kind}`, kind, name: `Admin ${kind}`, roles: ["admin", "close_periods"] });
+      expect([kind, codes(await cmd(take("p-new"), `admin-${kind}`))]).toEqual([kind, ["NOT_AUTHORIZED"]]);
+    }
+    store.addPrincipal({ id: "admin-agent", kind: "ai_agent", name: "Admin agent", ownerPrincipalId: MICHAEL, roles: ["admin"] });
+    expect(codes(await cmd(take("p-new"), "admin-agent"))).toEqual(["AI_PROPOSE_ONLY"]);
+    expect([store.periodLockHolder(US, DEC, "gl", BASE), store.allAuditEntries().filter((e) => e.command === "period.reassignLock")]).toEqual([CONTROLLER, []]);
+  });
+
+  it("tells a close or a takeover that names an app or an agent that it can't hold a lock, and one that names nobody that it's unknown", async () => {
+    const { store, cmd } = world();
+    store.addPrincipal({ id: "app-sync", kind: "app", name: "Sync app", roles: ["close_periods", "admin"] });
+    for (const holder of ["app-sync", BOT]) expect(codes(await cmd(close(holder), CONTROLLER))).toEqual(["LOCK_HOLDER_NOT_PERSON"]);
+    expect(codes(await cmd(close("p-nobody"), CONTROLLER))).toEqual(["PRINCIPAL_UNKNOWN"]);
+    expect(store.periodStatus(US, DEC, "gl", BASE)).toBe("open");
+    await cmd(close(), CONTROLLER);
+    for (const holder of ["app-sync", BOT]) expect(codes(await cmd(take(holder)))).toEqual(["LOCK_HOLDER_NOT_PERSON"]);
+    expect(codes(await cmd(take("p-nobody")))).toEqual(["PRINCIPAL_UNKNOWN"]);
+    expect(store.periodLockHolder(US, DEC, "gl", BASE)).toBe(CONTROLLER);
+  });
+
+  it("leaves every other module, entity and layer as it was: status, holder and epoch", async () => {
+    const { store, cmd } = world();
+    // Receivables closes first, under its own holder; the UK's ledger and the US tax layer close under theirs.
+    expect((await cmd({ type: "period.setStatus", ...target, module: "receivables", status: "closed" }, CLERK)).status).toBe("done");
+    expect((await cmd({ type: "period.setStatus", entityId: UK, periodId: DEC, module: "gl", status: "closed" }, CLERK)).status).toBe("done");
+    expect((await cmd({ type: "period.setStatus", ...target, layerId: TAXADJ, status: "closed" }, CLERK)).status).toBe("done");
+    expect((await cmd(close(), CONTROLLER)).status).toBe("done");
+    const others = [[US, "receivables", BASE], [UK, "gl", BASE], [US, "gl", TAXADJ], [UK, "receivables", BASE], [US, "payables", BASE]] as const;
+    const state = () => others.map(([e, m, l]) => [e, m, l, store.periodStatus(e, DEC, m, l), store.periodLockHolder(e, DEC, m, l), store.periodLockEpoch(e, DEC, m, l)]);
+    const before = state();
+    expect(before.slice(0, 3).map((x) => [x[3], x[4]])).toEqual([["closed", CLERK], ["closed", CLERK], ["closed", CLERK]]);
+    const epoch = store.periodLockEpoch(US, DEC, "gl", BASE);
+    expect((await cmd(take("p-new"))).status).toBe("done");
+    expect(state()).toEqual(before);
+    expect([store.periodStatus(US, DEC, "gl", BASE), store.periodLockHolder(US, DEC, "gl", BASE), store.periodLockEpoch(US, DEC, "gl", BASE)]).toEqual(["closed", "p-new", epoch + 1]);
   });
 });
