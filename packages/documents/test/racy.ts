@@ -7,9 +7,9 @@ import { InMemoryDocumentStore } from "../src";
 type Hook = () => Promise<unknown>;
 
 export class RacyStore extends InMemoryDocumentStore {
-  before: { openItems?: Hook | undefined; loadDocument?: Hook | undefined } = {};
+  before: { openItems?: Hook | undefined; loadDocument?: Hook | undefined; loadTaxReturn?: Hook | undefined } = {};
 
-  private async fire(name: "openItems" | "loadDocument") {
+  private async fire(name: "openItems" | "loadDocument" | "loadTaxReturn") {
     const f = this.before[name];
     this.before[name] = undefined;
     if (f) await f();
@@ -23,5 +23,10 @@ export class RacyStore extends InMemoryDocumentStore {
   override async loadDocument(...args: Parameters<InMemoryDocumentStore["loadDocument"]>) {
     await this.fire("loadDocument");
     return super.loadDocument(...args);
+  }
+
+  override async loadTaxReturn(...args: Parameters<InMemoryDocumentStore["loadTaxReturn"]>) {
+    await this.fire("loadTaxReturn");
+    return super.loadTaxReturn(...args);
   }
 }

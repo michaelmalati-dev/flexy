@@ -5,10 +5,10 @@
 // left behind. Each test lets the twin commit at that exact moment.
 
 import { describe, expect, it } from "vitest";
-import { checkInvariants } from "@flexy/ledger";
-import { DocumentService, PaymentService, type DocumentResult, type MoneyResult } from "../src";
+import { checkInvariants, type SetupCommand } from "@flexy/ledger";
+import { DocumentService, PaymentService, TaxReturnService, type DocumentResult, type MoneyResult } from "../src";
 import { A, MICHAEL, US } from "../../ledger/test/fixtures";
-import { ACME, FEES, FX, RECEIPTS_TRANSIT, world } from "./world";
+import { ACME, FEES, FX, PAPERCO, RECEIPTS_TRANSIT, TRANSIT, world } from "./world";
 import { RacyStore } from "./racy";
 
 const show = (x: unknown) => JSON.stringify(x, (_, v) => (typeof v === "bigint" ? String(v) : v));
@@ -21,7 +21,7 @@ async function racy() {
   const service = new DocumentService(docs, w.engine, { now: () => "2026-12-03T20:00:00.000Z", realizedFxAccountId: FX });
   const payments = new PaymentService(docs, w.engine, { realizedFxAccountId: FX });
   /** Runs `call` twice; the first run commits just before the second one's next `read`. */
-  async function twins<T>(read: "openItems" | "loadDocument", call: () => Promise<T>): Promise<[T, T]> {
+  async function twins<T>(read: "openItems" | "loadDocument" | "loadTaxReturn", call: () => Promise<T>): Promise<[T, T]> {
     let first: T | undefined;
     docs.before[read] = async () => { first = await call(); };
     const second = await call();
@@ -67,12 +67,25 @@ describe("money: a retry whose twin committed first replays it", () => {
     expect(b).toEqual(posted(a));
   });
 
-  it("payout: a processor payout", async () => {
+  it("payout and chargeback: a processor payout and a card chargeback", async () => {
     const w = await racy();
     const inv = await invoice(w);
     const card = posted(await receive(w, "card", "500.00", [{ itemId: inv.item, amount: "500.00" }], RECEIPTS_TRANSIT));
     const [p1, p2] = await w.twins("openItems", () => w.payments.payout({ key: "po", principalId: MICHAEL, entityId: US, itemIds: [card.itemIds[1]!], bankAccountId: A.cash, bankAmount: "490.00", fees: "10.00", feeAccountId: FEES, date: "2026-12-06" }));
     expect(p2).toEqual(posted(p1));
+    const [c1, c2] = await w.twins("openItems", () => w.payments.chargeback({ key: "cb", principalId: MICHAEL, receiptItemId: card.itemIds[0]!, transitAccountId: RECEIPTS_TRANSIT, date: "2026-12-20" }));
+    expect(c2).toEqual(posted(c1));
+    expect(w.store.itemBalance(inv.item).tx).toBe(50000n);
+    expect(checkInvariants(w.store)).toEqual([]);
+  });
+
+  it("clear: a bank line, raced and retried later", async () => {
+    const w = await racy();
+    const refund = posted(await w.payments.record({ key: "refund", principalId: MICHAEL, entityId: US, partyId: PAPERCO, role: "supplier", direction: "out", date: "2026-12-10", currency: "USD", amount: "50.00", via: { accountId: TRANSIT } }));
+    const clear = () => w.payments.clear({ key: "bank", principalId: MICHAEL, itemId: refund.itemIds[1]!, bankAccountId: A.cash, bankAmount: "50.00", date: "2026-12-11" });
+    const [k1, k2] = await w.twins("openItems", clear);
+    expect(k2).toEqual(posted(k1));
+    expect(await clear()).toEqual(k1);
 
     expect(checkInvariants(w.store)).toEqual([]);
   });
@@ -83,6 +96,29 @@ describe("money: a retry whose twin committed first replays it", () => {
     posted(await receive(w, "pay", "500.00", [{ itemId: inv.item, amount: "500.00" }]));
     const again = await w.payments.adjust({ key: "pay", principalId: MICHAEL, itemId: inv.item, amount: "1.00", type: "write_off", accountId: A.supplies, reason: "x", date: "2026-12-06" });
     expect(again.status).toBe("refused");
+  });
+});
+
+describe("tax: a retry whose twin committed first replays it", () => {
+  it("remit: the remittance of a filed return", async () => {
+    const w = await racy();
+    const TAX = "acct-2200";
+    const run = async (command: SetupCommand) => { const r = await w.cmd(command); if (r.status !== "done") throw new Error(show(r)); };
+    await run({ type: "account.create", account: { id: TAX, code: "2200", name: "Sales tax payable", type: "liability", statistical: false, activeFrom: "2020-01-01", dimensionRules: {} } });
+    await run({ type: "taxCode.create", code: "SALES", name: "Sales tax", kind: "taxable", components: [{ id: "state", name: "State", authority: "State", accountId: TAX, rates: [{ from: "2026-01-01", rate: "0.0625" }] }] });
+    const d = saved(await w.service.saveDraft({ kind: "invoice", direction: "sales", principalId: MICHAEL, header: { entityId: US, partyId: ACME, documentDate: "2026-12-02" }, lines: [{ accountId: A.software, description: "Goods", quantity: "1", unitPrice: "1000.00", taxCode: "SALES" }] }));
+    saved(await w.service.approve(d.documentId, 1, MICHAEL));
+    const returns = new TaxReturnService(w.docs, w.engine);
+    const p = await returns.prepare({ entityId: US, authorities: ["State"], from: "2026-12-01", to: "2026-12-10" });
+    if (p.status !== "prepared") throw new Error(show(p));
+    // Filing reads nothing before the engine, so the engine's own replay answers a retry.
+    const file = () => returns.file({ prepared: p, principalId: MICHAEL, filedOn: "2026-12-11" });
+    expect([(await file()).status, (await file()).status]).toEqual(["filed", "filed"]);
+    const remit = () => returns.remit({ key: "remit", principalId: MICHAEL, returnId: p.id, date: "2026-12-12", viaAccountId: A.cash });
+    const [r1, r2] = await w.twins("loadTaxReturn", remit);
+    expect(r1.status).toBe("posted");
+    expect(r2).toEqual(r1);
+    expect(await remit()).toEqual(r1);
   });
 });
 

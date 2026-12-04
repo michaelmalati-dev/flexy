@@ -120,6 +120,18 @@ export class TaxReturnService {
    * allowance, which is other income (the design's example).
    */
   async remit(req: RemitRequest): Promise<TaxResultOf<{ status: "posted"; journalIds: Id[] }>> {
+    const r = await this.remitNow(req);
+    if (r.status !== "refused" || this.fromEngine.has(r)) return r;
+    // A retry whose twin paid the return first (LED-12): answer with the twin's remittance.
+    const twin = await this.store.postingByKey(req.principalId, req.key);
+    if (!twin || twin.principalId !== req.principalId || twin.source?.type !== "tax.return.remit" || twin.source.id !== req.returnId) return r;
+    return { status: "posted", journalIds: [...twin.journalIds] };
+  }
+
+  /** Engine refusals, which stand even when the key already posted. */
+  private readonly fromEngine = new WeakSet<object>();
+
+  private async remitNow(req: RemitRequest): Promise<TaxResultOf<{ status: "posted"; journalIds: Id[] }>> {
     const s = await this.store.setup();
     const ret = await this.store.loadTaxReturn(req.returnId);
     if (!ret) return refused("TAX_RETURN_INVALID", "No such return", "returnId");
@@ -168,7 +180,9 @@ export class TaxReturnService {
     });
     if (r.status === "posted") return { status: "posted", journalIds: [...r.journalIds] };
     if (r.status === "proposed") return { status: "proposed", proposalId: r.proposalId };
-    return { status: "refused", errors: r.status === "refused" ? r.errors.map((e) => ({ code: e.code, message: e.message })) : [] };
+    const out = { status: "refused" as const, errors: r.status === "refused" ? r.errors.map((e) => ({ code: e.code, message: e.message })) : [] };
+    this.fromEngine.add(out);
+    return out;
   }
 
   private async functionalTax(e: TaxEntry): Promise<bigint> {
