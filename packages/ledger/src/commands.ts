@@ -6,7 +6,7 @@
 
 import { canonicalJson, hashOf, sha256Hex, uuidv7 } from "./canonical";
 import type {
-  Account, AuditEntry, Entity, Party, FiscalCalendar, FiscalPeriod, ReopenRequest, CommandError, CommandRequest, CommandResult, Id, IsoDate, MileageRate, MileageUnit, PeriodStatus, Principal,
+  Account, AuditEntry, Entity, Party, PartyRole, FiscalCalendar, FiscalPeriod, ReopenRequest, CommandError, CommandRequest, CommandResult, Id, IsoDate, MileageRate, MileageUnit, PeriodStatus, Principal,
   SetupChange, SetupCommand, TaxCode, TaxComponent,
 } from "./model";
 import { EMPLOYEE_CLAIMS_SUBLEDGER } from "./model";
@@ -14,6 +14,7 @@ import { standingMileageRates } from "./mileage";
 import { isFraction, normalizeDecimal, parseDecimal, RATE_MAX_SCALE, rateProblem } from "./money";
 import { checkPartyDetails } from "./party-contacts";
 import { buildMonthlyCalendar, buildWeekCalendar } from "./setup";
+import { isStorableText } from "./text";
 import type { CommitPlan, CommitTx, LedgerSetup, LedgerStore } from "./store";
 
 /** Who may change setup in M1. Full permission keys arrive with M3 (CTL-1). */
@@ -45,6 +46,8 @@ const ROLE_FOR: Record<SetupCommand["type"], string | null> = {
   "principal.setRoles": "manage_access",
   "party.create": "manage_parties",
   "party.update": "manage_parties",
+  // Who signs in as an employee is access, not party setup: an organization can keep the two apart (CTL-4).
+  "party.setSignIn": "manage_access",
   "item.create": "manage_items",
   "item.update": "manage_items",
 };
@@ -428,7 +431,10 @@ function decide(s: LedgerSetup, c: SetupCommand, actorId: Id, today: IsoDate): D
       // The same limits as currency rates, and stored as Postgres reads it back, so both stores hold the same text (LED-9).
       const problem = typeof r.rate === "string" ? rateProblem(r.rate) : "A rate is a positive exact decimal, such as 0.70";
       if (problem) fail("MILEAGE_RATE_INVALID", problem, "rate");
+      const given = reasonText(c.reason);
+      if (given === null) fail("REASON_INVALID", REASON_INVALID, "reason");
       if (errors.length) return { errors };
+      const reason = given ?? "";
       const series = mileageSeries(s, r.entityId, r.unit, r.currency);
       // A rate in force is never changed: claims may have used it (DOC-15). A new rate is dated after the last
       // one in force today. Rates not yet in force don't hold it back, so a mistyped future date blocks nothing.
@@ -438,7 +444,6 @@ function decide(s: LedgerSetup, c: SetupCommand, actorId: Id, today: IsoDate): D
       }
       // On the date of a rate not yet in force, it replaces that rate, and says why, as the date's next revision.
       const revision = series.revisionOn(r.from) + 1;
-      const reason = typeof c.reason === "string" ? c.reason.trim() : "";
       if (revision > 1 && !reason) {
         return { errors: [{ code: "REASON_REQUIRED", message: `A rate dated ${r.from} was recorded before; say why this one replaces it`, field: "reason" }] };
       }
@@ -450,13 +455,14 @@ function decide(s: LedgerSetup, c: SetupCommand, actorId: Id, today: IsoDate): D
     }
 
     case "mileageRate.withdraw": {
+      const reason = reasonText(c.reason);
+      if (reason === null) return { errors: [{ code: "REASON_INVALID", message: REASON_INVALID, field: "reason" }] };
       const standing = mileageSeries(s, c.entityId, c.unit, c.currency).standing.find((x) => x.from === c.from);
       if (!standing) return { errors: [{ code: "MILEAGE_RATE_UNKNOWN", message: `No mileage rate from ${c.from} stands for that entity, unit and currency`, field: "from" }] };
       // Only one not yet in force: a trip is approved once it has happened, so no posted claim has used it (DOC-15).
       if (standing.from <= today) {
         return { errors: [{ code: "MILEAGE_RATE_IN_FORCE", message: "A rate in force is never withdrawn, since claims may have used it; add a new rate from a later date instead", field: "from" }] };
       }
-      const reason = typeof c.reason === "string" ? c.reason.trim() : "";
       if (!reason) return { errors: [{ code: "REASON_REQUIRED", message: "Say why the rate is withdrawn; the reason is kept with it", field: "reason" }] };
       const rate: MileageRate = { entityId: c.entityId, unit: c.unit, currency: c.currency, from: c.from, revision: standing.revision + 1, reason };
       return { changes: [{ kind: "mileageRate", rate }], targetType: "mileageRate", targetId: mileageTarget(rate), newValue: rate };
@@ -637,12 +643,7 @@ function decide(s: LedgerSetup, c: SetupCommand, actorId: Id, today: IsoDate): D
           fail("PARTY_INVALID", `The employee claims account is for employees; the ${r.role} role needs its own control account`, "roles");
         }
         // Whether the employee signs in, and as whom, so nobody approves their own records (CTL-4).
-        if (r.principalId !== undefined || r.noSignIn !== undefined) {
-          if (r.noSignIn !== undefined && r.noSignIn !== true) fail("PARTY_INVALID", "Record that an employee has no login as noSignIn: true, or leave it out", "roles");
-          else if (r.role !== "employee") fail("PARTY_INVALID", "Only an employee role says whether the employee signs in", "roles");
-          else if (r.principalId !== undefined && r.noSignIn) fail("PARTY_INVALID", "An employee signs in as a person, or has no login: not both", "roles");
-          else if (r.principalId !== undefined && s.principal(r.principalId)?.kind !== "person") fail("PRINCIPAL_UNKNOWN", "The employee signs in as a person of this organization", "roles");
-        }
+        for (const e of signInRoleProblems(s, r, true)) fail(e.code, e.message, e.field);
         if (r.defaultAccountId && !s.account(r.defaultAccountId)) fail("ACCOUNT_UNKNOWN", "A default account doesn't exist", "roles");
         if (r.defaultTaxCode && !s.taxCodeExists(r.defaultTaxCode)) fail("PARTY_INVALID", `Unknown tax code ${r.defaultTaxCode}`, "roles");
         if (r.currency && !s.currency(r.currency)) fail("CURRENCY_UNKNOWN", `Unknown currency ${r.currency}`, "roles");
@@ -662,6 +663,34 @@ function decide(s: LedgerSetup, c: SetupCommand, actorId: Id, today: IsoDate): D
         changes: [{ kind: "party", party }], targetType: "party", targetId: party.id,
         oldValue: old ? pick(old, Object.keys(changes)) : undefined,
         newValue: c.type === "party.update" ? pick(party, Object.keys(changes)) : party,
+      };
+    }
+
+    case "party.setSignIn": {
+      const old = s.party(c.partyId);
+      if (!old) return { errors: [{ code: "PARTY_UNKNOWN", message: "No such party", field: "partyId" }] };
+      if (c.expectedVersion !== undefined && c.expectedVersion !== old.version) {
+        return { errors: [{ code: "VERSION_STALE", message: "Someone changed this party since you opened it; reopen it to see their changes", field: "expectedVersion" }] };
+      }
+      const at = old.roles.findIndex((r) => r.role === "employee");
+      if (at < 0) return { errors: [{ code: "PARTY_INVALID", message: `${old.name} has no employee role; add one before recording whether they sign in`, field: "partyId" }] };
+      // Only the sign-in changes: the rest of the role, and of the party, is party setup's.
+      const role: PartyRole = { ...old.roles[at]! };
+      delete role.principalId;
+      delete role.noSignIn;
+      if (c.principalId !== undefined) role.principalId = c.principalId;
+      if (c.noSignIn !== undefined) role.noSignIn = c.noSignIn;
+      const invalid = signInRoleProblems(s, role, false);
+      if (invalid.length) return { errors: invalid };
+      const party: Party = { ...old, roles: old.roles.map((r, i) => (i === at ? role : r)), version: old.version + 1 };
+      if (signInOf(old) === signInOf(party)) {
+        return { errors: [{ code: "SIGN_IN_UNCHANGED", message: `${old.name}'s sign-in is already recorded that way`, field: "partyId" }] };
+      }
+      const who = signInChangeProblems(s, old, party, actorId);
+      if (who.length) return { errors: who };
+      return {
+        changes: [{ kind: "party", party }], targetType: "party", targetId: party.id,
+        oldValue: signInValue(old.roles[at]!), newValue: signInValue(role),
       };
     }
 
@@ -811,8 +840,10 @@ function mileageTarget(r: MileageRate): string {
  * Who may say whether an employee signs in (CTL-4, DOC-15). The link is what
  * stops the employee approving their own records, so it is recorded by someone
  * who manages access, and never by the person it names before or after the
- * change, nor by a login that person owns. Removing the employee role changes
- * it too. Anything else on the record is the parties role's to change.
+ * change, nor by a login that person owns. `party.setSignIn` needs nothing
+ * more; in a party command, which needs manage_parties, the same rule holds.
+ * Removing the employee role changes it too. Anything else on the record is
+ * the parties role's to change.
  */
 function signInChangeProblems(s: LedgerSetup, old: Party | undefined, next: Party, actorId: Id): CommandError[] {
   const before = signInOf(old), after = signInOf(next);
@@ -830,6 +861,42 @@ function signInChangeProblems(s: LedgerSetup, old: Party | undefined, next: Part
 
 /** Who may record whether an employee signs in. */
 const SIGN_IN_ROLES: readonly string[] = ["manage_access", "admin"];
+
+/**
+ * What an employee role's sign-in may be (CTL-4, DOC-15): a person of this
+ * organization, or "no login" (true), on an employee role only, never both.
+ * In a party command the field is the roles list; otherwise its own.
+ */
+function signInRoleProblems(s: LedgerSetup, r: PartyRole, inRoles: boolean): CommandError[] {
+  const field = (own: string) => (inRoles ? "roles" : own);
+  if (r.principalId === undefined && r.noSignIn === undefined) return [];
+  if (r.noSignIn !== undefined && r.noSignIn !== true) {
+    return [{ code: "PARTY_INVALID", message: "Record that an employee has no login as noSignIn: true, or leave it out", field: field("noSignIn") }];
+  }
+  if (r.role !== "employee") return [{ code: "PARTY_INVALID", message: "Only an employee role says whether the employee signs in", field: field("role") }];
+  if (r.principalId !== undefined && r.noSignIn) return [{ code: "PARTY_INVALID", message: "An employee signs in as a person, or has no login: not both", field: field("noSignIn") }];
+  if (r.principalId !== undefined && s.principal(r.principalId)?.kind !== "person") {
+    return [{ code: "PRINCIPAL_UNKNOWN", message: "The employee signs in as a person of this organization", field: field("principalId") }];
+  }
+  return [];
+}
+
+/** An employee role's sign-in as the audit log keeps it: the login, and whether "no login" is recorded. Neither: unknown. */
+function signInValue(r: PartyRole): { principalId: Id | null; noSignIn: boolean } {
+  return { principalId: r.principalId ?? null, noSignIn: r.noSignIn === true };
+}
+
+/** The longest reason kept, as for a receipt reference (#99). */
+const REASON_MAX = 500;
+const REASON_INVALID = `A reason is plain text on one line, up to ${REASON_MAX} characters`;
+
+/** A reason as given, trimmed: "" when none is given, null when it isn't text both stores can keep (CTL-6, #99). */
+function reasonText(given: unknown): string | null {
+  if (given === undefined || given === null) return "";
+  if (typeof given !== "string") return null;
+  const t = given.trim();
+  return t === "" || isStorableText(t, REASON_MAX) ? t : null;
+}
 
 /** An employee role's sign-in, as one string: a login, none, or not yet said (also when there is no employee role). */
 function signInOf(p: Party | undefined): string {

@@ -7,7 +7,7 @@ import { describe, expect, it } from "vitest";
 import { CommandEngine, checkInvariants, trialBalance, type CommandResult, type PostingRequest, type PostingResult, type SetupCommand } from "@flexy/ledger";
 import { DocumentService, type DocumentResult, type DraftLineInput, type MoneyRequest, type MoneyResult, type SaveDraftRequest } from "../src";
 import { A, BOT, CONTROLLER, DEC, MICHAEL, UK, US } from "../../ledger/test/fixtures";
-import { ACME, ADVANCES, ANN, AP, BOTH, CLAIMS, CONSULT, FX, PAPERCO, WIDGET, world } from "./world";
+import { ACME, ADVANCES, ANN, AP, BOTH, CLAIMS, CONSULT, FX, PAPERCO, RECEIPTS_TRANSIT, WIDGET, world } from "./world";
 
 /** Ann signs in as p-ann and holds the approval role, so only the employee rule can stop her. Bob has no login. */
 const ANN_LOGIN = "p-ann";
@@ -495,16 +495,67 @@ describe("nothing an employee does reaches their own claim (CTL-4)", () => {
     tiesOut(w);
   });
 
-  it("approves nothing for an employee whose sign-in nobody has recorded, until someone does (decision 1)", async () => {
+  it("holds back a claim, and its payment, release and correction, while nobody has recorded whether its employee signs in (decision 1)", async () => {
     const w = await claims();
-    await w.must({ type: "party.create", party: { id: "party-cy", name: "Cy Park", roles: [{ role: "employee", controlAccountId: CLAIMS, termsDays: 14 }] } });
-    const d = saved(await w.claim([TAXI], { partyId: "party-cy" }));
+    const CY = "party-cy";
+    await w.must({ type: "party.create", party: { id: CY, name: "Cy Park", roles: [{ role: "employee", controlAccountId: CLAIMS, termsDays: 14 }] } });
+    const d = saved(await w.claim([TAXI], { partyId: CY }));
     const r = await w.service.approve(d.documentId, 1, CONTROLLER);
     expect(r.status === "refused" && r.errors.map((e) => [e.code, e.message])).toEqual([[
-      "EMPLOYEE_SIGN_IN_UNKNOWN", "Cy Park's employee role doesn't say whether they sign in; record their login, or that they have none, before anything of theirs posts",
+      "EMPLOYEE_SIGN_IN_UNKNOWN", "Cy Park's employee role doesn't say whether they sign in; record their login, or that they have none, before any claim of theirs is approved, paid or changed",
     ]]);
-    await w.must({ type: "party.update", partyId: "party-cy", changes: { roles: [{ role: "employee", controlAccountId: CLAIMS, termsDays: 14, noSignIn: true }] } });
+    await w.must({ type: "party.setSignIn", partyId: CY, noSignIn: true });
     expect(saved(await w.service.approve(d.documentId, 1, CONTROLLER)).record.number).toBe("EXP-000001");
+    const item = await w.itemOf(d.documentId);
+    const first = posted(await w.pay("cy-1", "10.00", item, { partyId: CY }));
+    // Someone clears the record: the rest of the claim waits again.
+    await w.must({ type: "party.setSignIn", partyId: CY });
+    expect(codes(await w.pay("cy-2", "13.45", item, { partyId: CY }))).toEqual(["EMPLOYEE_SIGN_IN_UNKNOWN"]);
+    expect(codes(await w.payments.release({ key: "cy-release", principalId: MICHAEL, settlementId: first.settlementIds[0]!, date: "2026-12-23" }))).toEqual(["EMPLOYEE_SIGN_IN_UNKNOWN"]);
+    expect(codes(await w.correct(d.documentId, 1, [{ ...TAXI, receipt: "att-taxi-v2" }], CONTROLLER, { partyId: CY }))).toEqual(["EMPLOYEE_SIGN_IN_UNKNOWN"]);
+    expect([(await w.service.settlementState(d.documentId))!.state, w.store.itemBalance(item).tx]).toEqual(["part_paid", -1345n]);
+  });
+
+  it("lets a processor payout through though one of its customers is an employee whose sign-in nobody has recorded (decision 1, the review's probe)", async () => {
+    const w = await claims();
+    const DEE = "party-dee", DEE_LOGIN = "p-dee";
+    const customer = { role: "customer" as const, controlAccountId: A.receivables, termsDays: 0 };
+    await w.must({ type: "party.create", party: { id: DEE, name: "Dee Fox", roles: [customer] } });
+    const sale = async (partyId: string, amount: string) => {
+      const d = saved(await w.draft("invoice", "sales", { header: { entityId: US, partyId, documentDate: "2026-12-01" }, lines: [{ accountId: A.software, description: "Order", quantity: "1", unitPrice: amount }] }));
+      saved(await w.service.approve(d.documentId, 1, MICHAEL));
+      return { documentId: d.documentId, item: await w.itemOf(d.documentId) };
+    };
+    /** A card receipt for a sale; the processor holds the money until it pays out. Returns the in-transit item. */
+    const card = async (key: string, partyId: string, amount: string, itemId: string) => posted(await w.payments.record({
+      key, principalId: MICHAEL, entityId: US, partyId, role: "customer", direction: "in", date: "2026-12-03", currency: "USD", amount,
+      via: { accountId: RECEIPTS_TRANSIT }, applications: [{ itemId, amount }],
+    })).itemIds[1]!;
+    const payout = (key: string, principalId: string, itemIds: string[], bankAmount: string) => w.payments.payout({
+      key, principalId, entityId: US, itemIds, bankAccountId: A.cash, bankAmount, date: "2026-12-05",
+    });
+    const inTransit = [await card("acme", ACME, "400.00", (await sale(ACME, "400.00")).item), await card("dee", DEE, "100.00", (await sale(DEE, "100.00")).item)];
+    // A parties clerk makes Dee an employee too, and nobody records whether she signs in.
+    await w.must({ type: "party.update", partyId: DEE, expectedVersion: 1, changes: { roles: [customer, { role: "employee", controlAccountId: CLAIMS, termsDays: 14 }] } });
+    // The payout for every customer still clears, and her open invoice can still be corrected.
+    posted(await payout("po1", MICHAEL, inTransit, "500.00"));
+    expect(net(w, RECEIPTS_TRANSIT)).toBe(0n);
+    const open = await sale(DEE, "60.00");
+    saved(await w.service.correct({
+      documentId: open.documentId, expectedVersion: 1, kind: "invoice", direction: "sales", principalId: MICHAEL,
+      header: { entityId: US, partyId: DEE, documentDate: "2026-12-01", memo: "Order 1061" }, lines: [{ accountId: A.software, description: "Order", quantity: "1", unitPrice: "60.00" }],
+    }));
+    // Only her claim waits.
+    const claim = saved(await w.claim([TAXI], { partyId: DEE }));
+    expect(codes(await w.service.approve(claim.documentId, 1, CONTROLLER))).toEqual(["EMPLOYEE_SIGN_IN_UNKNOWN"]);
+    // With her login recorded, that login can't clear a payout that carries her own receipt; someone else can.
+    await w.must({ type: "principal.create", principal: { id: DEE_LOGIN, kind: "person", name: "Dee Fox", roles: ["approve_journals"] } });
+    await w.must({ type: "party.setSignIn", partyId: DEE, principalId: DEE_LOGIN });
+    const again = await card("dee-2", DEE, "60.00", open.item);
+    expect(codes(await payout("po2-own", DEE_LOGIN, [again], "60.00"))).toEqual(["SELF_APPROVAL"]);
+    posted(await payout("po2", MICHAEL, [again], "60.00"));
+    saved(await w.service.approve(claim.documentId, 1, CONTROLLER));
+    expect(checkInvariants(w.store)).toEqual([]);
   });
 });
 

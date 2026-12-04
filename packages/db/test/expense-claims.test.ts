@@ -101,6 +101,22 @@ if (!DATABASE_URL) {
       expect(s.mileageRates(o.ids.uk!)).toEqual([]);
       expect(s.party(c.ann)!.roles).toEqual([{ role: "employee", controlAccountId: c.claims, termsDays: 14, principalId: c.annLogin }]);
       expect(s.party(c.bob)!.roles).toEqual([{ role: "employee", controlAccountId: c.claims, termsDays: 14, noSignIn: true }]);
+      // An access manager, who can't edit parties, records a sign-in with its own command, and clears it (S8).
+      const access = randomUUID(), cy = randomUUID();
+      await c.must({ type: "principal.create", principal: { id: access, kind: "person", name: "Access manager", roles: ["manage_access"] } });
+      await c.must({ type: "party.create", party: { id: cy, name: "Cy Park", roles: [{ role: "employee", controlAccountId: c.claims, termsDays: 14 }] } });
+      const signIn = (extra: { principalId?: string; noSignIn?: true }) => c.run({ type: "party.setSignIn", partyId: cy, ...extra }, access);
+      expect((await signIn({ noSignIn: true })).status).toBe("done");
+      expect((await o.store.setup()).party(cy)!.roles).toEqual([{ role: "employee", controlAccountId: c.claims, termsDays: 14, noSignIn: true }]);
+      expect((await signIn({ principalId: c.annLogin })).status).toBe("done");
+      expect((await o.store.setup()).party(cy)!).toMatchObject({ version: 3, roles: [{ role: "employee", controlAccountId: c.claims, termsDays: 14, principalId: c.annLogin }] });
+      expect((await signIn({})).status).toBe("done");
+      expect((await o.store.setup()).party(cy)!.roles).toEqual([{ role: "employee", controlAccountId: c.claims, termsDays: 14 }]);
+      expect((await o.store.loadAuditEntries()).filter((e) => e.command === "party.setSignIn").map((e) => [e.principalId, e.oldValue, e.newValue])).toEqual([
+        [access, { principalId: null, noSignIn: false }, { principalId: null, noSignIn: true }],
+        [access, { principalId: null, noSignIn: true }, { principalId: c.annLogin, noSignIn: false }],
+        [access, { principalId: c.annLogin, noSignIn: false }, { principalId: null, noSignIn: false }],
+      ]);
       // A rate in force is never changed: a change is a rate from a later date.
       expect(codes(await c.run({ type: "mileageRate.add", rate: { entityId: o.ids.us!, unit: "mi", currency: "USD", rate: "0.66", from: "2026-06-01" } }))).toEqual(["MILEAGE_RATE_DATE"]);
       // One not yet in force is replaced, or withdrawn, with a reason, as a new revision.
@@ -132,6 +148,13 @@ if (!DATABASE_URL) {
         { valid_from: "2072-01-01", revision: 1, rate: "0.700000000000", reason: null },
         { valid_from: "2072-01-01", revision: 2, rate: null, reason: "Typed 2072 for 2027" },
       ]);
+      // A reason Postgres couldn't keep is refused with a code, as on the memory store, and nothing is written (S9).
+      for (const reason of ["Typo\u0000", "Typo \ud800"]) {
+        expect(codes(await c.run(add("0.73", "2027-01-01", reason)))).toEqual(["REASON_INVALID"]);
+        expect(codes(await c.run({ type: "mileageRate.withdraw", entityId: o.ids.us!, unit: "mi", currency: "USD", from: "2027-01-01", reason }))).toEqual(["REASON_INVALID"]);
+      }
+      expect((await db.owner.query("select count(*)::int as n from mileage_rate where org_id = $1", [o.orgId])).rows).toEqual([{ n: 6 }]);
+      expect(verifyAuditChains(await o.store.loadAuditEntries()).ok).toBe(true);
     });
 
     it("posts a claim to the cent, with its receipts and distance, and refuses its own employee's approval", async () => {
@@ -216,6 +239,39 @@ if (!DATABASE_URL) {
       expect((await c.service.settlementState(d.documentId))!.state).toBe("paid");
       posted(await release("other", o.ids.michael!));
       expect((await c.service.settlementState(d.documentId))!.state).toBe("unpaid");
+      await c.tiesOut();
+    });
+
+    it("holds back only claims while an employee's sign-in is unknown, and keeps the rule for a known login on receivables (decision 1)", async () => {
+      const o = await newOrg(db.pool);
+      const c = await claims(o, db.pool);
+      const cy = randomUUID();
+      const customer = { role: "customer" as const, controlAccountId: o.ids.receivables!, termsDays: 30 };
+      await c.must({ type: "party.create", party: { id: cy, name: "Cy Park", roles: [customer, { role: "employee", controlAccountId: c.claims, termsDays: 14 }] } });
+      /** A sale of 10.00 to a customer, straight through the engine. */
+      const sale = (key: string, principalId: string, partyId: string) => {
+        const id = randomUUID();
+        return o.engine.submit({
+          mode: "post", key, principalId, source: { type: "import" }, module: "receivables",
+          openItems: [{ id, entityId: o.ids.us!, partyId, controlAccountId: o.ids.receivables!, subledger: "receivables", currency: "USD", openedOn: "2026-12-03" }],
+          journals: [{ entityId: o.ids.us!, effectiveDate: "2026-12-03", lines: [
+            { accountId: o.ids.receivables!, amount: 1000n, partyId, subledgerRecordId: id }, { accountId: o.ids.software!, amount: -1000n }] }],
+        });
+      };
+      expect((await sale("cy-sale", o.ids.michael!, cy)).status).toBe("posted");
+      const d = saved(await c.claim(c.lines.slice(1, 2), cy));
+      expect(codes(await c.service.approve(d.documentId, 1, o.ids.controller!))).toEqual(["EMPLOYEE_SIGN_IN_UNKNOWN"]);
+      await c.must({ type: "party.setSignIn", partyId: cy, noSignIn: true });
+      saved(await c.service.approve(d.documentId, 1, o.ids.controller!));
+      const paid = posted(await c.pay("cy-pay", "23.45", await c.itemOf(d.documentId), { partyId: cy }));
+      // Cleared again: releasing the payment waits, as the claim's items are on the claims account.
+      await c.must({ type: "party.setSignIn", partyId: cy });
+      expect(codes(await c.payments.release({ key: "cy-release", principalId: o.ids.michael!, settlementId: paid.settlementIds[0]!, date: "2026-12-23" }))).toEqual(["EMPLOYEE_SIGN_IN_UNKNOWN"]);
+      expect((await c.service.settlementState(d.documentId))!.state).toBe("paid");
+      // Ann, a customer too, can't post a sale to herself; someone else can.
+      await c.must({ type: "party.update", partyId: c.ann, changes: { roles: [{ role: "employee", controlAccountId: c.claims, termsDays: 14, principalId: c.annLogin }, customer] } });
+      expect(codes(await sale("ann-own", c.annLogin, c.ann))).toEqual(["SELF_APPROVAL"]);
+      expect((await sale("ann", o.ids.michael!, c.ann)).status).toBe("posted");
       await c.tiesOut();
     });
 

@@ -12,7 +12,7 @@
 // posted, and can be replaced or withdrawn.
 
 import {
-  normalizeDecimal, parseDecimal, pow10, standingMileageRates, withinAmountCap,
+  isStorableText, normalizeDecimal, parseDecimal, pow10, standingMileageRates, withinAmountCap,
   type Id, type IsoDate, type LedgerSetup, type MileageRate, type MileageUnit,
 } from "@flexy/ledger";
 import type { DocumentError, DocumentLine, DocumentStatus, DocumentVersion, DraftLineInput } from "./model";
@@ -115,15 +115,5 @@ export function staleMileage(s: LedgerSetup, entityId: Id, v: DocumentVersion, s
 
 /** Whether a receipt reference can be kept: at most RECEIPT_MAX characters, not all spaces, and no control characters or broken pairs. */
 export function isReceiptReference(text: unknown): boolean {
-  if (typeof text !== "string" || text.length > RECEIPT_MAX || text.trim() === "") return false;
-  for (let i = 0; i < text.length; i++) {
-    const c = text.charCodeAt(i);
-    if (c < 0x20 || c === 0x7f || (c >= 0xdc00 && c <= 0xdfff)) return false;
-    if (c >= 0xd800 && c <= 0xdbff) {
-      const next = text.charCodeAt(i + 1);
-      if (!(next >= 0xdc00 && next <= 0xdfff)) return false;
-      i++;
-    }
-  }
-  return true;
+  return isStorableText(text, RECEIPT_MAX);
 }

@@ -183,6 +183,8 @@ export class DocumentService {
     const type = DOCUMENT_TYPES[r.kind][r.direction]!;
 
     // A mileage line is approved once its trip has happened, at the rate in force now on its trip date (DOC-15).
+    // Today is this service's clock in UTC. The command engine dates rates in force by its own clock: the same
+    // system clock in production, so a rate that can still be replaced has priced no approved trip.
     const mileage = [...tripsAhead(v.lines, this.now().slice(0, 10)), ...staleMileage(s, r.entityId, v, r.status)];
     if (mileage.length) return { status: "refused", errors: mileage };
     const plan = postingPlan(s, r, v);

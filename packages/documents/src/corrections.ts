@@ -62,9 +62,12 @@ export async function prepareCorrection(
   const s = await store.setup();
   const old = (await store.loadVersion(record.id, record.currentVersion))!;
   // Nobody changes a document of their own as an employee, whatever the change (CTL-4, DOC-15): a new receipt or
-  // due date posts nothing, so the engine never sees it. The party before and after both count.
+  // due date posts nothing, so the engine never sees it. The party before and after both count, and a claim
+  // waits while nobody has recorded whether its employee signs in.
   const actor = s.principal(req.principalId);
-  const own = ownPartyProblems(s, [old.header.partyId, req.header.partyId].filter((p): p is string => p !== undefined), actor ? [actor] : []);
+  const claims = record.kind === "expense_claim";
+  const parties = [old.header.partyId, req.header.partyId].flatMap((partyId) => (partyId === undefined ? [] : [{ partyId, claims }]));
+  const own = ownPartyProblems(s, parties, actor ? [actor] : []);
   if (own.length) return { result: { status: "refused", errors: own } };
   // The issued version's addresses stay unless the correction names new ones (DOC-25), and a claim keeps
   // the mileage rate it was approved with for each trip date and unit (DOC-15).

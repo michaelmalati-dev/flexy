@@ -95,6 +95,22 @@ describe("mileage rates are dated setup, kept through audited commands (DOC-15, 
     ]);
   });
 
+  it("refuses a reason either store couldn't keep, as a receipt is checked (S9)", async () => {
+    const { store, cmd } = world();
+    await cmd(rate());
+    await cmd(rate({ rate: "0.70", from: "2027-01-01" }));
+    for (const reason of ["Typo\u0000", "Typo \ud800", "\udc00 typo", "Typed 0.70\nfor 0.725", "x".repeat(501)]) {
+      expect(codes(await cmd(rate({ rate: "0.725", from: "2027-01-01" }, reason)))).toEqual(["REASON_INVALID"]);
+      expect(codes(await cmd(withdraw("2027-01-01", reason)))).toEqual(["REASON_INVALID"]);
+      // Even where no reason is needed, one given must be text that can be kept.
+      expect(codes(await cmd(rate({ rate: "0.73", from: "2027-06-01" }, reason)))).toEqual(["REASON_INVALID"]);
+    }
+    // Text beyond the basic plane is kept whole, and up to 500 characters.
+    expect((await cmd(rate({ rate: "0.725", from: "2027-01-01" }, "Typed 0.70 for 0.725 \u{1F697}"))).status).toBe("done");
+    expect((await cmd(withdraw("2027-01-01", "y".repeat(500)))).status).toBe("done");
+    expect(store.mileageRates(US).filter((r) => r.from === "2027-01-01").map((r) => r.reason ?? null)).toEqual([null, "Typed 0.70 for 0.725 \u{1F697}", "y".repeat(500)]);
+  });
+
   it("refuses a bad rate, unit, date, currency or entity", async () => {
     const { store, cmd } = world();
     for (const r of ["0", "-0.5", "abc", "0.1234567890123"]) expect(codes(await cmd(rate({ rate: r })))).toEqual(["MILEAGE_RATE_INVALID"]);
@@ -169,6 +185,65 @@ describe("an employee is a party whose role posts to employee claims (DOC-1, DOC
     // Anything else on her record she may change.
     expect((await cmd(signIn({ principalId: CONTROLLER, termsDays: 30 }), CONTROLLER)).status).toBe("done");
     expect(store.party(ANN)!.roles[0]).toMatchObject({ principalId: CONTROLLER, termsDays: 30 });
+  });
+});
+
+describe("the sign-in is recorded with its own command (S8)", () => {
+  const setSignIn = (signIn: { principalId?: string; noSignIn?: true }, partyId = ANN, expectedVersion?: number): SetupCommand => ({
+    type: "party.setSignIn", partyId, ...signIn, expectedVersion,
+  });
+
+  it("needs manage_access alone, is audited, and is never done by the person named or a login they own", async () => {
+    const { store, cmd } = world();
+    store.addPrincipal({ id: "p-parties", kind: "person", name: "Parties clerk", roles: ["manage_parties"] });
+    store.addPrincipal({ id: "p-access", kind: "person", name: "Access manager", roles: ["manage_access"] });
+    store.addPrincipal({ id: "p-ann", kind: "person", name: "Ann Lee", roles: ["manage_access", "approve_journals"] });
+    store.addPrincipal({ id: "p-ann-api", kind: "api_client", name: "Ann's script", ownerPrincipalId: "p-ann", roles: ["manage_access"] });
+    // The parties clerk adds Ann, and the access manager, who can't edit parties, records her login.
+    expect((await cmd({ type: "party.create", party: { id: ANN, name: "Ann Lee", roles: [{ role: "employee", controlAccountId: CLAIMS, termsDays: 14 }] } }, "p-parties")).status).toBe("done");
+    expect(codes(await cmd(setSignIn({ noSignIn: true }), "p-parties"))).toEqual(["NOT_AUTHORIZED"]);
+    expect(codes(await cmd({ type: "party.update", partyId: ANN, expectedVersion: 1, changes: { roles: [{ role: "employee", controlAccountId: CLAIMS, termsDays: 14, noSignIn: true }] } }, "p-access"))).toEqual(["NOT_AUTHORIZED"]);
+    expect((await cmd(setSignIn({ principalId: "p-ann" }), "p-access")).status).toBe("done");
+    expect([store.party(ANN)!.version, store.party(ANN)!.roles]).toEqual([2, [{ role: "employee", controlAccountId: CLAIMS, termsDays: 14, principalId: "p-ann" }]]);
+    const entry = store.allAuditEntries().at(-1)!;
+    expect([entry.command, entry.principalId, entry.targetType, entry.targetId, entry.oldValue, entry.newValue]).toEqual([
+      "party.setSignIn", "p-access", "party", ANN, { principalId: null, noSignIn: false }, { principalId: "p-ann", noSignIn: false },
+    ]);
+    expect(verifyAuditChains(store.allAuditEntries()).ok).toBe(true);
+    // Ann manages access, but can't unlink herself, mark herself "no login" or move the link; nor can her script.
+    for (const change of [setSignIn({}), setSignIn({ noSignIn: true }), setSignIn({ principalId: "p-access" })]) {
+      expect(codes(await cmd(change, "p-ann"))).toEqual(["SELF_APPROVAL"]);
+      expect(codes(await cmd(change, "p-ann-api"))).toEqual(["SELF_APPROVAL"]);
+    }
+    // Nor can she link herself to another employee record.
+    expect((await cmd({ type: "party.create", party: { id: BOB, name: "Bob Ray", roles: [{ role: "employee", controlAccountId: CLAIMS, termsDays: 14 }] } }, "p-parties")).status).toBe("done");
+    expect(codes(await cmd(setSignIn({ principalId: "p-ann" }, BOB), "p-ann"))).toEqual(["SELF_APPROVAL"]);
+    // An admin clears it: the sign-in is unknown again.
+    expect((await cmd(setSignIn({}), MICHAEL)).status).toBe("done");
+    expect(store.party(ANN)!.roles).toEqual([{ role: "employee", controlAccountId: CLAIMS, termsDays: 14 }]);
+    expect(store.allAuditEntries().at(-1)!.newValue).toEqual({ principalId: null, noSignIn: false });
+    // A parties clerk's change built on an older version of the party is refused, so it can't undo the sign-in.
+    expect(codes(await cmd({ type: "party.update", partyId: ANN, expectedVersion: 2, changes: { roles: [{ role: "employee", controlAccountId: CLAIMS, termsDays: 30 }] } }, "p-parties"))).toEqual(["VERSION_STALE"]);
+  });
+
+  it("refuses what isn't a sign-in", async () => {
+    const { store, cmd } = world();
+    store.addPrincipal({ id: "p-access", kind: "person", name: "Access manager", roles: ["manage_access"] });
+    store.addPrincipal({ id: "p-ann-api", kind: "api_client", name: "Ann's script", roles: [] });
+    await cmd({ type: "party.create", party: { id: ANN, name: "Ann Lee", roles: [{ role: "employee", controlAccountId: CLAIMS, termsDays: 14 }] } });
+    await cmd({ type: "party.create", party: { id: "party-acme", name: "Acme", roles: [{ role: "customer", controlAccountId: A.receivables, termsDays: 30 }] } });
+    expect(codes(await cmd(setSignIn({}), "p-access"))).toEqual(["SIGN_IN_UNCHANGED"]);
+    expect(codes(await cmd(setSignIn({ principalId: CONTROLLER, noSignIn: true }), "p-access"))).toEqual(["PARTY_INVALID"]);
+    expect(codes(await cmd(setSignIn({ noSignIn: false as never }), "p-access"))).toEqual(["PARTY_INVALID"]);
+    expect(codes(await cmd(setSignIn({ principalId: "p-ann-api" }), "p-access"))).toEqual(["PRINCIPAL_UNKNOWN"]);
+    expect(codes(await cmd(setSignIn({ principalId: "p-nobody" }), "p-access"))).toEqual(["PRINCIPAL_UNKNOWN"]);
+    expect(codes(await cmd(setSignIn({ noSignIn: true }, "party-none"), "p-access"))).toEqual(["PARTY_UNKNOWN"]);
+    expect(codes(await cmd(setSignIn({ noSignIn: true }, "party-acme"), "p-access"))).toEqual(["PARTY_INVALID"]);
+    expect(codes(await cmd(setSignIn({ noSignIn: true }, ANN, 7), "p-access"))).toEqual(["VERSION_STALE"]);
+    expect(codes(await cmd(setSignIn({ noSignIn: true }), CLERK))).toEqual(["NOT_AUTHORIZED"]);
+    expect(codes(await cmd(setSignIn({ noSignIn: true }), BOT))).toEqual(["AI_PROPOSE_ONLY"]);
+    expect((await cmd(setSignIn({ noSignIn: true }, ANN, 1), "p-access")).status).toBe("done");
+    expect(store.party(ANN)!.roles).toEqual([{ role: "employee", controlAccountId: CLAIMS, termsDays: 14, noSignIn: true }]);
   });
 });
 
@@ -262,12 +337,42 @@ describe("nobody posts or approves an entry on their own records (CTL-4, DOC-15)
     expect(approverProblems(store, paying, CONTROLLER).map((e) => e.code)).toEqual(["SELF_APPROVAL"]);
   });
 
-  it("posts nothing of an employee whose sign-in nobody has recorded, until someone does (decision 1)", async () => {
-    const { store, engine, claim, cmd } = await claimWorld();
-    expect((await cmd({ type: "party.create", party: { id: "party-cy", name: "Cy Park", roles: [{ role: "employee", controlAccountId: CLAIMS, termsDays: 14 }] } })).status).toBe("done");
-    expect(codes(await engine.submit(claim("cy", MICHAEL, "party-cy")))).toEqual(["EMPLOYEE_SIGN_IN_UNKNOWN"]);
-    expect((await cmd({ type: "party.update", partyId: "party-cy", changes: { roles: [{ role: "employee", controlAccountId: CLAIMS, termsDays: 14, noSignIn: true }] } })).status).toBe("done");
+  /** A sale of 10.00 to a party as a customer, on receivables. */
+  const sale = (key: string, principalId: string, partyId: string): PostingRequest => ({
+    mode: "post", key, principalId, source: { type: "import" }, module: "receivables",
+    openItems: [{ id: `item-${key}`, entityId: US, partyId, controlAccountId: A.receivables, subledger: "receivables", currency: "USD", openedOn: "2026-12-03" }],
+    journals: [{ entityId: US, effectiveDate: "2026-12-03", lines: [
+      { accountId: A.receivables, amount: 1000n, partyId, subledgerRecordId: `item-${key}` },
+      { accountId: A.sales, amount: -1000n },
+    ] }],
+  });
+
+  it("holds back an employee's claims while nobody has recorded whether they sign in, and nothing else of theirs (decision 1)", async () => {
+    const { store, engine, claim, pay, cmd } = await claimWorld();
+    expect((await cmd({ type: "party.create", party: { id: "party-cy", name: "Cy Park", roles: [
+      { role: "customer", controlAccountId: A.receivables, termsDays: 30 }, { role: "employee", controlAccountId: CLAIMS, termsDays: 14 },
+    ] } })).status).toBe("done");
+    const r = await engine.submit(claim("cy", MICHAEL, "party-cy"));
+    expect(r.status === "refused" && r.errors.map((e) => [e.code, e.message])).toEqual([[
+      "EMPLOYEE_SIGN_IN_UNKNOWN", "Cy Park's employee role doesn't say whether they sign in; record their login, or that they have none, before any claim of theirs is approved, paid or changed",
+    ]]);
+    // Only the claims subledger waits: a sale to Cy as a customer posts.
+    expect((await engine.submit(sale("cy-sale", MICHAEL, "party-cy"))).status).toBe("posted");
+    expect((await cmd({ type: "party.setSignIn", partyId: "party-cy", noSignIn: true })).status).toBe("done");
     expect((await engine.submit(claim("cy", MICHAEL, "party-cy"))).status).toBe("posted");
+    // Cleared again, the claim's payment waits too.
+    expect((await cmd({ type: "party.setSignIn", partyId: "party-cy" })).status).toBe("done");
+    expect(codes(await engine.submit(pay("cy-pay", MICHAEL, "item-cy", "party-cy")))).toEqual(["EMPLOYEE_SIGN_IN_UNKNOWN"]);
+    expect(store.allJournals()).toHaveLength(2);
+  });
+
+  it("keeps the rule for a known login on every control account: Ann can't post a sale to herself as a customer", async () => {
+    const { store, engine, cmd } = await claimWorld();
+    expect((await cmd({ type: "party.update", partyId: ANN, expectedVersion: 1, changes: { roles: [
+      { role: "employee", controlAccountId: CLAIMS, termsDays: 14, principalId: CONTROLLER }, { role: "customer", controlAccountId: A.receivables, termsDays: 30 },
+    ] } })).status).toBe("done");
+    expect(codes(await engine.submit(sale("own", CONTROLLER, ANN)))).toEqual(["SELF_APPROVAL"]);
+    expect((await engine.submit(sale("other", MICHAEL, ANN))).status).toBe("posted");
     expect(store.allJournals()).toHaveLength(1);
   });
 
