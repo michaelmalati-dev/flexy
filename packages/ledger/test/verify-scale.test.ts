@@ -1,10 +1,13 @@
 // The verifier's work grows with the number of rows, not with its square
 // (review of #106; LED-2: "a report recomputes the chain on demand"). Each
-// test times the verifier against the hashing it can't avoid, taken on the
-// same machine moments apart, so a slow or busy runner slows both alike. The
-// fixed code takes about as long as the hashing; the quadratic code took over
-// 25 times as long at this size. The timeouts only give a slow runner time to
-// build the chains; they aren't what the tests check.
+// test times the verifier against the hashing it can't avoid, three times
+// each, alternating, and compares the fastest of each. Steady load slows both
+// alike, and one slow run of either, such as another test file starting on
+// the runner, can't decide the result. The fixed code takes about as long as
+// the hashing; quadratic code took over 25 times as long at this size. The
+// timeouts give a slow runner time to build the chains and, if the code ever
+// turns quadratic again, to time it three times and fail on the assertion.
+// They aren't what the tests check.
 
 import { describe, expect, it } from "vitest";
 import {
@@ -18,6 +21,13 @@ function timed(work: () => void): number {
   const start = performance.now();
   work();
   return performance.now() - start;
+}
+
+/** The fastest of three alternating runs of each. */
+function fastestOfThree(baseline: () => void, work: () => void): { baseline: number; work: number } {
+  let fastest = { baseline: Infinity, work: Infinity };
+  for (let i = 0; i < 3; i++) fastest = { baseline: Math.min(fastest.baseline, timed(baseline)), work: Math.min(fastest.work, timed(work)) };
+  return fastest;
 }
 
 const line = (lineNo: number, amount: bigint): PostedLine => ({
@@ -63,20 +73,22 @@ describe("verifying a long chain (review of #106, LED-2)", () => {
   it(`verifies one entity's chain of ${N.toLocaleString("en-US")} journals in about the time it takes to hash them`, () => {
     const journals = journalChain(N);
     const heads = [{ entityId: "entity-us", sequenceNo: N, hash: journals.at(-1)!.hash }];
-    const hashing = timed(() => { for (const { hash: _h, ...rest } of journals) journalHash(rest); });
     let result: ChainVerification | undefined;
-    const verifying = timed(() => { result = verifyChains(journals, heads); });
+    const fastest = fastestOfThree(
+      () => { for (const { hash: _h, ...rest } of journals) journalHash(rest); },
+      () => { result = verifyChains(journals, heads); });
     expect(result).toEqual({ ok: true, journalsChecked: N, problems: [] });
-    expect(verifying).toBeLessThan(5 * hashing + 1000);
-  }, 60_000);
+    expect(fastest.work).toBeLessThan(5 * fastest.baseline + 1000);
+  }, 180_000);
 
   it(`verifies an audit chain of ${N.toLocaleString("en-US")} entries in about the time it takes to hash them`, () => {
     const entries = auditChain(N);
     const heads = [{ sequenceNo: N, hash: entries.at(-1)!.hash }];
-    const hashing = timed(() => { for (const { hash: _h, ...rest } of entries) auditHash(rest); });
     let result: ChainVerification | undefined;
-    const verifying = timed(() => { result = verifyAuditChains(entries, heads); });
+    const fastest = fastestOfThree(
+      () => { for (const { hash: _h, ...rest } of entries) auditHash(rest); },
+      () => { result = verifyAuditChains(entries, heads); });
     expect(result).toEqual({ ok: true, journalsChecked: N, problems: [] });
-    expect(verifying).toBeLessThan(5 * hashing + 1000);
-  }, 60_000);
+    expect(fastest.work).toBeLessThan(5 * fastest.baseline + 1000);
+  }, 180_000);
 });

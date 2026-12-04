@@ -3,13 +3,17 @@
 // lines by journal used to copy each journal's list for every line, so one
 // large journal took time in the square of its lines.
 //
-// Timing on a shared CI runner is noisy, so the test compares two timings
-// taken on the same runner moments apart: reading the journal through the
-// store, against the database returning the same lines. The fixed code takes
-// about as long as the fetch; the quadratic code took over 20 times as long
-// at this size. The bound, 5 times the fetch plus a second, leaves room both
-// ways. The timeout only gives the setup (a new organization and 50,000
-// inserted lines) time on a slow runner; it isn't what the test checks.
+// Timing on a shared CI runner is noisy, so the test times reading the
+// journal through the store against the database returning the same lines,
+// three times each, alternating, and compares the fastest of each. Steady
+// load slows both alike, and one slow run of either, such as another test
+// file starting on the runner, can't decide the result. The fixed code takes
+// about as long as the fetch; quadratic code took over 20 times as long at
+// this size. The bound, 5 times the fetch plus a second, leaves room both
+// ways. The timeout gives the setup (a new organization and 50,000 inserted
+// lines) time on a slow runner and, if the code ever turns quadratic again,
+// time to read three times and fail on the assertion. It isn't what the test
+// checks.
 
 import { afterAll, describe, expect, it } from "vitest";
 import type { SqlClient } from "../src";
@@ -17,10 +21,17 @@ import { DATABASE_URL, newOrg, scratchDatabase } from "./support";
 
 const LINES = 50_000;
 
-async function timed<T>(work: () => Promise<T>): Promise<[T, number]> {
+async function timed(work: () => Promise<unknown>): Promise<number> {
   const start = performance.now();
-  const result = await work();
-  return [result, performance.now() - start];
+  await work();
+  return performance.now() - start;
+}
+
+/** The fastest of three alternating runs of each. */
+async function fastestOfThree(baseline: () => Promise<unknown>, work: () => Promise<unknown>): Promise<{ baseline: number; work: number }> {
+  let fastest = { baseline: Infinity, work: Infinity };
+  for (let i = 0; i < 3; i++) fastest = { baseline: Math.min(fastest.baseline, await timed(baseline)), work: Math.min(fastest.work, await timed(work)) };
+  return fastest;
 }
 
 if (!DATABASE_URL) {
@@ -60,12 +71,15 @@ if (!DATABASE_URL) {
         c.release();
       }
 
-      const [rows, querying] = await timed(async () => (await db.owner.query("select * from journal_line where journal_id = $1 order by line_no", [id])).rows);
-      expect(rows).toHaveLength(LINES);
-      const [journal, loading] = await timed(() => o.store.loadJournal(id));
+      let fetched = 0;
+      let journal: Awaited<ReturnType<typeof o.store.loadJournal>>;
+      const fastest = await fastestOfThree(
+        async () => { fetched = (await db.owner.query("select * from journal_line where journal_id = $1 order by line_no", [id])).rows.length; },
+        async () => { journal = await o.store.loadJournal(id); });
+      expect(fetched).toBe(LINES);
       expect(journal!.lines).toHaveLength(LINES);
       expect(journal!.lines.map((l) => l.lineNo).every((n, i) => n === i + 1)).toBe(true);
-      expect(loading).toBeLessThan(5 * querying + 1000);
-    }, 120_000);
+      expect(fastest.work).toBeLessThan(5 * fastest.baseline + 1000);
+    }, 300_000);
   });
 }
