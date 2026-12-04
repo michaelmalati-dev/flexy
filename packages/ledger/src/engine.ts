@@ -107,11 +107,17 @@ export class PostingEngine {
       return refused({ code: "PROPOSAL_NOT_WAITING", message: "No waiting proposal with that ID" });
     }
     if (approver.kind === "ai_agent") return refused({ code: "AI_PROPOSE_ONLY", message: "An AI agent can never approve" });
+    // Agents' work is released by people (AI-6), not by rules, jobs or apps.
+    if (approver.kind !== "person") return refused({ code: "NOT_AUTHORIZED", message: "Only a person can release a proposal" });
     const proposer = setup.principal(proposal.proposedBy);
     const responsible = new Set([proposal.proposedBy, proposer?.ownerPrincipalId].filter(Boolean));
     if (responsible.has(approver.id)) {
       return refused({ code: "SELF_APPROVAL", message: "The proposer, or an agent's owner, can't approve their own proposal" });
     }
+    // The proposer is authorized again: it may have changed while the proposal waited.
+    if (!proposer) return refused({ code: "PRINCIPAL_UNKNOWN", message: "The proposer no longer exists" });
+    const unauthorized = authorize(proposer);
+    if (unauthorized.length > 0) return { status: "refused", errors: unauthorized };
 
     // Release reruns validation and authorization; it never re-enriches into
     // something different. If the snapshot no longer matches, it goes back.
@@ -223,7 +229,7 @@ export class PostingEngine {
         }
 
         // Repeat every state-dependent check under the locks.
-        const recheck = recheckUnderLock(tx, snapshot);
+        const recheck = recheckUnderLock(tx, snapshot, postedBy);
         // The document must still be where the request found it (invariant 12).
         const doc = ev ? tx.documentState(ev.documentId) : undefined;
         if (ev && (!doc || doc.status !== ev.expect.status || doc.version !== ev.expect.version || doc.eventCount !== ev.expect.eventCount
@@ -632,8 +638,12 @@ function authorize(principal: Principal): LedgerError[] {
 }
 
 /** Step 8's repeat of every check that depends on the state of the ledger. */
-function recheckUnderLock(tx: CommitTx, snapshot: Snapshot): LedgerError[] {
+function recheckUnderLock(tx: CommitTx, snapshot: Snapshot, principalId: Id): LedgerError[] {
   const errors: LedgerError[] = [];
+  // The poster as of now: roles can change between validation and commit.
+  const principal = tx.principal(principalId);
+  if (!principal) errors.push({ code: "PRINCIPAL_UNKNOWN", message: "The poster no longer exists" });
+  else errors.push(...authorize(principal));
   for (const [key, version] of Object.entries(snapshot.setupVersions)) {
     const [kind, id] = key.split(":") as [string, string];
     const now = kind === "account" ? tx.account(id)?.version : tx.dimensionValue(id)?.version;
@@ -646,6 +656,8 @@ function recheckUnderLock(tx: CommitTx, snapshot: Snapshot): LedgerError[] {
       const status = moduleStatus(tx, j.entityId, j.periodId, module, j.layerId);
       if (status === "closed" || status === "not_yet_open") {
         errors.push({ code: "PERIOD_CLOSED", message: `The ${module} period closed while posting`, journal: ji });
+      } else if (status === "soft_closed" && (!principal || principal.kind === "ai_agent" || !principal.roles.includes("soft_close"))) {
+        errors.push({ code: "PERIOD_SOFT_CLOSED", message: `The ${module} period soft-closed while posting`, journal: ji });
       }
     }
     if (j.reversesJournalId && tx.isReversed(j.reversesJournalId)) {
