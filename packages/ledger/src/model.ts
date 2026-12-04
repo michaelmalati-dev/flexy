@@ -46,6 +46,12 @@ export interface Entity {
   calendarId: Id;
   /** Where the engine posts conversion rounding (LED-9). */
   roundingAccountId: Id;
+  /**
+   * Where a settlement's realized currency difference posts (LED-9): an
+   * income or expense account. Without one, the entity can't settle at a
+   * currency difference.
+   */
+  realizedFxAccountId?: Id | undefined;
 }
 
 export interface BookLayer {
@@ -132,6 +138,12 @@ export interface ReopenRequest {
   reason: string;
   requestedBy: Id;
   lockHolderId: Id;
+  /**
+   * The period's lock epoch when the request was made. The epoch rises on
+   * every change of the period's status or lock holder, so a request decides
+   * only the lock it was made against (CLS-2).
+   */
+  lockEpoch: number;
   state: "waiting" | "approved" | "rejected";
   decidedBy?: Id | undefined;
 }
@@ -300,6 +312,27 @@ export interface DocumentEvent {
    * later unapprove, void or correction. Defaults to all of them.
    */
   documentJournals?: readonly number[] | undefined;
+  /**
+   * The document stays on the journals it already stands on, as when a
+   * correction changes only words and posts nothing. Wins over `documentJournals`.
+   */
+  keepJournals?: boolean | undefined;
+  /**
+   * New due dates for open items of this document, as when a correction
+   * changes the due date. Each is kept as dated history beside the item:
+   * the item's own row and every posted line stay as they are. Needs
+   * `version`, which the history names.
+   */
+  dueDates?: readonly { itemId: Id; dueDate: IsoDate | undefined }[] | undefined;
+}
+
+/** One change of an open item's due date: what it became, and the document version and posting that changed it. */
+export interface ItemDueDate {
+  itemId: Id;
+  dueDate?: IsoDate | undefined;
+  documentVersion: number;
+  postingId: Id;
+  recordedAt: string;
 }
 
 export type SettlementType = "cash" | "credit_note" | "deposit" | "discount" | "write_off" | "netting";
@@ -480,13 +513,21 @@ export interface DraftJournal {
 export interface PostingRequest {
   mode: "validate" | "propose" | "post";
   key: string;
-  /** "caller" keys are scoped to the principal; "natural" keys to the organization (LED-12). */
+  /**
+   * "caller" keys are scoped to the principal; "natural" keys to the organization (LED-12).
+   * "natural" is service-only: see `intentHash`.
+   */
   keyScope?: "caller" | "natural" | undefined;
   principalId: Id;
   /** Post exactly a validated snapshot; refused as stale if it no longer matches. */
   token?: string | undefined;
   source: { type: string; id?: string | undefined; version?: number | undefined };
   module?: string | undefined;
+  /**
+   * Other close modules this posting touches, whose periods must be open
+   * too: a netting posts to receivables and payables at once (CLS-1).
+   */
+  otherModules?: readonly string[] | undefined;
   journals: readonly DraftJournal[];
   /** Set by the engine for corrections: the reversal and replacement share it. */
   correctionId?: Id | undefined;
@@ -506,10 +547,30 @@ export interface PostingRequest {
    * hash: a retry with the same intent replays even though the state it
    * would be built from has moved, and the same key with another intent is
    * IDEMPOTENCY_CONFLICT.
+   *
+   * Service-only, like `response` and `keyScope: "natural"`: the engine
+   * trusts all three. A caller who could set them could replay someone
+   * else's posting, store an answer of their choosing, or take a key in the
+   * organization-wide scope. Any API boundary that accepts a PostingRequest
+   * from outside must strip or reject them (docs/service-only-fields.md).
    */
   intentHash?: string | undefined;
-  /** What the service answered, kept with the posting so a replay answers exactly the same. */
+  /**
+   * What the service answered, kept with the posting so a replay answers
+   * exactly the same. Service-only: see `intentHash`.
+   */
   response?: PostingResponse | undefined;
+  /**
+   * A person's posting under a key that an AI agent's proposal is waiting on
+   * for something else returns that proposal to the agent, in the same
+   * commit, and goes ahead: the person wins, and the agent proposes again on
+   * what the person left. Without it the key is taken (IDEMPOTENCY_CONFLICT).
+   * Never applies to a person's proposal or to a posting by an agent. The
+   * return is logged in the organization's audit chain (`proposal.return`).
+   * The document service sets it on approve, unapprove, void and corrections.
+   * Service-only: see `intentHash`.
+   */
+  returnAgentProposal?: boolean | undefined;
 }
 
 /** A service's answer to a posting, stored with it for replays. */
@@ -564,6 +625,8 @@ export interface SnapshotJournal {
 export interface Snapshot {
   source: PostingRequest["source"];
   module: string;
+  /** Other modules whose periods the posting needs open (PostingRequest.otherModules). */
+  otherModules?: readonly string[] | undefined;
   correctionId?: Id | undefined;
   journals: SnapshotJournal[];
   /** Versions of setup rows the snapshot relied on, rechecked at commit. */
@@ -643,13 +706,15 @@ export type ErrorCode =
   | "DIMENSION_UNKNOWN" | "DIMENSION_VALUE_UNKNOWN" | "DIMENSION_VALUE_INACTIVE"
   | "DIMENSION_REQUIRED" | "DIMENSION_NOT_ALLOWED" | "BALANCING_ACCOUNTS_MISSING"
   | "TAX_CODE_UNKNOWN" | "STATISTICAL_NEEDS_QUANTITY" | "STATISTICAL_HAS_AMOUNT"
+  | "AMOUNT_TOO_LARGE" | "BALANCE_TOO_LARGE" | "QUANTITY_INVALID" | "SOURCE_INVALID"
   | "STATED_AMOUNT_NOT_ALLOWED" | "UNBALANCED_FUNCTIONAL" | "UNBALANCED_REPORTING"
   | "UNBALANCED_TRANSACTION" | "UNBALANCED_DIMENSION" | "ROUNDING_WITH_BALANCING_DIMENSION"
   | "JOURNAL_UNKNOWN" | "JOURNAL_ALREADY_REVERSED" | "REVERSAL_MISMATCH" | "JOURNAL_TYPE_NOT_ALLOWED" | "STATED_AMOUNT_MISMATCH"
   | "NOT_AUTHORIZED" | "APPROVER_NOT_PERSON" | "AI_PROPOSE_ONLY" | "SELF_APPROVAL" | "PROPOSAL_NOT_WAITING"
   | "SUBLEDGER_RECORD_MISSING" | "SUBLEDGER_RECORD_UNEXPECTED" | "SUBLEDGER_MISMATCH" | "DOCUMENT_STALE"
   | "SETTLEMENT_INVALID" | "SETTLEMENT_EXCEEDS_OPEN" | "SETTLEMENT_UNBALANCED" | "SETTLEMENT_RELEASE_INVALID" | "TAX_ENTRY_MISMATCH" | "SETTLEMENT_VALUE_MISMATCH" | "SETTLEMENT_DIFFERENCE_INVALID"
-  | "TAX_ENTRY_FILED" | "TAX_ENTRY_REPORTED" | "TAX_ENTRY_UNKNOWN" | "TAX_RETURN_INVALID" | "OPEN_ITEM_PAST_ZERO";
+  | "TAX_ENTRY_FILED" | "TAX_ENTRY_REPORTED" | "TAX_ENTRY_UNKNOWN" | "TAX_RETURN_INVALID" | "OPEN_ITEM_PAST_ZERO" | "DUPLICATE_RECORD"
+  | "JOURNAL_OWNED_BY_SETTLEMENT" | "REALIZED_FX_ACCOUNT_MISSING";
 
 export interface LedgerError {
   code: ErrorCode;
@@ -689,6 +754,13 @@ export type SetupCommand =
   /** Anyone else asks the lock holder to reopen (CLS-2). */
   | { type: "period.requestReopen"; requestId: Id; entityId: Id; periodId: Id; module: string; layerId?: Id | undefined; status: "open" | "soft_closed"; reason: string }
   | { type: "period.decideReopen"; requestId: Id; decision: "approve" | "reject" }
+  /**
+   * An admin gives a closed period's lock to someone else, for when its
+   * holder has left or can't act (CLS-2). It changes the holder only: the
+   * period stays closed. It starts a new lock epoch, so reopen requests made
+   * against the old holder go stale. The reason is kept in the audit entry.
+   */
+  | { type: "period.reassignLock"; entityId: Id; periodId: Id; module: string; layerId?: Id | undefined; lockHolderId: Id; reason: string }
   | { type: "rate.add"; rate: Rate }
   | {
     type: "taxCode.create"; code: string; name: string;
@@ -704,6 +776,7 @@ export type SetupCommand =
   /** Week-based years default to starting the day after the last year ends, with 52 weeks. */
   | { type: "calendar.addYear"; calendarId: Id; fiscalYear: number; start?: IsoDate | undefined; weeks?: 52 | 53 | undefined }
   | { type: "entity.create"; entity: Entity }
+  | { type: "entity.update"; entityId: Id; changes: Partial<Pick<Entity, "name" | "roundingAccountId" | "realizedFxAccountId">> }
   | { type: "layer.create"; layer: BookLayer }
   | { type: "book.create"; book: Book }
   | { type: "principal.create"; principal: Principal }
@@ -732,13 +805,15 @@ export type SetupChange =
   | { kind: "accountCode"; code: string; accountId: Id; validFrom: IsoDate; validTo?: IsoDate | undefined }
   | { kind: "dimension"; dimension: Dimension }
   | { kind: "dimensionValue"; value: DimensionValue }
-  | { kind: "periodStatus"; entityId: Id; periodId: Id; module: string; layerId: Id; status: PeriodStatus; lockHolderId?: Id | undefined }
+  | { kind: "periodStatus"; entityId: Id; periodId: Id; module: string; layerId: Id; status: PeriodStatus; lockHolderId?: Id | undefined; lockEpoch: number }
   | { kind: "reopenRequest"; request: ReopenRequest }
   | { kind: "rate"; rate: Rate }
   | { kind: "taxCode"; code: string; name: string; taxCode?: TaxCode | undefined }
   | { kind: "calendar"; calendar: FiscalCalendar }
   | { kind: "period"; period: FiscalPeriod }
   | { kind: "entity"; entity: Entity }
+  /** entity.update: an existing entity's name and engine accounts, nothing else. */
+  | { kind: "entitySettings"; entityId: Id; name: string; roundingAccountId: Id; realizedFxAccountId?: Id | undefined }
   | { kind: "layer"; layer: BookLayer }
   | { kind: "book"; book: Book }
   | { kind: "principal"; principal: Principal }
@@ -751,7 +826,8 @@ export interface AuditEntry {
   scopeEntityId?: Id | undefined;
   sequenceNo: number;
   principalId: Id;
-  command: SetupCommand["type"];
+  /** The setup command, or "proposal.return": a person's posting returned an AI agent's proposal (see `returnAgentProposal`). */
+  command: SetupCommand["type"] | "proposal.return";
   targetType: string;
   targetId: string;
   oldValue?: unknown;
@@ -767,7 +843,7 @@ export interface AuditEntry {
 
 export type CommandErrorCode =
   | "PRINCIPAL_UNKNOWN" | "IDEMPOTENCY_CONFLICT" | "NOT_AUTHORIZED" | "AI_PROPOSE_ONLY"
-  | "CODE_IN_USE" | "ACCOUNT_UNKNOWN" | "ACCOUNT_EXISTS" | "PARENT_UNKNOWN" | "PARENT_CYCLE"
+  | "CODE_IN_USE" | "ACCOUNT_UNKNOWN" | "ACCOUNT_EXISTS" | "ACCOUNT_INVALID" | "PARENT_UNKNOWN" | "PARENT_CYCLE"
   | "CURRENCY_UNKNOWN" | "DIMENSION_UNKNOWN" | "DIMENSION_EXISTS" | "DIMENSION_VALUE_UNKNOWN"
   | "DIMENSION_VALUE_EXISTS" | "BALANCING_ACCOUNTS_MISSING" | "ENTITY_UNKNOWN" | "LAYER_UNKNOWN"
   | "PERIOD_NOT_FOUND" | "GL_CLOSES_LAST" | "MODULE_UNDER_CLOSED_GL" | "RATE_EXISTS" | "RATE_INVALID" | "TAX_CODE_UNKNOWN" | "TAX_COMPONENT_UNKNOWN" | "TAX_RATE_DATE" | "TAX_RATE_INVALID" | "TAX_CODE_INVALID"
@@ -775,8 +851,9 @@ export type CommandErrorCode =
   | "LAYER_EXISTS" | "LAYER_KIND_UNSUPPORTED" | "BOOK_EXISTS" | "PRINCIPAL_EXISTS" | "PRINCIPAL_UNKNOWN_OWNER" | "LAST_ADMIN"
   | "LOCK_HOLDER_APPROVAL_REQUIRED" | "NOT_LOCK_HOLDER" | "REOPEN_REQUEST_STALE" | "PERIOD_NOT_CLOSED" | "REOPEN_REQUEST_EXISTS"
   | "REOPEN_REQUEST_UNKNOWN" | "REOPEN_NOT_WAITING" | "SELF_APPROVAL" | "CALENDAR_INVALID"
+  | "REASON_REQUIRED" | "LOCK_HOLDER_UNCHANGED"
   | "PARTY_EXISTS" | "PARTY_UNKNOWN" | "PARTY_INVALID" | "ITEM_EXISTS" | "ITEM_UNKNOWN" | "ITEM_INVALID"
-  | "ID_IN_USE" | "VERSION_STALE" | "VERSION_REQUIRED" | PartyDetailErrorCode;
+  | "ID_IN_USE" | "VERSION_STALE" | "VERSION_REQUIRED" | "ENTITY_FIELD_FIXED" | "ENTITY_INVALID" | PartyDetailErrorCode;
 
 export interface CommandError {
   code: CommandErrorCode;
