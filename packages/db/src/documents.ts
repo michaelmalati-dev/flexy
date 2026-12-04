@@ -87,6 +87,14 @@ export class PgDocumentStore implements DocumentStore {
     });
   }
 
+  postingJournals(postingId: Id): Promise<PostedJournal[]> {
+    return this.tx(async (c) => {
+      const { rows } = await c.query("select id from journal where org_id = $1 and posting_id = $2 order by sequence_no", [this.orgId, postingId]);
+      const byId = new Map((await loadJournals(c, this.orgId, rows.map((r) => String(r.id)))).map((j) => [j.id, j]));
+      return rows.map((r) => byId.get(String(r.id))!).filter(Boolean);
+    }, true);
+  }
+
   loadJournal(id: Id): Promise<PostedJournal | undefined> {
     return this.tx(async (c) => (await loadJournals(c, this.orgId, [id]))[0], true);
   }

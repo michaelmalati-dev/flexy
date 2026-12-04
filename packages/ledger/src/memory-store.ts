@@ -465,6 +465,12 @@ export class InMemoryLedgerStore implements LedgerStore {
         for (const x of staged.reported) if (x.entryId === entryId) out.add(x.authority);
         return out;
       },
+      taxEntry(entryId: Id) {
+        const own = staged.taxEntries.find((e) => e.id === entryId);
+        if (own) return own;
+        need(listed.taxEntries.has(entryId), `tax entry ${entryId}`);
+        return store.taxEntryList.find((e) => e.id === entryId);
+      },
       taxEntryExists(entryId: Id) {
         if (staged.taxEntries.some((e) => e.id === entryId)) return true;
         need(listed.taxEntries.has(entryId), `tax entry ${entryId}`);

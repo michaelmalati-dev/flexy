@@ -4,10 +4,10 @@
 // entries after every step.
 
 import { describe, expect, it } from "vitest";
-import { checkInvariants, trialBalance, type SetupCommand } from "@flexy/ledger";
-import { TaxReturnService, type DocumentResult, type PreparedReturn } from "../src";
+import { checkInvariants, reversalDraft, trialBalance, type DraftJournal, type PostingRequest, type SetupCommand, type TaxEntry, type TaxEntryDraft } from "@flexy/ledger";
+import { TaxReturnService, functionalBaseOf, type DocumentResult, type PreparedReturn } from "../src";
 import { A, BOT, CONTROLLER, MICHAEL, UK, US } from "../../ledger/test/fixtures";
-import { ACME, AP, PAPERCO, TRANSIT, world } from "./world";
+import { ACME, AP, BADDEBT, PAPERCO, TRANSIT, world } from "./world";
 
 type World = Awaited<ReturnType<typeof world>>;
 const show = (x: unknown) => JSON.stringify(x, (_, v) => (typeof v === "bigint" ? String(v) : v));
@@ -415,5 +415,324 @@ describe("filing and paying a return like any posting", () => {
     expect((await w.returns.remit({ key: "r1", principalId: MICHAEL, returnId: p.id, date: "2026-12-11", viaAccountId: A.cash })).status).toBe("posted");
     expect((await w.returns.remit({ key: "r2", principalId: MICHAEL, returnId: p.id, date: "2026-12-11", viaAccountId: A.cash })).status).toBe("refused");
     expect(taxBalance(w)).toBe(0n);
+  });
+});
+
+describe("return bases in the entity's currency (LED-16, #36 M5)", () => {
+  const VAT = "acct-2210";
+  async function uk() {
+    const w = await setup();
+    const run = async (command: SetupCommand) => { const r = await w.cmd(command); if (r.status !== "done") throw new Error(`${command.type}: ${show(r)}`); };
+    await run({ type: "account.create", account: { id: VAT, code: "2210", name: "VAT payable", type: "liability", statistical: false, activeFrom: "2020-01-01", dimensionRules: {} } });
+    await run({ type: "taxCode.create", code: "VAT20", name: "VAT 20%", kind: "taxable", components: [
+      { id: "vat", name: "VAT", authority: "HMRC", accountId: VAT, rates: [{ from: "2026-01-01", rate: "0.2" }], boxes: { base: "6", tax: "1" } },
+    ] });
+    const invoice = async (currency: string, amount: string, taxCode = "VAT20", date = "2026-12-15") => {
+      const d = saved(await w.draft("invoice", "sales", { header: { entityId: UK, partyId: ACME, documentDate: date, currency }, lines: [{ accountId: A.software, description: "Goods", quantity: "1", unitPrice: amount, taxCode }] }));
+      return saved(await w.service.approve(d.documentId, 1, MICHAEL));
+    };
+    const hmrc = async (from = "2026-12-01", to = "2026-12-31") => {
+      const p = await w.returns.prepare({ entityId: UK, authorities: ["HMRC"], from, to });
+      if (p.status !== "prepared") throw new Error(show(p));
+      return p;
+    };
+    return { ...w, invoice, hmrc };
+  }
+
+  it("adds a GBP 1,000.00 and a EUR 1,000.00 sale as pounds, at the rate each posted at", async () => {
+    const w = await uk();
+    await w.invoice("GBP", "1000.00");
+    await w.invoice("EUR", "1000.00"); // 0.8333 on Dec 15: 833.30 of sales and 166.66 of VAT
+    const p = await w.hmrc();
+    expect(p.figures).toEqual({ "box.1": "36666", "box.6": "183330", "sales.base.taxable": "183330", "sales.tax.HMRC.vat": "36666" });
+    expect([p.amountDue, p.problems]).toEqual([36666n, []]);
+    expect(w.store.allTaxEntries().filter((e) => e.entityId === UK).map((e) => [e.currency, e.base, e.functionalBase])).toEqual([["GBP", -100000n, -100000n], ["EUR", -100000n, -83330n]]);
+  });
+
+  it("converts zero-rated sales, which have no tax line, at the day's rate, and takes them off exactly when voided", async () => {
+    const w = await uk();
+    const zero = await w.invoice("EUR", "1000.00", "ZERO");
+    expect((await w.hmrc()).figures["sales.base.zero_rated"]).toBe("83330");
+    saved(await w.service.void(zero.documentId, 1, MICHAEL));
+    expect((await w.hmrc()).figures["sales.base.zero_rated"]).toBe("0");
+    expect(w.store.allTaxEntries().filter((e) => e.entityId === UK).map((e) => e.functionalBase)).toEqual([-83330n, 83330n]);
+  });
+
+  it("takes a foreign sale off at exactly the pounds it went on at, when it is unapproved", async () => {
+    const w = await uk();
+    const inv = await w.invoice("EUR", "1000.00", "VAT20", "2026-12-02"); // 0.8350 on Dec 2
+    expect((await w.hmrc()).figures["sales.base.taxable"]).toBe("83500");
+    saved(await w.service.unapprove(inv.documentId, 1, MICHAEL));
+    const p = await w.hmrc();
+    expect([p.figures["sales.base.taxable"], p.amountDue]).toEqual(["0", 0n]);
+  });
+
+  // --- Reversals undo exactly what was stored; rows from before 0024 (review of #70) ---
+  const CASH_VAT = "acct-2211";
+  type UkWorld = Awaited<ReturnType<typeof uk>>;
+  const doc = async (w: UkWorld, kind: "invoice" | "credit_note", direction: "sales" | "purchase", amount: string, taxCode = "VAT20", date = "2026-12-15") => {
+    const d = saved(await w.draft(kind, direction, { header: { entityId: UK, partyId: direction === "sales" ? ACME : PAPERCO, documentDate: date, currency: "EUR" },
+      lines: [{ accountId: direction === "sales" ? A.software : A.supplies, description: "Goods", quantity: "1", unitPrice: amount, taxCode }] }));
+    return saved(await w.service.approve(d.documentId, 1, MICHAEL));
+  };
+  const cashCode = async (w: UkWorld) => {
+    for (const command of [
+      { type: "account.create", account: { id: CASH_VAT, code: "2211", name: "VAT not yet due", type: "liability", statistical: false, activeFrom: "2020-01-01", dimensionRules: {} } },
+      { type: "taxCode.create", code: "VATCASH", name: "VAT 20% due on payment", kind: "taxable", components: [
+        { id: "vat", name: "VAT", authority: "HMRC", accountId: VAT, dueOn: "payment", notYetDueAccountId: CASH_VAT, rates: [{ from: "2026-01-01", rate: "0.2" }], boxes: { base: "6", tax: "1" } }] },
+    ] as SetupCommand[]) expect((await w.cmd(command)).status).toBe("done");
+  };
+  const payIn = async (w: UkWorld, key: string, documentId: string, date: string, amount: string) => {
+    const item = (await w.docs.openItemsFor(documentId))[0]!.item.id;
+    const r = await w.payments.record({ key, principalId: MICHAEL, entityId: UK, partyId: ACME, role: "customer", direction: "in", date, currency: "EUR", amount,
+      via: { accountId: A.cash, amount: "999.96" }, applications: [{ itemId: item, amount }] }); // 1,200.00 at 0.8333
+    if (r.status !== "posted") throw new Error(show(r));
+    return (await w.docs.settlementsFor(item))[0]!.id;
+  };
+  /** Makes every tax entry stored so far a row from before migration 0024: no functional base. Returns what each stored. */
+  const age = (w: UkWorld): Map<string, bigint | undefined> => {
+    const list = (w.store as unknown as { taxEntryList: TaxEntry[] }).taxEntryList;
+    const was = new Map(list.map((e) => [e.id, e.functionalBase]));
+    list.forEach((e, i) => { const { functionalBase: _f, ...old } = e; list[i] = old; });
+    return was;
+  };
+  const ukEntries = (w: UkWorld) => w.store.allTaxEntries().filter((e) => e.entityId === UK);
+  const baseFigures = (p: PreparedReturn) => Object.fromEntries(Object.entries(p.figures).filter(([k]) => k.includes(".base.") || k === "box.6"));
+
+  it("takes a reversal's base from what its original stored, not from the rate now or the reversal's own amounts", async () => {
+    const w = await uk();
+    const zero = await w.invoice("EUR", "1000.00", "ZERO", "2026-12-10"); // posts at the Dec 1 rate, 0.8350
+    expect((await w.cmd({ type: "rate.add", rate: { from: "EUR", to: "GBP", date: "2026-12-09", type: "daily", rate: "0.9", source: "late" } })).status).toBe("done");
+    saved(await w.service.void(zero.documentId, 1, MICHAEL));
+    expect((await w.hmrc()).figures["sales.base.zero_rated"]).toBe("0");
+    // 277.76 on. Worked out again from the reversal's own tax line (333.33 x 55.56 / 66.67) it would be 277.78.
+    const inv = await w.invoice("EUR", "333.33");
+    saved(await w.service.unapprove(inv.documentId, 1, MICHAEL));
+    expect((await w.hmrc()).figures["sales.base.taxable"]).toBe("0");
+    expect(ukEntries(w).map((e) => e.functionalBase)).toEqual([-83500n, 83500n, -27776n, 27776n]);
+  });
+
+  it("undoes foreign purchases, credit notes, corrections and tax due on payment at exactly what each stored", async () => {
+    const w = await uk();
+    await cashCode(w);
+    const bill = await doc(w, "invoice", "purchase", "600.01");
+    const credit = await doc(w, "credit_note", "sales", "100.01");
+    const sale = await doc(w, "invoice", "sales", "333.33", "VAT20", "2026-12-02"); // 0.8350
+    const cash = await doc(w, "invoice", "sales", "1000.00", "VATCASH", "2026-12-02");
+    const settlement = await payIn(w, "pay", cash.documentId, "2026-12-16", "1200.00"); // due at 0.8333
+    expect(baseFigures(await w.hmrc())).toEqual({ "box.6": "152828", "purchases.base.taxable": "49999", "sales.base.taxable": "102829" });
+    // The sale moves to Dec 15 (another rate) and 300.00: the old base comes off at 0.8350, the new one goes on at 0.8333.
+    const v = (await w.docs.loadVersion(sale.documentId, 1))!;
+    const fixed = saved(await w.service.correct({ documentId: sale.documentId, expectedVersion: 1, kind: "invoice", direction: "sales", principalId: MICHAEL,
+      header: { ...v.header, documentDate: "2026-12-15" }, lines: [{ accountId: A.software, description: "Goods", quantity: "1", unitPrice: "300.00", taxCode: "VAT20" }] }));
+    expect((await w.hmrc()).figures["sales.base.taxable"]).toBe(String(102829 - 27833 + 24999));
+    saved(await w.service.void(bill.documentId, 1, MICHAEL));
+    saved(await w.service.void(credit.documentId, 1, MICHAEL));
+    saved(await w.service.void(sale.documentId, fixed.version, MICHAEL));
+    expect((await w.payments.release({ key: "release", principalId: MICHAEL, settlementId: settlement, date: "2026-12-16" })).status).toBe("posted");
+    saved(await w.service.unapprove(cash.documentId, 1, MICHAEL));
+    expect(baseFigures(await w.hmrc())).toEqual({ "box.6": "0", "purchases.base.taxable": "0", "sales.base.taxable": "0" });
+    expect(ukEntries(w).reduce((t, e) => t + e.functionalBase!, 0n)).toBe(0n);
+  });
+
+  it("gives rows from before 0024 the base their own posting's rate gives, reversal rows included, and never moves it", async () => {
+    const w = await uk();
+    await cashCode(w);
+    // Posted, and some of it undone, before the migration.
+    await doc(w, "invoice", "purchase", "600.01");
+    const undoneBill = await doc(w, "invoice", "purchase", "333.33");
+    saved(await w.service.unapprove(undoneBill.documentId, 1, MICHAEL));
+    const undoneSale = await doc(w, "invoice", "sales", "333.33");
+    saved(await w.service.unapprove(undoneSale.documentId, 1, MICHAEL));
+    await doc(w, "credit_note", "sales", "100.01");
+    const zero = await doc(w, "invoice", "sales", "300.00", "ZERO", "2026-12-02");
+    const zv = (await w.docs.loadVersion(zero.documentId, 1))!; // corrected to Dec 15: reversal at 0.8350, replacement at 0.8333
+    saved(await w.service.correct({ documentId: zero.documentId, expectedVersion: 1, kind: "invoice", direction: "sales", principalId: MICHAEL,
+      header: { ...zv.header, documentDate: "2026-12-15" }, lines: [{ accountId: A.software, description: "Goods", quantity: "1", unitPrice: "300.00", taxCode: "ZERO" }] }));
+    const cash = await doc(w, "invoice", "sales", "1000.00", "VATCASH", "2026-12-02");
+    await payIn(w, "pay", cash.documentId, "2026-12-16", "1200.00");
+    const fresh = await w.hmrc();
+    const stored = age(w);
+    // Each old row is worked out to exactly what it would have stored, so the return is the same to the penny.
+    const s = await w.docs.setup();
+    for (const e of ukEntries(w)) expect([e.id, await functionalBaseOf(w.docs, s, e)]).toEqual([e.id, stored.get(e.id)]);
+    expect([(await w.hmrc()).figures, (await w.hmrc()).problems]).toEqual([fresh.figures, []]);
+    // A rate that arrives later doesn't move an old row: it reads its own posting, not the rate table.
+    expect((await w.cmd({ type: "rate.add", rate: { from: "EUR", to: "GBP", date: "2026-12-14", type: "daily", rate: "0.9", source: "late" } })).status).toBe("done");
+    expect((await w.hmrc()).figures).toEqual(fresh.figures);
+  });
+
+  it("voids, unapproves, corrects and releases documents whose rows are from before 0024, and each comes off exactly", async () => {
+    const w = await uk();
+    await cashCode(w);
+    const bill = await doc(w, "invoice", "purchase", "600.01");
+    const bill2 = await doc(w, "invoice", "purchase", "333.33");
+    const bill3 = await doc(w, "invoice", "purchase", "250.00");
+    const credit = await doc(w, "credit_note", "sales", "100.01");
+    const sale = await doc(w, "invoice", "sales", "333.33");
+    const zero = await doc(w, "invoice", "sales", "300.00", "ZERO", "2026-12-02");
+    const cash = await doc(w, "invoice", "sales", "1000.00", "VATCASH", "2026-12-02");
+    const settlement = await payIn(w, "pay", cash.documentId, "2026-12-16", "1200.00");
+    const stored = age(w);
+    const before = ukEntries(w).length;
+    saved(await w.service.void(bill.documentId, 1, MICHAEL));
+    saved(await w.service.unapprove(bill2.documentId, 1, MICHAEL));
+    const v3 = (await w.docs.loadVersion(bill3.documentId, 1))!;
+    saved(await w.service.correct({ documentId: bill3.documentId, expectedVersion: 1, kind: "invoice", direction: "purchase", principalId: MICHAEL,
+      header: { ...v3.header }, lines: [{ accountId: A.supplies, description: "Goods", quantity: "1", unitPrice: "200.00", taxCode: "VAT20" }] }));
+    saved(await w.service.void(credit.documentId, 1, MICHAEL));
+    saved(await w.service.void(sale.documentId, 1, MICHAEL));
+    const zv = (await w.docs.loadVersion(zero.documentId, 1))!;
+    saved(await w.service.correct({ documentId: zero.documentId, expectedVersion: 1, kind: "invoice", direction: "sales", principalId: MICHAEL,
+      header: { ...zv.header, documentDate: "2026-12-15" }, lines: [{ accountId: A.software, description: "Goods", quantity: "1", unitPrice: "300.00", taxCode: "ZERO" }] }));
+    expect((await w.payments.release({ key: "release", principalId: MICHAEL, settlementId: settlement, date: "2026-12-16" })).status).toBe("posted");
+    // What is left: bill3 at 200.00 (166.66) and the zero-rated sale at Dec 15's rate (249.99). Everything else is nil.
+    expect(baseFigures(await w.hmrc())).toEqual({ "box.6": "16666", "purchases.base.taxable": "16666", "sales.base.taxable": "0", "sales.base.zero_rated": "24999" });
+    // Every new row stored a base, and the old rows and their reversals cancel: old 0 + new = what is left.
+    const added = ukEntries(w).slice(before);
+    expect(added.every((e) => e.functionalBase !== undefined)).toBe(true);
+    const net = (kind: string, direction: string) => ukEntries(w).filter((e) => e.kind === kind && e.direction === direction && !e.notYetDue)
+      .reduce((t, e) => t + (e.functionalBase ?? stored.get(e.id)!), 0n);
+    expect([net("taxable", "purchase"), net("taxable", "sales"), net("zero_rated", "sales")]).toEqual([16666n, 0n, -24999n]);
+  });
+
+  it("lets only a reversal take a base from elsewhere, and checks it against the stored entries it names", async () => {
+    const w = await uk();
+    const zero = await w.invoice("EUR", "1000.00", "ZERO"); // stored at -833.30
+    const original = ukEntries(w)[0]!;
+    const entry = (over: Partial<TaxEntry> & { reverses?: string[] }) => ({ id: "00000000-0000-8000-8000-0000000000ab", entityId: UK, documentId: zero.documentId, taxCode: "ZERO", direction: "sales" as const,
+      kind: "zero_rated" as const, currency: "EUR", base: 100000n, tax: 0n, taxDate: "2026-12-15", ...over });
+    let n = 0;
+    const post = (e: ReturnType<typeof entry>) => w.engine.submit({ mode: "post", key: `raw-${n++}`, principalId: MICHAEL, source: { type: "manual_journal" }, journals: [], taxEntries: [e] });
+    const codes = async (e: ReturnType<typeof entry>) => { const r = await post(e); return r.status === "refused" ? r.errors.map((x) => x.code) : [r.status]; };
+    // A plain entry can't state its own functional base.
+    expect(await codes(entry({ base: -100000n, functionalBase: 1n }))).toEqual(["TAX_ENTRY_MISMATCH"]);
+    // A reversal must name stored entries of the same entity, code and currency whose bases it negates...
+    expect(await codes(entry({ reverses: ["00000000-0000-8000-8000-0000000000ac"] }))).toEqual(["TAX_ENTRY_MISMATCH"]);
+    expect(await codes(entry({ reverses: [original.id], base: 99999n }))).toEqual(["TAX_ENTRY_MISMATCH"]);
+    expect(await codes(entry({ reverses: [original.id], currency: "GBP" }))).toEqual(["TAX_ENTRY_MISMATCH"]);
+    // ...and can't state anything but the negation of what they stored.
+    expect(await codes(entry({ reverses: [original.id], functionalBase: 1n }))).toEqual(["TAX_ENTRY_MISMATCH"]);
+    expect(await codes(entry({ reverses: [original.id] }))).toEqual(["posted"]);
+    expect(ukEntries(w).map((e) => e.functionalBase)).toEqual([-83330n, 83330n]);
+    // An entry in another currency than its tax line is refused.
+    const inv = await w.invoice("EUR", "1000.00");
+    const taxed = ukEntries(w).find((e) => e.documentId === inv.documentId)!;
+    const journal = w.store.journal(taxed.journalId!)!;
+    const r = await w.engine.submit({ mode: "post", key: "wrong-currency", principalId: MICHAEL, source: journal.source, module: journal.module,
+      journals: [reversalDraft(journal)], taxEntries: [{ ...taxed, id: "00000000-0000-8000-8000-0000000000ad", base: -taxed.base, tax: -taxed.tax, functionalBase: undefined, currency: "GBP", journal: 0, reverses: [taxed.id] }] });
+    expect(r.status === "refused" && r.errors.map((x) => x.code)).toContain("TAX_ENTRY_MISMATCH");
+  });
+
+  it("releases a write-off whose share of tax not yet due was taken off before 0024, undoing exactly what it stood at (#72's release path)", async () => {
+    const w = await uk();
+    await cashCode(w);
+    const cash = await doc(w, "invoice", "sales", "1000.00", "VATCASH", "2026-12-02"); // 1,200.00 with VAT not yet due
+    const item = (await w.docs.openItemsFor(cash.documentId))[0]!.item.id;
+    const beforeWriteOff = ukEntries(w).length;
+    expect((await w.payments.adjust({ key: "wo", principalId: MICHAEL, itemId: item, amount: "600.00", accountId: BADDEBT, type: "write_off", date: "2026-12-07", reason: "Gone away" })).status).toBe("posted");
+    const cancelled = ukEntries(w).slice(beforeWriteOff); // the written-off share of VAT not yet due
+    expect(cancelled.length).toBeGreaterThan(0);
+    const writeOff = (await w.docs.settlementsFor(item)).find((x) => x.type === "write_off")!;
+    const stored = age(w);
+    const before = ukEntries(w).length;
+    expect((await w.payments.release({ key: "undo", principalId: MICHAEL, settlementId: writeOff.id, date: "2026-12-09" })).status).toBe("posted");
+    // The release puts that share back: each row it writes is the negation of what a cancelled row was worked out to stand at.
+    expect(ukEntries(w).slice(before).map((e) => e.functionalBase)).toEqual(cancelled.map((e) => -stored.get(e.id)!));
+  });
+
+  // --- Round 2 of the review of #70: each guard on `reverses` and on the old-row figure, alone ---
+  const rawCodes = (w: UkWorld) => {
+    let n = 0;
+    return async (e: TaxEntryDraft, journals: DraftJournal[] = [], source: PostingRequest["source"] = { type: "manual_journal" }, module?: string) => {
+      const r = await w.engine.submit({ mode: "post", key: `guard-${n++}`, principalId: MICHAEL, source, module, journals, taxEntries: [e] });
+      return r.status === "refused" ? r.errors.map((x) => x.code) : [r.status];
+    };
+  };
+
+  it("undoes each named entry once, and only an entry of its own entity and tax code", async () => {
+    const w = await uk();
+    const zero = await w.invoice("EUR", "1000.00", "ZERO"); // stored at -833.30
+    const original = ukEntries(w)[0]!;
+    const codes = rawCodes(w);
+    const undo: TaxEntryDraft = { id: "00000000-0000-8000-8000-0000000000b1", entityId: UK, documentId: zero.documentId, taxCode: "ZERO", direction: "sales",
+      kind: "zero_rated", currency: "EUR", base: 100000n, tax: 0n, taxDate: "2026-12-15", reverses: [original.id] };
+    // Named twice, with a base that negates both: it would be undone twice over.
+    expect(await codes({ ...undo, base: 200000n, reverses: [original.id, original.id] })).toEqual(["TAX_ENTRY_MISMATCH"]);
+    // Another entity's undo of it, in a currency foreign to both.
+    expect(await codes({ ...undo, entityId: US })).toEqual(["TAX_ENTRY_MISMATCH"]);
+    // Another tax code's.
+    expect(await codes({ ...undo, taxCode: "DISTRICT" })).toEqual(["TAX_ENTRY_MISMATCH"]);
+    expect(w.store.allTaxEntries().map((e) => e.functionalBase)).toEqual([-83330n]);
+    expect(await codes(undo)).toEqual(["posted"]);
+  });
+
+  it("takes the caller's figure for an entry stored before 0024 only when it is stated, with the base's sign", async () => {
+    const w = await uk();
+    const zero = await w.invoice("EUR", "1000.00", "ZERO"); // -833.30
+    const original = ukEntries(w)[0]!;
+    age(w);
+    const codes = rawCodes(w);
+    const undo: TaxEntryDraft = { id: "00000000-0000-8000-8000-0000000000b2", entityId: UK, documentId: zero.documentId, taxCode: "ZERO", direction: "sales",
+      kind: "zero_rated", currency: "EUR", base: 100000n, tax: 0n, taxDate: "2026-12-15", reverses: [original.id] };
+    // Nothing stated: refused, not taken as nil.
+    expect(await codes(undo)).toEqual(["TAX_ENTRY_MISMATCH"]);
+    // The other sign from the base: refused. Past the cap on amounts (#73): refused.
+    expect(await codes({ ...undo, functionalBase: -83330n })).toEqual(["TAX_ENTRY_MISMATCH"]);
+    expect(await codes({ ...undo, functionalBase: 10n ** 16n })).toEqual(["AMOUNT_TOO_LARGE"]);
+    expect(ukEntries(w).length).toBe(1);
+    expect(await codes({ ...undo, functionalBase: 83330n })).toEqual(["posted"]);
+    expect(ukEntries(w).map((e) => e.functionalBase)).toEqual([undefined, 83330n]);
+  });
+
+  it("refuses an entry in another currency than its tax line, and converts a new entry on a stated-amount line at the rate its amounts imply", async () => {
+    const w = await uk();
+    const inv = await w.invoice("EUR", "1000.00"); // 0.8333: VAT 200.00 is 166.66
+    const taxed = ukEntries(w)[0]!;
+    const journal = w.store.journal(taxed.journalId!)!;
+    const codes = rawCodes(w);
+    // A new entry (it names nothing it undoes) on the reversal's VAT line, whose amounts are stated and so has no rate.
+    const fresh: TaxEntryDraft = { id: "00000000-0000-8000-8000-0000000000b3", entityId: UK, documentId: inv.documentId, taxCode: "VAT20", componentId: taxed.componentId,
+      authority: "HMRC", direction: "sales", kind: "taxable", rate: taxed.rate, currency: "EUR", base: -taxed.base, tax: -taxed.tax, taxDate: "2026-12-15", journal: 0, lineNo: taxed.lineNo };
+    expect(await codes({ ...fresh, currency: "GBP" }, [reversalDraft(journal)], journal.source, journal.module)).toEqual(["TAX_ENTRY_MISMATCH"]);
+    expect(await codes(fresh, [reversalDraft(journal)], journal.source, journal.module)).toEqual(["posted"]);
+    expect(ukEntries(w).map((e) => e.functionalBase)).toEqual([-83330n, 83330n]); // 1,000.00 x 166.66 / 200.00
+  });
+
+  it("works out a row from before base groups (0017) at its own journal's rate, a correction's reversal included", async () => {
+    const w = await uk();
+    const zero = await doc(w, "invoice", "sales", "300.00", "ZERO", "2026-12-02");
+    const zv = (await w.docs.loadVersion(zero.documentId, 1))!; // corrected to Dec 15: reversal at 0.8350, replacement at 0.8333
+    saved(await w.service.correct({ documentId: zero.documentId, expectedVersion: 1, kind: "invoice", direction: "sales", principalId: MICHAEL,
+      header: { ...zv.header, documentDate: "2026-12-15" }, lines: [{ accountId: A.software, description: "Goods", quantity: "1", unitPrice: "300.00", taxCode: "ZERO" }] }));
+    const fresh = await w.hmrc();
+    const stored = age(w);
+    const list = (w.store as unknown as { taxEntryList: TaxEntry[] }).taxEntryList;
+    list.forEach((e, i) => { const { baseGroup: _g, ...old } = e; list[i] = old; });
+    const s = await w.docs.setup();
+    expect(await Promise.all(ukEntries(w).map((e) => functionalBaseOf(w.docs, s, e)))).toEqual(ukEntries(w).map((e) => stored.get(e.id)));
+    expect((await w.hmrc()).figures).toEqual(fresh.figures); // zero-rated 249.99, not 250.50
+  });
+
+  it("says a rate is missing, not that the tax account doesn't tie out, when an old entry's rate can't be found", async () => {
+    const w = await uk();
+    // An entry with no journal at all in its posting, converted at the day's rate when it was written.
+    expect((await w.engine.submit({ mode: "post", key: "bare", principalId: MICHAEL, source: { type: "manual_journal" }, journals: [],
+      taxEntries: [{ id: "00000000-0000-8000-8000-0000000000ae", entityId: UK, taxCode: "ZERO", direction: "sales", kind: "zero_rated", currency: "EUR", base: -100000n, tax: 0n, taxDate: "2026-12-15" }] })).status).toBe("posted");
+    expect((await w.hmrc()).figures["sales.base.zero_rated"]).toBe("83330");
+    age(w);
+    const p = await w.hmrc();
+    expect(p.problems).toEqual(["No rate: A ZERO entry dated 2026-12-15 is in EUR, and the rate it posted at can't be found to state its base in GBP"]);
+    const r = await w.returns.file({ prepared: p, principalId: MICHAEL, filedOn: "2026-12-31" });
+    expect(r.status === "refused" && r.errors.map((e) => e.code)).toEqual(["TAX_RATE_MISSING"]);
+  });
+
+  it("refuses an entry in the entity's own currency whose stated functional base isn't its base", async () => {
+    const w = await uk();
+    const r = await w.engine.submit({
+      mode: "post", key: "odd-base", principalId: MICHAEL, source: { type: "manual_journal" }, journals: [],
+      taxEntries: [{ id: "00000000-0000-8000-8000-0000000000aa", entityId: UK, taxCode: "ZERO", direction: "sales", kind: "zero_rated", currency: "GBP", base: -1000n, functionalBase: -900n, tax: 0n, taxDate: "2026-12-15" }],
+    });
+    expect(r.status === "refused" && r.errors.map((e) => e.code)).toEqual(["TAX_ENTRY_MISMATCH"]);
   });
 });

@@ -241,7 +241,9 @@ export class PgLedgerStore implements LedgerStore {
       const existingEntries = new Set<Id>();
       const entryEntity = new Map<Id, Id>();
       const reportedTo = new Map<Id, Set<string>>();
+      const storedEntries = new Map<Id, TaxEntry>();
       if (plan.taxEntryIds?.length) {
+        for (const e of await loadTaxEntries(client, this.orgId, "and id = any($2::uuid[])", [plan.taxEntryIds])) storedEntries.set(e.id, e);
         const { rows } = await client.query(
           `select e.id, e.entity_id, r.return_id from tax_entry e left join tax_return_entry r on r.entry_id = e.id
             where e.org_id = $1 and e.id = any($2::uuid[])`, [this.orgId, plan.taxEntryIds]);
@@ -371,6 +373,7 @@ export class PgLedgerStore implements LedgerStore {
         filedIn: (entryId: Id) => filedEntries.get(entryId),
         reportedTo: (entryId: Id) => reportedTo.get(entryId) ?? new Set<string>(),
         taxEntryExists: (entryId: Id) => existingEntries.has(entryId),
+        taxEntry: (entryId: Id) => storedEntries.get(entryId) ?? writes.taxEntries.find((e) => e.id === entryId),
         taxEntryEntity: (entryId: Id) => entryEntity.get(entryId),
         taxReturn: (id: Id) => returns.get(id),
         addTaxReturn: (r: TaxReturn) => {
@@ -431,11 +434,12 @@ export class PgLedgerStore implements LedgerStore {
       for (const e of writes.taxEntries) {
         await client.query(
           `insert into tax_entry (id, org_id, entity_id, document_id, posting_id, journal_id, line_no, tax_code, component_id, authority,
-                                  direction, kind, rate, currency, base, tax, non_recoverable, tax_date, boxes, not_yet_due, base_group)
-           values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19::jsonb, $20, $21)`,
+                                  direction, kind, rate, currency, base, tax, non_recoverable, tax_date, boxes, not_yet_due, base_group, functional_base)
+           values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19::jsonb, $20, $21, $22)`,
           [e.id, this.orgId, e.entityId, e.documentId ?? null, e.postingId, e.journalId ?? null, e.journalId ? e.lineNo ?? null : null, e.taxCode,
            e.componentId ?? null, e.authority ?? null, e.direction, e.kind, e.rate ?? null, e.currency, String(e.base), String(e.tax),
-           e.nonRecoverable === undefined ? null : String(e.nonRecoverable), e.taxDate, e.boxes ? toJson(e.boxes) : null, e.notYetDue === true, e.baseGroup ?? null]);
+           e.nonRecoverable === undefined ? null : String(e.nonRecoverable), e.taxDate, e.boxes ? toJson(e.boxes) : null, e.notYetDue === true, e.baseGroup ?? null,
+           e.functionalBase === undefined ? null : String(e.functionalBase)]);
       }
       for (const r of writes.returns) {
         await client.query(
@@ -875,7 +879,7 @@ export async function loadItemOpenings(c: SqlClient, orgId: Id, ids: readonly Id
 export async function loadTaxEntries(c: SqlClient, orgId: Id, where: string, params: unknown[]): Promise<TaxEntry[]> {
   const { rows } = await c.query(
     `select id, entity_id, document_id, posting_id, journal_id, line_no, tax_code, component_id, authority, direction, kind,
-            rate::text as rate, currency, base, tax, non_recoverable, tax_date::text, boxes::text as boxes, not_yet_due, base_group
+            rate::text as rate, currency, base, tax, non_recoverable, tax_date::text, boxes::text as boxes, not_yet_due, base_group, functional_base
        from tax_entry where org_id = $1 ${where} order by tax_date, id`, [orgId, ...params]);
   return rows.map((r): TaxEntry => ({
     id: str(r.id), entityId: str(r.entity_id), documentId: opt(r.document_id), postingId: str(r.posting_id), journalId: opt(r.journal_id),
@@ -883,7 +887,7 @@ export async function loadTaxEntries(c: SqlClient, orgId: Id, where: string, par
     direction: r.direction as TaxEntry["direction"], kind: r.kind as TaxEntry["kind"], rate: r.rate === null ? undefined : normalizeDecimal(str(r.rate)),
     currency: str(r.currency).trim(), base: big(r.base), tax: big(r.tax), nonRecoverable: r.non_recoverable === null ? undefined : big(r.non_recoverable),
     taxDate: str(r.tax_date), boxes: r.boxes === null ? undefined : fromJson(str(r.boxes)), notYetDue: r.not_yet_due === true ? true : undefined,
-    baseGroup: opt(r.base_group),
+    baseGroup: opt(r.base_group), functionalBase: r.functional_base === null ? undefined : big(r.functional_base),
   }));
 }
 
