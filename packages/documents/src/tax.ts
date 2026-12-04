@@ -16,7 +16,7 @@ import {
   type DraftLine, type Id, type IsoDate, type LedgerSetup, type TaxCode, type TaxComponent, type TaxEntry, type TaxEntryDraft,
 } from "@flexy/ledger";
 import type { DocumentError, DocumentVersion } from "./model";
-import { derivedUuid } from "./service";
+import { derivedUuid } from "./ids";
 
 const SCALE = 12;
 const ONE = pow10(SCALE);
@@ -176,22 +176,24 @@ export function reversingEntries(entries: readonly TaxEntryDraft[], journal: num
 }
 
 /**
- * The tax entries with no tax line (zero-rated and exempt sales and
- * purchases) a document still has standing: what its approvals and
- * corrections wrote, less what its reversals undid. They have no journal to
- * follow, so a reversal undoes them by what is left, once per posting.
+ * The tax entries with no tax line that a document still has standing: what
+ * its approvals and corrections wrote, less what its reversals undid. These
+ * are zero-rated and exempt sales and purchases, and components that post no
+ * tax (a 0% rate, or tax nobody can recover, which joins the cost instead).
+ * They have no journal to follow, so a reversal undoes what is left of their
+ * base and unrecoverable tax, once per posting.
  */
 export function standingUntaxed(entries: readonly TaxEntry[]): TaxEntryDraft[] {
-  const groups = new Map<string, { first: TaxEntry; base: bigint }>();
+  const groups = new Map<string, { first: TaxEntry; base: bigint; nonRecoverable: bigint }>();
   for (const e of entries) {
     if (e.journalId !== undefined || e.tax !== 0n) continue;
     const k = JSON.stringify([e.taxCode, e.componentId, e.authority, e.direction, e.kind, e.currency, e.taxDate, e.boxes]);
     const g = groups.get(k);
-    if (g) g.base += e.base; else groups.set(k, { first: e, base: e.base });
+    if (g) { g.base += e.base; g.nonRecoverable += e.nonRecoverable ?? 0n; } else groups.set(k, { first: e, base: e.base, nonRecoverable: e.nonRecoverable ?? 0n });
   }
-  return [...groups.values()].filter((g) => g.base !== 0n).map(({ first, base }) => {
+  return [...groups.values()].filter((g) => g.base !== 0n || g.nonRecoverable !== 0n).map(({ first, base, nonRecoverable }) => {
     const { postingId: _p, journalId: _j, ...rest } = first;
-    return { ...rest, base, nonRecoverable: undefined, lineNo: undefined };
+    return { ...rest, base, nonRecoverable: nonRecoverable || undefined, lineNo: undefined };
   });
 }
 

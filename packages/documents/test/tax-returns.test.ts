@@ -7,7 +7,7 @@ import { describe, expect, it } from "vitest";
 import { checkInvariants, trialBalance, type SetupCommand } from "@flexy/ledger";
 import { TaxReturnService, type DocumentResult, type PreparedReturn } from "../src";
 import { A, BOT, MICHAEL, US } from "../../ledger/test/fixtures";
-import { ACME, AP, TRANSIT, world } from "./world";
+import { ACME, AP, PAPERCO, TRANSIT, world } from "./world";
 
 type World = Awaited<ReturnType<typeof world>>;
 const show = (x: unknown) => JSON.stringify(x, (_, v) => (typeof v === "bigint" ? String(v) : v));
@@ -25,6 +25,14 @@ async function setup() {
     { id: "city", name: "City", authority: "City", accountId: TAX, rates: [{ from: "2026-01-01", rate: "0.02" }], boxes: { tax: "3" } },
   ] });
   await run({ type: "taxCode.create", code: "ZERO", name: "Zero-rated", kind: "zero_rated" });
+  await run({ type: "taxCode.create", code: "DISTRICT", name: "State and a 0% district", kind: "taxable", components: [
+    { id: "state", name: "State", authority: "State", accountId: TAX, rates: [{ from: "2026-01-01", rate: "0.0625" }] },
+    { id: "district", name: "District", authority: "District", accountId: TAX, rates: [{ from: "2026-01-01", rate: "0" }] },
+  ] });
+  await run({ type: "taxCode.create", code: "PURCH2", name: "State recoverable, city not", kind: "taxable", components: [
+    { id: "state", name: "State", authority: "State", accountId: TAX, rates: [{ from: "2026-01-01", rate: "0.0625" }] },
+    { id: "city", name: "City", authority: "City", accountId: TAX, recoverable: "0", rates: [{ from: "2026-01-01", rate: "0.05" }] },
+  ] });
   return { ...w, returns: new TaxReturnService(w.docs, w.engine) };
 }
 type W = Awaited<ReturnType<typeof setup>>;
@@ -126,6 +134,45 @@ describe("zero-rated and exempt sales on the return (LED-16)", () => {
     const zero = await sell(w, "invoice", "2026-12-03", "400.00", "ZERO");
     saved(await w.service.unapprove(zero.documentId, 1, MICHAEL));
     expect((await prepared(w, "2026-12-01", "2026-12-10")).figures["sales.base.zero_rated"]).toBe("0");
+  });
+});
+
+describe("review of the return figures (LED-16)", () => {
+  async function buy(w: W, amount: string, taxCode: string) {
+    const d = saved(await w.draft("invoice", "purchase", { header: { entityId: US, partyId: PAPERCO, documentDate: "2026-12-03" }, lines: [{ accountId: A.supplies, description: "Parts", quantity: "1", unitPrice: amount, taxCode }] }));
+    return saved(await w.service.approve(d.documentId, 1, MICHAEL));
+  }
+
+  it("files State and City separately, each showing the zero-rated sales, and locks neither on them", async () => {
+    const w = await setup();
+    await sell(w, "invoice", "2026-12-02", "1000.00");
+    await sell(w, "invoice", "2026-12-03", "400.00", "ZERO");
+    const state = await w.returns.prepare({ entityId: US, authorities: ["State"], from: "2026-12-01", to: "2026-12-10" });
+    const city = await w.returns.prepare({ entityId: US, authorities: ["City"], from: "2026-12-01", to: "2026-12-10" });
+    if (state.status !== "prepared" || city.status !== "prepared") throw new Error(show([state, city]));
+    expect([state.figures["sales.base.zero_rated"], city.figures["sales.base.zero_rated"]]).toEqual(["40000", "40000"]);
+    const s1 = await w.returns.file({ prepared: state, principalId: MICHAEL, filedOn: "2026-12-12" });
+    const s2 = await w.returns.file({ prepared: city, principalId: MICHAEL, filedOn: "2026-12-12" });
+    expect([s1.status, s2.status]).toEqual(["filed", "filed"]);
+    expect([w.store.taxReturn(state.id)!.figures["sales.base.zero_rated"], w.store.taxReturn(city.id)!.figures["sales.base.zero_rated"]]).toEqual(["40000", "40000"]);
+  });
+
+  it("counts a base once when one component charges 0%", async () => {
+    const w = await setup();
+    await sell(w, "invoice", "2026-12-02", "1000.00", "DISTRICT");
+    const p = await w.returns.prepare({ entityId: US, authorities: ["State", "District"], from: "2026-12-01", to: "2026-12-10" });
+    if (p.status !== "prepared") throw new Error(show(p));
+    expect(p.figures["sales.base.taxable"]).toBe("100000");
+  });
+
+  it("counts a purchase base once when one component can't be recovered, and unapprove leaves no unrecoverable tax standing", async () => {
+    const w = await setup();
+    const bill = await buy(w, "1000.00", "PURCH2");
+    const p = await prepared(w, "2026-12-01", "2026-12-10");
+    expect(p.figures["purchases.base.taxable"]).toBe("100000");
+    saved(await w.service.unapprove(bill.documentId, 1, MICHAEL));
+    const entries = w.store.allTaxEntries().filter((e) => e.documentId === bill.documentId);
+    expect([entries.reduce((t, e) => t + e.base, 0n), entries.reduce((t, e) => t + (e.nonRecoverable ?? 0n), 0n)]).toEqual([0n, 0n]);
   });
 });
 

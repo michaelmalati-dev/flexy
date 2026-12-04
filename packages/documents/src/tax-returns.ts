@@ -37,7 +37,10 @@ export interface PreparedReturn {
   status: "prepared";
   id: Id;
   request: PrepareRequest;
+  /** The entries this return files and locks. */
   lines: ReturnLine[];
+  /** Zero-rated and exempt entries it reports in its figures without locking them: they carry no tax. */
+  reported: ReturnLine[];
   /** Tax owed less tax recoverable, in the entity's currency. Negative means the authority owes the business. */
   amountDue: bigint;
   /** Sales and purchase bases and tax by kind and component, and by return box. */
@@ -80,17 +83,23 @@ export class TaxReturnService {
     const entries = await this.store.taxEntriesForEntity(req.entityId);
     const filed = await this.store.filedTaxEntryIds(req.entityId);
     const lines: ReturnLine[] = [];
+    const reported: ReturnLine[] = [];
     for (const e of entries) {
+      if (!e.authority) {
+        // Zero-rated and exempt sales and purchases name no authority and carry no tax:
+        // every return of the entity reports those dated in its period, and none locks them,
+        // so returns filed separately for each authority all show them.
+        if (e.taxDate >= req.from && e.taxDate <= req.to) reported.push({ entry: e, functional: 0n });
+        continue;
+      }
       // Tax not yet due waits for its payment; the settlement's own entry joins the return.
-      // Zero-rated and exempt codes charge nothing and name no authority, so their
-      // sales and purchases join whichever return of the entity takes them first.
-      if ((e.authority && !req.authorities.includes(e.authority)) || filed.has(e.id) || e.taxDate > req.to || e.notYetDue) continue;
+      if (!req.authorities.includes(e.authority) || filed.has(e.id) || e.taxDate > req.to || e.notYetDue) continue;
       lines.push({ entry: e, functional: await this.functionalTax(e), adjustmentFor: e.taxDate < req.from ? e.taxDate : undefined });
     }
     const amountDue = -lines.reduce((t, l) => t + l.functional, 0n);
     return {
       status: "prepared", id: derivedUuid(`tax-return:${req.entityId}:${[...req.authorities].sort().join(",")}:${req.from}:${req.to}`),
-      request: req, lines, amountDue, figures: figuresOf(lines), problems: await this.tieOut(s, req.entityId),
+      request: req, lines, reported, amountDue, figures: figuresOf([...lines, ...reported]), problems: await this.tieOut(s, req.entityId),
     };
   }
 
@@ -203,13 +212,16 @@ function figuresOf(lines: readonly ReturnLine[]): Record<string, string> {
   const f = new Map<string, bigint>();
   const add = (k: string, v: bigint) => f.set(k, (f.get(k) ?? 0n) + v);
   // Every component of a tax code carries the same base (State and City both
-  // tax the same 1,000.00 of sales), so a base counts once per journal, tax
-  // code and direction, and once per box, however many components share it.
+  // tax the same 1,000.00 of sales), so a base counts once per group: one
+  // posting, document, tax code, direction, date and base, and once per box,
+  // however many components share it. Not every component has a tax line (a
+  // 0% rate, tax nobody recovers), so the journal can't tell groups apart; a
+  // reversal and its replacement in one correction differ in their bases.
   // An entry with no component (zero-rated, exempt) is the only one of its kind.
   const counted = new Set<string>();
   const once = (k: string, e: TaxEntry) => {
     if (!e.componentId) return true;
-    const id = `${k}|${e.postingId}|${e.journalId ?? ""}|${e.documentId ?? ""}|${e.taxCode}|${e.direction}|${e.taxDate}`;
+    const id = `${k}|${e.postingId}|${e.documentId ?? ""}|${e.taxCode}|${e.direction}|${e.taxDate}|${e.base}`;
     if (counted.has(id)) return false;
     counted.add(id);
     return true;

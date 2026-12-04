@@ -3,7 +3,7 @@
 // its value came from. Approval, posting and open items arrive in slice 2.
 
 import {
-  parseDecimal, pow10, reversalDraft, roundDiv, sha256Hex, uuidv7,
+  parseDecimal, pow10, reversalDraft, roundDiv, uuidv7,
   type DraftLine, type Id, type LedgerError, type LedgerSetup, type OpenItem, type Party, type PartyRole,
   type PostingEngine, type PostingResult, type TaxEntry, type TaxEntryDraft,
 } from "@flexy/ledger";
@@ -15,6 +15,9 @@ import {
 import type { DocumentStore, OpenItemBalance } from "./store";
 import { prepareCorrection, type CorrectionKind } from "./corrections";
 import { reversingEntries, taxLines, untaxedReversals } from "./tax";
+import { derivedUuid } from "./ids";
+
+export { derivedUuid };
 import { toMinor } from "./payments";
 
 /** A stored tax entry as a draft again, for reversing it. */
@@ -413,12 +416,6 @@ function exactRatio(toMinorUnits: bigint, toScale: number, fromMinorUnits: bigin
 
 function abs(x: bigint): bigint { return x < 0n ? -x : x; }
 
-/** A stable UUID-shaped ID from a name (version 8, the custom variant). */
-export function derivedUuid(name: string): string {
-  const h = sha256Hex(name);
-  const variant = ((parseInt(h[16]!, 16) & 0x3) | 0x8).toString(16);
-  return `${h.slice(0, 8)}-${h.slice(8, 12)}-8${h.slice(13, 16)}-${variant}${h.slice(17, 20)}-${h.slice(20, 32)}`;
-}
 
 export interface CorrectionPreview {
   status: "preview";
