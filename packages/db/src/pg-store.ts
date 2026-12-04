@@ -1048,8 +1048,19 @@ function trimPrice(text: string): string {
  * organization changes nothing, and the commit is refused.
  */
 async function own(c: SqlClient, table: string, sql: string, values: unknown[]): Promise<void> {
-  const { rowCount } = await c.query(sql, values);
-  if (rowCount !== 1) throw new Error(`ID_IN_USE: that ${table} ID belongs to another organization`);
+  const inUse = () => new Error(`ID_IN_USE: that ${table} ID belongs to another organization`);
+  let rowCount: number | null;
+  try {
+    ({ rowCount } = await c.query(sql, values));
+  } catch (e) {
+    // Under the application role, row-level security hides the other
+    // organization's row. Depending on the Postgres release, ON CONFLICT
+    // DO UPDATE then either updates nothing or raises an RLS violation
+    // (42501). Both mean the ID is taken.
+    if (isPgError(e) && e.code === "42501") throw inUse();
+    throw e;
+  }
+  if (rowCount !== 1) throw inUse();
 }
 
 function rateOf(r: Row, prefix: "functional" | "reporting", from: string, to: string): Rate | undefined {
