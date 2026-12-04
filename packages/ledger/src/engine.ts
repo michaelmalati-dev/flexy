@@ -61,10 +61,11 @@ export class PostingEngine {
 
     // ---- 6. Authorize ----------------------------------------------------
     errors.push(...authorize(principal));
-    if (errors.length > 0) return { status: "refused", errors };
+    if (errors.length > 0) return (await this.replayBeforeRefusal(request, keyScope, requestHash)) ?? { status: "refused", errors };
 
     if (request.token !== undefined && request.token !== token) {
-      return refused({ code: "SNAPSHOT_STALE", message: "The ledger or setup changed since this was validated; validate again" });
+      return (await this.replayBeforeRefusal(request, keyScope, requestHash))
+        ?? refused({ code: "SNAPSHOT_STALE", message: "The ledger or setup changed since this was validated; validate again" });
     }
     if (request.mode === "validate") return { status: "valid", snapshot, token };
 
@@ -170,6 +171,16 @@ export class PostingEngine {
       return { status: "proposed", proposalId: proposal.id, token: proposal.snapshotHash, replay: true };
     }
     return undefined;
+  }
+
+  /**
+   * A twin of this request may have committed after the replay check at step
+   * 1, so validation saw its effects (an original already reversed, an item
+   * already settled). The retry gets the twin's result, not a refusal (LED-12).
+   */
+  private async replayBeforeRefusal(request: PostingRequest, keyScope: string, requestHash: string): Promise<PostingResult | undefined> {
+    if (request.mode === "validate") return undefined;
+    return this.replay(keyScope, request.key, requestHash);
   }
 
   private async reversalFacts(snapshot: Snapshot): Promise<ReversalFacts> {
