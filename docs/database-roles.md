@@ -22,4 +22,26 @@ create role flexy_api login password '…' noinherit;
 grant flexy_app to flexy_api with inherit true;
 ```
 
-`pg_dump` doesn't carry roles. Before a restore, create `flexy_app` and the API login first, or use `pg_dumpall --roles-only` (#23 L4).
+## Create the roles before a restore
+
+`pg_dump` carries tables, grants and policies, but not roles: roles belong to the whole server, not to one database. The dump's `GRANT … TO flexy_app` and `CREATE POLICY … TO flexy_app` statements fail on a server that has no `flexy_app`, and a restore that skips them leaves tables with no grants and no row-level security policy (#23 L4). So, on the new server (for example when moving from Netlify Database to Supabase), **before** restoring:
+
+1. Connect as the role that will own the tables (the one the restore runs as).
+2. Create the roles. `flexy_app` is created by migration 0001 on a fresh database, but a restore doesn't run migrations, so create it by hand:
+
+   ```sql
+   create role flexy_app nologin;
+   grant flexy_app to current_user;            -- what migration 0016 does: lets the owner SET ROLE flexy_app
+   create role flexy_api login password '…' noinherit;
+   grant flexy_app to flexy_api with inherit true;
+   ```
+
+   `pg_dumpall --roles-only --no-role-passwords` against the old server writes the `create role` and membership statements for you, if its login may read the role catalog. On a hosted server where it may not, the four lines above are the way.
+3. Restore with the owner mapped to the new owner role: `pg_restore --no-owner --role=<owner> …` (or `psql -f` for a plain dump taken with `--no-owner`). Don't pass `--no-privileges`: the grants are the point.
+4. Check it: `select count(*) from pg_policies where policyname = 'org_isolation';` should match the old server, and `set role flexy_app; select count(*) from journal;` should return 0 while no organization is set, not an error about permissions.
+
+The restored `schema_migrations` table already lists every migration, so `pnpm db:migrate` then applies only what is new.
+
+## Tests use the same split
+
+The TypeScript integration tests (`packages/db/test/support.ts`) run migrations as the owner and give the stores a pool that logs in as `flexy_test_api`, created exactly like `flexy_api` above. A missing grant or a row-level security gap fails a test instead of hiding behind the owner's rights. Tests that check rows directly use a separate owner pool.

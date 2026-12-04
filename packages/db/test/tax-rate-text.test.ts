@@ -21,11 +21,11 @@ if (!DATABASE_URL) {
         { id: "c", name: "C", authority: "State", accountId: o.ids.software!, recoverable: "0.5", rates: [{ from: "2026-01-01", rate: "0.0625" }, { from: "2027-01-01", rate: "0.07" }] }] };
       expect((await o.commands.execute({ key: "t", principalId: o.ids.michael!, command: create })).status).toBe("done");
       // A row as an earlier version wrote it: trailing zeros, and a whole-number share with a point.
-      const { rowCount } = await db.pool.query(
+      const { rowCount } = await db.owner.query(
         `update tax_code set components = replace(replace(replace(components::text, '"0.0625"', '"0.06250"'), '"0.07"', '"0.070000000000"'), '"0.5"', '"0.50"')::jsonb
           where org_id = $1 and code = 'OLD'`, [o.orgId]);
       expect(rowCount).toBe(1);
-      const { rows } = await db.pool.query("select components::text as c from tax_code where org_id = $1 and code = 'OLD'", [o.orgId]);
+      const { rows } = await db.owner.query("select components::text as c from tax_code where org_id = $1 and code = 'OLD'", [o.orgId]);
       expect(String(rows[0]!.c)).toContain("0.06250");
       const c = (await o.store.setup()).taxCode("OLD")!.components[0]!;
       expect(c.rates.map((r) => r.rate)).toEqual(["0.0625", "0.07"]);

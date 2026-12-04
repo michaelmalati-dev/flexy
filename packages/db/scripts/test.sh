@@ -22,4 +22,6 @@ for file in "$here"/../test/*.sql; do
   echo "test $(basename "$file")"
   psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -q -f "$file"
 done
+# The migration runner's own guarantees, on a database of its own.
+DATABASE_URL="$admin_url" bash "$here/test-migrate.sh"
 echo "database tests passed"

@@ -45,7 +45,7 @@ if (!DATABASE_URL) {
         activeFrom: "2026-01-01", dimensionRules: {},
       } }))).toEqual(["CODE_IN_USE"]);
 
-      const { rows } = await db.pool.query(
+      const { rows } = await db.owner.query(
         "select code, valid_to::text from account_code_history where account_id = $1 order by code", [travel]);
       expect(rows).toEqual([{ code: "6400", valid_to: "2026-12-14" }, { code: "6410", valid_to: null }]);
 
@@ -79,7 +79,7 @@ if (!DATABASE_URL) {
       const [closed, ...results] = await Promise.all([close, ...postings]);
       expect(closed.status).toBe("done");
       for (const r of results) expect(r.status === "posted" || codes(r).includes("PERIOD_CLOSED")).toBe(true);
-      const { rows } = await db.pool.query(
+      const { rows } = await db.owner.query(
         `select count(*)::int as late from journal j, audit_log a
           where j.org_id = $1 and a.org_id = $1 and a.request_key = 'close' and j.recorded_at > a.recorded_at`, [o.orgId]);
       expect(rows[0]!.late).toBe(0);
@@ -91,7 +91,7 @@ if (!DATABASE_URL) {
       const results = await Promise.all(Array.from({ length: 8 }, () => cmd(o, "t1", c)));
       expect(results.every((r) => r.status === "done")).toBe(true);
       expect(results.filter((r) => r.status === "done" && !r.replay)).toHaveLength(1);
-      const { rows } = await db.pool.query("select count(*)::int as n from audit_log where org_id = $1 and request_key = 't1'", [o.orgId]);
+      const { rows } = await db.owner.query("select count(*)::int as n from audit_log where org_id = $1 and request_key = 't1'", [o.orgId]);
       expect(rows[0]!.n).toBe(1);
     });
 
@@ -110,7 +110,7 @@ if (!DATABASE_URL) {
       const entries = await o.store.loadAuditEntries();
       expect(entries.length).toBeGreaterThan(25);
       expect(verifyAuditChains(entries).ok).toBe(true);
-      const { rows } = await db.pool.query(
+      const { rows } = await db.owner.query(
         "select (select count(*) from fiscal_period where org_id = $1)::int as periods, (select count(*) from entity where org_id = $1)::int as entities",
         [o.orgId]);
       expect(rows[0]).toEqual({ periods: 13, entities: 2 });
@@ -130,11 +130,11 @@ if (!DATABASE_URL) {
       expect((await post(o, "late", simple(o, 4321n))).status).toBe("posted");
       expect((await as(o.ids.controller!, "close-again", { type: "period.setStatus", ...target, status: "closed" })).status).toBe("done");
 
-      const { rows } = await db.pool.query("select state, decided_by from reopen_request where id = $1", [requestId]);
+      const { rows } = await db.owner.query("select state, decided_by from reopen_request where id = $1", [requestId]);
       expect(rows[0]).toEqual({ state: "approved", decided_by: o.ids.controller });
       let error = "";
       try {
-        await db.pool.query("update reopen_request set state = 'rejected' where id = $1", [requestId]);
+        await db.owner.query("update reopen_request set state = 'rejected' where id = $1", [requestId]);
       } catch (e) {
         error = (e as Error).message;
       }
@@ -151,12 +151,12 @@ if (!DATABASE_URL) {
       const calendarId = "0193b000-0000-7000-8000-000000000002";
       expect((await cmd(o, "cal", { type: "calendar.create", calendar: { id: calendarId, name: "Retail", kind: "4-4-5", startMonth: 1 },
         weekYears: [{ fiscalYear: 2026, start: "2025-12-28", weeks: 53 }] })).status).toBe("done");
-      const { rows } = await db.pool.query(
+      const { rows } = await db.owner.query(
         "select period_number, start_date::text, end_date::text, kind from fiscal_period where calendar_id = $1 order by period_number", [calendarId]);
       expect(rows).toHaveLength(13);
       expect(rows[11]).toEqual({ period_number: 12, start_date: "2026-11-22", end_date: "2027-01-02", kind: "normal" }); // 5 weeks + the 53rd
       expect(rows[12]!.kind).toBe("adjustment");
-      const kind = await db.pool.query("select kind from fiscal_calendar where id = $1", [calendarId]);
+      const kind = await db.owner.query("select kind from fiscal_calendar where id = $1", [calendarId]);
       expect(kind.rows[0]!.kind).toBe("4-4-5");
     });
 
@@ -165,7 +165,7 @@ if (!DATABASE_URL) {
       await cmd(o, "t1", { type: "taxCode.create", code: "X", name: "X" });
       let error = "";
       try {
-        await db.pool.query("update audit_log set target_id = 'Y' where org_id = $1", [o.orgId]);
+        await db.owner.query("update audit_log set target_id = 'Y' where org_id = $1", [o.orgId]);
       } catch (e) {
         error = (e as Error).message;
       }

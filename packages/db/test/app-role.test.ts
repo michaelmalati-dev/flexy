@@ -63,7 +63,10 @@ if (!DATABASE_URL) {
         const begin = log.findIndex((t) => t.startsWith("begin"));
         expect(begin).toBe(0);
         expect(log[begin + 1]).toBe("set local role flexy_app");
+        // Read-only work reads one snapshot (#23 L1).
+        if (log[begin] !== "begin") expect(log[begin]).toBe("begin isolation level repeatable read read only");
       }
+      expect(sessions.some((log) => log[0] === "begin isolation level repeatable read read only")).toBe(true);
     });
 
     it("the document store works under the application role", async () => {
