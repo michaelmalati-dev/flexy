@@ -3,8 +3,8 @@
 // proposal, and the proposer is authorized again). CLS-1, AI-4, AI-6, CTL-4.
 
 import { describe, expect, it } from "vitest";
-import { approverProblems, type PostingResult, type Proposal } from "../src";
-import { BOT, CLERK, CONTROLLER, DEC, MICHAEL, US, post, setup, simple } from "./fixtures";
+import { approverProblems, type PostingRequest, type PostingResult, type Proposal } from "../src";
+import { A, BOT, CLERK, CONTROLLER, DEC, MICHAEL, US, journal, line, post, setup, simple } from "./fixtures";
 
 function codes(r: PostingResult): string[] {
   return r.status === "refused" ? r.errors.map((e) => e.code) : [];
@@ -62,6 +62,47 @@ describe("a posting that touches a second module needs it open too (CLS-1, #36 L
     const { store, engine } = setup();
     interleave(store, () => store.setPeriodStatus(US, DEC, "closed", "payables"));
     expect(codes(await engine.submit(both("k")))).toEqual(["PERIOD_CLOSED"]);
+    expect(store.allJournals()).toHaveLength(0);
+  });
+});
+
+describe("a journal needs open the module of each control account it posts to (CLS-1, review of #85)", () => {
+  const AP = "acct-2000";
+  function world() {
+    const s = setup();
+    s.store.addAccount({ id: AP, code: "2000", name: "Accounts payable", type: "liability", controlSubledger: "payables", statistical: false, activeFrom: "1900-01-01", dimensionRules: {}, version: 1 });
+    return s;
+  }
+  const item = (id: string, controlAccountId: string, subledger: string) => ({ id, entityId: US, partyId: "party-1", controlAccountId, subledger, currency: "USD", openedOn: "2026-12-01" });
+  /** A netting's journal: debit payables and credit receivables, each on an item it opens. */
+  const netting = (key: string, extra: Partial<PostingRequest> = {}) => post(key, [journal([
+    line(AP, 50000n, { partyId: "party-1", subledgerRecordId: `${key}-ap` }),
+    line(A.receivables, -50000n, { partyId: "party-1", subledgerRecordId: `${key}-ar` }),
+  ])], { principalId: CLERK, source: { type: "netting" }, module: "receivables", openItems: [item(`${key}-ap`, AP, "payables"), item(`${key}-ar`, A.receivables, "receivables")], ...extra });
+
+  it("refuses a netting's journal while payables is closed, whatever modules the request names", async () => {
+    const { store, engine } = world();
+    store.setPeriodStatus(US, DEC, "closed", "payables");
+    expect(codes(await engine.submit(netting("none")))).toEqual(["PERIOD_CLOSED"]);
+    expect(codes(await engine.submit(netting("typo", { otherModules: ["payable"] })))).toEqual(["PERIOD_CLOSED"]);
+    store.setPeriodStatus(US, DEC, "open", "payables");
+    expect((await engine.submit(netting("open"))).status).toBe("posted");
+  });
+
+  it("refuses its reversal while payables is closed (the review's case), and posts it once payables opens", async () => {
+    const { store, engine } = world();
+    const r = await engine.submit(netting("n"));
+    if (r.status !== "posted") throw new Error(JSON.stringify(codes(r)));
+    store.setPeriodStatus(US, DEC, "closed", "payables");
+    expect(codes(await engine.reverse({ journalId: r.journalIds[0]!, key: "undo", principalId: MICHAEL }))).toEqual(["PERIOD_CLOSED"]);
+    store.setPeriodStatus(US, DEC, "open", "payables");
+    expect((await engine.reverse({ journalId: r.journalIds[0]!, key: "undo-open", principalId: MICHAEL })).status).toBe("posted");
+  });
+
+  it("refuses when payables closes after validation", async () => {
+    const { store, engine } = world();
+    interleave(store, () => store.setPeriodStatus(US, DEC, "closed", "payables"));
+    expect(codes(await engine.submit(netting("k")))).toEqual(["PERIOD_CLOSED"]);
     expect(store.allJournals()).toHaveLength(0);
   });
 });

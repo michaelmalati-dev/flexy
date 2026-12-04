@@ -138,6 +138,22 @@ describe("netting (DOC-2)", () => {
     }
   });
 
+  it("can't be undone into a closed payables period: reversing its journal needs both modules open too (review of #85)", async () => {
+    const w = await world();
+    const { inv, bill } = await both(w);
+    const r = posted(await w.payments.netting({
+      key: "net", principalId: MICHAEL, entityId: US, partyId: BOTH, date: "2026-12-10",
+      receivables: [{ itemId: inv.item, amount: "500.00" }], payables: [{ itemId: bill.item, amount: "500.00" }],
+    }));
+    expect((await w.cmd({ type: "period.setStatus", entityId: US, periodId: DEC, module: "payables", status: "closed" })).status).toBe("done");
+    // A plain release posts nothing, so it is dated and kept; the netting's own items stay standing.
+    for (const [i, id] of r.settlementIds.entries()) posted(await w.payments.release({ key: `rel-${i}`, principalId: MICHAEL, settlementId: id, date: "2026-12-11" }));
+    const count = w.store.allJournals().length;
+    expect(codes(await w.engine.reverse({ journalId: r.journalIds[0]!, key: "undo", principalId: MICHAEL, effectiveDate: "2026-12-11" }))).toEqual(["PERIOD_CLOSED"]);
+    expect(w.store.allJournals()).toHaveLength(count);
+    tiesOut(w);
+  });
+
   it("refuses unequal sides, another party's items, a party with one role, and an AI agent posting alone", async () => {
     const w = await world();
     const { inv, bill } = await both(w);
