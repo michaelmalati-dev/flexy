@@ -31,6 +31,8 @@ export class InMemoryLedgerStore implements LedgerStore {
   private readonly taxEntryList: TaxEntry[] = [];
   private readonly taxReturns = new Map<Id, TaxReturn>();
   private readonly filed = new Map<Id, Id>();
+  /** Zero-rated and exempt entries → the authorities filed returns reported them to. */
+  private readonly reported = new Map<Id, Set<string>>();
   /** Every code an account has ever had → that account (LED-13). */
   private readonly codes = new Map<string, Id>();
   private baseLayer: Id | undefined;
@@ -159,6 +161,7 @@ export class InMemoryLedgerStore implements LedgerStore {
   allTaxEntries(): readonly TaxEntry[] { return this.taxEntryList; }
   allTaxReturns(): readonly TaxReturn[] { return [...this.taxReturns.values()]; }
   filedIn(entryId: Id): Id | undefined { return this.filed.get(entryId); }
+  reportedTo(entryId: Id): ReadonlySet<string> { return this.reported.get(entryId) ?? new Set(); }
   taxEntryExists(entryId: Id): boolean { return this.taxEntryList.some((e) => e.id === entryId); }
   taxReturn(id: Id): TaxReturn | undefined { return this.taxReturns.get(id); }
   codeOwner(code: string): Id | undefined { return this.codes.get(code); }
@@ -263,6 +266,7 @@ export class InMemoryLedgerStore implements LedgerStore {
       versions: new Map<string, unknown>(),
       taxEntries: [] as TaxEntry[],
       returns: new Map<Id, TaxReturn>(),
+      reported: [] as { entryId: Id; authority: string }[],
     };
     const bump = (id: Id, tx: bigint, functional: bigint) => {
       const t = staged.totals.get(id) ?? store.itemBalance(id);
@@ -326,11 +330,20 @@ export class InMemoryLedgerStore implements LedgerStore {
         for (const r of staged.returns.values()) if (r.entryIds.includes(entryId)) return r.id;
         return store.filed.get(entryId);
       },
+      reportedTo(entryId: Id) {
+        const out = new Set(store.reportedTo(entryId));
+        for (const x of staged.reported) if (x.entryId === entryId) out.add(x.authority);
+        return out;
+      },
       taxEntryExists(entryId: Id) { return staged.taxEntries.some((e) => e.id === entryId) || store.taxEntryExists(entryId); },
       taxReturn(id: Id) { return staged.returns.get(id) ?? store.taxReturns.get(id); },
       addTaxReturn(r: TaxReturn) {
         if (this.taxReturn(r.id)) throw new Error(`Unique violation: tax return ${r.id}`);
         for (const e of r.entryIds) if (this.filedIn(e)) throw new Error(`Unique violation: tax entry ${e} already filed`);
+        // One row per entry and authority, as the database's unique key: only the authorities that haven't had it.
+        const rows = (r.reportedEntryIds ?? []).flatMap((e) => r.authorities.filter((a) => !this.reportedTo(e).has(a)).map((authority) => ({ entryId: e, authority })));
+        if ((r.reportedEntryIds ?? []).some((e) => !rows.some((x) => x.entryId === e))) throw new Error("Unique violation: tax entry already reported to every authority");
+        staged.reported.push(...rows);
         staged.returns.set(r.id, structuredClone(r));
       },
       markTaxReturnPaid(id: Id, postingId: Id) {
@@ -400,6 +413,7 @@ export class InMemoryLedgerStore implements LedgerStore {
       this.taxReturns.set(id, r);
       for (const e of r.entryIds) this.filed.set(e, id);
     }
+    for (const x of staged.reported) this.reported.set(x.entryId, (this.reported.get(x.entryId) ?? new Set<string>()).add(x.authority));
     return result;
   }
 

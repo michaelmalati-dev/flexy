@@ -83,6 +83,9 @@ export class TaxReturnService {
     const entries = await this.store.taxEntriesForEntity(req.entityId);
     const filed = await this.store.filedTaxEntryIds(req.entityId);
     const alreadyReported = await this.store.reportedTaxEntries(req.entityId);
+    // Documents whose code one of these authorities taxes on the invoice: those entries report the base.
+    const onInvoice = new Set(entries.filter((e) => e.componentId && e.authority && req.authorities.includes(e.authority)
+      && !e.notYetDue && !e.baseGroup?.startsWith("due:")).map(docCodeOf));
     const lines: ReturnLine[] = [];
     const reported: ReturnLine[] = [];
     for (const e of entries) {
@@ -102,7 +105,7 @@ export class TaxReturnService {
     const amountDue = -lines.reduce((t, l) => t + l.functional, 0n);
     return {
       status: "prepared", id: derivedUuid(`tax-return:${req.entityId}:${[...req.authorities].sort().join(",")}:${req.from}:${req.to}`),
-      request: req, lines, reported, amountDue, figures: figuresOf([...lines, ...reported]), problems: await this.tieOut(s, req.entityId),
+      request: req, lines, reported, amountDue, figures: figuresOf([...lines, ...reported], onInvoice), problems: await this.tieOut(s, req.entityId),
     };
   }
 
@@ -242,23 +245,23 @@ export class TaxReturnService {
 }
 
 /** Bases and tax by direction and kind, by component, and by the authority's own boxes. */
-function figuresOf(lines: readonly ReturnLine[]): Record<string, string> {
+function figuresOf(lines: readonly ReturnLine[], onInvoice: ReadonlySet<string>): Record<string, string> {
   const f = new Map<string, bigint>();
   const add = (k: string, v: bigint) => f.set(k, (f.get(k) ?? 0n) + v);
   // Every component of a tax code carries the same base (State and City both
   // tax the same 1,000.00 of sales). The entries that share a base are given one
-  // group when they are written, and each group's base counts once. Tax that
-  // fell due on payment is a group per payment, unless the return also holds
-  // the document's own entries for that code (a component due on the invoice),
-  // which already report it. A box belongs to its component, so each entry with
-  // a base box adds to it. Entries written before groups existed count singly.
-  const docCode = (e: TaxEntry) => `${e.documentId ?? ""}|${e.taxCode}|${e.direction}`;
-  const onInvoice = new Set(lines.filter((l) => l.entry.componentId && !l.entry.baseGroup?.startsWith("due:")).map((l) => docCode(l.entry)));
+  // group when they are written, and each group's base counts once, in each
+  // base box once too. Tax that fell due on payment is a group per payment,
+  // unless one of the return's authorities taxes the document's code on the
+  // invoice (`onInvoice`, from every entry, filed or not): that entry reports
+  // the base, in whichever return it falls. Entries written before groups
+  // existed count one by one.
   const counted = new Set<string>();
+  const boxed = new Set<string>();
   const reportsBase = (e: TaxEntry) => {
     if (e.direction === "self_assessed_input") return false;
     if (e.baseGroup === undefined) return true;
-    if (e.baseGroup.startsWith("due:") && onInvoice.has(docCode(e))) return false;
+    if (e.baseGroup.startsWith("due:") && onInvoice.has(docCodeOf(e))) return false;
     if (counted.has(e.baseGroup)) return false;
     counted.add(e.baseGroup);
     return true;
@@ -270,10 +273,18 @@ function figuresOf(lines: readonly ReturnLine[]): Record<string, string> {
     if (reportsBase(e)) add(`${side}.base.${e.kind}`, base);
     if (e.componentId) add(`${side}.tax.${e.authority}.${e.componentId}`, -functional);
     if (adjustmentFor) add("adjustments", -functional);
-    if (e.boxes?.base && e.direction !== "self_assessed_input") add(`box.${e.boxes.base}`, base);
+    if (e.boxes?.base && e.direction !== "self_assessed_input") {
+      const k = `${e.boxes.base}|${e.baseGroup ?? e.id}`;
+      if (!boxed.has(k)) { boxed.add(k); add(`box.${e.boxes.base}`, base); }
+    }
     if (e.boxes?.tax) add(`box.${e.boxes.tax}`, -functional);
   }
   return Object.fromEntries([...f].sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => [k, String(v)]));
+}
+
+/** A document's tax code and direction, the scope in which a component due on the invoice reports the base. */
+function docCodeOf(e: TaxEntry): string {
+  return `${e.documentId ?? ""}|${e.taxCode}|${e.direction}`;
 }
 
 /** What a person checks on a prepared return: its entries, what it reports, the amount due and the figures. */

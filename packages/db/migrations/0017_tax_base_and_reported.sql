@@ -6,9 +6,10 @@
 --    group when they are written, and a return counts each group's base once.
 --    Rows written before this migration have no group and count one by one.
 -- 2. Zero-rated and exempt entries name no authority and carry no tax, so no
---    return locks them. Each filed return records the ones it reported; a later
---    return for any of its authorities leaves them out, and one for another
---    authority still reports them.
+--    return locks them. A filed return records, per authority, the ones it
+--    reported to an authority that hadn't had them; an entry is reported to an
+--    authority once (unique key), and a later return for that authority leaves
+--    it out while one for another authority still reports it.
 
 begin;
 
@@ -17,10 +18,11 @@ alter table tax_entry add column base_group text;
 create table tax_return_reported (
   return_id  uuid not null references tax_return(id),
   entry_id   uuid not null references tax_entry(id),
+  authority  text not null,
   org_id     uuid not null references organization(id),
-  primary key (return_id, entry_id)
+  primary key (return_id, entry_id, authority),
+  unique (org_id, entry_id, authority)
 );
-create index tax_return_reported_entry on tax_return_reported (entry_id);
 
 create trigger tax_return_reported_append_only before update or delete on tax_return_reported
   for each row execute function refuse_change();

@@ -479,6 +479,17 @@ if (!DATABASE_URL) {
       for (const p of [state, city]) expect((await returns.file({ prepared: p, principalId: o.ids.michael!, filedOn: "2026-12-12" })).status).toBe("filed");
       expect((await docs.loadTaxReturn(state.id))!.reportedEntryIds).toEqual(state.reported.map((l) => l.entry.id));
       expect((await prep(["State"], "2026-12-01", "2026-12-31")).figures["sales.base.zero_rated"]).toBeUndefined();
+      // Under the lock: a return reporting an entry its authorities already have, or one that doesn't exist, is refused.
+      const fileRaw = (key: string, id: string, reportedEntryIds: string[]) => o.engine.submit({
+        mode: "post", key, principalId: o.ids.michael!, source: { type: "tax.return.file" }, journals: [],
+        taxReturn: { action: "file", taxReturn: { id, entityId: o.ids.us!, authorities: ["State"], from: "2026-12-11", to: "2026-12-31",
+          status: "filed", entryIds: [], reportedEntryIds, amountDue: 0n, figures: {}, filedBy: o.ids.michael!, filedOn: "2026-12-31" } },
+      });
+      const codes = (r: Awaited<ReturnType<typeof fileRaw>>) => (r.status === "refused" ? r.errors.map((e) => e.code) : [r.status]);
+      expect(codes(await fileRaw("raw-1", randomUUID(), state.reported.map((l) => l.entry.id)))).toEqual(["TAX_ENTRY_REPORTED"]);
+      expect(codes(await fileRaw("raw-2", randomUUID(), [randomUUID()]))).toEqual(["TAX_ENTRY_UNKNOWN"]);
+      const { rows: reportedRows } = await db.pool.query("select authority from tax_return_reported where org_id = $1 order by authority", [o.orgId]);
+      expect(reportedRows.map((r) => r.authority)).toEqual(["City", "State"]);
       let error = "";
       try { await db.pool.query("delete from tax_return_reported where org_id = $1", [o.orgId]); } catch (e) { error = (e as Error).message; }
       expect(error).toMatch(/APPEND_ONLY/);

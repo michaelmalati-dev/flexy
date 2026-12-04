@@ -152,11 +152,7 @@ export class InMemoryDocumentStore implements DocumentStore {
     const out = new Map<Id, Set<string>>();
     for (const r of this.ledger.allTaxReturns()) {
       if (r.entityId !== entityId) continue;
-      for (const id of r.reportedEntryIds ?? []) {
-        const set = out.get(id) ?? new Set<string>();
-        for (const a of r.authorities) set.add(a);
-        out.set(id, set);
-      }
+      for (const id of r.reportedEntryIds ?? []) out.set(id, new Set(this.ledger.reportedTo(id)));
     }
     return out;
   }
