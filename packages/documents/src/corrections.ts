@@ -34,8 +34,8 @@ export type PreparedCorrection =
     record: DocumentRecord;
     next: DocumentVersion;
     kind: CorrectionKind;
-    /** Absent when nothing posts. */
-    request?: PostingRequest;
+    /** What the engine commits. With no journals when nothing posts: only the new version is saved. */
+    request: PostingRequest;
     lineMap: (journalLine: number) => number | undefined;
     releaseSentences: string[];
   };
@@ -69,7 +69,22 @@ export async function prepareCorrection(
   };
   let kind = classify(old, next);
   const nothingPosts = kind === "words" || record.kind === "quote" || record.kind === "order";
-  if (nothingPosts) return { record, next, kind: "words", lineMap: () => undefined, releaseSentences: [] };
+  if (nothingPosts) {
+    // No journal, and still one keyed commit: the new version is saved under the document's own
+    // request key, so a retry of the same edit replays and a different edit is told the document changed.
+    return {
+      record, next, kind: "words", lineMap: () => undefined, releaseSentences: [],
+      request: {
+        mode: "post", key: `doc:${record.id}:${record.eventCount}:correct`, keyScope: "natural", returnAgentProposal: true, principalId: req.principalId,
+        source: { type: `document.${record.kind}.${record.direction}`, id: record.id, version: next.version },
+        module: moduleOf(record), intentHash: correctionIntent(req), journals: [],
+        documentEvent: {
+          documentId: record.id, expect: { status: "approved", version: record.currentVersion, eventCount: record.eventCount },
+          status: "approved", version: { number: next.version, payload: next }, keepJournals: true,
+        },
+      },
+    };
+  }
 
   const plan = postingPlan(s, record, next);
   if ("errors" in plan) return { result: { status: "refused", errors: plan.errors } };
@@ -256,7 +271,7 @@ export async function prepareCorrection(
 
   const type = DOCUMENT_TYPES[record.kind][record.direction]!;
   const request: PostingRequest = {
-    mode: "post", key: `doc:${record.id}:${record.eventCount}:correct`, keyScope: "natural", principalId: req.principalId,
+    mode: "post", key: `doc:${record.id}:${record.eventCount}:correct`, keyScope: "natural", returnAgentProposal: true, principalId: req.principalId,
     source: { type: `document.${record.kind}.${record.direction}`, id: record.id, version: next.version },
     module: record.direction === "sales" ? "receivables" : "payables",
     correctionId: derivedUuid(`correction:${record.id}:${record.eventCount}`), intentHash: correctionIntent(req),
@@ -269,6 +284,10 @@ export async function prepareCorrection(
   };
   // Engine line numbers count within each journal; only the replacement's map to document lines.
   return { record, next, kind, request, lineMap: plan.lineMap, releaseSentences };
+}
+
+function moduleOf(r: DocumentRecord): string {
+  return r.kind === "cash" || r.kind === "transfer" ? "bank" : r.direction === "sales" ? "receivables" : "payables";
 }
 
 /** Spend money, receive money and transfers have no open item: a reversal and a replacement, nothing to settle. */
@@ -293,7 +312,7 @@ async function cashCorrection(
   return {
     record, next, kind, lineMap: plan.lineMap, releaseSentences: [],
     request: {
-      mode: "post", key: `doc:${record.id}:${record.eventCount}:correct`, keyScope: "natural", principalId,
+      mode: "post", key: `doc:${record.id}:${record.eventCount}:correct`, keyScope: "natural", returnAgentProposal: true, principalId,
       source: { type: `document.${record.kind}.${record.direction}`, id: record.id, version: next.version },
       module: "bank", correctionId: derivedUuid(`correction:${record.id}:${record.eventCount}`), intentHash: intent, journals, taxEntries,
       documentEvent: {
