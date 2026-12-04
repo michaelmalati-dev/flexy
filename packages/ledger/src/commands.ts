@@ -671,9 +671,9 @@ function rank(s: PeriodStatus): number {
 /**
  * A decimal fraction from 0 to 1, such as "0.0625": digits only, no
  * whitespace, and at most RATE_MAX_SCALE decimals once trailing zeros go, the
- * same limit as exchange rates.
+ * same limit as exchange rates. The engine holds a tax entry's rate to it too.
  */
-function isFraction(text: string): boolean {
+export function isFraction(text: string): boolean {
   if (!/^\d+(\.\d+)?$/.test(text)) return false;
   const d = parseDecimal(normalizeDecimal(text));
   return d.scale <= RATE_MAX_SCALE && d.digits <= pow10(d.scale);

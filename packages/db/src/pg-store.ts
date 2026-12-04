@@ -421,7 +421,14 @@ export class PgLedgerStore implements LedgerStore {
         await client.query("update entity_chain set last_sequence_no = $2, last_hash = $3 where entity_id = $1",
           [entityId, h.sequenceNo, h.hash]);
       }
-      await upsertBalances(client, this.orgId, writes.journals);
+      try {
+        await upsertBalances(client, this.orgId, writes.journals);
+      } catch (e) {
+        // Only here is a number out of range (22003) a balance total past what
+        // a bigint holds (LED-14). Anywhere else it is raised as it is.
+        if (isPgError(e) && e.code === "22003") throw new Error(`Balance out of range: ${e.message}`, { cause: e });
+        throw e;
+      }
       for (const p of writes.proposals) await saveProposal(client, this.orgId, p);
       for (const change of writes.setup) await applySetup(client, this.orgId, change);
       for (const a of writes.audit) await insertAudit(client, this.orgId, a);
@@ -444,10 +451,10 @@ export class PgLedgerStore implements LedgerStore {
         if (what === undefined) throw e;
         throw new Error(`Unique violation: ${what}`, { cause: e });
       }
-      // A total past what a bigint column holds (22003), or a line above the cap (0018).
-      // The transaction is rolled back, so nothing is left behind (LED-14).
-      if (isPgError(e) && (e.code === "22003" || (e.code === "23514" && e.constraint === "journal_line_amount_cap"))) {
-        throw new Error(`Amount out of range: ${e.message}`);
+      // A line above the cap (0018); the check in appendJournal refuses it first.
+      // The transaction is rolled back, so nothing is left behind (LED-9).
+      if (isPgError(e) && e.code === "23514" && e.constraint === "journal_line_amount_cap") {
+        throw new Error(`Amount out of range: ${e.message}`, { cause: e });
       }
       throw e;
     } finally {

@@ -187,9 +187,12 @@ export interface LedgerStore {
    * broken, not that the caller sent a duplicate: the store throws that
    * error as it is, and the engine doesn't turn it into a refusal.
    *
-   * A line above the amount cap, or a balance total past what the cache can
-   * hold, throws an Error whose message starts with "Amount out of range"
-   * (LED-9, LED-14).
+   * A line above the amount cap throws an Error whose message starts with
+   * "Amount out of range" (LED-9). A balance-cache total that would leave
+   * the signed 64-bit range throws one that starts with "Balance out of
+   * range" (LED-14). That range binds each total the commit leaves, and each
+   * row's sum of the commit's own lines, which Postgres sends as one bigint.
+   * Nothing else is reported as out of range.
    */
   commit<T>(plan: CommitPlan, work: (tx: CommitTx) => T): Promise<T>;
 }

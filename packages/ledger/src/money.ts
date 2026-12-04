@@ -62,6 +62,14 @@ export function abs(v: bigint): bigint {
 export const AMOUNT_MAX = 10n ** 15n;
 /** The most a balance-cache total may reach: what a 64-bit column holds (LED-14). */
 export const BALANCE_MAX = 2n ** 63n - 1n;
+/** The least a balance-cache total may reach. Only the quantity total, a net figure, goes below zero. */
+export const BALANCE_MIN = -(2n ** 63n);
+/**
+ * The most decimals a quantity may have (LED-9). The scale lives in a
+ * smallint column, and a quantity is capped like an amount, so at 12 decimals
+ * it is already at most 1,000 units.
+ */
+export const QUANTITY_MAX_SCALE = 12;
 
 export function withinAmountCap(v: bigint): boolean {
   return v <= AMOUNT_MAX && v >= -AMOUNT_MAX;

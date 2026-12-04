@@ -1,6 +1,6 @@
 import { ZERO_HASH } from "./canonical";
 import { normalizeTaxComponents } from "./commands";
-import { BALANCE_MAX, withinAmountCap } from "./money";
+import { BALANCE_MAX, BALANCE_MIN, withinAmountCap } from "./money";
 import type {
   Account, AuditEntry, Book, DocumentState, ItemBalance, OpenItem, Settlement, TaxCode, TaxEntry, TaxReturn, BookLayer, Currency, Dimension, DimensionValue, Entity, FiscalCalendar, FiscalPeriod, Id, IsoDate,
   Item, Organization, Party, PeriodStatus, PostedJournal, PostingRecord, Principal, Proposal, Rate, ReopenRequest, SetupChange,
@@ -513,20 +513,25 @@ export class InMemoryLedgerStore implements LedgerStore {
     const result = work(tx);
 
     // The balance cache's totals must fit 64-bit columns, as in Postgres,
-    // where the commit would fail on overflow (LED-14). Checked before
-    // anything is applied, so a refused commit writes nothing.
-    const touched = new Map<string, BalanceRow>();
+    // where the commit would fail on overflow (LED-14). Postgres adds each
+    // row's sum of this commit's lines to the stored total as one bigint, so
+    // that sum must fit as well as the new total: a net quantity can come
+    // back in range when the sum alone doesn't. Checked before anything is
+    // applied, so a refused commit writes nothing.
+    const own = new Map<string, BalanceRow>();
+    const after = new Map<string, BalanceRow>();
     for (const j of staged.journals) {
       for (const l of j.lines) {
         const key = cacheKey(j, l);
-        const before = touched.get(key) ?? this.cache.get(key);
-        if (before) touched.set(key, before);
-        addToCache(touched, j, l);
+        const stored = after.has(key) ? undefined : this.cache.get(key);
+        if (stored) after.set(key, stored);
+        addToCache(own, j, l);
+        addToCache(after, j, l);
       }
     }
-    for (const r of touched.values()) {
-      if ([r.txDebit, r.txCredit, r.functionalDebit, r.functionalCredit, r.reportingDebit, r.reportingCredit, r.quantity, -r.quantity].some((v) => v > BALANCE_MAX)) {
-        throw new Error("Amount out of range: a balance total is past what the cache can hold");
+    for (const r of [...own.values(), ...after.values()]) {
+      if ([r.txDebit, r.txCredit, r.functionalDebit, r.functionalCredit, r.reportingDebit, r.reportingCredit, r.quantity].some((v) => v > BALANCE_MAX || v < BALANCE_MIN)) {
+        throw new Error("Balance out of range: a balance total would be past what a 64-bit column holds");
       }
     }
 
