@@ -25,6 +25,8 @@ const MANUAL_SOURCES = ["manual_journal"];
  */
 export const BALANCE_LOAD_SOURCES: Readonly<Partial<Record<JournalType, string>>> = { opening: "opening_balances", migration: "migration" };
 export const BALANCE_LOAD_ROLES: readonly string[] = ["admin", "import_balances"];
+/** Who may release a proposal. Permission keys replace role strings in M3 (CTL-1). */
+export const APPROVAL_ROLES: readonly string[] = ["approve_journals", "admin"];
 
 export interface EngineOptions {
   /** Injectable clock for tests. Returns an ISO timestamp in UTC. */
@@ -57,7 +59,7 @@ export class PostingEngine {
     const principal = setup.principal(request.principalId);
     if (!principal) return refused({ code: "PRINCIPAL_UNKNOWN", message: "Unknown principal" });
     const keyScope = scopeOf(request);
-    const requestHash = requestHashOf(request);
+    const requestHash = requestHashOf(request, setup);
 
     if (request.mode !== "validate") {
       const replay = await this.replay(keyScope, request.key, requestHash);
@@ -99,10 +101,8 @@ export class PostingEngine {
           tx.saveProposal(proposal);
         });
       } catch (e) {
-        if (isUniqueViolation(e)) {
-          const replay = await this.replay(keyScope, request.key, requestHash);
-          if (replay) return replay;
-        }
+        const answer = await this.afterUniqueViolation(e, keyScope, request.key, requestHash);
+        if (answer) return answer;
         throw e;
       }
       return { status: "proposed", proposalId: proposal.id, token, replay: false };
@@ -133,14 +133,10 @@ export class PostingEngine {
     if (!proposal || proposal.status !== "waiting") {
       return refused({ code: "PROPOSAL_NOT_WAITING", message: "No waiting proposal with that ID" });
     }
-    if (approver.kind === "ai_agent") return refused({ code: "AI_PROPOSE_ONLY", message: "An AI agent can never approve" });
-    // Agents' work is released by people (AI-6), not by rules, jobs or apps.
-    if (approver.kind !== "person") return refused({ code: "APPROVER_NOT_PERSON", message: "Only a person can release a proposal" });
+    // Who may release: one check, repeated under the locks in commit().
+    const problems = approverProblems(setup, proposal, approverId);
+    if (problems.length > 0) return { status: "refused", errors: problems };
     const proposer = setup.principal(proposal.proposedBy);
-    const responsible = new Set([proposal.proposedBy, proposer?.ownerPrincipalId].filter(Boolean));
-    if (responsible.has(approver.id)) {
-      return refused({ code: "SELF_APPROVAL", message: "The proposer, or an agent's owner, can't approve their own proposal" });
-    }
     // The proposer is authorized again: it may have changed while the proposal waited.
     if (!proposer) return refused({ code: "PRINCIPAL_UNKNOWN", message: "The proposer no longer exists" });
     const unauthorized = authorize(proposer);
@@ -260,7 +256,8 @@ export class PostingEngine {
         ...snapshot.journals.flatMap((j) => j.lines.flatMap((l) => (l.subledgerRecordId ? [l.subledgerRecordId] : []))),
         ...settlements.flatMap((x) => [x.debitItemId, x.creditItemId]),
       ])].sort(),
-      settlementIds: settlements.flatMap((x) => (x.releasesSettlementId ? [x.releasesSettlementId] : [])),
+      // Each settlement's own ID too: the commit checks it isn't already taken.
+      settlementIds: [...new Set(settlements.flatMap((x) => (x.releasesSettlementId ? [x.id, x.releasesSettlementId] : [x.id])))],
       taxEntryIds: request.taxReturn?.action === "file" ? [...request.taxReturn.taxReturn.entryIds, ...(request.taxReturn.taxReturn.reportedEntryIds ?? [])] : [],
       taxReturnIds: request.taxReturn ? [request.taxReturn.action === "file" ? request.taxReturn.taxReturn.id : request.taxReturn.returnId] : [],
     };
@@ -278,13 +275,16 @@ export class PostingEngine {
           }
           return { status: "posted", postingId: existing.id, journalIds: existing.journalIds, token, replay: true, response: existing.response } as const;
         }
+        // One key names one outcome (LED-12): a live proposal under this key,
+        // other than the one being released, holds it. The catch below
+        // answers with that proposal, or a conflict if its content differs.
+        const held = tx.findProposalByKey(keyScope, request.key);
+        if (held && held.id !== proposal?.id) throw new Error("Unique violation: request key");
 
         // Repeat every state-dependent check under the locks.
         const recheck = recheckUnderLock(tx, snapshot, postedBy);
-        // Approvers as of now: each must still be a person (AI-6, CTL-4).
-        for (const id of approvedBy) {
-          if (tx.principal(id)?.kind !== "person") recheck.push({ code: "APPROVER_NOT_PERSON", message: "Only a person can release a proposal" });
-        }
+        // Approvers as of now, by the same check as at approval time (AI-6, CTL-4).
+        if (proposal) for (const id of approvedBy) recheck.push(...approverProblems(tx, proposal, id));
         // The document must still be where the request found it (invariant 12).
         const doc = ev ? tx.documentState(ev.documentId) : undefined;
         if (ev && (!doc || doc.status !== ev.expect.status || doc.version !== ev.expect.version || doc.eventCount !== ev.expect.eventCount
@@ -382,18 +382,34 @@ export class PostingEngine {
         return { status: "posted", postingId, journalIds, token, replay: false, number, response: request.response } as const;
       });
     } catch (e) {
-      // A concurrent request with the same key, or a second reversal, lost the race.
-      if (isUniqueViolation(e)) {
-        const replay = await this.replay(keyScope, request.key, requestHash);
-        if (replay) return replay;
-        return refused({ code: "JOURNAL_ALREADY_REVERSED", message: (e as Error).message });
-      }
+      const answer = await this.afterUniqueViolation(e, keyScope, request.key, requestHash);
+      if (answer) return answer;
       // The store refused a total past what its columns hold; nothing was written.
       if (e instanceof Error && e.message.startsWith("Amount out of range")) {
         return refused({ code: "BALANCE_TOO_LARGE", message: "An account's total for the period would be too large to store" });
       }
       throw e;
     }
+  }
+
+  /**
+   * What a store's "Unique violation" becomes (LED-12). Only a violation of
+   * the request key is answered with a replay: the same key lost a race, so
+   * it gets the winner's answer. Any other duplicate is refused by what was
+   * duplicated, on a direct post and on a release alike; a replay there would
+   * answer a release with its own waiting proposal. A violation the engine
+   * has no name for isn't a duplicate the caller sent: it is returned as
+   * undefined so the caller rethrows it.
+   */
+  private async afterUniqueViolation(e: unknown, keyScope: string, key: string, requestHash: string): Promise<PostingResult | undefined> {
+    if (!isUniqueViolation(e)) return undefined;
+    const what = (e as Error).message.replace(/^Unique violation:?\s*/, "");
+    if (what.startsWith("request key")) {
+      return (await this.replay(keyScope, key, requestHash))
+        ?? refused({ code: "DUPLICATE_RECORD", message: "This request key was in use while this was being posted; send the request again" });
+    }
+    const error = duplicateError(what);
+    return error ? refused(error) : undefined;
   }
 }
 
@@ -774,6 +790,32 @@ function authorize(principal: Principal): LedgerError[] {
   return [];
 }
 
+/**
+ * Why this principal can't release this proposal, or nothing if they can
+ * (CTL-4, AI-4, AI-6). approve() asks before validating and commit() asks
+ * again under the locks, so both give the same codes:
+ * - PRINCIPAL_UNKNOWN: no such principal;
+ * - AI_PROPOSE_ONLY: an agent can never approve;
+ * - APPROVER_NOT_PERSON: rules, jobs and apps don't release work either;
+ * - NOT_AUTHORIZED: the person holds none of APPROVAL_ROLES;
+ * - SELF_APPROVAL: they proposed it, or they own the agent that did. An
+ *   agent's proposal counts as its owner's.
+ */
+export function approverProblems(s: LedgerSetup, proposal: Pick<Proposal, "proposedBy">, approverId: Id): LedgerError[] {
+  const approver = s.principal(approverId);
+  if (!approver) return [{ code: "PRINCIPAL_UNKNOWN", message: "Unknown approver" }];
+  if (approver.kind === "ai_agent") return [{ code: "AI_PROPOSE_ONLY", message: "An AI agent can never approve" }];
+  if (approver.kind !== "person") return [{ code: "APPROVER_NOT_PERSON", message: "Only a person can release a proposal" }];
+  if (!approver.roles.some((r) => APPROVAL_ROLES.includes(r))) {
+    return [{ code: "NOT_AUTHORIZED", message: `Releasing a proposal needs the ${APPROVAL_ROLES.join(" or ")} role` }];
+  }
+  const responsible = new Set([proposal.proposedBy, s.principal(proposal.proposedBy)?.ownerPrincipalId].filter(Boolean));
+  if (responsible.has(approver.id)) {
+    return [{ code: "SELF_APPROVAL", message: "The proposer, or an agent's owner, can't approve their own proposal" }];
+  }
+  return [];
+}
+
 /** Step 8's repeat of every check that depends on the state of the ledger. */
 function recheckUnderLock(tx: CommitTx, snapshot: Snapshot, principalId: Id): LedgerError[] {
   const errors: LedgerError[] = [];
@@ -1119,6 +1161,30 @@ function isUniqueViolation(e: unknown): boolean {
   return e instanceof Error && e.message.startsWith("Unique violation");
 }
 
+/**
+ * The refusal for what a store says was duplicated (the words listed on
+ * LedgerStore.commit), or undefined for anything else. The more specific
+ * phrases come first.
+ */
+function duplicateError(what: string): LedgerError | undefined {
+  const known: readonly [string, ErrorCode, string][] = [
+    ["journal already reversed", "JOURNAL_ALREADY_REVERSED", "That journal has already been reversed"],
+    ["settlement already released", "SETTLEMENT_RELEASE_INVALID", "That settlement is already released"],
+    ["settlement", "SETTLEMENT_INVALID", "That settlement already exists"],
+    ["tax entry already filed", "TAX_ENTRY_FILED", "An entry in this return was filed in another while it was prepared; prepare it again"],
+    ["tax entry already reported", "TAX_ENTRY_REPORTED", "An entry this return reports was already reported to its authorities; prepare it again"],
+    ["tax entry", "DUPLICATE_RECORD", "That tax entry already exists"],
+    ["tax return", "TAX_RETURN_INVALID", "That return is already filed"],
+    ["return already paid", "TAX_RETURN_INVALID", "That return is already paid"],
+    ["document version", "DOCUMENT_STALE", "The document changed while this was being posted; open it again"],
+    ["open item", "DUPLICATE_RECORD", "That open item already exists"],
+  ];
+  for (const [phrase, code, message] of known) {
+    if (what.startsWith(phrase)) return { code, message };
+  }
+  return undefined;
+}
+
 function scopeOf(request: PostingRequest): string {
   return request.keyScope === "natural" ? "natural" : request.principalId;
 }
@@ -1132,12 +1198,44 @@ function intentRequestHash(intentHash: string): string {
   return hashOf({ intentHash });
 }
 
-/** The request's content, without mode or token, so validate→post keeps one key. */
-export function requestHashOf(request: PostingRequest): string {
+/**
+ * The request's content, without mode or token, so validate→post keeps one key.
+ *
+ * Defaults are filled in before hashing (LED-12), so a retry that spells one
+ * out hashes the same as one that leaves it out: key scope "caller", module
+ * "gl", each journal's layer (the base layer) and type, each line's currency
+ * (its entity's functional currency), tax code and dimensions, and the empty
+ * lists. A stated rate is hashed in its shortest form. The form is written
+ * down in docs/hash-spec.md; change both together.
+ */
+export function requestHashOf(request: PostingRequest, s: Pick<LedgerSetup, "entity" | "baseLayerId">): string {
   // A service's intent stands for the request: what it builds depends on state that moves.
-  if (request.intentHash !== undefined) return intentRequestHash(request.intentHash);
+  if (request.intentHash != null) return intentRequestHash(request.intentHash);
   const { mode: _mode, token: _token, ...content } = request;
-  return hashOf(content);
+  return hashOf({
+    ...content,
+    keyScope: content.keyScope ?? "caller",
+    module: content.module ?? "gl",
+    openItems: content.openItems ?? [],
+    settlements: content.settlements ?? [],
+    taxEntries: content.taxEntries ?? [],
+    journals: content.journals.map((j) => {
+      const functionalCurrency = s.entity(j.entityId)?.functionalCurrency;
+      return {
+        ...j,
+        layerId: j.layerId ?? s.baseLayerId(),
+        type: j.type ?? (j.reversesJournalId ? "reversal" : "standard"),
+        lines: j.lines.map((l) => ({
+          ...l,
+          currency: l.currency ?? functionalCurrency,
+          taxCode: l.taxCode ?? OUT_OF_SCOPE,
+          dimensions: l.dimensions ?? {},
+          // "1.06" and "1.060" are one rate; a rate the engine will refuse is hashed as sent.
+          rate: l.rate !== undefined && rateProblem(l.rate) === undefined ? normalizeDecimal(l.rate) : l.rate,
+        })),
+      };
+    }),
+  });
 }
 
 function rescale(amount: bigint, from: number, to: number): bigint {
