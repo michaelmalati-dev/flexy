@@ -6,10 +6,12 @@
 
 import { describe, expect, it } from "vitest";
 import {
-  CommandEngine, RevaluationService, checkInvariants, isMonetary, revaluationJournals, revaluationPartKey, trialBalance, verifyChains,
-  type Account, type DraftLine, type Id, type PostingRequest, type PostingResult, type RevaluationResult, type SetupCommand,
+  CommandEngine, RevaluationService, checkInvariants, isMonetary, reversalDraft, revaluationJournals, revaluationPartKey, trialBalance, unclassified, verifyChains,
+  type Account, type DraftJournal, type DraftLine, type Id, type PostingRequest, type PostingResult, type RevaluationResult, type SetupCommand,
 } from "../src";
-import { A, BOT, CLERK, CONTROLLER, DEC, DEPT, FUND, GRANT, MICHAEL, OPERATING, OPS_DEPT, SALES_DEPT, UK, US, journal, line, post, setup } from "./fixtures";
+import {
+  A, BASE, BOT, CLERK, CONTROLLER, DEC, DEPT, FUND, GRANT, MICHAEL, NOV, OPERATING, OPS_DEPT, SALES_DEPT, TAXADJ, UK, US, journal, line, post, setup,
+} from "./fixtures";
 
 const JAN = "cal:2027:1";
 const AP = "acct-2000", CLAIMS = "acct-2100", TRANSIT = "acct-1050", RECEIPTS_TRANSIT = "acct-1060";
@@ -131,24 +133,55 @@ function interleave(w: World, when: (key: string) => boolean, change: () => Prom
 }
 
 describe("the monetary flag on accounts (LED-9)", () => {
-  it("defaults by kind: advances and non-refundable deposits are not monetary, everything else is", async () => {
+  it("unset, the account's kind decides, as IAS 21 and ASC 830 define monetary items; a kind the lists don't name isn't monetary, and is unclassified", async () => {
     const w = world();
-    const create = (id: string, code: string, controlSubledger?: string, extra: Partial<Account> = {}) =>
-      w.cmd({ type: "account.create", account: { id, code, name: code, type: "liability", statistical: false, activeFrom: "2020-01-01", dimensionRules: {}, controlSubledger, ...extra } });
-    for (const [id, sub] of [["a1", "customer_deposits"], ["a2", "supplier_advances"], ["a3", "customer_deposits_refundable"], ["a4", "receivables"],
-      ["a5", "payables"], ["a6", "employee_claims"], ["a7", "payments_in_transit"], ["a8", "receipts_in_transit"], ["a9", undefined]] as const) {
-      expect((await create(id, `9${id}`, sub)).status).toBe("done");
+    // id, type, kind; then whether it is monetary, and whether it is unclassified.
+    const cases: [string, Account["type"], Partial<Account>, boolean, boolean][] = [
+      ["d1", "liability", { controlSubledger: "customer_deposits" }, false, false],
+      ["d2", "asset", { controlSubledger: "supplier_advances" }, false, false],
+      ["d3", "liability", { controlSubledger: "customer_deposits_refundable" }, true, false],
+      ["d4", "asset", { controlSubledger: "receivables" }, true, false],
+      ["d5", "liability", { controlSubledger: "payables" }, true, false],
+      ["d6", "liability", { controlSubledger: "employee_claims" }, true, false],
+      ["d7", "asset", { controlSubledger: "payments_in_transit" }, true, false],
+      ["d8", "asset", { controlSubledger: "staff_loans" }, false, true],
+      ["b1", "asset", { detailType: "Bank" }, true, false],
+      ["b2", "asset", { detailType: "savings" }, true, false],
+      ["b3", "asset", { detailType: "Petty cash" }, true, false],
+      ["b4", "liability", { detailType: "Credit Card" }, true, false],
+      ["b5", "liability", { detailType: "notes_payable" }, true, false],
+      ["b6", "liability", { detailType: "Accrued liabilities" }, true, false],
+      ["b7", "asset", { detailType: "refundable_deposit" }, true, false],
+      ["n1", "asset", { detailType: "fixed_asset" }, false, false],
+      ["n2", "asset", { detailType: "Accumulated depreciation" }, false, false],
+      ["n3", "asset", { detailType: "inventory" }, false, false],
+      ["n4", "asset", { detailType: "Prepaid expenses" }, false, false],
+      ["n5", "liability", { detailType: "deferred_revenue" }, false, false],
+      ["n6", "asset", { detailType: "intangible_assets" }, false, false],
+      ["n7", "asset", { detailType: "advances" }, false, false],
+      ["u1", "asset", {}, false, true],
+      ["u2", "liability", { detailType: "something else" }, false, true],
+      ["e1", "equity", {}, false, false],
+      ["e2", "revenue", { detailType: "bank" }, false, false],
+      ["e3", "expense", {}, false, false],
+    ];
+    for (const [id, type, kind] of cases) {
+      const r = await w.cmd({ type: "account.create", account: { id, code: `9${id}`, name: id, type, statistical: false, activeFrom: "2020-01-01", dimensionRules: {}, ...kind } });
+      expect(r.status).toBe("done");
     }
-    expect(["a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8", "a9"].map((id) => w.store.account(id)!.monetary)).toEqual([false, false, true, true, true, true, true, true, true]);
-    // Said outright, it wins; account.update changes it, with the old and new value in the audit log.
-    expect((await create("b1", "9b1", "customer_deposits", { monetary: true })).status).toBe("done");
-    expect(w.store.account("b1")!.monetary).toBe(true);
-    expect((await w.cmd({ type: "account.update", accountId: "a9", changes: { monetary: false } })).status).toBe("done");
-    expect(w.store.account("a9")!.monetary).toBe(false);
-    expect(w.store.allAuditEntries().at(-1)).toMatchObject({ oldValue: { monetary: true }, newValue: { monetary: false } });
-    // An account loaded without the flag reads by the same default.
-    expect([isMonetary(w.store.account(DEPOSITS)!), isMonetary(w.store.account(ADVANCES)!), isMonetary(w.store.account(REFUNDABLE)!), isMonetary(w.store.account(TRANSIT)!)])
-      .toEqual([false, false, true, true]);
+    // Nothing is stored for it, so a later change of the defaults applies to it.
+    expect(cases.map(([id]) => w.store.account(id)!.monetary)).toEqual(cases.map(() => undefined));
+    expect(cases.map(([id]) => [id, isMonetary(w.store.account(id)!), unclassified(w.store.account(id)!)])).toEqual(cases.map(([id, , , m, u]) => [id, m, u]));
+    // Set on purpose, it wins over the kind either way, and is kept as set; account.update sets it, logged.
+    const create = (id: string, extra: Partial<Account>) =>
+      w.cmd({ type: "account.create", account: { id, code: `9${id}`, name: id, type: "liability", statistical: false, activeFrom: "2020-01-01", dimensionRules: {}, ...extra } });
+    expect((await create("c1", { controlSubledger: "customer_deposits", monetary: true })).status).toBe("done");
+    expect([w.store.account("c1")!.monetary, isMonetary(w.store.account("c1")!)]).toEqual([true, true]);
+    expect((await w.cmd({ type: "account.update", accountId: "b1", changes: { monetary: false } })).status).toBe("done");
+    expect([w.store.account("b1")!.monetary, isMonetary(w.store.account("b1")!), unclassified(w.store.account("b1")!)]).toEqual([false, false, false]);
+    expect(w.store.allAuditEntries().at(-1)).toMatchObject({ newValue: { monetary: false } });
+    expect((await w.cmd({ type: "account.update", accountId: "u1", changes: { monetary: true } })).status).toBe("done");
+    expect([isMonetary(w.store.account("u1")!), unclassified(w.store.account("u1")!)]).toEqual([true, false]);
   });
 });
 
@@ -361,6 +394,67 @@ describe("a run revalues foreign open items at the closing rate and undoes it on
     expect(rev.flatMap((j) => j.lines.filter((l) => l.accountId === UNREALIZED).map((l) => l.dimensions))).toEqual([{}, {}]);
   });
 
+  it("an item recoded to another department revalues in the department that holds it now (review S6)", async () => {
+    const w = world();
+    w.store.addAccount(account("acct-1110", "1110", "Receivables by department", "asset", { controlSubledger: "receivables", dimensionRules: { [DEPT]: "required" } }));
+    SUBLEDGER["acct-1110"] = "receivables";
+    const item = await openItem(w, "inv", { account: "acct-1110", amount: 100000n, dims: { [DEPT]: SALES_DEPT } });
+    // Recoded from sales to operations, both lines naming the item, at its own rate.
+    posted(await w.engine.submit(post("recode", [journal([
+      line("acct-1110", -100000n, { currency: "EUR", partyId: PARTY, subledgerRecordId: item, rate: "0.8350", dimensions: { [DEPT]: SALES_DEPT } }),
+      line("acct-1110", 100000n, { currency: "EUR", partyId: PARTY, subledgerRecordId: item, rate: "0.8350", dimensions: { [DEPT]: OPS_DEPT } }),
+    ], { entityId: UK, effectiveDate: "2026-12-10" })], { source: { type: "test.recode" } })));
+    const r = done(await w.run("dec"));
+    expect(w.store.journal(r.journalIds[0]!)!.lines.map((l) => [l.subledgerRecordId, l.dimensions, l.functionalAmount])).toEqual([
+      [item, { [DEPT]: OPS_DEPT }, 700n], [undefined, {}, -700n],
+    ]);
+    expect(r.leftAlone).toEqual([]);
+  });
+
+  it("an item whose lines don't carry a value its account now requires is left alone and reported; the rest of the run posts", async () => {
+    const w = world();
+    const plain = await openItem(w, "plain", { amount: 100000n });
+    w.store.addAccount(account("acct-1110", "1110", "Receivables by department", "asset", { controlSubledger: "receivables" }));
+    SUBLEDGER["acct-1110"] = "receivables";
+    const undept = await openItem(w, "undept", { account: "acct-1110", amount: 50000n });
+    // The department becomes required after the item opened.
+    w.store.updateAccount("acct-1110", { dimensionRules: { [DEPT]: "required" } });
+    const r = done(await w.run("dec"));
+    expect(w.store.journal(r.journalIds[0]!)!.lines.map((l) => l.subledgerRecordId)).toEqual([plain, undefined]);
+    expect(r.leftAlone.map((x) => [x.reason, x.itemId, x.accountId, x.currency, x.tx, x.functional])).toEqual([["dimensions", undept, "acct-1110", "EUR", 50000n, 41750n]]);
+    expect(r.leftAlone[0]!.message).toContain("DEPT");
+  });
+
+  it("reports what it leaves alone: balances on accounts nobody has classified, and balances in other book layers; the base layer revalues as if they weren't there (review S3)", async () => {
+    const w = world();
+    const inv = await openItem(w, "inv", { amount: 100000n });
+    // A control account whose subledger the lists don't name, and that nobody has marked.
+    w.store.addAccount(account("acct-1500", "1500", "Staff loans", "asset", { controlSubledger: "staff_loans" }));
+    SUBLEDGER["acct-1500"] = "staff_loans";
+    await openItem(w, "loan", { account: "acct-1500", amount: 30000n });
+    // A tax-layer adjustment naming the invoice: EUR 500.00.
+    posted(await w.engine.submit(post("tax-adj", [journal([
+      line(A.receivables, 50000n, { currency: "EUR", partyId: PARTY, subledgerRecordId: inv, rate: "0.8350" }),
+      line(A.sales, -50000n, { currency: "EUR", rate: "0.8350" }),
+    ], { entityId: UK, effectiveDate: "2026-12-15", layerId: TAXADJ })], { source: { type: "test.adjustment" } })));
+    const r = done(await w.run("dec"));
+    // The base layer's EUR 1,000.00: +7.00, not +10.50 on EUR 1,500.00.
+    expect(w.store.journal(r.journalIds[0]!)!.lines.map((l) => [l.subledgerRecordId, l.functionalAmount])).toEqual([[inv, 700n], [undefined, -700n]]);
+    expect(w.store.journal(r.journalIds[0]!)!.layerId).toBe(BASE);
+    expect(r.leftAlone.map((x) => [x.reason, x.accountId, x.layerId, x.currency, x.tx, x.functional])).toEqual([
+      ["unclassified", "acct-1500", BASE, "EUR", 30000n, 25050n],
+      ["layer", A.receivables, TAXADJ, "EUR", 50000n, 41750n],
+    ]);
+    expect(r.leftAlone.map((x) => x.message)).toEqual([expect.stringContaining("1500"), expect.stringContaining("TAX")]);
+    // Marked monetary, the staff loan revalues on a rerun; the retry of that rerun reports the same.
+    w.store.updateAccount("acct-1500", { monetary: true });
+    const again = done(await w.run("dec-2"));
+    expect(again.leftAlone.map((x) => x.reason)).toEqual(["layer"]);
+    expect(done(await w.run("dec-2")).leftAlone).toEqual(again.leftAlone);
+    expect(itemBalance(w, "item-loan", "2026-12-31").functional).toBe(25260n);
+    expect(checkInvariants(w.store, w.store.dimensions())).toEqual([]);
+  });
+
   it("refuses an item split over two funds with a settlement on it: which fund was paid isn't known", async () => {
     const w = world({ withFunds: true });
     const op = { [FUND]: OPERATING }, grant = { [FUND]: GRANT };
@@ -509,20 +603,63 @@ describe("runs: numbers, keys, parts, retries and reruns (LED-9, LED-12)", () =>
     expect(revaluations(w)).toEqual([]);
   });
 
-  it("a part can't post while an earlier run's journals still stand; once they are reversed, it can", async () => {
+  it("a rerun that can't reverse the earlier run is refused whole: no run is kept, and the earlier run stands (review S4)", async () => {
     const w = world();
-    const item = await openItem(w, "inv", { amount: 100000n });
-    done(await w.run("first"));
-    // The rerun's step that reverses the first run is lost on the way to the engine.
-    const submit = w.engine.submit.bind(w.engine);
-    w.engine.submit = async (req: PostingRequest): Promise<PostingResult> =>
-      (req.key.endsWith(":reversal") ? { status: "posted", postingId: "lost", journalIds: [], token: "", replay: false } : submit(req));
-    expect(codes(await w.run("second"))).toEqual(["REVALUATION_OVERLAP"]);
-    expect(itemBalance(w, item, "2026-12-31").functional).toBe(84200n);
-    // A retry with the same key reverses the first run, then posts.
-    w.engine.submit = submit;
-    expect(done(await w.run("second")).runNumber).toBe(2);
-    expect(itemBalance(w, item, "2026-12-31").functional).toBe(84200n);
+    const inv = await openItem(w, "inv", { amount: 100000n });
+    const first = done(await w.run("dec"));
+    // Settled in full by a credit dated in December: a rerun has nothing to revalue, so no part of its own to check.
+    const credit = await openItem(w, "credit", { amount: -100000n, date: "2026-12-20", rate: "0.8350" });
+    posted(await w.engine.submit(post("settle", [], {
+      source: { type: "test.settlement" },
+      settlements: [{ id: "st-1", entityId: UK, type: "credit_note", debitItemId: inv, creditItemId: credit, amount: 100000n, functionalAmount: 83500n, date: "2026-12-20" }],
+    })));
+    w.store.setPeriodStatus(UK, JAN, "closed");
+    const count = w.store.allJournals().length;
+    expect(codes(await w.run("dec-again"))).toEqual(["PERIOD_CLOSED"]);
+    expect(w.store.allJournals()).toHaveLength(count);
+    expect((await w.store.loadRevaluationRuns(JOB, UK, DEC)).map((x) => x.runNumber)).toEqual([1]);
+    for (const id of first.journalIds) expect(w.store.isReversed(id)).toBe(false);
+    // With January open again, the same request replaces the first run: nothing is left to revalue.
+    w.store.setPeriodStatus(UK, JAN, "open");
+    const again = done(await w.run("dec-again"));
+    expect([again.runNumber, again.parts, again.journalIds, again.reversalJournalIds.length]).toEqual([2, 0, [], 2]);
+    expect([net(w, UNREALIZED, DEC), net(w, UNREALIZED, JAN)]).toEqual([0n, 0n]);
+    expect(checkInvariants(w.store, w.store.dimensions())).toEqual([]);
+  });
+
+  it("a rerun reverses every part of the earlier run in one posting with its start, or nothing: a closed payables January refuses it whole", async () => {
+    const w = world();
+    await openItem(w, "inv", { amount: 100000n });
+    await openItem(w, "bill", { account: AP, amount: -120000n, date: "2026-12-10" });
+    const first = done(await w.run("dec"));
+    expect(first.parts).toBe(2);
+    w.store.setPeriodStatus(UK, JAN, "closed", "payables");
+    expect(codes(await w.run("dec-again"))).toEqual(["PERIOD_CLOSED"]);
+    for (const id of first.journalIds) expect(w.store.isReversed(id)).toBe(false);
+    expect(await w.store.loadRevaluationRuns(JOB, UK, DEC)).toHaveLength(1);
+    w.store.setPeriodStatus(UK, JAN, "open", "payables");
+    const again = done(await w.run("dec-again"));
+    const [run2] = (await w.store.loadRevaluationRuns(JOB, UK, DEC)).filter((x) => x.runNumber === 2);
+    // The four reversals are the journals of the posting that started run 2.
+    expect(new Set(again.reversalJournalIds.map((id) => w.store.journal(id)!.postingId))).toEqual(new Set([run2!.postingId]));
+    expect(again.reversalJournalIds.map((id) => w.store.journal(id)!.reversesJournalId).sort()).toEqual([...first.journalIds].sort());
+    expect(checkInvariants(w.store, w.store.dimensions())).toEqual([]);
+  });
+
+  it("two reruns at once: the one that starts second reads again and reverses the first's journals, so one run stands", async () => {
+    const w = world();
+    const inv = await openItem(w, "inv", { amount: 100000n });
+    const first = done(await w.run("one"));
+    let second: RevaluationResult | undefined;
+    // Run "two" starts and finishes after run "three" read what stood (run 1), before run "three" starts.
+    interleave(w, (k) => k === "three", async () => { second = await w.run("two"); });
+    const third = done(await w.run("three"));
+    const two = done(second!);
+    expect([two.runNumber, third.runNumber]).toEqual([2, 3]);
+    expect(two.reversalJournalIds.map((id) => w.store.journal(id)!.reversesJournalId)).toEqual(first.journalIds);
+    expect(third.reversalJournalIds.map((id) => w.store.journal(id)!.reversesJournalId)).toEqual(two.journalIds);
+    expect(revaluations(w).filter((j) => !w.store.isReversed(j.id)).map((j) => j.id)).toEqual(third.journalIds);
+    expect(itemBalance(w, inv, "2026-12-31").functional).toBe(84200n);
     expect(checkInvariants(w.store, w.store.dimensions())).toEqual([]);
   });
 
@@ -610,11 +747,56 @@ describe("the engine holds revaluation journals to their run (LED-9)", () => {
     expect(itemBalance(w, item, "2026-12-31").functional).toBe(84200n);
   });
 
-  it("only the revaluation flow's roles may reverse a revaluation journal", async () => {
+  it("never reverses a revaluation journal or its day-one journal by hand, not even for an admin: only a later run's start does (review S1)", async () => {
     const w = world();
-    await openItem(w, "inv", { amount: 100000n });
+    const item = await openItem(w, "inv", { amount: 100000n });
     const r = done(await w.run("dec"));
-    expect(codes(await w.engine.reverse({ journalId: r.journalIds[0]!, key: "undo", principalId: CLERK }))).toContain("JOURNAL_TYPE_NOT_ALLOWED");
-    expect(w.store.isReversed(r.journalIds[0]!)).toBe(false);
+    for (const id of r.journalIds) {
+      for (const who of [MICHAEL, CLERK]) {
+        expect(codes(await w.engine.reverse({ journalId: id, key: `undo-${who}-${id}`, principalId: who }))).toContain("JOURNAL_TYPE_NOT_ALLOWED");
+      }
+      expect(w.store.isReversed(id)).toBe(false);
+    }
+    // Nor in a part's posting.
+    const [run] = await w.store.loadRevaluationRuns(JOB, UK, DEC);
+    const asPart = { ...handBuilt(run!.id, []), key: "as-part", keyScope: undefined, journals: r.journalIds.map((id) => reversalDraft(w.store.journal(id)!)) };
+    expect(codes(await w.engine.submit(asPart))).toContain("JOURNAL_TYPE_NOT_ALLOWED");
+    // The day-one promise holds: the item is back at its own rate from Jan 1.
+    expect(itemBalance(w, item)).toEqual({ tx: 100000n, functional: 83500n });
+  });
+
+  it("a run's start reverses exactly what earlier runs of its period left standing, reads through a journal the entity has, and splits into proper parts", async () => {
+    const w = world();
+    const item = await openItem(w, "inv", { amount: 100000n });
+    const first = done(await w.run("dec"));
+    const [run1] = await w.store.loadRevaluationRuns(JOB, UK, DEC);
+    const [rev, back] = first.journalIds.map((id) => w.store.journal(id)!);
+    /** A start of a new run by hand, with what run 1 read (nothing has changed since). */
+    const start = (key: string, journals: DraftJournal[], over: Partial<NonNullable<NonNullable<PostingRequest["revaluation"]>["start"]>> = {}, periodId = DEC): PostingRequest => ({
+      mode: "post", key, principalId: MICHAEL, source: { type: JOB, id: `run-${key}` }, journals,
+      revaluation: { job: JOB, entityId: UK, periodId, runId: `run-${key}`, start: { readThrough: run1!.readThrough, rates: run1!.rates, positions: run1!.positions, parts: run1!.parts, ...over } },
+    });
+    const both = () => [reversalDraft(rev!), reversalDraft(back!)];
+    expect(codes(await w.engine.submit(start("none", [])))).toEqual(["REVALUATION_OVERLAP"]);
+    expect(codes(await w.engine.submit(start("half", [reversalDraft(back!)])))).toEqual(["REVALUATION_OVERLAP"]);
+    // November's run can't reverse December's.
+    expect(codes(await w.engine.submit(start("nov", both(), { positions: [], rates: {}, parts: 0 }, NOV)))).toEqual(["REVALUATION_OVERLAP"]);
+    // Nothing a journal hasn't been posted through, and parts as the closing rate splits them (review N2).
+    expect(codes(await w.engine.submit(start("far", both(), { readThrough: run1!.readThrough + 100 })))).toEqual(["REVALUATION_INVALID"]);
+    expect(codes(await w.engine.submit(start("parts", both(), { parts: 2 })))).toEqual(["REVALUATION_INVALID"]);
+    expect(codes(await w.engine.submit(start("unparted", both(), { positions: run1!.positions.map((p) => ({ ...p, part: 0 })) })))).toEqual(["REVALUATION_INVALID"]);
+    // Nothing rides along on a revaluation posting (review N1).
+    expect(codes(await w.engine.submit({ ...start("extra", both()), settlements: [{ id: "st-x", entityId: UK, type: "credit_note", debitItemId: item, creditItemId: item, amount: 1n, functionalAmount: 1n, date: "2026-12-31" }] })))
+      .toContain("REVALUATION_INVALID");
+    expect(await w.store.loadRevaluationRuns(JOB, UK, DEC)).toHaveLength(1);
+    for (const j of [rev!, back!]) expect(w.store.isReversed(j.id)).toBe(false);
+    // Exactly what stands: it starts run 2, and run 1 is reversed in the same commit.
+    const started = posted(await w.engine.submit(start("exact", both())));
+    expect(started.journalIds.map((id) => w.store.journal(id)!.reversesJournalId)).toEqual([rev!.id, back!.id]);
+    expect((await w.store.loadRevaluationRuns(JOB, UK, DEC)).map((x) => x.runNumber)).toEqual([1, 2]);
+    // Its parts never posted; the next run stands alone.
+    expect(done(await w.run("dec-3")).reversalJournalIds).toEqual([]);
+    expect(itemBalance(w, item, "2026-12-31").functional).toBe(84200n);
+    expect(checkInvariants(w.store, w.store.dimensions())).toEqual([]);
   });
 });

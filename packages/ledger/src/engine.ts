@@ -12,7 +12,7 @@ import type {
   PostingResult, Principal, Proposal, Rate, Snapshot, SnapshotJournal, SnapshotLine, TaxReturnEvent,
 } from "./model";
 import { AMOUNT_MAX, QUANTITY_MAX_SCALE, RATE_MAX_SCALE, abs, convert, isFraction, normalizeDecimal, parseDecimal, pow10, rateProblem, ratio, roundDiv, sum, withinAmountCap } from "./money";
-import { checkRevaluation, mayRevalue, revaluationJournalProblems, revaluationRequestProblems, revaluationScope, REVALUATION_ROLES } from "./revaluation";
+import { checkRevaluation, mayRevalue, revaluationJournalProblems, revaluationRequestProblems, revaluationScope, REVALUATION_JOBS, REVALUATION_ROLES } from "./revaluation";
 import { dimensionSetId, isActiveOn } from "./setup";
 import type { CommitPlan, CommitTx, LedgerSetup, LedgerStore, TaxEntryScope } from "./store";
 
@@ -55,6 +55,8 @@ interface RequestFacts {
   taxEntries: readonly TaxEntryDraft[];
   taxReturn?: TaxReturnEvent | undefined;
   revaluation?: PostingRequest["revaluation"];
+  /** What else the request carries, by field name, which a revaluation posting may not. */
+  carries: readonly string[];
 }
 
 export class PostingEngine {
@@ -935,9 +937,15 @@ function validate(s: LedgerSetup, snapshot: Snapshot, principal: Principal, reve
       const fact = reversals.get(j.reversesJournalId);
       if (!fact?.exists) at({ code: "JOURNAL_UNKNOWN", message: "The journal to reverse doesn't exist" });
       else if (fact.reversed) at({ code: "JOURNAL_ALREADY_REVERSED", message: "That journal has already been reversed" });
-      // A revaluation is undone by its period's next run, so only those who may run it reverse it (LED-9).
-      if (fact?.original?.type === "revaluation" && !mayRevalue(principal)) {
-        typeRefused(`Only ${REVALUATION_ROLES.join(" or ")} can reverse a revaluation journal, and never an AI agent`);
+      // What a revaluation run posted is undone only by a later run of its job for the same entity and
+      // period, which reverses all of it as it starts (LED-9; review of #103, S1).
+      const job = fact?.original?.source.type;
+      if (job !== undefined && REVALUATION_JOBS.includes(job as never)) {
+        const rv = request.revaluation;
+        if (!rv?.start || rv.job !== job || rv.entityId !== j.entityId) {
+          typeRefused("A revaluation journal is reversed only by a later run of its job for the same entity and period, which reverses the whole run");
+        }
+        if (!mayRevalue(principal)) typeRefused(`Only ${REVALUATION_ROLES.join(" or ")} can reverse a revaluation journal, and never an AI agent`);
       }
       if (fact?.original) {
         for (const m of reversalMismatches(fact.original, j)) {
@@ -1025,7 +1033,7 @@ function validate(s: LedgerSetup, snapshot: Snapshot, principal: Principal, reve
     }
   });
 
-  errors.push(...revaluationRequestProblems(principal, snapshot, request.revaluation));
+  errors.push(...revaluationRequestProblems(principal, snapshot, request.revaluation, request.carries));
 
   // Settlements and tax entries are stored in 64-bit columns too.
   request.settlements.forEach((st, i) => {
@@ -1662,7 +1670,9 @@ function depositBehind(tx: CommitTx, snapshot: Snapshot, opened: ReadonlyMap<Id,
 }
 
 function factsOf(request: PostingRequest): RequestFacts {
-  return { settlements: request.settlements ?? [], taxEntries: request.taxEntries ?? [], taxReturn: request.taxReturn, revaluation: request.revaluation };
+  const carries = ([["openItems", request.openItems?.length], ["settlements", request.settlements?.length], ["taxEntries", request.taxEntries?.length],
+    ["documentEvent", request.documentEvent ? 1 : 0], ["taxReturn", request.taxReturn ? 1 : 0]] as const).flatMap(([k, n]) => (n ? [k] : []));
+  return { settlements: request.settlements ?? [], taxEntries: request.taxEntries ?? [], taxReturn: request.taxReturn, revaluation: request.revaluation, carries };
 }
 
 function refused(error: LedgerError): PostingResult {

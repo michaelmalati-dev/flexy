@@ -73,7 +73,7 @@ if (!DATABASE_URL) {
   // The changes below are made by direct SQL on another connection, after
   // approve() validated and before its commit takes the locks.
   describe("Postgres: the approver rechecked under the locks (CTL-4, AI-6, #55)", () => {
-    const sql = (text: string, values: unknown[]) => db.pool.query(text, values);
+    const sql = (text: string, values: unknown[]) => db.owner.query(text, values);
     const untouched = async (o: Org, proposalId: string) => {
       expect((await o.store.reader()).allJournals()).toHaveLength(0);
       expect((await o.store.loadProposal(proposalId))!.status).toBe("waiting");
@@ -114,7 +114,7 @@ if (!DATABASE_URL) {
   describe("Postgres: the poster rechecked under the locks (AI-6, #55)", () => {
     it("refuses a posting when the poster is deleted after validation", async () => {
       const o = await newOrg(db.pool);
-      interleave(o, () => db.pool.query("delete from principal where id = $1", [o.ids.controller]));
+      interleave(o, () => db.owner.query("delete from principal where id = $1", [o.ids.controller]));
       expect(codes(await o.engine.submit(req(o, "k", o.ids.controller!)))).toEqual(["PRINCIPAL_UNKNOWN"]);
       expect((await o.store.reader()).allJournals()).toHaveLength(0);
     });
@@ -124,13 +124,13 @@ if (!DATABASE_URL) {
       const o = await newOrg(db.pool);
       const id = await proposal(o);
       // The database itself refuses an agent without an owner...
-      await expect(db.pool.query("update principal set owner_principal_id = null where id = $1", [o.ids.bot])).rejects.toThrow(/check constraint/);
+      await expect(db.owner.query("update principal set owner_principal_id = null where id = $1", [o.ids.bot])).rejects.toThrow(/check constraint/);
       // ...so the engine's own recheck is reached only with that constraint gone.
-      const { rows } = await db.pool.query(
+      const { rows } = await db.owner.query(
         "select conname from pg_constraint where conrelid = 'principal'::regclass and contype = 'c' and pg_get_constraintdef(oid) like '%owner_principal_id%'");
       expect(rows).toHaveLength(1);
-      await db.pool.query(`alter table principal drop constraint ${String(rows[0]!.conname)}`);
-      interleave(o, () => db.pool.query("update principal set owner_principal_id = null where id = $1", [o.ids.bot]));
+      await db.owner.query(`alter table principal drop constraint ${String(rows[0]!.conname)}`);
+      interleave(o, () => db.owner.query("update principal set owner_principal_id = null where id = $1", [o.ids.bot]));
       expect(codes(await o.engine.approve(id, o.ids.controller!))).toEqual(["NOT_AUTHORIZED"]);
       expect((await o.store.reader()).allJournals()).toHaveLength(0);
       expect((await o.store.loadProposal(id))!.status).toBe("waiting");

@@ -1,20 +1,20 @@
 // Runs period-end revaluation for one entity and period (LED-9), through the
 // posting engine. A run starts with a posting under the caller's request key
-// that records what it read; the engine numbers it. It then reverses any
-// earlier run of the period that still stands, and posts its parts, each
-// under the natural key job, entity, period, run and part.
+// that records what it read; the engine numbers it. The same posting reverses
+// everything earlier runs of the period left standing, so a rerun replaces
+// the earlier run whole or, refused, leaves it as it was. The run then posts
+// its parts, each under the natural key job, entity, period, run and part.
 //
 // A retry with the same request key continues the same run: everything it
-// already posted replays. A new request key is a rerun: it reverses the
-// earlier run, its day-one journals included, and posts a new one.
+// already posted replays. A new request key is a rerun.
 
 import { hashOf, uuidv7 } from "./canonical";
 import { engineAccountProblem } from "./commands";
 import { reversalDraft, type PostingEngine } from "./engine";
-import type { Entity, FiscalPeriod, Id, LedgerError, PostingRequest, PostingResult, RevaluationJob, RevaluationRun } from "./model";
+import type { Entity, FiscalPeriod, Id, LedgerError, PostedJournal, PostingRequest, PostingResult, RevaluationJob, RevaluationRun } from "./model";
 import {
   REVALUATION_ROLES, assignParts, closingRates, mayRevalue, missingAccount, nextPeriod, revaluationAccounts, revaluationJournals,
-  revaluationPartKey, revaluationPositions,
+  revaluationPartKey, revaluationPositions, unclassifiedAccounts, type LeftAlone,
 } from "./revaluation";
 import type { LedgerSetup, LedgerStore } from "./store";
 
@@ -32,16 +32,33 @@ export type RevaluationResult =
     status: "posted"; runId: Id; runNumber: number; parts: number;
     /** The run's journals, each part's journal and its day-one journal in turn. */
     journalIds: Id[];
-    /** The reversals of earlier runs' journals this run posted, or found posted. */
+    /** The reversals of earlier runs' journals, which the run's start posted. */
     reversalJournalIds: Id[];
+    /**
+     * Foreign-currency balances the run left alone, for a person to act on:
+     * on accounts nobody has classified, in book layers other than the base,
+     * and items whose lines don't agree on a value the revaluation needs.
+     */
+    leftAlone: LeftAlone[];
     /** Whether everything was posted before, by an earlier request with this key. */
     replay: boolean;
   }
   | { status: "refused"; errors: LedgerError[] };
 
+/** Refusals of a run's start that a new read answers. */
+const RETRY_START: readonly string[] = ["REVALUATION_STALE", "REVALUATION_OVERLAP", "JOURNAL_ALREADY_REVERSED"];
+
 export interface RevaluationServiceOptions {
   /** The most positions a part posts (default 200). */
   partSize?: number | undefined;
+}
+
+interface Started {
+  runId: Id;
+  replay: boolean;
+  reversalJournalIds: Id[];
+  /** What the start's read left alone; unknown on a retry, which reads again. */
+  skipped?: LeftAlone[] | undefined;
 }
 
 export class RevaluationService {
@@ -57,10 +74,11 @@ export class RevaluationService {
   }
 
   /**
-   * Moves the foreign-currency balances of other monetary accounts (bank
-   * accounts, loans) to their closing-rate value, with no reversal. Bank
-   * accounts (detail type "bank") revalue under banking, the rest under the
-   * general ledger. Tax accounts are left out.
+   * Moves the foreign-currency balances of other monetary accounts (cash and
+   * bank, loans, accrued liabilities) to their closing-rate value, with no
+   * reversal. Cash and bank accounts revalue under banking, the rest under
+   * the general ledger. Tax accounts are left out. Balances carry forward,
+   * so the runs go in period order (REVALUATION_OUT_OF_ORDER).
    */
   revalueBalances(req: RevaluationRequest): Promise<RevaluationResult> {
     return this.run("revaluation.balances", req);
@@ -73,25 +91,18 @@ export class RevaluationService {
     const intent = hashOf({ method: job, entityId: req.entityId, periodId: req.periodId });
 
     // A retry of the request that started a run continues that run (LED-12).
-    let runId: Id | undefined;
-    let replay = true;
+    let started: Started | { errors: LedgerError[] } | undefined;
     const prior = await this.engine.replayOf(req.principalId, req.key, intent);
     if (prior?.status === "refused") return prior;
-    if (prior?.status === "posted") runId = prior.response?.runId;
-    if (!runId) {
-      const started = await this.start(job, req, intent, pre.entity, pre.period);
-      if ("errors" in started) return { status: "refused", errors: started.errors };
-      runId = started.runId;
-      replay = started.replay;
+    if (prior?.status === "posted" && prior.response?.runId) {
+      started = { runId: prior.response.runId, replay: true, reversalJournalIds: [...prior.journalIds] };
     }
-    const run = await this.store.loadRevaluationRun(runId);
+    started ??= await this.start(job, req, intent, pre.entity, pre.period);
+    if ("errors" in started) return { status: "refused", errors: started.errors };
+    const run = await this.store.loadRevaluationRun(started.runId);
     if (!run) return refused({ code: "REVALUATION_INVALID", message: "The run this request started can't be found" });
 
-    // An earlier run of the period that still stands is reversed first: both its journals, each on its own date.
-    const reversed = await this.reverseEarlier(run, req.principalId);
-    if ("errors" in reversed) return { status: "refused", errors: reversed.errors };
-    if (reversed.posted) replay = false;
-
+    let replay = started.replay;
     const setup = await this.store.setup();
     const journalIds: Id[] = [];
     for (let k = 1; k <= run.parts; k++) {
@@ -102,18 +113,19 @@ export class RevaluationService {
       if (!r.replay) replay = false;
       journalIds.push(...r.journalIds);
     }
-    return { status: "posted", runId: run.id, runNumber: run.runNumber, parts: run.parts, journalIds, reversalJournalIds: reversed.ids, replay };
+    const leftAlone = await this.leftAlone(setup, run, pre.entity, pre.period, started.skipped);
+    return { status: "posted", runId: run.id, runNumber: run.runNumber, parts: run.parts, journalIds, reversalJournalIds: started.reversalJournalIds, leftAlone, replay };
   }
 
   /**
-   * Reads the positions, works out the parts, and validates each part before
-   * anything posts, so a closed period, a missing rate or an account that
-   * can't take the lines refuses the run whole. Then starts the run. If what
-   * it read changes before the start commits, it reads again.
+   * Reads the positions, works out the parts, and checks the start and each
+   * part before anything posts, so a closed period, a missing rate, an
+   * account that can't take the lines, or an earlier run that can't be
+   * reversed refuses the run whole. Then starts the run, reversing what
+   * earlier runs left standing in the same commit. If what it read, or what
+   * stands, changes before the start commits, it reads again.
    */
-  private async start(
-    job: RevaluationJob, req: RevaluationRequest, intent: string, entity: Entity, period: FiscalPeriod,
-  ): Promise<{ runId: Id; replay: boolean } | { errors: LedgerError[] }> {
+  private async start(job: RevaluationJob, req: RevaluationRequest, intent: string, entity: Entity, period: FiscalPeriod): Promise<Started | { errors: LedgerError[] }> {
     const runId = uuidv7();
     for (let attempt = 1; ; attempt++) {
       const s = await this.store.setup();
@@ -124,9 +136,20 @@ export class RevaluationService {
       const rates = closingRates(s, entity, found.positions, period.end);
       if ("error" in rates) return { errors: [rates.error] };
       const split = assignParts(s, entity, found.positions, rates.rates, this.partSize);
+      // Everything earlier runs of the period left standing, reversed on its own dates as the run starts.
+      const standing = await this.standing(job, entity.id, period.id);
+      const modules = [...new Set(standing.map((j) => j.module))].filter((m) => m !== "gl").sort();
+      const begin: Omit<PostingRequest, "mode"> = {
+        key: req.key, principalId: req.principalId, source: { type: job, id: runId }, intentHash: intent, response: { runId },
+        ...(modules.length ? { otherModules: modules } : {}),
+        journals: standing.map((j) => reversalDraft(j)),
+        revaluation: { job, entityId: entity.id, periodId: period.id, runId, start: { readThrough: read.readThrough, rates: rates.rates, positions: split.positions, parts: split.parts } },
+      };
+      const errors: LedgerError[] = [];
+      const checked = await this.engine.submit({ mode: "validate", ...begin });
+      if (checked.status === "refused") errors.push(...checked.errors.map(({ journal: _j, line: _l, ...e }) => e));
       // The run's number is the engine's to give; any number validates a part.
       const draft = { id: runId, job, entityId: entity.id, periodId: period.id, runNumber: 1, rates: rates.rates, positions: split.positions, parts: split.parts };
-      const errors: LedgerError[] = [];
       for (let k = 1; k <= split.parts; k++) {
         const built = revaluationJournals(s, draft, k);
         if ("error" in built) return { errors: [built.error] };
@@ -134,48 +157,62 @@ export class RevaluationService {
         if (v.status === "refused") errors.push(...v.errors.map(({ journal: _j, line: _l, ...e }) => e));
       }
       if (errors.length) return { errors: unique(errors) };
-      const r = await this.engine.submit({
-        mode: "post", key: req.key, principalId: req.principalId, source: { type: job, id: runId }, journals: [],
-        intentHash: intent, response: { runId },
-        revaluation: { job, entityId: entity.id, periodId: period.id, runId, start: { readThrough: read.readThrough, rates: rates.rates, positions: split.positions, parts: split.parts } },
-      });
-      if (r.status === "posted") return { runId: r.response?.runId ?? runId, replay: r.replay };
-      // What it read changed before it started: nothing was kept, so read again.
-      if (r.status === "refused" && r.errors.every((e) => e.code === "REVALUATION_STALE") && attempt < 3) continue;
+      const r = await this.engine.submit({ mode: "post", ...begin });
+      if (r.status === "posted") return { runId: r.response?.runId ?? runId, replay: r.replay, reversalJournalIds: [...r.journalIds], skipped: r.replay ? undefined : found.skipped };
+      // What it read, or what earlier runs left standing, changed before it started (another run may have
+      // reversed it first): nothing was kept, so read again.
+      if (r.status === "refused" && r.errors.every((e) => RETRY_START.includes(e.code)) && attempt < 3) continue;
       return { errors: refusedBy(r).errors };
     }
   }
 
-  /** Reverses whatever earlier runs of the job, entity and period still have standing, one posting per part. */
-  private async reverseEarlier(run: RevaluationRun, principalId: Id): Promise<{ ids: Id[]; posted: boolean } | { errors: LedgerError[] }> {
-    const ids: Id[] = [];
-    let posted = false;
-    for (const earlier of await this.store.loadRevaluationRuns(run.job, run.entityId, run.periodId)) {
-      if (earlier.runNumber >= run.runNumber) continue;
-      for (let k = 1; k <= earlier.parts; k++) {
-        const key = revaluationPartKey(earlier.job, earlier.entityId, earlier.periodId, earlier.runNumber, k);
-        const done = await this.store.loadPosting("natural", `${key}:reversal`);
-        if (done) { ids.push(...done.journalIds); continue; }
-        const part = await this.store.loadPosting("natural", key);
-        if (!part) continue;
-        const standing = [];
-        for (const id of part.journalIds) {
+  /** The journals earlier runs of the job for the entity and period still have standing, run by run and part by part. */
+  private async standing(job: RevaluationJob, entityId: Id, periodId: Id): Promise<PostedJournal[]> {
+    const out: PostedJournal[] = [];
+    for (const run of await this.store.loadRevaluationRuns(job, entityId, periodId)) {
+      for (let k = 1; k <= run.parts; k++) {
+        const part = await this.store.loadPosting("natural", revaluationPartKey(job, entityId, periodId, run.runNumber, k));
+        for (const id of part?.journalIds ?? []) {
           if (await this.store.loadIsReversed(id)) continue;
           const j = await this.store.loadJournal(id);
-          if (j) standing.push(j);
+          if (j) out.push(j);
         }
-        if (!standing.length) continue;
-        const r = await this.engine.submit({
-          mode: "post", key: `${key}:reversal`, keyScope: "natural", principalId,
-          intentHash: hashOf({ method: `${run.job}.reverse`, part: key, journalIds: standing.map((j) => j.id) }),
-          source: standing[0]!.source, module: standing[0]!.module, journals: standing.map((j) => reversalDraft(j)),
-        });
-        if (r.status !== "posted") return { errors: refusedBy(r).errors };
-        if (!r.replay) posted = true;
-        ids.push(...r.journalIds);
       }
     }
-    return { ids, posted };
+    return out;
+  }
+
+  /**
+   * What the run left alone (LED-9): items whose lines don't agree on a
+   * value the revaluation needs, from the start's read or, on a retry, a new
+   * one; foreign balances on accounts in the job's domain that nobody has
+   * classified; and foreign balances in book layers other than the base,
+   * which runs don't revalue: an adjustment layer holds adjustments to the
+   * base, made by hand, and a revaluation of its own would add an unrealized
+   * result to it that nobody asked for.
+   */
+  private async leftAlone(s: LedgerSetup, run: RevaluationRun, entity: Entity, period: FiscalPeriod, skipped: LeftAlone[] | undefined): Promise<LeftAlone[]> {
+    let out = skipped;
+    if (!out) {
+      const accountIds = revaluationAccounts(s, entity.id, run.job);
+      const read = await this.store.loadRevaluationRead({ job: run.job, entityId: entity.id, periodId: period.id, asOf: period.end, accountIds, runId: run.id });
+      out = revaluationPositions(s, entity, period.end, read, run.job).skipped;
+    }
+    const code = (id: Id) => s.account(id)?.code ?? id;
+    const layer = (id: Id) => s.layer(id)?.code ?? id;
+    const unclassified = await this.store.loadForeignBalances(entity.id, unclassifiedAccounts(s, entity.id, run.job), period.end);
+    const layered = (await this.store.loadForeignBalances(entity.id, revaluationAccounts(s, entity.id, run.job), period.end)).filter((b) => b.layerId !== s.baseLayerId());
+    return [
+      ...out,
+      ...unclassified.map((b): LeftAlone => ({
+        ...b, reason: "unclassified",
+        message: `${code(b.accountId)} holds ${b.currency} and its kind doesn't say whether it is monetary; mark it monetary to revalue it, or not to keep it at its historical rate`,
+      })),
+      ...layered.map((b): LeftAlone => ({
+        ...b, reason: "layer",
+        message: `${code(b.accountId)} holds ${b.currency} in the ${layer(b.layerId)} layer; runs revalue the base layer only, so adjust that layer by hand if it needs it`,
+      })),
+    ];
   }
 }
 

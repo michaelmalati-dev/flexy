@@ -1,14 +1,16 @@
-// Period-end revaluation on Postgres (LED-9): the monetary flag and the
-// entity's unrealized currency account are stored (migration 0030); a run is
-// stored with what it read, numbered under the entity's lock; its parts post
-// under natural keys; a retry replays and a rerun reverses the earlier run;
-// two runs at once leave one run standing; and the recheck under the locks
-// sees a back-dated posting, as in memory.
+// Period-end revaluation on Postgres (LED-9): the monetary flag, whether it
+// was chosen, and the entity's unrealized currency account are stored
+// (migrations 0030 and 0031); a run is stored with what it read, numbered
+// under the entity's lock; its parts post under natural keys; a retry replays
+// and a rerun reverses the earlier run as it starts, whole or not at all; two
+// runs at once leave one run standing; the read takes the base layer only and
+// settlements up to the period end; and the recheck under the locks sees a
+// back-dated posting, as in memory.
 
 import { randomUUID } from "node:crypto";
 import { afterAll, describe, expect, it } from "vitest";
 import {
-  RevaluationService, checkInvariants, revaluationPartKey,
+  RevaluationService, checkInvariants, isMonetary, revaluationPartKey,
   type DraftLine, type Id, type PostingResult, type RevaluationResult, type SetupCommand,
 } from "@flexy/ledger";
 import { DocumentService, PaymentService } from "@flexy/documents";
@@ -63,11 +65,11 @@ if (!DATABASE_URL) {
     const service = new RevaluationService(o.store, o.engine, { partSize: options.partSize });
     const revalue = (key: string) => service.revalueOpenItems({ key, principalId: o.ids.michael!, entityId: ids.uk!, periodId: ids.dec! });
     /** Opens a euro item in the UK entity: the control line names it, the other side goes to software. */
-    const openItem = async (key: string, amount: bigint, account: Id = ids.receivables!, date = "2026-12-03") => {
+    const openItem = async (key: string, amount: bigint, account: Id = ids.receivables!, date = "2026-12-03", subledger?: string) => {
       const id = randomUUID();
       const r = await o.engine.submit({
         mode: "post", key, principalId: o.ids.michael!, source: { type: "test.document", id: key },
-        openItems: [{ id, entityId: ids.uk!, partyId: ids.party, controlAccountId: account, subledger: account === ids.ap ? "payables" : "receivables", currency: "EUR", openedOn: date }],
+        openItems: [{ id, entityId: ids.uk!, partyId: ids.party, controlAccountId: account, subledger: subledger ?? (account === ids.ap ? "payables" : "receivables"), currency: "EUR", openedOn: date }],
         journals: [{ entityId: ids.uk!, effectiveDate: date, lines: [
           { accountId: account, amount, currency: "EUR", partyId: ids.party, subledgerRecordId: id },
           { accountId: ids.software!, amount: -amount, currency: "EUR" },
@@ -104,19 +106,37 @@ if (!DATABASE_URL) {
       const setup = await o.store.setup();
       return checkInvariants(Object.assign(await reader(), { account: (id: string) => setup.account(id) }), setup.dimensions());
     };
-    return { o, ids, jan, service, revalue, openItem, moveItem, itemBalance, standing, clean };
+    /** Settles a credit item against a debit item, at the debit's own rate. */
+    const settle = (key: string, debitItemId: Id, creditItemId: Id, amount: bigint, functionalAmount: bigint, date: string) => o.engine.submit({
+      mode: "post", key, principalId: o.ids.michael!, source: { type: "test.settlement", id: key }, journals: [],
+      settlements: [{ id: randomUUID(), entityId: ids.uk!, type: "credit_note", debitItemId, creditItemId, amount, functionalAmount, date }],
+    });
+    const command = (key: string, c: SetupCommand) => o.commands.execute({ key, principalId: o.ids.michael!, command: c });
+    return { o, ids, jan, service, revalue, openItem, moveItem, settle, command, itemBalance, standing, clean };
   }
 
   describe("Postgres revaluation (LED-9)", () => {
-    it("stores the monetary flag and the entity's unrealized account, and reads them back", async () => {
+    it("stores the monetary flag and whether someone chose it, and the entity's unrealized account, and reads them back", async () => {
       const w = await world();
-      const row = async (id: Id) => (await direct.query("select monetary from account where id = $1", [id])).rows[0]!.monetary;
-      expect([await row(w.ids.deposits), await row(w.ids.ap), await row(w.ids.unrealized)]).toEqual([false, true, true]);
+      const row = async (id: Id) => {
+        const r = (await direct.query("select monetary, monetary_chosen from account where id = $1", [id])).rows[0]!;
+        return [r.monetary, r.monetary_chosen];
+      };
+      // Unset: the column holds the kind's default, for readers of the table, and isn't chosen.
+      expect([await row(w.ids.deposits), await row(w.ids.ap), await row(w.ids.unrealized)]).toEqual([[false, false], [true, false], [false, false]]);
       const setup = await w.o.store.setup();
-      expect([setup.account(w.ids.deposits)!.monetary, setup.account(w.ids.ap)!.monetary]).toEqual([false, true]);
-      const r = await w.o.commands.execute({ key: "flip", principalId: w.ids.michael!, command: { type: "account.update", accountId: w.ids.ap, changes: { monetary: false } } });
+      const accounts = [w.ids.deposits, w.ids.ap, w.ids.unrealized].map((id) => setup.account(id)!);
+      expect(accounts.map((a) => [a.monetary, isMonetary(a)])).toEqual([[undefined, false], [undefined, true], [undefined, false]]);
+      const r = await w.command("flip", { type: "account.update", accountId: w.ids.ap, changes: { monetary: false } });
       expect(r.status).toBe("done");
-      expect(await row(w.ids.ap)).toBe(false);
+      expect(await row(w.ids.ap)).toEqual([false, true]);
+      expect((await w.o.store.setup()).account(w.ids.ap)!.monetary).toBe(false);
+      // Chosen against the kind: equipment someone marked monetary stays so.
+      const kit = randomUUID();
+      expect((await w.command("kit", { type: "account.create", account: {
+        id: kit, code: "1600", name: "Equipment", type: "asset", detailType: "fixed_asset", monetary: true, statistical: false, activeFrom: "2020-01-01", dimensionRules: {},
+      } })).status).toBe("done");
+      expect([await row(kit), (await w.o.store.setup()).account(kit)!.monetary]).toEqual([[true, true], true]);
       const entity = async () => (await direct.query("select unrealized_fx_account_id from entity where id = $1", [w.ids.uk])).rows[0]!.unrealized_fx_account_id;
       expect(await entity()).toBe(w.ids.unrealized);
       expect((await w.o.store.setup()).entity(w.ids.uk!)!.unrealizedFxAccountId).toBe(w.ids.unrealized);
@@ -224,6 +244,82 @@ if (!DATABASE_URL) {
       const again = done(await w.revalue("dec-again"));
       expect(again.runNumber).toBe(2);
       expect(await w.itemBalance(b, "2026-12-31")).toEqual({ tx: 40000n, functional: 33680n });
+      expect(await w.clean()).toEqual([]);
+    });
+
+    it("reads settlements up to the period end: one on Dec 5 counts, one on Jan 10 doesn't (review S5)", async () => {
+      const w = await world();
+      const inv = await w.openItem("inv", 100000n);
+      const early = await w.openItem("early", -25000n);
+      const late = await w.openItem("late", -10000n);
+      expect((await w.settle("dec-5", inv, early, 25000n, 20875n, "2026-12-05")).status).toBe("posted");
+      expect((await w.settle("jan-10", inv, late, 10000n, 8350n, "2027-01-10")).status).toBe("posted");
+      const r = done(await w.revalue("dec"));
+      // EUR 750.00 open on Dec 31: 631.50 against 626.25, +5.25. The credit settled on Jan 10 is still open then: EUR 100.00, -0.70.
+      const lines = (await w.o.store.reader()).allJournals().find((j) => j.id === r.journalIds[0])!.lines;
+      // Items opened on one day come in ID order.
+      const byId = <T extends { item_id: unknown }>(xs: T[]) => xs.sort((x, y) => (String(x.item_id) < String(y.item_id) ? -1 : 1));
+      expect(byId(lines.filter((l) => l.subledgerRecordId).map((l) => ({ item_id: l.subledgerRecordId, fn: l.functionalAmount }))))
+        .toEqual(byId([{ item_id: inv, fn: 525n }, { item_id: late, fn: -70n }]));
+      const { rows } = await direct.query("select item_id, tx_amount, functional_amount from revaluation_position where org_id = $1", [w.o.orgId]);
+      expect(byId(rows as { item_id: unknown }[])).toEqual(byId([
+        { item_id: inv, tx_amount: "75000", functional_amount: "62625" },
+        { item_id: late, tx_amount: "-10000", functional_amount: "-8350" },
+      ]));
+      expect(await w.clean()).toEqual([]);
+    });
+
+    it("revalues the base layer only, and reports other layers' balances and accounts nobody has classified, as in memory (review S3)", async () => {
+      const w = await world();
+      const inv = await w.openItem("inv", 100000n);
+      const tax = randomUUID(), loans = randomUUID();
+      expect((await w.command("layer", { type: "layer.create", layer: { id: tax, code: "TAX", kind: "adjustment" } })).status).toBe("done");
+      expect((await w.command("tax-dec", { type: "period.setStatus", entityId: w.ids.uk!, periodId: w.ids.dec!, module: "gl", status: "open", layerId: tax })).status).toBe("done");
+      expect((await w.command("loans", { type: "account.create", account: {
+        id: loans, code: "1500", name: "Staff loans", type: "asset", controlSubledger: "staff_loans", statistical: false, activeFrom: "2020-01-01", dimensionRules: {},
+      } })).status).toBe("done");
+      await w.openItem("loan", 30000n, loans, "2026-12-03", "staff_loans");
+      const adj = await w.o.engine.submit({
+        mode: "post", key: "tax-adj", principalId: w.ids.michael!, source: { type: "test.adjustment" },
+        journals: [{ entityId: w.ids.uk!, layerId: tax, effectiveDate: "2026-12-15", lines: [
+          { accountId: w.ids.receivables!, amount: 50000n, currency: "EUR", partyId: w.ids.party, subledgerRecordId: inv, rate: "0.8350" },
+          { accountId: w.ids.software!, amount: -50000n, currency: "EUR", rate: "0.8350" },
+        ] }],
+      });
+      expect(adj.status).toBe("posted");
+      const r = done(await w.revalue("dec"));
+      const lines = (await w.o.store.reader()).allJournals().find((j) => j.id === r.journalIds[0])!.lines;
+      expect(lines.map((l) => [l.subledgerRecordId ?? l.accountId, l.functionalAmount])).toEqual([[inv, 700n], [w.ids.unrealized, -700n]]);
+      expect(r.leftAlone.map((x) => [x.reason, x.accountId, x.layerId, x.currency, x.tx, x.functional])).toEqual([
+        ["unclassified", loans, w.ids.base, "EUR", 30000n, 25050n],
+        ["layer", w.ids.receivables, tax, "EUR", 50000n, 41750n],
+      ]);
+    });
+
+    it("a rerun that can't reverse the earlier run is refused whole: no run is kept, and the earlier run's journals stand (review S4)", async () => {
+      const w = await world();
+      const inv = await w.openItem("inv", 100000n);
+      const first = done(await w.revalue("dec"));
+      // A credit at the invoice's rate, settled against it in December: a rerun has nothing to revalue.
+      const credit = await w.openItem("credit", -100000n);
+      expect((await w.settle("settle", inv, credit, 100000n, 83500n, "2026-12-20")).status).toBe("posted");
+      const close = await w.command("close-jan", { type: "period.setStatus", entityId: w.ids.uk!, periodId: w.jan, module: "gl", status: "closed" });
+      expect(close.status).toBe("done");
+      expect(codes(await w.revalue("dec-again"))).toEqual(["PERIOD_CLOSED"]);
+      const count = Number((await direct.query("select count(*) as n from revaluation_run where org_id = $1", [w.o.orgId])).rows[0]!.n);
+      expect([count, (await w.standing()).map((j) => j.id)]).toEqual([1, first.journalIds]);
+    });
+
+    it("two reruns at once: each starts by reversing what stands, so one run's journals stand, once", async () => {
+      const w = await world();
+      const a = await w.openItem("a", 100000n);
+      done(await w.revalue("one"));
+      const results = await Promise.all([w.revalue("two"), w.revalue("three")]);
+      const runs = results.map((r) => done(r).runNumber).sort();
+      expect(runs).toEqual([2, 3]);
+      const winner = results.map((r) => done(r)).find((r) => r.runNumber === 3)!;
+      expect(new Set((await w.standing()).map((j) => j.source.id))).toEqual(new Set([winner.runId]));
+      expect(await w.itemBalance(a, "2026-12-31")).toEqual({ tx: 100000n, functional: 84200n });
       expect(await w.clean()).toEqual([]);
     });
 

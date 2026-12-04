@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import pg from "pg";
 import { afterAll, describe, expect, it } from "vitest";
 import { checkInvariants, type PostingResult } from "@flexy/ledger";
-import { appTransaction, type SqlPool } from "../src";
+import { appTransaction } from "../src";
 import { savePartyRoles } from "../src/pg-store";
 import { DATABASE_URL, newOrg, scratchDatabase, type Org } from "./support";
 
@@ -117,9 +117,7 @@ if (DATABASE_URL) {
     it("run as the owner for another organization's party, it deletes none of that party's roles", async () => {
       const db = await scratchDatabase();
       try {
-        // The owner's connection. Today the scratch pool is the owner's; #86 gives the
-        // stores a plain login and adds a separate `owner` pool, so take that when it is there.
-        const owner = (db as { owner?: SqlPool }).owner ?? db.pool;
+        const owner = db.owner;
         const a = await newOrg(db.pool);
         const b = await newOrg(db.pool);
         const acme = randomUUID();

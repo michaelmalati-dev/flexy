@@ -13,7 +13,8 @@ import { DATABASE_URL, newOrg, scratchDatabase, type Org } from "./support";
 
 function saved(r: DocumentResult) { if (r.status !== "saved") throw new Error(JSON.stringify(r)); return r; }
 
-async function world(o: Org, pool: SqlPool) {
+/** `pool` is for the stores; `owner` counts rows directly. */
+async function world(o: Org, pool: SqlPool, owner: SqlPool) {
   const acme = randomUUID();
   const r = await o.commands.execute({ key: "vd-party", principalId: o.ids.michael!, command: { type: "party.create", party: { id: acme, name: "Acme Corp", roles: [{ role: "customer", controlAccountId: o.ids.receivables!, termsDays: 30 }] } } satisfies SetupCommand });
   if (r.status !== "done") throw new Error(JSON.stringify(r));
@@ -29,7 +30,7 @@ async function world(o: Org, pool: SqlPool) {
   };
   const edit = (id: string, extra: Partial<SaveDraftRequest> = {}): SaveDraftRequest =>
     ({ documentId: id, expectedVersion: 1, kind: "invoice", direction: "sales", principalId: o.ids.michael!, header, lines, ...extra });
-  const count = async (table: string) => (await pool.query(`select count(*)::int as n from ${table} where org_id = $1`, [o.orgId])).rows[0]!.n as number;
+  const count = async (table: string) => (await owner.query(`select count(*)::int as n from ${table} where org_id = $1`, [o.orgId])).rows[0]!.n as number;
   return { acme, docs, service, payments, header, lines, invoice, edit, count };
 }
 
@@ -44,7 +45,7 @@ if (!DATABASE_URL) {
   describe("Postgres: voiding a part-paid invoice releases its settlements (#36 M7)", () => {
     it("the 60.00 goes back to the receipt, in one commit, and a retry replays", async () => {
       const o = await newOrg(db.pool);
-      const w = await world(o, db.pool);
+      const w = await world(o, db.pool, db.owner);
       const inv = await w.invoice();
       const pay = await w.payments.record({
         key: "r1", principalId: o.ids.michael!, entityId: o.ids.us!, partyId: w.acme, role: "customer", direction: "in", date: "2026-12-05", currency: "USD", amount: "60.00",
@@ -69,7 +70,7 @@ if (!DATABASE_URL) {
   describe("Postgres: a void releases by the same path as a release, on dates that are open (review of #77)", () => {
     it("a euro invoice paid at another rate: the realized difference is reversed with the release", async () => {
       const o = await newOrg(db.pool);
-      const w = await world(o, db.pool);
+      const w = await world(o, db.pool, db.owner);
       const fx = o.ids.fx!;
       const service = new DocumentService(w.docs, o.engine, { now: () => "2026-12-03T20:00:00.000Z" });
       const payments = new PaymentService(w.docs, o.engine);
@@ -81,11 +82,11 @@ if (!DATABASE_URL) {
         via: { accountId: o.ids.cash!, amount: "1020.00" }, applications: [{ itemId: item!.item.id, amount: "1200.00" }],
       });
       expect(pay.status).toBe("posted");
-      const fxNet = async () => (await db.pool.query("select coalesce(sum(functional_amount), 0)::text as n from journal_line where org_id = $1 and account_id = $2", [o.orgId, fx])).rows[0]!.n as string;
+      const fxNet = async () => (await db.owner.query("select coalesce(sum(functional_amount), 0)::text as n from journal_line where org_id = $1 and account_id = $2", [o.orgId, fx])).rows[0]!.n as string;
       expect(await fxNet()).toBe("-1800");
       saved(await service.void(d.documentId, 1, o.ids.michael!));
       expect(await fxNet()).toBe("0");
-      const { rows } = await db.pool.query("select settlement_date::text as d from settlement where org_id = $1 and releases_settlement_id is not null", [o.orgId]);
+      const { rows } = await db.owner.query("select settlement_date::text as d from settlement where org_id = $1 and releases_settlement_id is not null", [o.orgId]);
       expect(rows.map((r) => r.d)).toEqual(["2026-12-10"]);
       const reader = await o.store.reader();
       const setup = await o.store.setup();
@@ -94,7 +95,7 @@ if (!DATABASE_URL) {
 
     it("a plain receipt in a January closed since: the release moves to the first open day", async () => {
       const o = await newOrg(db.pool);
-      const w = await world(o, db.pool);
+      const w = await world(o, db.pool, db.owner);
       const run = async (key: string, command: SetupCommand) => expect((await o.commands.execute({ key, principalId: o.ids.michael!, command })).status).toBe("done");
       await run("vd-2027", { type: "calendar.addYear", calendarId: o.ids.cal!, fiscalYear: 2027 });
       const period = (n: number) => o.store.setup().then((s) => s.periods(o.ids.cal!).find((p) => p.fiscalYear === 2027 && p.number === n)!.id);
@@ -108,7 +109,7 @@ if (!DATABASE_URL) {
       expect(pay.status).toBe("posted");
       await run("vd-close", { type: "period.setStatus", entityId: o.ids.us!, periodId: jan, module: "gl", status: "closed" });
       saved(await w.service.void(inv.id, 1, o.ids.michael!));
-      const { rows } = await db.pool.query("select settlement_date::text as d from settlement where org_id = $1 and releases_settlement_id is not null", [o.orgId]);
+      const { rows } = await db.owner.query("select settlement_date::text as d from settlement where org_id = $1 and releases_settlement_id is not null", [o.orgId]);
       expect(rows.map((r) => r.d)).toEqual(["2027-02-01"]);
     });
   });
@@ -118,7 +119,7 @@ if (!DATABASE_URL) {
     // the old, closed item last.
     const setupTwo = async () => {
       const o = await newOrg(db.pool);
-      const w = await world(o, db.pool);
+      const w = await world(o, db.pool, db.owner);
       const northwind = randomUUID();
       const made = await o.commands.execute({ key: "vd-party-2", principalId: o.ids.michael!, command: { type: "party.create", party: { id: northwind, name: "Northwind", roles: [{ role: "customer", controlAccountId: o.ids.receivables!, termsDays: 10 }] } } });
       expect(made.status).toBe("done");
@@ -127,7 +128,7 @@ if (!DATABASE_URL) {
       saved(await w.service.approve(id, 1, o.ids.michael!));
       const [old] = await w.docs.openItemsFor(id);
       const live = async () => (await w.docs.openItemsFor(id)).filter((i) => i.open !== 0n);
-      const dueRows = async (itemId: string) => (await db.pool.query("select due_date::text as d from open_item_due_date where item_id = $1 order by document_version", [itemId])).rows.map((r) => r.d as string);
+      const dueRows = async (itemId: string) => (await db.owner.query("select due_date::text as d from open_item_due_date where item_id = $1 order by document_version", [itemId])).rows.map((r) => r.d as string);
       return { o, w, northwind, id, old: old!.item.id, live, dueRows };
     };
 
@@ -162,7 +163,7 @@ if (!DATABASE_URL) {
   describe("Postgres: a due-date correction reaches the open item as dated history (#36 M8)", () => {
     it("writes one history row with the version, leaves open_item and the journals alone, and replays", async () => {
       const o = await newOrg(db.pool);
-      const w = await world(o, db.pool);
+      const w = await world(o, db.pool, db.owner);
       const inv = await w.invoice();
       const journals = await w.count("journal");
       const change = w.edit(inv.id, { header: { ...w.header, dueDate: "2027-02-01" } });
@@ -174,7 +175,7 @@ if (!DATABASE_URL) {
         { dueDate: "2027-02-01", documentVersion: 2, postingId: expect.any(String), recordedAt: expect.any(String) },
       ]);
       // The item's own row keeps the date it was opened with, and nothing posted.
-      const { rows } = await db.pool.query("select due_date::text from open_item where id = $1", [inv.item]);
+      const { rows } = await db.owner.query("select due_date::text from open_item where id = $1", [inv.item]);
       expect([rows[0]!.due_date, await w.count("journal")]).toEqual(["2027-01-02", journals]);
 
       expect(saved(await w.service.correct(change)).record).toEqual(first.record);
@@ -192,14 +193,14 @@ if (!DATABASE_URL) {
 
     it("the database refuses to change history, or to give an item a due date from another document", async () => {
       const o = await newOrg(db.pool);
-      const w = await world(o, db.pool);
+      const w = await world(o, db.pool, db.owner);
       const inv = await w.invoice();
       const other = await w.invoice();
       saved(await w.service.correct(w.edit(inv.id, { header: { ...w.header, dueDate: "2027-02-01" } })));
       saved(await w.service.correct(w.edit(other.id, { header: { ...w.header, memo: "v2" } })));
-      await expect(db.pool.query("update open_item_due_date set due_date = '2028-01-01' where item_id = $1", [inv.item])).rejects.toThrow(/APPEND_ONLY/);
-      await expect(db.pool.query("delete from open_item_due_date where item_id = $1", [inv.item])).rejects.toThrow(/APPEND_ONLY/);
-      const insert = (item: string, doc: string, version: number) => db.pool.query(
+      await expect(db.owner.query("update open_item_due_date set due_date = '2028-01-01' where item_id = $1", [inv.item])).rejects.toThrow(/APPEND_ONLY/);
+      await expect(db.owner.query("delete from open_item_due_date where item_id = $1", [inv.item])).rejects.toThrow(/APPEND_ONLY/);
+      const insert = (item: string, doc: string, version: number) => db.owner.query(
         `insert into open_item_due_date (item_id, document_id, document_version, org_id, due_date, posting_id, recorded_at)
          select $1, $2, $3, org_id, '2028-01-01', posting_id, now() from open_item_due_date where item_id = $1`, [item, doc, version]);
       // Another document's version can't move this item's due date.
@@ -209,7 +210,7 @@ if (!DATABASE_URL) {
       await expect(insert(inv.item, inv.id, 2)).rejects.toThrow(/duplicate key/);
 
       // A temp table named open_item, saying the other document opened the item, can't stand in for the real one.
-      const c = await db.pool.connect();
+      const c = await db.owner.connect();
       try {
         await c.query("begin");
         await c.query("create temp table open_item as select * from public.open_item where false");

@@ -11,7 +11,6 @@ import type {
 } from "./model";
 import { isFraction, normalizeDecimal, parseDecimal, RATE_MAX_SCALE, rateProblem } from "./money";
 import { checkPartyDetails } from "./party-contacts";
-import { isMonetary } from "./revaluation";
 import { buildMonthlyCalendar, buildWeekCalendar } from "./setup";
 import type { CommitPlan, CommitTx, LedgerSetup, LedgerStore } from "./store";
 
@@ -206,8 +205,9 @@ function decide(s: LedgerSetup, c: SetupCommand, actorId: Id): Decision | { erro
       if (s.codeOwner(a.code)) fail("CODE_IN_USE", `Code ${a.code} belongs, or once belonged, to another account`, "code");
       checkAccountRefs(s, a.id, a, fail);
       if (errors.length) return { errors };
-      // Stored outright, so every store holds it: advances and non-refundable deposits aren't monetary (LED-9).
-      const account: Account = { ...a, monetary: isMonetary(a), version: 1 };
+      // The monetary flag stays unset unless given: unset, the account's kind decides (isMonetary), so a
+      // later change of the defaults never overrides a choice someone made on purpose (LED-9).
+      const account: Account = { ...a, version: 1 };
       return {
         changes: [
           { kind: "account", account },

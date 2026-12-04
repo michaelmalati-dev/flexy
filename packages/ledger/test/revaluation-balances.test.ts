@@ -1,15 +1,19 @@
 // Period-end revaluation of balances with no open items (LED-9): a bank
 // account, a loan or another monetary account in a foreign currency moves to
-// its value at the closing rate, with no reversal. Bank accounts revalue
-// under banking, the rest under the general ledger. Tax accounts are left
-// out: tax is owed at the amount fixed on the tax date (SPEC_REVALUATION.md).
+// its value at the closing rate, with no reversal. Cash and bank accounts
+// revalue under banking, the rest under the general ledger. Tax accounts are
+// left out: tax is owed at the amount fixed on the tax date. Non-monetary
+// accounts (equipment, stock, prepaid expenses, deferred revenue) stay at
+// their historical rate, and an account nobody has classified is reported,
+// not revalued. Balances carry forward, so runs go in period order
+// (SPEC_REVALUATION.md).
 
 import { describe, expect, it } from "vitest";
 import {
   RevaluationService, checkInvariants, revaluationPartKey, trialBalance,
-  type Account, type DraftLine, type Id, type PostingResult, type RevaluationResult,
+  type Account, type DraftLine, type Id, type PostingRequest, type PostingResult, type RevaluationResult,
 } from "../src";
-import { A, CLERK, DEC, FUND, GRANT, MICHAEL, OPERATING, UK, US, journal, line, post, setup } from "./fixtures";
+import { A, BASE, CLERK, DEC, FUND, GRANT, MICHAEL, OPERATING, TAXADJ, UK, US, journal, line, post, setup } from "./fixtures";
 
 const JAN = "cal:2027:1", FEB = "cal:2027:2";
 const LOAN = "acct-2500", VAT = "acct-2200", DEPOSITS = "acct-2300", UNREALIZED = "acct-7910";
@@ -21,11 +25,11 @@ function account(id: string, code: string, name: string, type: Account["type"], 
 }
 
 /** The fixture company: the euro bank is a bank account, a euro loan, a VAT account, the unrealized account on both entities, and rates for Dec 31 and Jan 31. */
-function world(options: { withFunds?: boolean } = {}) {
+function world(options: { withFunds?: boolean; partSize?: number } = {}) {
   const s = setup({ withFunds: options.withFunds === true });
   s.store
     .updateAccount(A.eurBank, { detailType: "bank" })
-    .addAccount(account(LOAN, "2500", "Euro loan", "liability", { fixedCurrency: "EUR" }))
+    .addAccount(account(LOAN, "2500", "Euro loan", "liability", { fixedCurrency: "EUR", detailType: "loan" }))
     .addAccount(account(VAT, "2200", "VAT payable", "liability"))
     .addAccount(account(DEPOSITS, "2300", "Customer deposits", "liability", { controlSubledger: "customer_deposits" }))
     .addAccount(account(UNREALIZED, "7910", "Unrealized currency gains and losses", "expense"))
@@ -37,7 +41,7 @@ function world(options: { withFunds?: boolean } = {}) {
     s.store.addEntity({ ...s.store.entity(e)!, unrealizedFxAccountId: UNREALIZED });
     s.store.setPeriodStatus(e, JAN, "open");
   }
-  const service = new RevaluationService(s.store, s.engine);
+  const service = new RevaluationService(s.store, s.engine, { partSize: options.partSize });
   const run = (key: string, extra: { entityId?: Id; periodId?: Id; principalId?: Id } = {}) =>
     service.revalueBalances({ key, principalId: extra.principalId ?? MICHAEL, entityId: extra.entityId ?? US, periodId: extra.periodId ?? DEC });
   return { ...s, service, run };
@@ -186,5 +190,115 @@ describe("balances with no open items revalue at the closing rate, with no rever
     expect(net(w, A.eurBank, undefined, UK)).toEqual({ tx: 100000n, functional: 84200n });
     expect(balances.runNumber).toBe(1);
     expect(trialBalance(w.store, { entityIds: [UK] }).find((x) => x.accountId === UNREALIZED)).toEqual({ accountId: UNREALIZED, debit: 0n, credit: 700n });
+  });
+});
+
+describe("what the balances job leaves alone, and the order its runs go in (review of #104)", () => {
+  it("keeps equipment, stock, prepaid expenses and deferred revenue at their historical rate; reports an account nobody classified; revalues one marked monetary (B1)", async () => {
+    const w = world();
+    const kinds: [Id, Account["type"], Partial<Account>][] = [
+      ["acct-1600", "asset", { detailType: "Fixed asset" }], ["acct-1300", "asset", { detailType: "inventory" }],
+      ["acct-1450", "asset", { detailType: "Prepaid expenses" }], ["acct-2400", "liability", { detailType: "deferred_revenue" }],
+      ["acct-1700", "asset", {}], ["acct-1650", "asset", { detailType: "fixed_asset", monetary: true }],
+    ];
+    for (const [id, type, extra] of kinds) w.store.addAccount(account(id, id.slice(5), id, type, extra));
+    // Equipment EUR 10,000.00, stock EUR 2,000.00, a prepaid EUR 1,200.00, EUR 3,000.00 billed in advance; something unclassified; equipment marked monetary.
+    for (const [id, amount] of [["acct-1600", 1000000n], ["acct-1300", 200000n], ["acct-1450", 120000n], ["acct-2400", -300000n], ["acct-1700", 50000n], ["acct-1650", 100000n]] as const) {
+      await euros(w, `in-${id}`, id, amount, "2026-12-03");
+    }
+    const r = done(await w.run("dec"));
+    expect(w.store.journal(r.journalIds[0]!)!.lines.map((l) => [l.accountId, l.functionalAmount])).toEqual([["acct-1650", 1010n], [UNREALIZED, -1010n]]);
+    // EUR 500.00 at 1.0599 is 529.95.
+    expect(r.leftAlone.map((x) => [x.reason, x.accountId, x.currency, x.tx, x.functional])).toEqual([["unclassified", "acct-1700", "EUR", 50000n, 52995n]]);
+    for (const id of ["acct-1600", "acct-1300", "acct-1450", "acct-2400"]) expect(net(w, id).functional).toBe(net(w, id, "2026-12-30").functional);
+  });
+
+  it("refuses a run for a period once a later period has run, and leaves both as they were (S1)", async () => {
+    const w = world();
+    await euros(w, "in", A.eurBank, 100000n, "2026-12-03");
+    const dec = done(await w.run("dec"));
+    w.store.setPeriodStatus(US, FEB, "open");
+    const jan = done(await w.run("jan", { periodId: JAN }));
+    // A December rate arrives late: rerunning December would leave January's closing value off.
+    w.store.addRate({ from: "EUR", to: "USD", date: "2026-12-31", type: "manual", rate: "1.0750", source: "test" });
+    const count = w.store.allJournals().length;
+    const r = await w.run("dec-again");
+    expect(codes(r)).toEqual(["REVALUATION_OUT_OF_ORDER"]);
+    expect(r.status === "refused" && r.errors[0]!.message).toContain("2027-01-31");
+    expect(w.store.allJournals()).toHaveLength(count);
+    expect((await w.store.loadRevaluationRuns(JOB, US, DEC)).map((x) => x.runNumber)).toEqual([1]);
+    for (const id of [...dec.journalIds, ...jan.journalIds]) expect(w.store.isReversed(id)).toBe(false);
+    // January's closing value holds: EUR 1,000.00 at 1.0800.
+    expect(net(w, A.eurBank)).toEqual({ tx: 100000n, functional: 108000n });
+    // January itself can run again.
+    expect(done(await w.run("jan-again", { periodId: JAN })).runNumber).toBe(2);
+  });
+
+  it("refuses to start a run while an earlier period's run has parts still to post; once that period runs again, it goes ahead (S1)", async () => {
+    const w = world({ partSize: 1 });
+    await euros(w, "in", A.eurBank, 100000n, "2026-12-03");
+    await euros(w, "loan", LOAN, -500000n, "2026-12-03");
+    // December's part 2 meets a back-dated posting and is refused: December is half done.
+    const submit = w.engine.submit.bind(w.engine);
+    let fired = false;
+    w.engine.submit = async (req: PostingRequest) => {
+      if (!fired && req.mode === "post" && req.key === revaluationPartKey(JOB, US, DEC, 1, 2)) { fired = true; await euros(w, "late", LOAN, -10000n, "2026-12-20"); }
+      return submit(req);
+    };
+    expect(codes(await w.run("dec"))).toEqual(["REVALUATION_STALE"]);
+    w.store.setPeriodStatus(US, FEB, "open");
+    const early = await w.run("jan", { periodId: JAN });
+    expect(codes(early)).toEqual(["REVALUATION_OUT_OF_ORDER"]);
+    expect(early.status === "refused" && early.errors[0]!.message).toContain("2026-12-31");
+    expect(await w.store.loadRevaluationRuns(JOB, US, JAN)).toEqual([]);
+    // December again, whole; then January.
+    done(await w.run("dec-again"));
+    expect(done(await w.run("jan", { periodId: JAN })).runNumber).toBe(1);
+    expect(checkInvariants(w.store, w.store.dimensions())).toEqual([]);
+  });
+
+  it("revalues the base layer only, and reports a balance in another layer (S2)", async () => {
+    const w = world();
+    await euros(w, "in", A.eurBank, 100000n, "2026-12-03");
+    w.store.setPeriodStatus(US, DEC, "open", "gl", TAXADJ);
+    posted(await w.engine.submit(post("tax-adj", [journal([
+      line(A.eurBank, 50000n, { currency: "EUR" }), line(A.equity, -50000n, { currency: "EUR" }),
+    ], { entityId: US, layerId: TAXADJ })])));
+    const r = done(await w.run("dec"));
+    const j = w.store.journal(r.journalIds[0]!)!;
+    expect([j.layerId, j.lines.map((l) => [l.accountId, l.functionalAmount])]).toEqual([BASE, [[A.eurBank, 1010n], [UNREALIZED, -1010n]]]);
+    expect(r.leftAlone.map((x) => [x.reason, x.accountId, x.layerId, x.tx, x.functional])).toEqual([["layer", A.eurBank, TAXADJ, 50000n, 52995n]]);
+  });
+
+  it("clears a residue with nothing left in its currency without a closing rate for it (S3)", async () => {
+    const w = world();
+    w.store.addAccount(account("acct-1020", "1020", "Yen cash", "asset", { detailType: "cash" }));
+    // JPY 100,000 in at 0.0055 (550.00) and out at 0.0056 (560.00): nothing in yen, 10.00 in sterling. There is no JPY to GBP rate at all.
+    for (const [key, amount, rate] of [["in", 100000n, "0.0055"], ["out", -100000n, "0.0056"]] as const) {
+      posted(await w.engine.submit(post(`yen-${key}`, [journal([
+        line("acct-1020", amount, { currency: "JPY", rate }), line(A.equity, -amount, { currency: "JPY", rate }),
+      ], { entityId: UK, effectiveDate: "2026-12-10" })])));
+    }
+    expect(net(w, "acct-1020", undefined, UK)).toEqual({ tx: 0n, functional: -1000n });
+    const r = done(await w.run("dec", { entityId: UK }));
+    const [run] = await w.store.loadRevaluationRuns(JOB, UK, DEC);
+    expect(run!.rates).toEqual({});
+    expect(w.store.journal(r.journalIds[0]!)!.module).toBe("bank");
+    expect(net(w, "acct-1020", undefined, UK)).toEqual({ tx: 0n, functional: 0n });
+  });
+
+  it("revalues every cash and bank account under banking: savings, credit card, petty cash (S4)", async () => {
+    const w = world();
+    for (const [id, type, detailType] of [["acct-1030", "asset", "Savings"], ["acct-2050", "liability", "Credit card"], ["acct-1040", "asset", "petty_cash"]] as const) {
+      w.store.addAccount(account(id, id.slice(5), id, type, { detailType }));
+      await euros(w, `in-${id}`, id, type === "asset" ? 10000n : -10000n, "2026-12-03");
+    }
+    const r = done(await w.run("dec"));
+    expect(r.journalIds.map((id) => w.store.journal(id)!.module)).toEqual(["bank"]);
+    expect(w.store.journal(r.journalIds[0]!)!.lines.filter((l) => l.accountId !== UNREALIZED).map((l) => l.accountId)).toEqual(["acct-1030", "acct-1040", "acct-2050"]);
+    // A closed banking module refuses them all.
+    w.store.setPeriodStatus(US, DEC, "closed", "bank");
+    w.store.addRate({ from: "EUR", to: "USD", date: "2026-12-31", type: "manual", rate: "1.0750", source: "test" });
+    expect(codes(await w.run("dec-again"))).toEqual(["PERIOD_CLOSED"]);
   });
 });

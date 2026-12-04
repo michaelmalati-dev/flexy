@@ -81,6 +81,29 @@ describe("settlement after a revaluation (LED-9, worked example)", () => {
     expect(checkInvariants(w.store, w.store.dimensions())).toEqual([]);
   });
 
+  it("December run after January's payment: the payment is dated after the period end, so the bill revalues in full, and January shows the 18.00 loss (review S5)", async () => {
+    const w = await setup();
+    const bill = await document(w, "purchase", "1200.00");
+    // Paid on Jan 15 at 0.8500, before December's run.
+    posted(await w.payments.record({
+      key: "pay", principalId: MICHAEL, entityId: UK, partyId: PAPERCO, role: "supplier", direction: "out", date: "2027-01-15",
+      currency: "EUR", amount: "1200.00", via: { accountId: TRANSIT, amount: "1020.00" }, applications: [{ itemId: bill, amount: "1200.00" }],
+    }));
+    expect((await w.docs.openItems({ ids: [bill] }))[0]).toMatchObject({ open: 0n, openFunctional: 0n });
+    // On Dec 31 the bill was open in full: 8.40 at month end, undone on Jan 1.
+    const run = await w.revaluation.revalueOpenItems({ key: "dec", principalId: MICHAEL, entityId: UK, periodId: DEC });
+    if (run.status !== "posted") throw new Error(show(run));
+    const [monthEnd, dayOne] = run.journalIds.map((id) => w.store.journal(id)!);
+    expect(monthEnd!.lines.map((l) => [l.accountId, l.functionalAmount, l.subledgerRecordId])).toEqual([[AP, -840n, bill], [UNREALIZED, 840n, undefined]]);
+    expect(dayOne!.lines.map((l) => [l.accountId, l.functionalAmount, l.subledgerRecordId])).toEqual([[AP, 840n, bill], [UNREALIZED, -840n, undefined]]);
+    expect([monthEnd!.effectiveDate, dayOne!.effectiveDate]).toEqual(["2026-12-31", "2027-01-01"]);
+    expect([net(w, UNREALIZED, DEC), net(w, UNREALIZED, JAN), net(w, FX, JAN)]).toEqual([840n, -840n, 1800n]);
+    // The bill ends at nil, in euros and in sterling.
+    expect(lines(w, bill, "2026-12-31")).toEqual({ tx: -120000n, functional: -101040n });
+    expect((await w.docs.openItems({ ids: [bill] }))[0]).toMatchObject({ open: 0n, openFunctional: 0n });
+    expect(checkInvariants(w.store, w.store.dimensions())).toEqual([]);
+  });
+
   it("a euro invoice part-paid before month end revalues what is open, and its final payment's difference is against its own rate", async () => {
     const w = await setup();
     // EUR 1,000.00 at 0.8350: 835.00.
