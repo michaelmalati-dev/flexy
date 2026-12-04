@@ -4,7 +4,7 @@
 
 import { randomUUID } from "node:crypto";
 import { afterAll, describe, expect, it } from "vitest";
-import { CommandEngine, type CommandResult, type SetupCommand } from "@flexy/ledger";
+import { CommandEngine, verifyAuditChains, type CommandResult, type SetupCommand } from "@flexy/ledger";
 import { PgLedgerStore } from "../src";
 import { DATABASE_URL, newOrg, scratchDatabase, type Org } from "./support";
 
@@ -177,6 +177,145 @@ if (!DATABASE_URL) {
       expect(codes(await w.as(o.ids.controller!, w.close("")))).toEqual(["PRINCIPAL_UNKNOWN"]);
       const s = await o.store.setup();
       expect(s.periodStatus(o.ids.us!, o.ids.dec!, "gl", s.baseLayerId())).toBe("open");
+    });
+  });
+
+  describe("Postgres: admin takeover of a lock, period.reassignLock (CLS-2)", () => {
+    const take = (w: Awaited<ReturnType<typeof withClosers>>, lockHolderId: string, reason = "The controller has left"): SetupCommand =>
+      ({ type: "period.reassignLock", ...w.target, lockHolderId, reason });
+    const ask = (w: Awaited<ReturnType<typeof withClosers>>, requestId: string): SetupCommand =>
+      ({ type: "period.requestReopen", requestId, ...w.target, status: "open", reason: "Late bill" });
+    const decide = (requestId: string): SetupCommand => ({ type: "period.decideReopen", requestId, decision: "approve" });
+    const state = async (o: Org) => {
+      const s = await o.store.setup();
+      const at = [o.ids.us!, o.ids.dec!, "gl", s.baseLayerId()] as const;
+      return { status: s.periodStatus(...at), holder: s.periodLockHolder(...at), epoch: s.periodLockEpoch(...at), s };
+    };
+    /** Runs `change` once, inside the next commit, before it takes its locks. */
+    function interleave(o: Org, change: () => Promise<unknown>) {
+      const commit = o.store.commit.bind(o.store);
+      let done = false;
+      o.store.commit = async (plan, work) => {
+        if (!done) { done = true; await change(); }
+        return commit(plan, work);
+      };
+    }
+
+    it("moves the lock only, logs the reason and both holders, and keeps the audit chain verifying", async () => {
+      const o = await newOrg(db.pool);
+      const w = await withClosers(o);
+      expect((await w.as(o.ids.controller!, w.close())).status).toBe("done");
+      const before = await state(o);
+      expect(codes(await w.as(w.clerk, take(w, w.clerk)))).toEqual(["NOT_AUTHORIZED"]); // not an admin
+      expect(codes(await w.as(o.ids.controller!, take(w, w.clerk)))).toEqual(["NOT_AUTHORIZED"]); // nor the holder
+      expect(codes(await w.as(o.ids.michael!, take(w, w.clerk, "  ")))).toEqual(["REASON_REQUIRED"]);
+      expect(codes(await w.as(o.ids.michael!, take(w, o.ids.controller!)))).toEqual(["LOCK_HOLDER_UNCHANGED"]);
+      expect(codes(await w.as(o.ids.michael!, take(w, "")))).toEqual(["PRINCIPAL_UNKNOWN"]);
+      expect(await state(o)).toMatchObject({ status: "closed", holder: o.ids.controller, epoch: before.epoch });
+      expect((await w.as(o.ids.michael!, take(w, w.clerk))).status).toBe("done");
+      expect(await state(o)).toMatchObject({ status: "closed", holder: w.clerk, epoch: before.epoch + 1 });
+      const audit = await o.store.loadAuditEntries();
+      expect(audit.find((a) => a.command === "period.reassignLock")).toMatchObject({
+        principalId: o.ids.michael, scopeEntityId: o.ids.us,
+        oldValue: { status: "closed", lockHolderId: o.ids.controller },
+        newValue: { status: "closed", lockHolderId: w.clerk, reason: "The controller has left" },
+      });
+      expect(verifyAuditChains(audit).ok).toBe(true);
+    });
+
+    it("makes the old holder's request stale; the new holder approves a fresh one", async () => {
+      const o = await newOrg(db.pool);
+      const w = await withClosers(o);
+      const asker = randomUUID();
+      expect((await w.as(o.ids.michael!, { type: "principal.create", principal: { id: asker, kind: "person", name: "Asker", roles: ["close_periods"] } })).status).toBe("done");
+      expect((await w.as(o.ids.controller!, w.close())).status).toBe("done");
+      const r1 = randomUUID(), r2 = randomUUID();
+      expect((await w.as(asker, ask(w, r1))).status).toBe("done");
+      expect((await w.as(o.ids.michael!, take(w, w.clerk))).status).toBe("done");
+      expect(codes(await w.as(o.ids.controller!, decide(r1)))).toEqual(["REOPEN_REQUEST_STALE"]);
+      expect(codes(await w.as(w.clerk, decide(r1)))).toEqual(["REOPEN_REQUEST_STALE"]);
+      expect((await w.as(asker, ask(w, r2))).status).toBe("done");
+      expect(codes(await w.as(o.ids.controller!, decide(r2)))).toEqual(["NOT_LOCK_HOLDER"]);
+      expect((await w.as(w.clerk, decide(r2))).status).toBe("done");
+      const end = await state(o);
+      expect(end.status).toBe("open");
+      expect(end.s.reopenRequest(r1)!.state).toBe("waiting");
+      expect(verifyAuditChains(await o.store.loadAuditEntries()).ok).toBe(true);
+    });
+
+    it("refuses while the period isn't closed", async () => {
+      const o = await newOrg(db.pool);
+      const w = await withClosers(o);
+      expect(codes(await w.as(o.ids.michael!, take(w, w.clerk)))).toEqual(["PERIOD_NOT_CLOSED"]);
+    });
+
+    it("a takeover that lands inside a decision's commit window makes the decision stale", async () => {
+      const o = await newOrg(db.pool);
+      const w = await withClosers(o);
+      const asker = randomUUID();
+      expect((await w.as(o.ids.michael!, { type: "principal.create", principal: { id: asker, kind: "person", name: "Asker", roles: ["close_periods"] } })).status).toBe("done");
+      expect((await w.as(o.ids.controller!, w.close())).status).toBe("done");
+      const r1 = randomUUID();
+      expect((await w.as(asker, ask(w, r1))).status).toBe("done");
+      const other = new CommandEngine(new PgLedgerStore(db.pool, o.orgId));
+      interleave(o, async () => expect((await other.execute({ key: "take", principalId: o.ids.michael!, command: take(w, w.clerk) })).status).toBe("done"));
+      expect(codes(await w.as(o.ids.controller!, decide(r1)))).toEqual(["REOPEN_REQUEST_STALE"]);
+      expect(await state(o)).toMatchObject({ status: "closed", holder: w.clerk });
+    });
+
+    it("a decision that lands inside a takeover's commit window refuses the takeover: the period is open", async () => {
+      const o = await newOrg(db.pool);
+      const w = await withClosers(o);
+      const asker = randomUUID();
+      expect((await w.as(o.ids.michael!, { type: "principal.create", principal: { id: asker, kind: "person", name: "Asker", roles: ["close_periods"] } })).status).toBe("done");
+      expect((await w.as(o.ids.controller!, w.close())).status).toBe("done");
+      const r1 = randomUUID();
+      expect((await w.as(asker, ask(w, r1))).status).toBe("done");
+      const other = new CommandEngine(new PgLedgerStore(db.pool, o.orgId));
+      interleave(o, async () => expect((await other.execute({ key: "decide", principalId: o.ids.controller!, command: decide(r1) })).status).toBe("done"));
+      expect(codes(await w.as(o.ids.michael!, take(w, w.clerk)))).toEqual(["PERIOD_NOT_CLOSED"]);
+      expect(await state(o)).toMatchObject({ status: "open", holder: undefined });
+    });
+
+    it("races a takeover against a reopen decision: exactly one wins, every time", async () => {
+      const o = await newOrg(db.pool);
+      const w = await withClosers(o);
+      const asker = randomUUID();
+      expect((await w.as(o.ids.michael!, { type: "principal.create", principal: { id: asker, kind: "person", name: "Asker", roles: ["close_periods"] } })).status).toBe("done");
+      const outcomes = new Set<string>();
+      for (let round = 0; round < 6; round++) {
+        // Each round starts closed and held by the controller, with a live request.
+        const start = await state(o);
+        if (start.status !== "closed") expect((await w.as(o.ids.controller!, w.close())).status).toBe("done");
+        else if (start.holder !== o.ids.controller) expect((await w.as(o.ids.michael!, take(w, o.ids.controller!, "Back for the next round"))).status).toBe("done");
+        const requestId = randomUUID();
+        expect((await w.as(asker, ask(w, requestId))).status).toBe("done");
+        const before = await state(o);
+        // Two stores, so each command has its own connection and takes the locks for itself.
+        const a = new CommandEngine(new PgLedgerStore(db.pool, o.orgId));
+        const b = new CommandEngine(new PgLedgerStore(db.pool, o.orgId));
+        const [took, decided] = await Promise.all([
+          a.execute({ key: `race-take-${round}`, principalId: o.ids.michael!, command: take(w, w.clerk) }),
+          b.execute({ key: `race-decide-${round}`, principalId: o.ids.controller!, command: decide(requestId) }),
+        ]);
+        const after = await state(o);
+        if (took.status === "done") {
+          // The takeover won: the old holder's decision is stale and the period stays closed.
+          expect(codes(decided)).toEqual(["REOPEN_REQUEST_STALE"]);
+          expect(after).toMatchObject({ status: "closed", holder: w.clerk, epoch: before.epoch + 1 });
+          expect(after.s.reopenRequest(requestId)!.state).toBe("waiting");
+          outcomes.add("takeover");
+        } else {
+          // The decision won: the period is open, so there is no lock to take.
+          expect(decided.status).toBe("done");
+          expect(codes(took)).toEqual(["PERIOD_NOT_CLOSED"]);
+          expect(after).toMatchObject({ status: "open", holder: undefined, epoch: before.epoch + 1 });
+          expect(after.s.reopenRequest(requestId)!.state).toBe("approved");
+          outcomes.add("decision");
+        }
+      }
+      expect(outcomes.size).toBeGreaterThan(0);
+      expect(verifyAuditChains(await o.store.loadAuditEntries()).ok).toBe(true);
     });
   });
 
