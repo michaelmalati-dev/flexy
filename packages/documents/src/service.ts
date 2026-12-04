@@ -17,6 +17,7 @@ import { prepareCorrection, type CorrectionKind } from "./corrections";
 import { reversingEntries, taxLines, untaxedReversals } from "./tax";
 import { formatMinor, toMinor } from "./payments";
 import { derivedUuid } from "./ids";
+import { resolveAddresses } from "./addresses";
 
 export { derivedUuid };
 
@@ -502,7 +503,7 @@ export function formatNumber(prefix: string, n: number): string {
 // Building a version: defaults first, then exact amounts
 // ---------------------------------------------------------------------------
 
-export function build(s: LedgerSetup, req: SaveDraftRequest): { header: DocumentHeader; lines: DocumentLine[]; errors: DocumentError[] } {
+export function build(s: LedgerSetup, req: SaveDraftRequest, issued?: DocumentVersion): { header: DocumentHeader; lines: DocumentLine[]; errors: DocumentError[] } {
   const errors: DocumentError[] = [];
   const fail = (e: DocumentError) => errors.push(e);
   const h = req.header;
@@ -533,6 +534,7 @@ export function build(s: LedgerSetup, req: SaveDraftRequest): { header: Document
     entityId: h.entityId, partyId: h.partyId, documentDate: h.documentDate, dueDate, currency,
     taxMode: h.taxMode ?? "exclusive", reference: h.reference, memo: h.memo,
     bankAccountId: h.bankAccountId, toBankAccountId: h.toBankAccountId, amount: h.amount, toAmount: h.toAmount,
+    ...resolveAddresses(party, req, issued, fail),
   };
   if (req.kind === "cash" || req.kind === "transfer") {
     const bank = (id: Id | undefined, field: string, what: string) => {

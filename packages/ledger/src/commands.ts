@@ -10,6 +10,7 @@ import type {
   SetupChange, SetupCommand, TaxCode, TaxComponent,
 } from "./model";
 import { normalizeDecimal, parseDecimal, pow10, RATE_MAX_SCALE, rateProblem } from "./money";
+import { checkPartyDetails } from "./party-contacts";
 import { buildMonthlyCalendar, buildWeekCalendar } from "./setup";
 import type { CommitPlan, CommitTx, LedgerSetup, LedgerStore } from "./store";
 
@@ -466,6 +467,10 @@ function decide(s: LedgerSetup, c: SetupCommand, actorId: Id): Decision | { erro
         ? { ...c.party, archived: false, version: 1 }
         : { ...old!, ...c.changes, version: old!.version + 1 };
       if (!party.name.trim()) fail("PARTY_INVALID", "A party needs a name", "name");
+      // Contacts, addresses and default recipients are checked together: a recipient must be one of the contacts (DOC-25).
+      const checked = checkPartyDetails(party);
+      Object.assign(party, checked.details);
+      for (const e of checked.errors) fail(e.code, e.message, e.field);
       const seen = new Set<string>();
       for (const r of party.roles) {
         if (seen.has(r.role)) fail("PARTY_INVALID", `The ${r.role} role is listed twice`, "roles");
