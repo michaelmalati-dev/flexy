@@ -674,6 +674,12 @@ export async function loadSetup(c: SqlClient, orgId: Id): Promise<InMemoryLedger
       rate: normalizeDecimal(str(r.rate)), source: str(r.source),
     });
   }
+  // The setup snapshot lists them per entity, oldest first (DOC-15).
+  for (const r of await q("select entity_id, unit, currency, rate::text, valid_from::text from mileage_rate where org_id = $1 order by valid_from")) {
+    s.addMileageRate({
+      entityId: str(r.entity_id), unit: r.unit as never, currency: str(r.currency), rate: normalizeDecimal(str(r.rate)), from: str(r.valid_from),
+    });
+  }
   for (const r of await q("select code, name, kind, components::text as components, version from tax_code where org_id = $1")) {
     s.addTaxCode(str(r.code), { name: str(r.name), kind: str(r.kind) as TaxCode["kind"], components: fromJson(str(r.components)), version: Number(r.version) });
   }
@@ -682,13 +688,13 @@ export async function loadSetup(c: SqlClient, orgId: Id): Promise<InMemoryLedger
   }
   const roles = new Map<string, PartyRole[]>();
   for (const r of await q(`select party_id, role, control_account_id, terms_days, currency, default_account_id, default_tax_code,
-                                  default_dimensions from party_role where org_id = $1 order by role`)) {
+                                  default_dimensions, principal_id from party_role where org_id = $1 order by role`)) {
     const list = roles.get(str(r.party_id)) ?? [];
     const dims = r.default_dimensions as Record<string, string>;
     list.push({
       role: r.role as PartyRole["role"], controlAccountId: str(r.control_account_id), termsDays: Number(r.terms_days),
       currency: opt(r.currency), defaultAccountId: opt(r.default_account_id), defaultTaxCode: opt(r.default_tax_code),
-      defaultDimensions: Object.keys(dims).length ? dims : undefined,
+      defaultDimensions: Object.keys(dims).length ? dims : undefined, principalId: opt(r.principal_id),
     });
     roles.set(str(r.party_id), list);
   }
@@ -1067,10 +1073,10 @@ export async function savePartyRoles(c: SqlClient, orgId: Id, p: { id: Id; roles
   for (const r of p.roles) {
     await c.query(
       `insert into party_role (party_id, org_id, role, control_account_id, terms_days, currency, default_account_id,
-                               default_tax_code, default_dimensions)
-       values ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb)`,
+                               default_tax_code, default_dimensions, principal_id)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10)`,
       [p.id, orgId, r.role, r.controlAccountId, r.termsDays, r.currency ?? null, r.defaultAccountId ?? null,
-       r.defaultTaxCode ?? null, JSON.stringify(r.defaultDimensions ?? {})]);
+       r.defaultTaxCode ?? null, JSON.stringify(r.defaultDimensions ?? {}), r.principalId ?? null]);
   }
 }
 
@@ -1147,6 +1153,11 @@ async function applySetup(c: SqlClient, orgId: Id, change: SetupChange): Promise
         `insert into currency_rate (org_id, from_currency, to_currency, rate_date, rate_type, rate, source)
          values ($1, $2, $3, $4, $5, $6, $7)`,
         [orgId, change.rate.from, change.rate.to, change.rate.date, change.rate.type, change.rate.rate, change.rate.source]);
+      return;
+    case "mileageRate":
+      await c.query(
+        "insert into mileage_rate (org_id, entity_id, unit, currency, rate, valid_from) values ($1, $2, $3, $4, $5, $6)",
+        [orgId, change.rate.entityId, change.rate.unit, change.rate.currency, change.rate.rate, change.rate.from]);
       return;
     case "taxCode": {
       const t = change.taxCode;

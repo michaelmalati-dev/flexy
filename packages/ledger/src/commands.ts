@@ -6,9 +6,10 @@
 
 import { canonicalJson, hashOf, sha256Hex, uuidv7 } from "./canonical";
 import type {
-  Account, AuditEntry, Entity, Party, FiscalCalendar, FiscalPeriod, ReopenRequest, CommandError, CommandRequest, CommandResult, Id, IsoDate, PeriodStatus, Principal,
+  Account, AuditEntry, Entity, Party, FiscalCalendar, FiscalPeriod, ReopenRequest, CommandError, CommandRequest, CommandResult, Id, IsoDate, MileageRate, MileageUnit, PeriodStatus, Principal,
   SetupChange, SetupCommand, TaxCode, TaxComponent,
 } from "./model";
+import { EMPLOYEE_CLAIMS_SUBLEDGER } from "./model";
 import { isFraction, normalizeDecimal, parseDecimal, RATE_MAX_SCALE, rateProblem } from "./money";
 import { checkPartyDetails } from "./party-contacts";
 import { buildMonthlyCalendar, buildWeekCalendar } from "./setup";
@@ -29,6 +30,7 @@ const ROLE_FOR: Record<SetupCommand["type"], string | null> = {
   // Taking a lock from its holder is for admins only, and only for people (CLS-2).
   "period.reassignLock": "admin",
   "rate.add": "manage_rates",
+  "mileageRate.add": "manage_rates",
   "taxCode.create": "manage_chart",
   "taxCode.addRate": "manage_chart",
   "calendar.create": "manage_organization",
@@ -413,6 +415,27 @@ function decide(s: LedgerSetup, c: SetupCommand, actorId: Id): Decision | { erro
       return { changes: [{ kind: "rate", rate: r }], targetType: "rate", targetId: `${r.from}/${r.to}/${r.date}/${r.type}`, newValue: r };
     }
 
+    case "mileageRate.add": {
+      let r = c.rate;
+      if (!s.entity(r.entityId)) fail("ENTITY_UNKNOWN", "No such entity", "entityId");
+      if (!MILEAGE_UNITS.includes(r.unit)) fail("MILEAGE_RATE_INVALID", "A mileage rate is per mile (mi) or per kilometre (km)", "unit");
+      if (!s.currency(r.currency)) fail("CURRENCY_UNKNOWN", `Unknown currency ${r.currency}`, "currency");
+      if (!isIsoDate(r.from)) fail("MILEAGE_RATE_INVALID", "A mileage rate starts on a calendar date, such as 2027-01-01", "from");
+      // The same limits as currency rates, and stored as Postgres reads it back, so both stores hold the same text (LED-9).
+      const problem = typeof r.rate === "string" ? rateProblem(r.rate) : "A rate is a positive exact decimal, such as 0.70";
+      if (problem) fail("MILEAGE_RATE_INVALID", problem, "rate");
+      else r = { ...r, rate: normalizeDecimal(r.rate) };
+      // Never edited: a change is a rate from a later date (DOC-15). A claim keeps the rate it was priced at.
+      const last = s.mileageRates(r.entityId).filter((x) => x.unit === r.unit && x.currency === r.currency).at(-1);
+      if (last && r.from <= last.from) fail("MILEAGE_RATE_DATE", `Mileage rates are never edited; add one dated after ${last.from}`, "from");
+      if (errors.length) return { errors };
+      const rate: MileageRate = { entityId: r.entityId, unit: r.unit, currency: r.currency, rate: r.rate, from: r.from };
+      return {
+        changes: [{ kind: "mileageRate", rate }], targetType: "mileageRate",
+        targetId: `${rate.entityId}/${rate.unit}/${rate.currency}/${rate.from}`, newValue: rate,
+      };
+    }
+
     case "calendar.create": {
       const cal = c.calendar;
       if (s.calendar(cal.id)) return { errors: [{ code: "CALENDAR_EXISTS", message: "A calendar with this ID exists", field: "id" }] };
@@ -581,6 +604,17 @@ function decide(s: LedgerSetup, c: SetupCommand, actorId: Id): Decision | { erro
         seen.add(r.role);
         const ctl = s.account(r.controlAccountId);
         if (!ctl?.controlSubledger) fail("PARTY_INVALID", `The ${r.role} role needs a control account, such as receivables or payables`, "roles");
+        // What is owed to employees has its own control account (DOC-15): an employee role posts there, and nothing else does.
+        else if (r.role === "employee" && ctl.controlSubledger !== EMPLOYEE_CLAIMS_SUBLEDGER) {
+          fail("PARTY_INVALID", "The employee role needs an employee claims control account", "roles");
+        } else if (r.role !== "employee" && ctl.controlSubledger === EMPLOYEE_CLAIMS_SUBLEDGER) {
+          fail("PARTY_INVALID", `The employee claims account is for employees; the ${r.role} role needs its own control account`, "roles");
+        }
+        // The person who signs in as the employee, so they can't approve their own claims (CTL-4).
+        if (r.principalId !== undefined) {
+          if (r.role !== "employee") fail("PARTY_INVALID", "Only an employee role names the person who signs in as them", "roles");
+          else if (s.principal(r.principalId)?.kind !== "person") fail("PRINCIPAL_UNKNOWN", "The employee signs in as a person of this organization", "roles");
+        }
         if (r.defaultAccountId && !s.account(r.defaultAccountId)) fail("ACCOUNT_UNKNOWN", "A default account doesn't exist", "roles");
         if (r.defaultTaxCode && !s.taxCodeExists(r.defaultTaxCode)) fail("PARTY_INVALID", `Unknown tax code ${r.defaultTaxCode}`, "roles");
         if (r.currency && !s.currency(r.currency)) fail("CURRENCY_UNKNOWN", `Unknown currency ${r.currency}`, "roles");
@@ -726,6 +760,16 @@ function checkAccountRefs(
   for (const e of a.entityIds ?? []) {
     if (!s.entity(e)) fail("ENTITY_UNKNOWN", "An allowed entity doesn't exist", "entityIds");
   }
+}
+
+/** What a mileage rate is per (DOC-15). */
+const MILEAGE_UNITS: readonly MileageUnit[] = ["mi", "km"];
+
+/** A calendar date, such as 2026-12-03, that exists. */
+function isIsoDate(d: unknown): d is IsoDate {
+  if (typeof d !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(d)) return false;
+  const t = Date.parse(`${d}T00:00:00Z`);
+  return !Number.isNaN(t) && new Date(t).toISOString().startsWith(d);
 }
 
 /** Who can be named a period's lock holder: they must be able to reopen it (CLS-2). */

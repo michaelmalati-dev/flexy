@@ -1,6 +1,6 @@
 import type {
   Account, AuditEntry, Book, DocumentState, ItemBalance, ItemDueDate, OpenItem, Settlement, TaxCode, TaxEntry, TaxReturn, BookLayer, Currency, Dimension, DimensionValue, Entity, FiscalCalendar, FiscalPeriod, Id, IsoDate,
-  Item, Organization, Party, PeriodStatus, PostedJournal, PostingRecord, Principal, Proposal, Rate, ReopenRequest, SetupChange,
+  Item, MileageRate, Organization, Party, PeriodStatus, PostedJournal, PostingRecord, Principal, Proposal, Rate, ReopenRequest, SetupChange,
 } from "./model";
 
 /**
@@ -42,6 +42,8 @@ export interface LedgerSetup {
   items(): readonly Item[];
   /** The latest rate on or before the date. */
   rate(from: string, to: string, date: IsoDate): Rate | undefined;
+  /** An entity's mileage rates, oldest first within each unit and currency (DOC-15). */
+  mileageRates(entityId: Id): readonly MileageRate[];
   taxCodeExists(code: string): boolean;
   /** A tax code with its components and dated rates. */
   taxCode(code: string): TaxCode | undefined;

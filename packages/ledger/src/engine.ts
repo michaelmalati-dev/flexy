@@ -11,6 +11,7 @@ import type {
   AuditEntry, DraftJournal, DraftLine, Id, ItemBalance, JournalType, LedgerError, ErrorCode, OpenItem, SettlementDraft, TaxEntryDraft, TaxReturn, PostedJournal, PostedLine, PostingRequest,
   PostingResult, Principal, Proposal, Rate, Snapshot, SnapshotJournal, SnapshotLine, TaxReturnEvent,
 } from "./model";
+import { EMPLOYEE_CLAIMS_SUBLEDGER } from "./model";
 import { AMOUNT_MAX, QUANTITY_MAX_SCALE, RATE_MAX_SCALE, abs, convert, isFraction, normalizeDecimal, parseDecimal, pow10, rateProblem, ratio, roundDiv, sum, withinAmountCap } from "./money";
 import { dimensionSetId, isActiveOn } from "./setup";
 import type { CommitPlan, CommitTx, LedgerSetup, LedgerStore, TaxEntryScope } from "./store";
@@ -92,6 +93,8 @@ export class PostingEngine {
 
     // ---- 6. Authorize ----------------------------------------------------
     errors.push(...authorize(principal));
+    // A person who posts directly approves what they post: never an entry to their own claims (CTL-4, DOC-15).
+    if (request.mode !== "propose") errors.push(...ownClaimProblems(setup, snapshot.journals, principal));
     // A request that outranks a waiting proposal is told its own errors, not that the key is taken.
     if (errors.length > 0) return (await this.replayBeforeRefusal(request, keyScope, requestHash, outranked)) ?? { status: "refused", errors };
 
@@ -329,6 +332,8 @@ export class PostingEngine {
         const recheck = recheckUnderLock(tx, snapshot, postedBy);
         // Approvers as of now, by the same check as at approval time (AI-6, CTL-4).
         if (proposal) for (const id of approvedBy) recheck.push(...approverProblems(tx, proposal, id));
+        // A direct post is its poster's own approval, so the same rule holds for them (DOC-15).
+        else if (poster) recheck.push(...ownClaimProblems(tx, snapshot.journals, poster));
         // The document must still be where the request found it (invariant 12).
         const doc = ev ? tx.documentState(ev.documentId) : undefined;
         if (ev && (!doc || doc.status !== ev.expect.status || doc.version !== ev.expect.version || doc.eventCount !== ev.expect.eventCount
@@ -1035,9 +1040,12 @@ function authorize(principal: Principal): LedgerError[] {
  * - APPROVER_NOT_PERSON: rules, jobs and apps don't release work either;
  * - NOT_AUTHORIZED: the person holds none of APPROVAL_ROLES;
  * - SELF_APPROVAL: they proposed it, or they own the agent that did. An
- *   agent's proposal counts as its owner's.
+ *   agent's proposal counts as its owner's. Nor does an employee release an
+ *   entry to their own expense claims (claimantsOf).
  */
-export function approverProblems(s: LedgerSetup, proposal: Pick<Proposal, "proposedBy">, approverId: Id): LedgerError[] {
+export function approverProblems(
+  s: LedgerSetup, proposal: Pick<Proposal, "proposedBy"> & { request?: Pick<PostingRequest, "journals"> | undefined }, approverId: Id,
+): LedgerError[] {
   const approver = s.principal(approverId);
   if (!approver) return [{ code: "PRINCIPAL_UNKNOWN", message: "Unknown approver" }];
   if (approver.kind === "ai_agent") return [{ code: "AI_PROPOSE_ONLY", message: "An AI agent can never approve" }];
@@ -1049,7 +1057,38 @@ export function approverProblems(s: LedgerSetup, proposal: Pick<Proposal, "propo
   if (responsible.has(approver.id)) {
     return [{ code: "SELF_APPROVAL", message: "The proposer, or an agent's owner, can't approve their own proposal" }];
   }
+  if (proposal.request && claimantsOf(s, proposal.request.journals).has(approver.id)) {
+    return [{ code: "SELF_APPROVAL", message: OWN_CLAIM }];
+  }
   return [];
+}
+
+const OWN_CLAIM = "An employee can't approve or post their own expense claim, or a payment or reversal of it; someone else must";
+
+/**
+ * The people whose own expense claims a posting moves (CTL-4, DOC-15): for
+ * each line on an employee claims account, the person who signs in as that
+ * line's employee, where the employee's role names one. Every such line
+ * carries its employee, so the rule holds on every path: the claim, its
+ * reversal or correction, and a payment of it.
+ */
+function claimantsOf(
+  s: Pick<LedgerSetup, "account" | "party">, journals: readonly { lines: readonly { accountId: Id; partyId?: Id | undefined }[] }[],
+): Set<Id> {
+  const out = new Set<Id>();
+  for (const j of journals) {
+    for (const l of j.lines) {
+      if (!l.partyId || s.account(l.accountId)?.controlSubledger !== EMPLOYEE_CLAIMS_SUBLEDGER) continue;
+      const who = s.party(l.partyId)?.roles.find((r) => r.role === "employee")?.principalId;
+      if (who) out.add(who);
+    }
+  }
+  return out;
+}
+
+/** A person posting an entry to their own claims. An AI agent's posting is a proposal, which someone else releases. */
+function ownClaimProblems(s: Pick<LedgerSetup, "account" | "party">, journals: readonly SnapshotJournal[], poster: Principal): LedgerError[] {
+  return poster.kind === "person" && claimantsOf(s, journals).has(poster.id) ? [{ code: "SELF_APPROVAL", message: OWN_CLAIM }] : [];
 }
 
 /** Step 8's repeat of every check that depends on the state of the ledger. */

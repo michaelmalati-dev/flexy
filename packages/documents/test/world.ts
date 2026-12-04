@@ -1,11 +1,14 @@
-// Shared setup for the documents tests: the ledger fixture company plus a
-// payables account, four parties and two items, all made by audited commands.
+// Shared setup for the documents tests: the ledger fixture company plus
+// payables and employee claims accounts, four parties and two items, all made
+// by audited commands.
 
 import { CommandEngine, PostingEngine, type SetupCommand } from "@flexy/ledger";
 import { DocumentService, InMemoryDocumentStore, PaymentService, type Direction, type DocumentKind, type SaveDraftRequest } from "../src";
 import { A, DEPT, MICHAEL, SALES_DEPT, US, setup } from "../../ledger/test/fixtures";
 
 export const AP = "acct-2000";
+/** What the business owes its employees for their expense claims (DOC-15). */
+export const CLAIMS = "acct-2150";
 /** FX is the fixture entities' realized currency gain and loss account (A.realizedFx). */
 export const DISCOUNTS = "acct-4900", FX = "acct-7900", TRANSIT = "acct-1050", BADDEBT = "acct-6900";
 export const RECEIPTS_TRANSIT = "acct-1060", FEES = "acct-6950";
@@ -33,6 +36,7 @@ export async function world() {
   await acct(DEPOSITS, "2300", "Customer deposits", "liability", { controlSubledger: "customer_deposits" });
   await acct(REFUNDABLE, "2310", "Refundable customer deposits", "liability", { controlSubledger: "customer_deposits_refundable" });
   await acct(ADVANCES, "1400", "Supplier advances", "asset", { controlSubledger: "supplier_advances" });
+  await acct(CLAIMS, "2150", "Employee claims payable", "liability", { controlSubledger: "employee_claims" });
   await must({ type: "party.create", party: { id: ACME, name: "Acme Corp", email: "ap@acme.example", roles: [
     { role: "customer", controlAccountId: A.receivables, termsDays: 30, defaultDimensions: { [DEPT]: SALES_DEPT } },
   ] } });
@@ -43,7 +47,7 @@ export async function world() {
     { role: "customer", controlAccountId: A.receivables, termsDays: 10 },
     { role: "supplier", controlAccountId: AP, termsDays: 45 },
   ] } });
-  await must({ type: "party.create", party: { id: ANN, name: "Ann Lee", roles: [{ role: "employee", controlAccountId: AP, termsDays: 0 }] } });
+  await must({ type: "party.create", party: { id: ANN, name: "Ann Lee", roles: [{ role: "employee", controlAccountId: CLAIMS, termsDays: 0 }] } });
   await must({ type: "item.create", item: { id: CONSULT, code: "CONSULT", name: "Consulting hour", unit: "hour", salePrice: "125.00", currency: "USD", incomeAccountId: A.software, salesTaxCode: "OUT_OF_SCOPE", tracked: false } });
   await must({ type: "item.create", item: { id: WIDGET, code: "WIDGET", name: "Widget", unit: "each", salePrice: "0.125", purchasePrice: "0.08", currency: "USD", incomeAccountId: A.software, expenseAccountId: A.supplies, tracked: true } });
 

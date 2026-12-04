@@ -21,6 +21,7 @@ import { DOCUMENT_TYPES } from "./model";
 import { DEPOSIT_SUBLEDGERS, formatMinor, laterOf, pair, type Working } from "./payments";
 import { asDraft, build, correctionIntent, postingPlan, type Plan } from "./service";
 import { derivedUuid } from "./ids";
+import { distanceOf } from "./mileage";
 import { reversingEntries, untaxedReversals, withFunctionalBases } from "./tax";
 import { POSTED_ITEM_KINDS, linkedDiscountSeed, linkedDiscounts, undoPostedItem } from "./release";
 import { moveTaxDue, undoSettlementPostings } from "./tax-due";
@@ -60,8 +61,9 @@ export async function prepareCorrection(
   }
   const s = await store.setup();
   const old = (await store.loadVersion(record.id, record.currentVersion))!;
-  // The issued version's addresses stay unless the correction names new ones (DOC-25).
-  const built = build(s, req, { version: old, issued: true });
+  // The issued version's addresses stay unless the correction names new ones (DOC-25), and a claim keeps
+  // the mileage rate it was approved with for each trip date and unit (DOC-15).
+  const built = build(s, req, { version: old, issued: true }, old);
   if (built.errors.length) return { result: { status: "refused", errors: built.errors } };
   const next: DocumentVersion = {
     documentId: record.id, version: record.currentVersion + 1, header: built.header, lines: built.lines,
@@ -361,7 +363,8 @@ function classify(old: DocumentVersion, next: DocumentVersion): CorrectionKind {
   if (old.subtotal !== next.subtotal) return "amount";
   const coding = (v: DocumentVersion) => JSON.stringify([
     v.header.taxMode, v.header.bankAccountId, v.header.toBankAccountId, v.header.amount, v.header.toAmount,
-    v.lines.map((l) => [l.accountId, l.itemId, l.amount, l.taxCode, l.dimensions]),
+    // A mileage line posts its distance and unit too (REP-4).
+    v.lines.map((l) => [l.accountId, l.itemId, l.amount, l.taxCode, l.dimensions, l.mileage ? [distanceOf(l.quantity), l.mileage.unit] : null]),
   ], (_, x) => (typeof x === "bigint" ? String(x) : x));
   return coding(old) === coding(next) ? "words" : "coding";
 }

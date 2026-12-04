@@ -3,7 +3,7 @@ import { normalizeTaxComponents } from "./commands";
 import { BALANCE_MAX, BALANCE_MIN, withinAmountCap } from "./money";
 import type {
   Account, AuditEntry, Book, DocumentState, ItemBalance, ItemDueDate, OpenItem, Settlement, TaxCode, TaxEntry, TaxReturn, BookLayer, Currency, Dimension, DimensionValue, Entity, FiscalCalendar, FiscalPeriod, Id, IsoDate,
-  Item, Organization, Party, PeriodStatus, PostedJournal, PostingRecord, Principal, Proposal, Rate, ReopenRequest, SetupChange,
+  Item, MileageRate, Organization, Party, PeriodStatus, PostedJournal, PostingRecord, Principal, Proposal, Rate, ReopenRequest, SetupChange,
 } from "./model";
 import { inTaxEntryScope, taxEntryScopeKey as scopeKey, type BalanceRow, type ChainHead, type CommitPlan, type CommitTx, type LedgerSetup, type LedgerStore, type TaxEntryScope } from "./store";
 
@@ -30,6 +30,7 @@ export class InMemoryLedgerStore implements LedgerStore {
   private readonly partyMap = new Map<Id, Party>();
   private readonly itemMap = new Map<Id, Item>();
   private readonly rates: Rate[] = [];
+  private readonly mileage: MileageRate[] = [];
   private readonly taxCodes = new Map<string, TaxCode>();
   private readonly taxEntryList: TaxEntry[] = [];
   private readonly taxReturns = new Map<Id, TaxReturn>();
@@ -138,6 +139,7 @@ export class InMemoryLedgerStore implements LedgerStore {
   addParty(p: Party): this { this.partyMap.set(p.id, p); return this; }
   addItem(i: Item): this { this.itemMap.set(i.id, i); return this; }
   addRate(r: Rate): this { this.rates.push(r); return this; }
+  addMileageRate(r: MileageRate): this { this.mileage.push(r); return this; }
   /** Loads a tax code. Rate text is normalized here, so rows stored in an older form read like new ones (LED-9). */
   addTaxCode(code: string, setup?: Omit<TaxCode, "code" | "version"> & { version?: number }): this {
     this.taxCodes.set(code, { code, name: setup?.name ?? code, kind: setup?.kind ?? (code === "EXEMPT" ? "exempt" : "out_of_scope"), components: normalizeTaxComponents(setup?.components ?? []), version: setup?.version ?? 1 });
@@ -197,6 +199,11 @@ export class InMemoryLedgerStore implements LedgerStore {
       if (r.from === from && r.to === to && r.date <= date && (!best || r.date > best.date)) best = r;
     }
     return best;
+  }
+  /** Oldest first, then by unit and currency: the order the Postgres store loads them in. */
+  mileageRates(entityId: Id): readonly MileageRate[] {
+    const key = (r: MileageRate) => `${r.from}|${r.unit}|${r.currency}`;
+    return this.mileage.filter((r) => r.entityId === entityId).sort((a, b) => (key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0));
   }
   taxCodeExists(code: string): boolean { return this.taxCodes.has(code); }
   taxCode(code: string): TaxCode | undefined { return this.taxCodes.get(code); }
@@ -648,6 +655,7 @@ export class InMemoryLedgerStore implements LedgerStore {
       case "periodStatus": this.setPeriodStatus(c.entityId, c.periodId, c.status, c.module, c.layerId, c.lockHolderId, c.lockEpoch); break;
       case "reopenRequest": this.addReopenRequest(c.request); break;
       case "rate": this.rates.push(c.rate); break;
+      case "mileageRate": this.addMileageRate(c.rate); break;
       case "taxCode": this.taxCodes.set(c.code, c.taxCode ?? { code: c.code, name: c.name, kind: c.code === "EXEMPT" ? "exempt" : "out_of_scope", components: [], version: 1 }); break;
       case "calendar": this.addCalendar(c.calendar); break;
       case "period": this.addPeriods([c.period]); break;

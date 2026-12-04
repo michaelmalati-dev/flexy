@@ -158,11 +158,24 @@ export interface FiscalPeriod {
   end: IsoDate;
 }
 
+/**
+ * The subledger of what the business owes its employees for their expense
+ * claims (DOC-15). The payables module owns it. An employee role posts to an
+ * account of this subledger, and no customer or supplier role may.
+ */
+export const EMPLOYEE_CLAIMS_SUBLEDGER = "employee_claims";
+
 /** A role a party plays, with what that role needs (DOC-1). */
 export interface PartyRole {
   role: "customer" | "supplier" | "employee";
-  /** Receivables, payables or employee claims. */
+  /** Receivables, payables or employee claims (EMPLOYEE_CLAIMS_SUBLEDGER). */
   controlAccountId: Id;
+  /**
+   * An employee role only: the person who signs in as this employee, if they
+   * do. Nobody posts or approves an entry to their own claims (CTL-4): not
+   * the claim, its reversal or correction, nor a payment of it.
+   */
+  principalId?: Id | undefined;
   /** Days until due. */
   termsDays: number;
   currency?: string | undefined;
@@ -220,6 +233,23 @@ export interface Rate {
   /** Exact decimal string, e.g. "0.8350". */
   rate: string;
   source: string;
+}
+
+export type MileageUnit = "mi" | "km";
+
+/**
+ * What one mile or kilometre driven for work is repaid at, for one entity, in
+ * one currency, from a date (DOC-15). Kept per entity: each entity is a legal
+ * entity in one country, and the allowance is set by that country's rules.
+ * Rates are dated and never edited: a change adds a rate from a later date.
+ */
+export interface MileageRate {
+  entityId: Id;
+  unit: MileageUnit;
+  currency: string;
+  /** Exact decimal amount per unit, such as "0.70". */
+  rate: string;
+  from: IsoDate;
 }
 
 // ---------------------------------------------------------------------------
@@ -829,6 +859,8 @@ export type SetupCommand =
   }
   /** Rates are dated and never edited: a change adds a rate from a later date (LED-15). */
   | { type: "taxCode.addRate"; code: string; componentId: Id; from: IsoDate; rate: string }
+  /** An entity's mileage rate from a date, dated after its last for the unit and currency: never edited (DOC-15). */
+  | { type: "mileageRate.add"; rate: MileageRate }
   /** Monthly calendars in M1; 4-4-5 and 13-period calendars come later. */
   /** Monthly calendars take fiscalYears; week-based calendars take weekYears. */
   | { type: "calendar.create"; calendar: FiscalCalendar; fiscalYears?: readonly number[] | undefined; weekYears?: readonly WeekYear[] | undefined }
@@ -867,6 +899,7 @@ export type SetupChange =
   | { kind: "periodStatus"; entityId: Id; periodId: Id; module: string; layerId: Id; status: PeriodStatus; lockHolderId?: Id | undefined; lockEpoch: number }
   | { kind: "reopenRequest"; request: ReopenRequest }
   | { kind: "rate"; rate: Rate }
+  | { kind: "mileageRate"; rate: MileageRate }
   | { kind: "taxCode"; code: string; name: string; taxCode?: TaxCode | undefined }
   | { kind: "calendar"; calendar: FiscalCalendar }
   | { kind: "period"; period: FiscalPeriod }
@@ -910,7 +943,7 @@ export type CommandErrorCode =
   | "LAYER_EXISTS" | "LAYER_KIND_UNSUPPORTED" | "BOOK_EXISTS" | "PRINCIPAL_EXISTS" | "PRINCIPAL_UNKNOWN_OWNER" | "LAST_ADMIN"
   | "LOCK_HOLDER_APPROVAL_REQUIRED" | "NOT_LOCK_HOLDER" | "REOPEN_REQUEST_STALE" | "PERIOD_NOT_CLOSED" | "REOPEN_REQUEST_EXISTS"
   | "REOPEN_REQUEST_UNKNOWN" | "REOPEN_NOT_WAITING" | "SELF_APPROVAL" | "CALENDAR_INVALID"
-  | "REASON_REQUIRED" | "LOCK_HOLDER_UNCHANGED"
+  | "REASON_REQUIRED" | "LOCK_HOLDER_UNCHANGED" | "MILEAGE_RATE_INVALID" | "MILEAGE_RATE_DATE"
   | "PARTY_EXISTS" | "PARTY_UNKNOWN" | "PARTY_INVALID" | "ITEM_EXISTS" | "ITEM_UNKNOWN" | "ITEM_INVALID"
   | "ID_IN_USE" | "VERSION_STALE" | "VERSION_REQUIRED" | "ENTITY_FIELD_FIXED" | "ENTITY_INVALID" | PartyDetailErrorCode;
 
