@@ -6,10 +6,11 @@
 
 import { canonicalJson, hashOf, sha256Hex, uuidv7 } from "./canonical";
 import type {
-  Account, AuditEntry, FiscalCalendar, FiscalPeriod, ReopenRequest, CommandError, CommandRequest, CommandResult, Id, PeriodStatus, Principal,
+  Account, AuditEntry, Party, FiscalCalendar, FiscalPeriod, ReopenRequest, CommandError, CommandRequest, CommandResult, Id, PeriodStatus, Principal,
   SetupChange, SetupCommand, TaxCode, TaxComponent,
 } from "./model";
 import { normalizeDecimal, parseDecimal, pow10, RATE_MAX_SCALE, rateProblem } from "./money";
+import { checkPartyDetails } from "./party-contacts";
 import { buildMonthlyCalendar, buildWeekCalendar } from "./setup";
 import type { CommitPlan, CommitTx, LedgerSetup, LedgerStore } from "./store";
 
@@ -40,6 +41,10 @@ const ROLE_FOR: Record<SetupCommand["type"], string | null> = {
   "item.create": "manage_items",
   "item.update": "manage_items",
 };
+
+/** What party.update may change. */
+const PARTY_LISTS = ["contacts", "addresses", "defaultRecipients"];
+const PARTY_CHANGEABLE = ["name", "roles", "taxId", "email", "parentId", "archived", ...PARTY_LISTS];
 
 export interface CommandEngineOptions {
   now?: () => string;
@@ -477,10 +482,30 @@ function decide(s: LedgerSetup, c: SetupCommand, actorId: Id): Decision | { erro
       const old = c.type === "party.update" ? s.party(c.partyId) : undefined;
       if (c.type === "party.update" && !old) return { errors: [{ code: "PARTY_UNKNOWN", message: "No such party", field: "partyId" }] };
       if (c.type === "party.create" && s.party(c.party.id)) return { errors: [{ code: "PARTY_EXISTS", message: "A party with this ID exists", field: "id" }] };
+      // An update changes only what a party may change: never its ID or version (review #66).
+      const changes: Record<string, unknown> = c.type === "party.update" ? { ...c.changes } : {};
+      for (const k of Object.keys(changes)) {
+        if (!PARTY_CHANGEABLE.includes(k)) fail("PARTY_INVALID", k === "id" || k === "version" ? `A party's ${k} can't be changed` : `A party has no ${k} to change`, k);
+        // A list left undefined is left alone, not cleared.
+        else if (PARTY_LISTS.includes(k) && changes[k] === undefined) delete changes[k];
+      }
+      if (c.type === "party.update") {
+        // Lists are replaced whole, so a change built on an old version would drop someone else's edit.
+        if (c.expectedVersion === undefined && PARTY_LISTS.some((k) => k in changes)) {
+          fail("VERSION_REQUIRED", "Say which version of the party this change started from", "expectedVersion");
+        } else if (c.expectedVersion !== undefined && c.expectedVersion !== old!.version) {
+          fail("VERSION_STALE", "Someone changed this party since you opened it; reopen it to see their changes", "expectedVersion");
+        }
+        if (errors.length) return { errors };
+      }
       const party = c.type === "party.create"
         ? { ...c.party, archived: false, version: 1 }
-        : { ...old!, ...c.changes, version: old!.version + 1 };
+        : { ...old!, ...(changes as Partial<Party>), version: old!.version + 1 };
       if (!party.name.trim()) fail("PARTY_INVALID", "A party needs a name", "name");
+      // Contacts, addresses and default recipients are checked together: a recipient must be one of the contacts (DOC-25).
+      const checked = checkPartyDetails(party);
+      Object.assign(party, checked.details);
+      for (const e of checked.errors) fail(e.code, e.message, e.field);
       const seen = new Set<string>();
       for (const r of party.roles) {
         if (seen.has(r.role)) fail("PARTY_INVALID", `The ${r.role} role is listed twice`, "roles");
@@ -503,8 +528,8 @@ function decide(s: LedgerSetup, c: SetupCommand, actorId: Id): Decision | { erro
       if (errors.length) return { errors };
       return {
         changes: [{ kind: "party", party }], targetType: "party", targetId: party.id,
-        oldValue: old ? pick(old, Object.keys(c.type === "party.update" ? c.changes : {})) : undefined,
-        newValue: c.type === "party.update" ? pick(party, Object.keys(c.changes)) : party,
+        oldValue: old ? pick(old, Object.keys(changes)) : undefined,
+        newValue: c.type === "party.update" ? pick(party, Object.keys(changes)) : party,
       };
     }
 
