@@ -25,6 +25,17 @@ async function withParties(o: Org) {
   await run({ type: "item.create", item: { id: ids.widget, code: "WIDGET", name: "Widget", unit: "each", salePrice: "0.125", currency: "USD", incomeAccountId: o.ids.software!, tracked: true } });
 }
 
+/** A Postgres document store that runs `before` once, just before the next save writes: another person's action landing mid-save. */
+class RacyStore extends PgDocumentStore {
+  before: (() => Promise<unknown>) | undefined = undefined;
+  override async saveVersion(...args: Parameters<PgDocumentStore["saveVersion"]>): Promise<void> {
+    const f = this.before;
+    this.before = undefined;
+    if (f) await f();
+    return super.saveVersion(...args);
+  }
+}
+
 if (!DATABASE_URL) {
   describe("Documents on Postgres", () => {
     it("is skipped: set DATABASE_URL to run it", () => {});
@@ -139,16 +150,6 @@ if (!DATABASE_URL) {
     it("keeps an approval or a void that lands while a draft save or a words-only correction is being written", async () => {
       const o = await newOrg(db.pool);
       await withParties(o);
-      /** Runs `before` once, just before the next save writes: another person's action landing mid-save. */
-      class RacyStore extends PgDocumentStore {
-        before: (() => Promise<unknown>) | undefined;
-        override async saveVersion(...args: Parameters<PgDocumentStore["saveVersion"]>) {
-          const f = this.before;
-          this.before = undefined;
-          if (f) await f();
-          return super.saveVersion(...args);
-        }
-      }
       const docs = new RacyStore(db.pool, o.orgId);
       const service = new DocumentService(docs, o.engine);
       const me = o.ids.michael!;
