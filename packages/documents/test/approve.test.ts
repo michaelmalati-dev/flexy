@@ -262,7 +262,13 @@ describe("a save racing an approval or a void keeps the document's state (DOC-3,
     const w = await racy();
     const d = saved(await w.service.saveDraft({ kind: "invoice", direction: "sales", principalId: MICHAEL, header, lines: [{ itemId: CONSULT, quantity: "3" }] }));
     const a = saved(await w.service.approve(d.documentId, 1, MICHAEL));
-    w.docs.before = () => w.service.void(d.documentId, 1, MICHAEL);
+    // A words-only correction is an engine commit: the void lands inside it, before its locked work.
+    const commit = w.store.commit.bind(w.store);
+    let raced = false;
+    w.store.commit = async (plan, work) => {
+      if (!raced) { raced = true; saved(await w.service.void(d.documentId, 1, MICHAEL)); }
+      return commit(plan, work);
+    };
     const v: DocumentVersion = (await w.docs.loadVersion(d.documentId, 1))!;
     const memo = await w.service.correct({ documentId: d.documentId, expectedVersion: 1, kind: "invoice", direction: "sales", principalId: MICHAEL, header: { ...header, memo: "Per call" }, lines: v.lines.map((l) => ({ itemId: l.itemId, quantity: l.quantity })) });
     expect(codes(memo)).toEqual(["VERSION_STALE"]);

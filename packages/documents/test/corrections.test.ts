@@ -94,7 +94,10 @@ describe("the four kinds of change", () => {
     const b = await paidBill(w);
     const before = w.store.allJournals().length;
     const r = saved(await w.service.correct(b.edit({ header: { ...b.header, memo: "Per call with PaperCo", reference: "R-77" } })));
-    expect([r.record.currentVersion, r.record.eventCount, w.store.allJournals().length]).toEqual([2, 1, before]);
+    // It counts as an event of the document (its own request key, so a retry replays), and posts no journal.
+    expect([r.record.currentVersion, r.record.eventCount, w.store.allJournals().length]).toEqual([2, 2, before]);
+    expect(r.record.journalIds).toEqual((await w.docs.loadDocument(b.id))!.journalIds);
+    expect(r.record.journalIds).toHaveLength(1);
     expect(r.current.header.memo).toBe("Per call with PaperCo");
   });
 
