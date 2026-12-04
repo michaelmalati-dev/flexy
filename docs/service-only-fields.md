@@ -15,6 +15,8 @@ These four are the fields added for the services' own replay and races. The rest
 
 `paysParties` is the other way round: the engine refuses a posting while a party it names is on payment hold (CTL-7), so a client gains nothing by sending it and could skip the check by leaving it out. A boundary sets it from what the posting does (money out names its payee), never from what the client sends. Settlements need no such field: the engine reads each settled item's party under the locks.
 
+The same goes for two inputs of a draft line that say where its values came from, `DraftLineInput.origin` (a bank rule or a template) and `DraftLineInput.aiSuggestions`: the accuracy count (AI-1) trusts them. A client that could send them could claim a rule's or an agent's accuracy for values a person typed, and so earn an AI policy autonomy it hasn't. Only the adapters that apply bank rules and templates, and the agents' own adapters, send them; a boundary drops them from what a person's client sends. A captured bill's provenance never travels in a request at all: the capture service hands it to `saveDraft` as `SaveInternals`, which no boundary passes on.
+
 ## Rule for any API boundary
 
 When an HTTP or RPC layer first accepts a posting from a client, it must build the `PostingRequest` itself from a short list of fields it accepts (for a manual journal: `mode`, `key`, `token`, `source`, `module` and `journals`), and leave everything else unset. Accepting a short list fails closed when a new trusted field is added; rejecting a list of named fields does not.
