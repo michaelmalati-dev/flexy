@@ -27,6 +27,7 @@ import {
 import { beginAppTransaction } from "./app-role";
 import { fromJson, toJson } from "./json";
 import { loadDimensionDefaults, saveDimensionDefaults } from "./field-sources";
+import { loadBankDetails, saveBankDetailsChange } from "./bank-details";
 import { loadPartyDetails, savePartyDetails } from "./party-contacts";
 
 /** The part of node-postgres this store uses, so tests can swap the driver. */
@@ -796,6 +797,8 @@ export async function loadSetup(c: SqlClient, orgId: Id): Promise<InMemoryLedger
   }
   // Dimension defaults of accounts and people (DIM-3, DIM-5).
   await loadDimensionDefaults(q, s);
+  // Payment details and their change requests (CTL-7): a payment's commit reads its party's hold from here.
+  await loadBankDetails(q, s);
   for (const r of await q(`select id, code, name, unit, sale_price::text, purchase_price::text, currency, income_account_id,
                                   expense_account_id, sales_tax_code, purchase_tax_code, tracked, archived, version
                              from item where org_id = $1`)) {
@@ -1336,6 +1339,10 @@ async function applySetup(c: SqlClient, orgId: Id, change: SetupChange): Promise
     }
     case "dimensionDefaults":
       await saveDimensionDefaults(c, orgId, change.defaults);
+      return;
+    case "bankDetailsRequest":
+    case "bankDetailsVersion":
+      await saveBankDetailsChange(c, orgId, change);
       return;
     case "principal": {
       const p = change.principal;

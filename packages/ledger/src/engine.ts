@@ -5,6 +5,7 @@
 // Milestone 1 scope: manual, opening, migration and reversal journals; the
 // document event rules of step 2 arrive with M2, routing rules with M3.
 
+import { paymentHoldProblems } from "./bank-details";
 import { canonicalJson, hashOf, randomSalt, sha256Hex, uuidv7 } from "./canonical";
 import { auditHash } from "./commands";
 import type {
@@ -101,6 +102,8 @@ export class PostingEngine {
     // Whoever posts directly approves what they post: never an entry on their own records (CTL-4, DOC-15). An AI
     // agent's posting is a proposal, which someone else releases. The commit checks again, by each item's own party.
     if (request.mode !== "propose" && principal.kind !== "ai_agent") errors.push(...ownRecordProblems(setup, request, [principal]));
+    // Nothing pays or settles with a party while a change to its bank details waits (CTL-7). The commit checks again.
+    errors.push(...paymentHoldProblems(setup, request));
     // A request that outranks a waiting proposal is told its own errors, not that the key is taken.
     if (errors.length > 0) return (await this.replayBeforeRefusal(request, keyScope, requestHash, outranked)) ?? { status: "refused", errors };
 
@@ -372,6 +375,8 @@ export class PostingEngine {
         }));
         // A direct post is its poster's own approval: never of an entry on their own records, by each item's own party.
         if (!proposal && poster) recheck.push(...ownRecordProblems(tx, request, [poster], itemOf));
+        // A party put on payment hold since validation, or a proposal released while its party is held (CTL-7).
+        recheck.push(...paymentHoldProblems(tx, request, itemOf));
         recheck.push(...checkOwnedJournalReversals(tx, snapshot, settlements));
         recheck.push(...checkSettlements(tx, snapshot, settlements, opened));
         recheck.push(...checkSettlementValues(tx, snapshot, settlements, opened));
@@ -1927,11 +1932,13 @@ function intentRequestHash(intentHash: string): string {
 export function requestHashOf(request: PostingRequest, s: Pick<LedgerSetup, "entity" | "baseLayerId">): string {
   // A service's intent stands for the request: what it builds depends on state that moves.
   if (request.intentHash != null) return intentRequestHash(request.intentHash);
-  const { mode: _mode, token: _token, otherModules, ...content } = request;
+  const { mode: _mode, token: _token, otherModules, paysParties, ...content } = request;
   return hashOf({
     ...content,
     // Named only when it names a module: an empty list is none, and a request with none hashes as before the field.
     ...(otherModules?.length ? { otherModules } : {}),
+    // The same for the parties it pays (CTL-7).
+    ...(paysParties?.length ? { paysParties } : {}),
     keyScope: content.keyScope ?? "caller",
     module: content.module ?? "gl",
     openItems: content.openItems ?? [],

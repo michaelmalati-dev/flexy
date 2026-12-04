@@ -1,4 +1,5 @@
 import type { DimensionDefaults } from "./dimension-defaults";
+import type { BankDetailsRequest, PartyBankDetails } from "./bank-details";
 import type {
   Account, AuditEntry, Book, DocumentState, ItemBalance, ItemDueDate, OpenItem, Settlement, TaxCode, TaxEntry, TaxReturn, BookLayer, Currency, Dimension, DimensionValue, Entity, FiscalCalendar, FiscalPeriod, Id, IsoDate,
   Item, MileageRate, Organization, Party, PeriodStatus, PostedJournal, PostingRecord, Principal, Proposal, Rate, ReopenRequest, RevaluationJob, RevaluationRun, RevaluationScope, SetupChange,
@@ -60,6 +61,9 @@ export interface LedgerSetup {
   periodStatuses(entityId: Id, periodId: Id, layerId: Id): readonly { module: string; status: PeriodStatus }[];
   /** Every set of dimension defaults: accounts' (for every entity or one) and people's (DIM-3, DIM-5). */
   dimensionDefaults(): readonly DimensionDefaults[];
+  /** A party's payment details: its versions and its change requests, oldest first (CTL-7). */
+  bankDetails(partyId: Id): PartyBankDetails;
+  bankDetailsRequest(id: Id): BankDetailsRequest | undefined;
 }
 
 /**
