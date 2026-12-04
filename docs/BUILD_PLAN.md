@@ -4,7 +4,8 @@ Dec 3, 2026 · Michael Malati
 
 This is the starting point for the build session. The product decisions live in the claude.ai Project "GL ERP"; read them there before writing code:
 
-- `claude/gl-erp-requirements.md`: 209 requirements (44 Foundation, 142 Release 1, 23 Later). Live doc: https://claude.ai/artifact/QzMwk7d5JrC4q2TEjr2XCk
+- `claude/gl-erp-requirements.md`: 217 requirements (44 Foundation, 152 Release 1, 21 Later).
+- `claude/gl-erp-timeline.md`: dated checkpoints for wave 1. Live doc: https://claude.ai/artifact/QzMwk7d5JrC4q2TEjr2XCk
 - `claude/gl-erp-data-model-posting-engine.md`: the ledger data model and the posting engine. **This is the spec for milestone 1.**
 - `claude/gl-erp-documents-payments-design.md`: documents, payments and settlement.
 - `claude/gl-erp-onboarding-decisions.md`: onboarding chat, pack families, branding.
@@ -24,7 +25,10 @@ This is the starting point for the build session. The product decisions live in 
 | Inventory | Simple perpetual inventory in the core (CLS-17); lots, serials, bins, landed cost and assemblies in the manufacturing and wholesale pack. |
 | CRM | A friend's CRM joins later as a module in the same app; its stack is still unknown. Keep customer and vendor records (parties) in the core so the CRM can share them. |
 
-Still open (don't build around a guess): businesses that fit no pack, AI posting autonomy (build AI-1 as propose-only until decided), mobile timing, core documents (sales orders), money movement partners, pricing unit.
+| Mobile | A capture-and-approve installable web app in wave 1; native apps in wave 2 (DOC-9). |
+| AI agents | Payables, receivables, reconciliation and close agents do the work (AI-9 to AI-13) and post on their own inside policies once they have earned it. A person releases every payment and approves vendor and bank changes, write-offs and judgment entries (AI-4). Agents start propose-only. |
+
+Still open (don't build around a guess): businesses that fit no pack, core documents (sales orders), money movement partners, pricing unit.
 
 ## Stack
 
@@ -60,7 +64,9 @@ Rules that protect the ledger:
 | M4 | Banking | BNK-1 to BNK-4, BNK-8, BNK-10 | Statement import (CSV, OFX), matching, rules, reconciliation, credit cards; bank feeds through a partner come later in the wave |
 | M5 | Close and reporting | CLS-2, CLS-3, CLS-10, CLS-11, REP-1 to REP-3, REP-12, REP-14 | Period close with checklist; statements, aging, general ledger, journal and trial balance reports with drill-down; Excel, CSV and PDF export |
 | M6 | Multi-entity and currency | ENT-3, ENT-5 to ENT-9, LED-17 | Intercompany, eliminations, translation, consolidation |
-| M7 | Onboarding and presets | ONB-1 to ONB-5, ONB-7, MIG-4 | The onboarding chat proposes a setup from an industry preset; spreadsheet import of chart, parties and opening balances |
+| M6b | AI agents and continuous close | AI-1 to AI-13, CLS-12, CLS-13, CLS-23 | Agent workspace; payables, reconciliation, receivables and close agents, starting propose-only, with measured accuracy; continuous close view |
+| M7 | Onboarding, presets and migration | ONB-1 to ONB-5, ONB-7, MIG-1 to MIG-5 | The onboarding chat proposes a setup from an industry preset; the migration agent maps a QuickBooks or Xero file; spreadsheet import of chart, parties and opening balances |
+| M7b | CRM link | INT-9 | A won deal in the CRM module becomes a contract, billing schedule and revenue schedule (once the CRM partner's stack is known) |
 | M8 | Demo polish | — | The mockup flow works end to end on sample data for the demo to the CRM partner |
 
 A first demo for the friend is realistic after M2 with a basic UI (journals, invoices, bills, trial balance), even before the later milestones.
