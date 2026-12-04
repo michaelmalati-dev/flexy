@@ -207,10 +207,18 @@ describe("settling later, releasing and refusing", () => {
       applications: [{ itemId: item, amount: "367.50", discount: "7.50" }], discountAccountId: DISCOUNTS,
     }));
     expect((await w.service.settlementState(inv.documentId))!.state).toBe("paid");
-    const [cash] = r.settlementIds;
-    posted(await w.payments.release({ key: "bounce", principalId: MICHAEL, settlementId: cash!, date: "2026-12-09" }));
-    expect(w.store.itemBalance(item).tx).toBe(36750n);
+    expect(net(w, DISCOUNTS)).toBe(750n);
+    const [cash, discount] = r.settlementIds;
+    const bounce = posted(await w.payments.release({ key: "bounce", principalId: MICHAEL, settlementId: cash!, date: "2026-12-09" }));
+    // The bounced payment's invoice is back at its full amount: the discount was conditional on that payment (#36 M2).
+    expect(w.store.itemBalance(item)).toEqual({ tx: 37500n, functional: 37500n });
     expect(w.store.itemBalance(r.itemIds[0]!).tx).toBe(-36750n);
+    expect(net(w, DISCOUNTS)).toBe(0n);
+    // No stray credit on receivables: only the invoice and the unapplied receipt hold anything.
+    const holding = w.store.allOpenItems().filter((i) => w.store.itemBalance(i.id).tx !== 0n || w.store.itemBalance(i.id).functional !== 0n).map((i) => i.id).sort();
+    expect(holding).toEqual([item, r.itemIds[0]!].sort());
+    expect(bounce.settlementIds).toHaveLength(2);
+    expect([w.store.isReleased(cash!), w.store.isReleased(discount!)]).toEqual([true, true]);
     expect(codes(await w.payments.release({ key: "bounce-again", principalId: MICHAEL, settlementId: cash!, date: "2026-12-09" }))).toEqual(["SETTLEMENT_RELEASE_INVALID"]);
     tiesOut(w);
   });

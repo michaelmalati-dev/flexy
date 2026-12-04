@@ -72,7 +72,12 @@ export class PgLedgerStore implements LedgerStore {
     return this.withClient((c) => loadAudit(c, this.orgId, "", []));
   }
 
-  /** Every journal, line and cache row, for the invariant checker and reports. */
+  /**
+   * Every journal, line, cache row and settlement, for the invariant checker
+   * and reports. One read-only transaction, so one snapshot: a settlement
+   * committed between two reads would look like an item at zero that still
+   * carries value.
+   */
   async reader(): Promise<LedgerReader> {
     return this.withClient(async (c) => {
       const { rows: ids } = await c.query(
@@ -93,7 +98,9 @@ export class PgLedgerStore implements LedgerStore {
         quantity: big(r.quantity), lineCount: Number(r.line_count),
       }));
       const sets = await loadDimensionSets(c, cache.map((r) => r.dimensionSetId));
+      const settlements = await loadSettlements(c, this.orgId, "", []);
       return {
+        allSettlements: () => settlements,
         allJournals: () => journals,
         balanceRows: () => cache,
         dimensionSet: (id: string) => sets.get(id),
@@ -156,7 +163,6 @@ export class PgLedgerStore implements LedgerStore {
         if (q) proposals.set(keyOf(keyScope, key), q);
       }
       const journals = new Map((await loadJournals(client, this.orgId, plan.journalIds)).map((j) => [j.id, j]));
-      const reversed = await reversedAmong(client, this.orgId, plan.journalIds);
       // Documents the commit moves, locked, and the number sequences they draw from (invariant 12).
       const documents = new Map<Id, DocumentState>();
       if (plan.documentIds?.length) {
@@ -190,6 +196,13 @@ export class PgLedgerStore implements LedgerStore {
       const released = new Set((await client.query(
         "select releases_settlement_id from settlement where org_id = $1 and releases_settlement_id = any($2::uuid[])",
         [this.orgId, plan.settlementIds ?? []])).rows.map((r) => str(r.releases_settlement_id)));
+      // Which settlements own the journals this commit reverses, or the journals those reversed in turn.
+      const ownable = [...new Set([...plan.journalIds, ...[...journals.values()].flatMap((j) => (j.reversesJournalId ? [j.reversesJournalId] : []))])];
+      const owners = ownable.length === 0 ? [] : await loadSettlements(client, this.orgId,
+        "and (difference_journal_id = any($2::uuid[]) or tax_journal_id = any($2::uuid[]))", [ownable]);
+      // Whether a journal is reversed: the ones this commit reverses, and the ones its released settlements own.
+      const reversed = await reversedAmong(client, this.orgId, [...new Set([...plan.journalIds,
+        ...[...settlements.values()].flatMap((x) => [x.differenceJournalId, x.taxJournalId].filter((id): id is Id => id !== undefined))])]);
       // Tax entries a return files, and returns a commit files or pays, read under the entity lock.
       const filedEntries = new Map<Id, Id>();
       const existingEntries = new Set<Id>();
@@ -309,6 +322,7 @@ export class PgLedgerStore implements LedgerStore {
         },
         settlement: (id: Id) => settlements.get(id),
         isReleased: (id: Id) => released.has(id),
+        settlementsOwning: (journalId: Id) => owners.filter((x) => x.differenceJournalId === journalId || x.taxJournalId === journalId),
         addTaxEntry: (e: TaxEntry) => { writes.taxEntries.push(e); existingEntries.add(e.id); entryEntity.set(e.id, e.entityId); },
         filedIn: (entryId: Id) => filedEntries.get(entryId),
         reportedTo: (entryId: Id) => reportedTo.get(entryId) ?? new Set<string>(),

@@ -12,7 +12,8 @@ import {
 } from "@flexy/ledger";
 import type { DocumentError } from "./model";
 import { derivedUuid } from "./ids";
-import { cancelTaxDue, moveTaxDue, undoSettlementPostings } from "./tax-due";
+import { activeSettlements, releaseAll, withLinkedDiscounts } from "./release";
+import { cancelTaxDue, moveTaxDue } from "./tax-due";
 import type { DocumentStore, OpenItemBalance } from "./store";
 
 export interface PaymentServiceOptions {
@@ -481,22 +482,22 @@ export class PaymentService {
   /**
    * Undoes a settlement: a second record with the amounts negated, and a
    * reversal of what the settlement posted, both dated the day it is made.
+   * That covers its currency difference, the tax it made due and, for a
+   * discount, write-off or deposit application, the journal that opened the
+   * item it settled with. A payment takes its early-payment discount with it:
+   * the discount was conditional on that payment (#36 M2).
    */
   private async releaseNow(req: ReleaseRequest): Promise<MoneyResult> {
     const st = await this.store.loadSettlement(req.settlementId);
     if (!st || st.releasesSettlementId) return refusedOne("SETTLEMENT_UNKNOWN", "No such settlement", "settlementId");
     const journals: DraftJournal[] = [];
     const taxEntries: TaxEntryDraft[] = [];
-    await undoSettlementPostings(this.store, st, req.date, journals, taxEntries);
-    const release: SettlementDraft = {
-      id: derivedUuid(`release:${st.id}`), entityId: st.entityId, type: st.type, debitItemId: st.debitItemId, creditItemId: st.creditItemId,
-      amount: -st.amount, functionalAmount: -st.functionalAmount, date: laterOf(req.date, st.date), releasesSettlementId: st.id,
-    };
+    const releases = await releaseAll(this.store, await withLinkedDiscounts(this.store, [st]), req.date, journals, taxEntries);
     const [item] = await this.store.openItems({ ids: [st.debitItemId] });
     return this.submit(intentOf("release", req), {
       mode: "post", key: req.key, principalId: req.principalId, source: { type: "settlement.release", id: st.id },
-      module: item ? moduleOf(item.item) : "gl", journals, settlements: [release], taxEntries,
-    }, [], [release.id]);
+      module: item ? moduleOf(item.item) : "gl", journals, settlements: releases, taxEntries,
+    }, [], releases.map((x) => x.id));
   }
 
   /**
@@ -591,9 +592,7 @@ export class PaymentService {
     const fee = req.fee === undefined ? 0n : toMinor(req.fee, scale);
     if (fee === undefined || fee < 0n) return refusedOne("AMOUNT_INVALID", "Enter the chargeback fee", "fee");
     if (fee > 0n && (!req.feeAccountId || !s.account(req.feeAccountId))) return refusedOne("ACCOUNT_REQUIRED", "Choose the processing fees account", "feeAccountId");
-    const all = await this.store.settlementsFor(receipt.item.id);
-    const released = new Set(all.flatMap((x) => (x.releasesSettlementId ? [x.releasesSettlementId] : [])));
-    const active = all.filter((x) => !x.releasesSettlementId && !released.has(x.id));
+    const active = activeSettlements(await this.store.settlementsFor(receipt.item.id));
     // What the receipt took off receivables goes back on, against the processor's in-transit account.
     const original = (await this.store.openItems({ ids: [receipt.item.id] }))[0]!.original;
     // Once its settlements are released, a receipt not yet charged back holds exactly what it received.
@@ -601,12 +600,9 @@ export class PaymentService {
     const reopened = active.reduce((t, st) => t + (st.debitItemId === receipt.item.id ? st.amount : -st.amount), receipt.tx);
     if (original === 0n || reopened !== original) return refusedOne("ITEM_SETTLED", "That receipt has already been charged back or refunded", "receiptItemId");
     const journals: DraftJournal[] = [];
-    const settlements: SettlementDraft[] = active.map((st) => ({
-      id: derivedUuid(`release:${st.id}`), entityId: st.entityId, type: st.type, debitItemId: st.debitItemId, creditItemId: st.creditItemId,
-      amount: -st.amount, functionalAmount: -st.functionalAmount, date: laterOf(req.date, st.date), releasesSettlementId: st.id,
-    }));
     const taxEntries: TaxEntryDraft[] = [];
-    for (const st of active) await undoSettlementPostings(this.store, st, req.date, journals, taxEntries);
+    // The receipt's settlements release, each with the early-payment discount it earned (#36 M2).
+    const settlements = await releaseAll(this.store, await withLinkedDiscounts(this.store, active), req.date, journals, taxEntries);
     const amount = -original;
     const base = { entityId: receipt.item.entityId, partyId: receipt.item.partyId, currency: receipt.item.currency, openedOn: req.date };
     const back: OpenItem = { ...base, id: derivedUuid(`chargeback:${req.principalId}:${req.key}`), controlAccountId: transit.id, subledger: transit.controlSubledger, kind: "chargeback" };

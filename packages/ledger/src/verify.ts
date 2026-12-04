@@ -4,7 +4,7 @@
 import { ZERO_HASH } from "./canonical";
 import { auditHash } from "./commands";
 import { journalHash, reversalMismatches } from "./engine";
-import type { AuditEntry, Id, PostedJournal } from "./model";
+import type { AuditEntry, Id, PostedJournal, Settlement } from "./model";
 import { convert, sum } from "./money";
 import type { BalanceRow, LedgerSetup } from "./store";
 
@@ -12,6 +12,8 @@ export interface LedgerReader {
   allJournals(): readonly PostedJournal[];
   balanceRows(): readonly BalanceRow[];
   dimensionSet(id: string): Readonly<Record<Id, Id>> | undefined;
+  /** Every settlement and release. A reader without them skips the open-item checks. */
+  allSettlements?(): readonly Settlement[];
 }
 
 /**
@@ -121,6 +123,30 @@ export function checkInvariants(
         }
         if ([...byValue.values()].some((x) => x !== 0n)) failures.push(`journal ${j.id} unbalanced by ${dimId}`);
       }
+    }
+  }
+
+  // An item at zero in its own currency holds no home-currency value (CLS-11,
+  // LED-9). An item's balance is every line naming it less its settlements,
+  // in both currencies. While something is open, the two differ by the rates
+  // involved: a foreign item carries its own rate, and a part-settled one
+  // also carries the differences posted so far. Once nothing is open, every
+  // difference has posted to the item, so nothing may be left. A lone
+  // reversal of a currency difference, or a line that moves an item at
+  // another rate than the item's, breaks this.
+  if (reader.allSettlements) {
+    const open = new Map<Id, { tx: bigint; functional: bigint }>();
+    const move = (id: Id, tx: bigint, functional: bigint) => {
+      const b = open.get(id) ?? { tx: 0n, functional: 0n };
+      open.set(id, { tx: b.tx + tx, functional: b.functional + functional });
+    };
+    for (const j of journals) for (const l of j.lines) if (l.subledgerRecordId) move(l.subledgerRecordId, l.txAmount, l.functionalAmount);
+    for (const st of reader.allSettlements()) {
+      move(st.debitItemId, -st.amount, -st.functionalAmount);
+      move(st.creditItemId, st.amount, st.functionalAmount);
+    }
+    for (const [id, b] of open) {
+      if (b.tx === 0n && b.functional !== 0n) failures.push(`item ${id} is at zero in its own currency but still carries ${b.functional} of functional value`);
     }
   }
 
