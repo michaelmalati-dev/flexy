@@ -13,7 +13,7 @@ import {
   type DraftLine, type Id, type IsoDate, type LedgerSetup, type OpenItem, type PostingEngine, type TaxEntry, type TaxReturn,
 } from "@flexy/ledger";
 import type { DocumentError } from "./model";
-import { toMinor } from "./payments";
+import { formatMinor, toMinor } from "./payments";
 import { derivedUuid } from "./service";
 import type { DocumentStore } from "./store";
 
@@ -202,9 +202,11 @@ export class TaxReturnService {
       else unremitted.set(line.accountId, unremitted.get(line.accountId) ?? 0n);
     }
     const problems: string[] = [];
+    const fc = s.entity(entityId)?.functionalCurrency ?? "";
+    const money = (v: bigint) => `${formatMinor(v, s.currency(fc)?.minorScale ?? 2)} ${fc}`;
     for (const [accountId, v] of unremitted) {
       const balance = await this.store.accountBalance(entityId, accountId);
-      if (balance !== v) problems.push(`${s.account(accountId)?.name ?? accountId} holds ${balance}, but its unremitted tax entries come to ${v}`);
+      if (balance !== v) problems.push(`${s.account(accountId)?.name ?? accountId} holds ${money(balance)}, but its unremitted tax entries come to ${money(v)}`);
     }
     return problems;
   }

@@ -569,7 +569,7 @@ export class PaymentService {
     const held = [...w.values()].reduce((t, x) => t + x.tx, 0n);
     if (held !== bankAmount + fees) {
       const gap = held - bankAmount - fees;
-      return refusedOne("PAYOUT_MISMATCH", `The items come to ${formatMinor(held)}; the bank and fees come to ${formatMinor(bankAmount + fees)}, ${formatMinor(gap < 0n ? -gap : gap)} ${gap > 0n ? "short" : "over"}`, "bankAmount");
+      return refusedOne("PAYOUT_MISMATCH", `The items come to ${formatMinor(held, scale)}; the bank and fees come to ${formatMinor(bankAmount + fees, scale)}, ${formatMinor(gap < 0n ? -gap : gap, scale)} ${gap > 0n ? "short" : "over"}`, "bankAmount");
     }
     const lines: DraftLine[] = [];
     if (bankAmount > 0n) lines.push({ accountId: bank.id, amount: bankAmount });
@@ -667,7 +667,7 @@ export class PaymentService {
       if (a === undefined || a <= 0n) return refusedOne("AMOUNT_INVALID", "Enter a positive amount", `items.${i}`);
       if (r.sign === 1n) ar += a; else ap += a;
     }
-    if (ar !== ap) return refusedOne("NETTING_UNEQUAL", `The two sides must be equal: receivables ${formatMinor(ar)}, payables ${formatMinor(ap)}`, "payables");
+    if (ar !== ap) return refusedOne("NETTING_UNEQUAL", `The two sides must be equal: receivables ${formatMinor(ar, s.currency(currency!)?.minorScale ?? 2)}, payables ${formatMinor(ap, s.currency(currency!)?.minorScale ?? 2)}`, "payables");
     const base = { entityId: req.entityId, partyId: party.id, currency: currency!, openedOn: req.date, kind: "netting" };
     const arAccount = s.account(customer.controlAccountId)!, apAccount = s.account(supplier.controlAccountId)!;
     const arItem: OpenItem = { ...base, id: derivedUuid(`netting:${req.principalId}:${req.key}:ar`), controlAccountId: arAccount.id, subledger: arAccount.controlSubledger! };
@@ -824,9 +824,12 @@ function refusedOne(code: string, message: string, field?: string): MoneyResult 
   return { status: "refused", errors: [{ code, message, field }] };
 }
 
-function formatMinor(v: bigint, scale = 2): string {
-  const neg = v < 0n, a = neg ? -v : v, d = 10n ** BigInt(scale);
-  return `${neg ? "-" : ""}${(a / d).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",")}.${(a % d).toString().padStart(scale, "0")}`;
+/** Minor units as text with the currency's own decimals, such as 1,000.00 USD, 100,000 JPY or 1.500 BHD. */
+export function formatMinor(v: bigint, scale: number): string {
+  const neg = v < 0n, a = neg ? -v : v;
+  const d = 10n ** BigInt(scale);
+  const whole = (a / d).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  return `${neg ? "-" : ""}${whole}${scale > 0 ? `.${(a % d).toString().padStart(scale, "0")}` : ""}`;
 }
 
 function moduleOf(item: OpenItem): string {

@@ -50,8 +50,8 @@ describe("who releases a proposal (CTL-4, AI-6, #28 M3)", () => {
     store.addPrincipal({ id: "rule-1", kind: "rule", name: "Auto-approve", roles: [] });
     const p = await engine.submit(post("ai", [simple()], { principalId: BOT }));
     if (p.status !== "proposed") throw new Error("expected proposed");
-    expect(codes(await engine.approve(p.proposalId, "job-1"))).toEqual(["NOT_AUTHORIZED"]);
-    expect(codes(await engine.approve(p.proposalId, "rule-1"))).toEqual(["NOT_AUTHORIZED"]);
+    expect(codes(await engine.approve(p.proposalId, "job-1"))).toEqual(["APPROVER_NOT_PERSON"]);
+    expect(codes(await engine.approve(p.proposalId, "rule-1"))).toEqual(["APPROVER_NOT_PERSON"]);
     expect(store.allJournals()).toHaveLength(0);
     expect((await engine.approve(p.proposalId, CONTROLLER)).status).toBe("posted");
   });
@@ -63,6 +63,26 @@ describe("who releases a proposal (CTL-4, AI-6, #28 M3)", () => {
     // The agent lost its human owner while the proposal waited.
     store.addPrincipal({ id: BOT, kind: "ai_agent", name: "Categorizer", roles: [] });
     expect(codes(await engine.approve(p.proposalId, CONTROLLER))).toEqual(["NOT_AUTHORIZED"]);
+    expect(store.allJournals()).toHaveLength(0);
+  });
+});
+
+describe("principals rechecked under the locks (#55, from the #47 review)", () => {
+  it("refuses a release when the agent loses its owner after the release was validated", async () => {
+    const { store, engine } = setup();
+    const p = await engine.submit(post("ai", [simple()], { principalId: BOT }));
+    if (p.status !== "proposed") throw new Error("expected proposed");
+    interleave(store, () => store.addPrincipal({ id: BOT, kind: "ai_agent", name: "Categorizer", roles: [] }));
+    expect(codes(await engine.approve(p.proposalId, CONTROLLER))).toEqual(["NOT_AUTHORIZED"]);
+    expect(store.allJournals()).toHaveLength(0);
+  });
+
+  it("refuses a release when the approver stops being a person after the release was validated", async () => {
+    const { store, engine } = setup();
+    const p = await engine.submit(post("ai", [simple()], { principalId: BOT }));
+    if (p.status !== "proposed") throw new Error("expected proposed");
+    interleave(store, () => store.addPrincipal({ id: CONTROLLER, kind: "app", name: "Controller app", roles: [] }));
+    expect(codes(await engine.approve(p.proposalId, CONTROLLER))).toEqual(["APPROVER_NOT_PERSON"]);
     expect(store.allJournals()).toHaveLength(0);
   });
 });
