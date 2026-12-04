@@ -9,7 +9,7 @@ import type {
   Account, AuditEntry, FiscalCalendar, FiscalPeriod, ReopenRequest, CommandError, CommandRequest, CommandResult, Id, PeriodStatus, Principal,
   SetupChange, SetupCommand, TaxCode, TaxComponent,
 } from "./model";
-import { parseDecimal, rateProblem } from "./money";
+import { normalizeDecimal, parseDecimal, pow10, RATE_MAX_SCALE, rateProblem } from "./money";
 import { buildMonthlyCalendar, buildWeekCalendar } from "./setup";
 import type { CommitPlan, CommitTx, LedgerSetup, LedgerStore } from "./store";
 
@@ -312,6 +312,12 @@ function decide(s: LedgerSetup, c: SetupCommand, actorId: Id): Decision | { erro
       const r = s.reopenRequest(c.requestId);
       if (!r) return { errors: [{ code: "REOPEN_REQUEST_UNKNOWN", message: "No such reopen request", field: "requestId" }] };
       if (r.state !== "waiting") return { errors: [{ code: "REOPEN_NOT_WAITING", message: `This request was already ${r.state}`, field: "requestId" }] };
+      // The request went to whoever held the lock when it was filed. If the lock
+      // has changed hands since, neither the former holder nor the new one
+      // decides it: it is stale, and the requester asks the new holder (CLS-2).
+      if (s.periodLockHolder(r.entityId, r.periodId, r.module, r.layerId) !== r.lockHolderId) {
+        return { errors: [{ code: "REOPEN_REQUEST_STALE", message: "The period's lock has changed hands since this request was made; ask the current lock holder", field: "requestId" }] };
+      }
       if (actorId !== r.lockHolderId) return { errors: [{ code: "NOT_LOCK_HOLDER", message: "Only the period's lock holder decides this request" }] };
       if (actorId === r.requestedBy) return { errors: [{ code: "SELF_APPROVAL", message: "The lock holder can reopen directly instead of approving their own request" }] };
       const decided: ReopenRequest = { ...r, state: c.decision === "approve" ? "approved" : "rejected", decidedBy: actorId };
@@ -333,12 +339,14 @@ function decide(s: LedgerSetup, c: SetupCommand, actorId: Id): Decision | { erro
     }
 
     case "rate.add": {
-      const r = c.rate;
+      let r = c.rate;
       if (!s.currency(r.from)) fail("CURRENCY_UNKNOWN", `Unknown currency ${r.from}`, "from");
       if (!s.currency(r.to)) fail("CURRENCY_UNKNOWN", `Unknown currency ${r.to}`, "to");
       // The same limits as stated rates, so memory and Postgres store the same rate (LED-9).
       const problem = rateProblem(r.rate);
       if (problem) fail("RATE_INVALID", problem, "rate");
+      // Stored as Postgres reads it back, so both stores hold the same text (LED-9).
+      else r = { ...r, rate: normalizeDecimal(r.rate) };
       const existing = s.rate(r.from, r.to, r.date);
       if (existing && existing.date === r.date && existing.type === r.type) fail("RATE_EXISTS", "A rate of this type already exists for that day", "date");
       if (errors.length) return { errors };
@@ -522,7 +530,7 @@ function decide(s: LedgerSetup, c: SetupCommand, actorId: Id): Decision | { erro
       const components = c.components ?? [];
       const errors = checkComponents(s, kind, components);
       if (errors.length) return { errors };
-      const taxCode: TaxCode = { code: c.code, name: c.name, kind, components, version: 1 };
+      const taxCode: TaxCode = { code: c.code, name: c.name, kind, components: normalizedComponents(components), version: 1 };
       return { changes: [{ kind: "taxCode", code: c.code, name: c.name, taxCode }], targetType: "taxCode", targetId: c.code, newValue: taxCode };
     }
 
@@ -535,10 +543,11 @@ function decide(s: LedgerSetup, c: SetupCommand, actorId: Id): Decision | { erro
       if (last && c.from <= last.from) {
         return { errors: [{ code: "TAX_RATE_DATE", message: `Rates are never edited; add one dated after ${last.from}`, field: "from" }] };
       }
-      if (!isFraction(c.rate)) return { errors: [{ code: "TAX_RATE_INVALID", message: "A rate is a decimal fraction, such as 0.0625", field: "rate" }] };
+      if (!isFraction(c.rate)) return { errors: [{ code: "TAX_RATE_INVALID", message: `A rate is a decimal fraction with at most ${RATE_MAX_SCALE} decimals, such as 0.0625`, field: "rate" }] };
+      const rate = normalizeDecimal(c.rate);
       const taxCode: TaxCode = {
         ...old, version: old.version + 1,
-        components: old.components.map((x) => (x.id === comp.id ? { ...x, rates: [...x.rates, { from: c.from, rate: c.rate }] } : x)),
+        components: old.components.map((x) => (x.id === comp.id ? { ...x, rates: [...x.rates, { from: c.from, rate }] } : x)),
       };
       return {
         changes: [{ kind: "taxCode", code: c.code, name: old.name, taxCode }], targetType: "taxCode", targetId: c.code,
@@ -615,12 +624,24 @@ function rank(s: PeriodStatus): number {
   return RANK[s];
 }
 
-/** A decimal fraction from 0 to 1, such as "0.0625". */
+/**
+ * A decimal fraction from 0 to 1, such as "0.0625": digits only, no
+ * whitespace, and at most RATE_MAX_SCALE decimals once trailing zeros go, the
+ * same limit as exchange rates.
+ */
 function isFraction(text: string): boolean {
-  try {
-    const d = parseDecimal(text);
-    return d.digits >= 0n && d.digits <= 10n ** BigInt(d.scale);
-  } catch { return false; }
+  if (!/^\d+(\.\d+)?$/.test(text)) return false;
+  const d = parseDecimal(normalizeDecimal(text));
+  return d.scale <= RATE_MAX_SCALE && d.digits <= pow10(d.scale);
+}
+
+/** Tax-code components with their rates and recoverable shares stored normalized. */
+function normalizedComponents(components: readonly TaxComponent[]): TaxComponent[] {
+  return components.map((x) => ({
+    ...x,
+    rates: x.rates.map((r) => ({ ...r, rate: normalizeDecimal(r.rate) })),
+    ...(x.recoverable !== undefined ? { recoverable: normalizeDecimal(x.recoverable) } : {}),
+  }));
 }
 
 function checkComponents(s: LedgerSetup, kind: TaxCode["kind"], components: readonly TaxComponent[]): CommandError[] {

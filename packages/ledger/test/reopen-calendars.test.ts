@@ -105,6 +105,31 @@ describe("reopen requests (CLS-2)", () => {
     expect(store.reopenRequest("r1")!.state).toBe("rejected");
   });
 
+  it("refuses a request whose lock holder has since handed the lock on: the former holder can't reopen (#55)", async () => {
+    const { store, cmd } = withCommands();
+    await cmd(close(), CONTROLLER);
+    expect((await cmd({ type: "period.requestReopen", requestId: "r1", entityId: US, periodId: DEC, module: "gl", status: "open", reason: "x" }, CLERK)).status).toBe("done");
+    // The controller hands the lock to Michael by re-closing.
+    expect((await cmd(close(MICHAEL), CONTROLLER)).status).toBe("done");
+    expect(codes(await cmd({ type: "period.decideReopen", requestId: "r1", decision: "approve" }, CONTROLLER))).toEqual(["REOPEN_REQUEST_STALE"]);
+    expect(codes(await cmd({ type: "period.decideReopen", requestId: "r1", decision: "approve" }, MICHAEL))).toEqual(["REOPEN_REQUEST_STALE"]);
+    expect(store.periodStatus(US, DEC, "gl", "layer-base")).toBe("closed");
+    // A new request goes to the new holder.
+    expect((await cmd({ type: "period.requestReopen", requestId: "r2", entityId: US, periodId: DEC, module: "gl", status: "open", reason: "x" }, CLERK)).status).toBe("done");
+    expect(codes(await cmd({ type: "period.decideReopen", requestId: "r2", decision: "approve" }, CONTROLLER))).toEqual(["NOT_LOCK_HOLDER"]);
+    expect((await cmd({ type: "period.decideReopen", requestId: "r2", decision: "approve" }, MICHAEL)).status).toBe("done");
+  });
+
+  it("refuses a request decided after the period was reopened and closed again by someone else (#55)", async () => {
+    const { store, cmd } = withCommands();
+    await cmd(close(), CONTROLLER);
+    await cmd({ type: "period.requestReopen", requestId: "r1", entityId: US, periodId: DEC, module: "gl", status: "open", reason: "x" }, CLERK);
+    await cmd(reopen, CONTROLLER);
+    await cmd(close(), MICHAEL); // Michael now holds the lock
+    expect(codes(await cmd({ type: "period.decideReopen", requestId: "r1", decision: "approve" }, CONTROLLER))).toEqual(["REOPEN_REQUEST_STALE"]);
+    expect(store.periodStatus(US, DEC, "gl", "layer-base")).toBe("closed");
+  });
+
   it("refuses a request for a period that isn't closed", async () => {
     const { cmd } = withCommands();
     const ask: SetupCommand = { type: "period.requestReopen", requestId: "r1", entityId: US, periodId: DEC, module: "gl", status: "open", reason: "x" };
