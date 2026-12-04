@@ -189,6 +189,23 @@ describe("settling later, releasing and refusing", () => {
     tiesOut(w);
   });
 
+  it("pays a future-dated invoice in one call: the settlement takes the later date, as apply() does (#36 L3, DOC-13)", async () => {
+    const w = await world();
+    const inv = saved(await w.draft("invoice", "sales", { header: { entityId: US, partyId: ACME, documentDate: "2026-12-10" } }));
+    saved(await w.service.approve(inv.documentId, 1, MICHAEL));
+    const item = await invoiceItem(w, inv.documentId);
+    // Paid on Dec 5, before the invoice's own date, with its early-payment discount.
+    const r = posted(await w.payments.record({
+      key: "early", principalId: MICHAEL, entityId: US, partyId: ACME, role: "customer", direction: "in", date: "2026-12-05", currency: "USD", amount: "367.50",
+      via: { accountId: A.cash }, applications: [{ itemId: item, amount: "367.50", discount: "7.50" }], discountAccountId: DISCOUNTS,
+    }));
+    expect(r.settlementIds.map((id) => w.store.settlement(id)!.date)).toEqual(["2026-12-10", "2026-12-10"]);
+    // The money moved on Dec 5; the discount posts with its settlement.
+    expect(r.journalIds.map((id) => w.store.journal(id)!.effectiveDate)).toEqual(["2026-12-05", "2026-12-10"]);
+    expect((await w.service.settlementState(inv.documentId))!.state).toBe("paid");
+    tiesOut(w);
+  });
+
   it("refuses more than is open, items of another party, and unapproving a paid invoice", async () => {
     const w = await world();
     const { inv, item, money } = await invoiceAndReceipt(w);

@@ -580,7 +580,10 @@ function buildSnapshot(s: LedgerSetup, request: PostingRequest): { snapshot: Sna
   });
 
   return {
-    snapshot: { source: request.source, module, correctionId: request.correctionId, journals, setupVersions },
+    snapshot: {
+      source: request.source, module, ...(request.otherModules?.length ? { otherModules: [...request.otherModules] } : {}),
+      correctionId: request.correctionId, journals, setupVersions,
+    },
     errors,
   };
 }
@@ -756,9 +759,9 @@ function validate(s: LedgerSetup, snapshot: Snapshot, principal: Principal, reve
     if (!s.layer(j.layerId)) at({ code: "LAYER_UNKNOWN", message: "Unknown book layer", field: "layerId" });
     if (j.lines.length === 0) at({ code: "JOURNAL_EMPTY", message: "A journal needs at least one line" });
 
-    // Period: the module's own status and the general ledger's (CLS-1).
+    // Period: the module's own status and the general ledger's, and any other module the posting touches (CLS-1).
     if (j.periodId) {
-      for (const module of new Set([j.module, "gl"])) {
+      for (const module of modulesOf(s, snapshot, j)) {
         const status = moduleStatus(s, j.entityId, j.periodId, module, j.layerId);
         if (status === "closed") at({ code: "PERIOD_CLOSED", message: `The ${module} period is closed`, field: "effectiveDate" });
         else if (status === "not_yet_open") at({ code: "PERIOD_NOT_OPEN", message: `The ${module} period is not yet open`, field: "effectiveDate" });
@@ -923,7 +926,7 @@ function recheckUnderLock(tx: CommitTx, snapshot: Snapshot, principalId: Id): Le
     }
   }
   snapshot.journals.forEach((j, ji) => {
-    for (const module of new Set([j.module, "gl"])) {
+    for (const module of modulesOf(tx, snapshot, j)) {
       const status = moduleStatus(tx, j.entityId, j.periodId, module, j.layerId);
       if (status === "closed" || status === "not_yet_open") {
         errors.push({ code: "PERIOD_CLOSED", message: `The ${module} period closed while posting`, journal: ji });
@@ -1116,6 +1119,21 @@ function checkTaxEntries(snapshot: Snapshot, entries: readonly TaxEntryDraft[]):
     }
   });
   return errors;
+}
+
+/**
+ * The close modules a journal needs open (CLS-1): its own, any other the
+ * request names, the subledger of each control account it posts to, and the
+ * general ledger. "A netting needs both receivables and payables open", and
+ * so does its reversal, which names only the module it was posted under:
+ * the accounts say what it touches, so nothing is stored or hashed for it.
+ */
+function modulesOf(s: LedgerSetup, snapshot: Snapshot, j: SnapshotJournal): Set<string> {
+  const control = j.lines.flatMap((l) => {
+    const sub = s.account(l.accountId)?.controlSubledger;
+    return sub ? [sub] : [];
+  });
+  return new Set([j.module, ...(snapshot.otherModules ?? []), ...control, "gl"]);
 }
 
 /**
@@ -1429,9 +1447,11 @@ function intentRequestHash(intentHash: string): string {
 export function requestHashOf(request: PostingRequest, s: Pick<LedgerSetup, "entity" | "baseLayerId">): string {
   // A service's intent stands for the request: what it builds depends on state that moves.
   if (request.intentHash != null) return intentRequestHash(request.intentHash);
-  const { mode: _mode, token: _token, ...content } = request;
+  const { mode: _mode, token: _token, otherModules, ...content } = request;
   return hashOf({
     ...content,
+    // Named only when it names a module: an empty list is none, and a request with none hashes as before the field.
+    ...(otherModules?.length ? { otherModules } : {}),
     keyScope: content.keyScope ?? "caller",
     module: content.module ?? "gl",
     openItems: content.openItems ?? [],
