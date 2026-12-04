@@ -382,6 +382,8 @@ export function postingPlan(s: LedgerSetup, r: DocumentRecord, v: DocumentVersio
   if (r.kind === "cash" || r.kind === "transfer") return cashPlan(s, r, v, label);
   if (r.kind === "quote" || r.kind === "order") {
     // A promise: approval issues the number and posts nothing (purchase-order commitments come later).
+    // A negative one could never become an invoice or a bill, so it is refused like them.
+    if (v.subtotal < 0n) return { errors: [wrongSign(r)] };
     return { lines: [], openItems: [], taxEntries: [], description: label, lineMap: () => undefined };
   }
   const party = v.header.partyId ? s.party(v.header.partyId) : undefined;
@@ -389,7 +391,8 @@ export function postingPlan(s: LedgerSetup, r: DocumentRecord, v: DocumentVersio
   const wanted = r.direction === "sales" ? "customer" : r.kind === "expense_claim" ? "employee" : "supplier";
   const role = party?.roles.find((x) => x.role === wanted);
   if (party && !role) errors.push({ code: "PARTY_ROLE_MISSING", message: `${party.name} isn't set up as a ${wanted}`, field: "partyId" });
-  if (v.lines.length === 0 || v.subtotal === 0n) errors.push({ code: "DOCUMENT_EMPTY", message: "Add at least one line with an amount" });
+  // Lines that net to zero before tax can still owe tax: the total with tax is checked below.
+  if (v.lines.length === 0) errors.push({ code: "DOCUMENT_EMPTY", message: "Add at least one line with an amount" });
   for (const l of v.lines) {
     if (!l.accountId) errors.push({ code: "ACCOUNT_REQUIRED", message: "Choose an account or an item", line: l.lineNo, field: "accountId" });
   }
@@ -410,7 +413,7 @@ export function postingPlan(s: LedgerSetup, r: DocumentRecord, v: DocumentVersio
     { accountId: control.id, amount: taxed.control, currency: v.header.currency, partyId: party.id, subledgerRecordId: item.id, taxCode: "OUT_OF_SCOPE" },
     ...taxed.lines,
   ];
-  if (taxed.control === 0n) return { errors: [{ code: "DOCUMENT_EMPTY", message: "Add at least one line with an amount" }] };
+  if (taxed.control === 0n) return { errors: [zeroTotal()] };
   if ((taxed.control > 0n) !== (sign > 0n)) return { errors: [wrongSign(r)] };
   const taxEntries = taxed.entries.map((e) => ({ ...e, id: derivedUuid(e.id) }));
   return {
@@ -452,14 +455,15 @@ function cashPlan(s: LedgerSetup, r: DocumentRecord, v: DocumentVersion, label: 
     return { lines, openItems: [], taxEntries: [], description, lineMap: () => undefined };
   }
   const errors: DocumentError[] = [];
-  if (v.lines.length === 0 || v.subtotal === 0n) errors.push({ code: "DOCUMENT_EMPTY", message: "Add at least one line with an amount" });
+  if (v.lines.length === 0) errors.push({ code: "DOCUMENT_EMPTY", message: "Add at least one line with an amount" });
   for (const l of v.lines) if (!l.accountId) errors.push({ code: "ACCOUNT_REQUIRED", message: "Choose an account", line: l.lineNo, field: "accountId" });
   if (errors.length) return { errors };
   // Receive money debits the bank, like an invoice debits receivables; spend money credits it.
   const sign = r.direction === "sales" ? 1n : -1n;
   const taxed = taxLines(s, v, r.direction, sign, `${r.id}:${r.eventCount}`, r.id);
   if (taxed.errors.length) return { errors: taxed.errors };
-  if (taxed.control !== 0n && (taxed.control > 0n) !== (sign > 0n)) return { errors: [wrongSign(r)] };
+  if (taxed.control === 0n) return { errors: [zeroTotal()] };
+  if ((taxed.control > 0n) !== (sign > 0n)) return { errors: [wrongSign(r)] };
   const lines: DraftLine[] = [
     { accountId: v.header.bankAccountId!, amount: taxed.control, currency: v.header.currency, partyId: party?.id, description: v.header.reference },
     ...taxed.lines.map((l) => ({ ...l, partyId: party?.id })),
@@ -479,6 +483,11 @@ function remedyFor(kind: DocumentRecord["kind"], direction: DocumentRecord["dire
   const opposite = kind === "invoice" ? "credit_note" : kind === "credit_note" ? "invoice" : undefined;
   const label = opposite && DOCUMENT_TYPES[opposite][direction]?.label;
   return label ? `issue a ${label.toLowerCase()} instead` : undefined;
+}
+
+/** Lines whose total with tax is zero: nothing is owed either way. */
+function zeroTotal(): DocumentError {
+  return { code: "DOCUMENT_EMPTY", message: "The total comes to zero, so there is nothing to approve" };
 }
 
 /** A total on the wrong side for the document's kind: a negative invoice is a credit note. */

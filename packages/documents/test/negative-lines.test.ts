@@ -5,7 +5,7 @@
 
 import { describe, expect, it } from "vitest";
 import { checkInvariants, trialBalance, type SetupCommand } from "@flexy/ledger";
-import type { DocumentResult, MoneyResult } from "../src";
+import { allocate, type DocumentResult, type MoneyResult } from "../src";
 import { A, MICHAEL, US } from "../../ledger/test/fixtures";
 import { ACME, AP, CONSULT, DISCOUNTS, PAPERCO, world } from "./world";
 
@@ -143,6 +143,69 @@ describe("a document whose total has the wrong sign for its kind never posts (#3
     expect(errors(await w.service.approve(over.documentId, 1, MICHAEL)).map((e) => e[0])).toEqual(["TOTAL_WRONG_SIGN"]);
     const nil = saved(await w.draft("invoice", "sales", { lines: [{ itemId: CONSULT, quantity: "1" }, lineOf("Discount", "-1", "125.00")] }));
     expect(errors(await w.service.approve(nil.documentId, 1, MICHAEL)).map((e) => e[0])).toEqual(["DOCUMENT_EMPTY"]);
+  });
+
+  it("a quote or purchase order with a negative total is refused too: it could never become an invoice or a bill", async () => {
+    const w = await world();
+    for (const [kind, direction, message] of [["quote", "sales", "A quote can't have a negative total"], ["order", "purchase", "A purchase order can't have a negative total"]] as const) {
+      const d = saved(await w.draft(kind, direction, { lines: [lineOf("Work", "1", "100.00"), lineOf("Credit", "-1", "250.00")] }));
+      expect(errors(await w.service.approve(d.documentId, 1, MICHAEL))).toEqual([["TOTAL_WRONG_SIGN", "lines", message]]);
+      const record = (await w.docs.loadDocument(d.documentId))!;
+      expect([record.status, record.number]).toEqual(["draft", undefined]);
+    }
+    // A negative line is still fine while the total stays positive.
+    const ok = saved(await w.draft("quote", "sales", { lines: [lineOf("Work", "1", "100.00"), lineOf("Discount", "-1", "25.00")] }));
+    expect(saved(await w.service.approve(ok.documentId, 1, MICHAEL)).record.number).toBe("QU-000001");
+  });
+
+  it("lines that net to zero before tax still owe the tax; a total of zero says so", async () => {
+    const w = await taxed();
+    const inv = await approved(w, [lineOf("Work", "1", "100.00", "SALES"), lineOf("Last month's refund", "-1", "100.00", "EXEMPT")]);
+    expect(inv.version.subtotal).toBe(0n);
+    expect(inv.lines[0]).toEqual([A.receivables, 825n]);
+    const cash = saved(await w.draft("cash", "sales", {
+      header: { entityId: US, documentDate: "2026-12-03", bankAccountId: A.cash },
+      lines: [lineOf("Work", "1", "100.00", "SALES"), lineOf("Last month's refund", "-1", "100.00", "EXEMPT")],
+    }));
+    const received = saved(await w.service.approve(cash.documentId, 1, MICHAEL));
+    expect(w.store.journal(received.record.journalIds[0]!)!.lines[0]).toMatchObject({ accountId: A.cash, functionalAmount: 825n });
+    tiesOut(w);
+    const zero = [["DOCUMENT_EMPTY", undefined, "The total comes to zero, so there is nothing to approve"]];
+    const nil = saved(await w.draft("invoice", "sales", { lines: [lineOf("Work", "1", "100.00"), lineOf("Back", "-1", "100.00")] }));
+    expect(errors(await w.service.approve(nil.documentId, 1, MICHAEL))).toEqual(zero);
+    const nilCash = saved(await w.draft("cash", "purchase", { header: { entityId: US, documentDate: "2026-12-03", bankAccountId: A.cash }, lines: [lineOf("Paper", "1", "0.00")] }));
+    expect(errors(await w.service.approve(nilCash.documentId, 1, MICHAEL))).toEqual(zero);
+  });
+
+  it("tax-inclusive prices over lines of both signs: each line's base is its exact share rounded to the nearest cent", async () => {
+    const w = await taxed();
+    // 10.01 - 3.33 + 7.77 = 14.45 with tax; 13.35 before it. The exact shares are 9.2479, -3.0765 and 7.1786.
+    const inv = await approved(w, [lineOf("A", "1", "10.01", "SALES"), lineOf("B", "-1", "3.33", "SALES"), lineOf("C", "1", "7.77", "SALES")], "inclusive");
+    expect(inv.lines.filter(([a]) => a === A.software).map(([, v]) => v)).toEqual([-925n, 308n, -718n]);
+    expect(net(w, TAX)).toBe(-110n);
+    tiesOut(w);
+  });
+
+  it("allocate: each part is its exact share rounded down or up, and the largest fractions are the ones rounded up, whatever the signs", () => {
+    let seed = 42n;
+    const next = (n: bigint) => { seed = (seed * 6364136223846793005n + 1442695040888963407n) % (1n << 64n); return (seed >> 33n) % n; };
+    const floorDiv = (a: bigint, b: bigint) => (a % b < 0n ? a / b - 1n : a / b);
+    for (let round = 0; round < 400; round++) {
+      const weights = Array.from({ length: Number(next(5n)) + 1 }, () => next(20001n) - 10000n);
+      const total = next(200001n) - 100000n;
+      const sum = weights.reduce((t, w) => t + w, 0n);
+      if (sum === 0n) continue;
+      const parts = allocate(total, weights);
+      expect(parts.reduce((t, p) => t + p, 0n)).toBe(total);
+      // Exact share i is num_i / den, with den > 0.
+      const den = sum < 0n ? -sum : sum;
+      const nums = weights.map((w) => (sum < 0n ? -total * w : total * w));
+      const shares = nums.map((n, i) => ({ up: parts[i]! - floorDiv(n, den), frac: n - floorDiv(n, den) * den }));
+      for (const a of shares) {
+        expect([weights, total, a.up === 0n || (a.up === 1n && a.frac > 0n)]).toEqual([weights, total, true]);
+        for (const b of shares) if (a.up === 1n && b.up === 0n) expect([weights, total, a.frac >= b.frac]).toEqual([weights, total, true]);
+      }
+    }
   });
 
   it("tax can't turn a total around: a taxed negative total is refused, not posted as a credit", async () => {
