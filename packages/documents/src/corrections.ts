@@ -43,7 +43,7 @@ export type PreparedCorrection =
 const refused = (e: DocumentError): { result: DocumentResult } => ({ result: { status: "refused", errors: [e] } });
 
 export async function prepareCorrection(
-  store: DocumentStore, req: SaveDraftRequest, at: string, realizedFxAccountId: Id | undefined,
+  store: DocumentStore, req: SaveDraftRequest, at: string,
 ): Promise<PreparedCorrection> {
   if (!req.documentId) return refused({ code: "DOCUMENT_UNKNOWN", message: "Name the document to correct", field: "documentId" });
   const record = await store.loadDocument(req.documentId);
@@ -186,7 +186,7 @@ export async function prepareCorrection(
   for (const [i, { st, amount }] of reapply.entries()) {
     const other = others.get(st.debitItemId === oldItem.id ? st.creditItemId : st.debitItemId)!;
     const openBefore = target.tx;
-    const r = pair(s, { realizedFxAccountId }, target, other, amount, st.type, laterOf(date, other.item.openedOn),
+    const r = pair(s, target, other, amount, st.type, laterOf(date, other.item.openedOn),
       `correction:${record.id}:${record.eventCount}:${i}`, journals);
     if ("error" in r) return { result: { status: "refused", errors: [r.error] } };
     r.settlement.taxJournal = await moveTaxDue(store, s, target, amount, openBefore, st.type, r.settlement.date, r.settlement.id, journals, taxEntries);

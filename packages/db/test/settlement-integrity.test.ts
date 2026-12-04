@@ -24,7 +24,7 @@ async function settled(o: Org) {
     journals: [
       { entityId: i.uk!, effectiveDate: "2026-12-03", lines: [ar(10000n, d), { accountId: i.software!, amount: -10000n, currency: "EUR" }] },
       { entityId: i.uk!, effectiveDate: "2026-12-03", lines: [{ accountId: i.eurBank!, amount: 10000n, currency: "EUR", rate: "0.8333" }, ar(-10000n, c, { rate: "0.8333" })] },
-      { entityId: i.uk!, effectiveDate: "2026-12-03", type: "settlement", lines: [{ accountId: i.supplies!, amount: 0n, functionalAmount: 17n, partyId: party }, ar(0n, d, { functionalAmount: -17n })] },
+      { entityId: i.uk!, effectiveDate: "2026-12-03", type: "settlement", lines: [{ accountId: i.fx!, amount: 0n, functionalAmount: 17n, partyId: party }, ar(0n, d, { functionalAmount: -17n })] },
       { entityId: i.uk!, effectiveDate: "2026-12-03", lines: [{ accountId: i.supplies!, amount: 500n }, { accountId: i.software!, amount: -500n }] },
     ],
   });

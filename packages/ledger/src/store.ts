@@ -93,6 +93,8 @@ export interface CommitPlan {
   taxReturnIds?: readonly Id[] | undefined;
   /** Settlements the commit releases, loaded under the locks. */
   settlementIds?: readonly Id[] | undefined;
+  /** Open items whose document's accounts the commit reads (documentAccounts). */
+  documentAccountItemIds?: readonly Id[] | undefined;
   /** Number sequences the commit may draw from, per locked document's entity. */
   numberKeys?: readonly string[] | undefined;
 }
@@ -142,6 +144,12 @@ export interface CommitTx extends LedgerSetup {
    * the journal that one reverses in turn.
    */
   settlementsOwning(journalId: Id): readonly Settlement[];
+  /**
+   * The accounts on the lines of the current journals of the document that
+   * opened an item, as committed. Empty when the item has no document.
+   * Answered for the plan's documentAccountItemIds.
+   */
+  documentAccounts(itemId: Id): readonly Id[];
   addSettlement(settlement: Settlement): void;
   addTaxEntry(entry: TaxEntry): void;
   /** The return an entry was filed in, if any. */

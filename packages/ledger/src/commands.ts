@@ -6,7 +6,7 @@
 
 import { canonicalJson, hashOf, sha256Hex, uuidv7 } from "./canonical";
 import type {
-  Account, AuditEntry, FiscalCalendar, FiscalPeriod, ReopenRequest, CommandError, CommandRequest, CommandResult, Id, PeriodStatus, Principal,
+  Account, AuditEntry, Entity, FiscalCalendar, FiscalPeriod, ReopenRequest, CommandError, CommandRequest, CommandResult, Id, PeriodStatus, Principal,
   SetupChange, SetupCommand, TaxCode, TaxComponent,
 } from "./model";
 import { normalizeDecimal, parseDecimal, pow10, RATE_MAX_SCALE, rateProblem } from "./money";
@@ -31,6 +31,7 @@ const ROLE_FOR: Record<SetupCommand["type"], string | null> = {
   "calendar.create": "manage_organization",
   "calendar.addYear": "manage_organization",
   "entity.create": "manage_organization",
+  "entity.update": "manage_organization",
   "layer.create": "manage_organization",
   "book.create": "manage_organization",
   "principal.create": "manage_access",
@@ -409,8 +410,24 @@ function decide(s: LedgerSetup, c: SetupCommand, actorId: Id): Decision | { erro
       if (!s.currency(e.functionalCurrency)) fail("CURRENCY_UNKNOWN", `Unknown currency ${e.functionalCurrency}`, "functionalCurrency");
       if (!s.calendar(e.calendarId)) fail("CALENDAR_UNKNOWN", "No such calendar", "calendarId");
       if (!s.account(e.roundingAccountId)) fail("ACCOUNT_UNKNOWN", "The rounding account doesn't exist", "roundingAccountId");
+      checkRealizedFxAccount(s, e.realizedFxAccountId, fail);
       if (errors.length) return { errors };
       return { changes: [{ kind: "entity", entity: e }], targetType: "entity", targetId: e.id, newValue: e };
+    }
+
+    case "entity.update": {
+      const old = s.entity(c.entityId);
+      if (!old) return { errors: [{ code: "ENTITY_UNKNOWN", message: "No such entity", field: "entityId" }] };
+      if ("roundingAccountId" in c.changes && (!c.changes.roundingAccountId || !s.account(c.changes.roundingAccountId))) {
+        fail("ACCOUNT_UNKNOWN", "The rounding account doesn't exist", "roundingAccountId");
+      }
+      checkRealizedFxAccount(s, c.changes.realizedFxAccountId, fail);
+      if (errors.length) return { errors };
+      const entity: Entity = { ...old, ...c.changes };
+      return {
+        changes: [{ kind: "entity", entity }], targetType: "entity", targetId: old.id,
+        oldValue: pick(old, Object.keys(c.changes)), newValue: pick(entity, Object.keys(c.changes)),
+      };
     }
 
     case "layer.create": {
@@ -671,6 +688,18 @@ function checkComponents(s: LedgerSetup, kind: TaxCode["kind"], components: read
     }
   }
   return errors;
+}
+
+/** The realized currency gain and loss account is an income or expense account that takes postings in money. */
+function checkRealizedFxAccount(
+  s: LedgerSetup, accountId: Id | undefined, fail: (code: CommandError["code"], message: string, field?: string) => void,
+): void {
+  if (accountId === undefined) return;
+  const a = s.account(accountId);
+  if (!a) fail("ACCOUNT_UNKNOWN", "The realized currency gain and loss account doesn't exist", "realizedFxAccountId");
+  else if (a.controlSubledger || a.statistical || (a.type !== "revenue" && a.type !== "expense")) {
+    fail("ACCOUNT_INVALID", "Realized currency gains and losses post to an income or expense account", "realizedFxAccountId");
+  }
 }
 
 function pick<T extends object>(o: T, keys: string[]): Partial<T> {

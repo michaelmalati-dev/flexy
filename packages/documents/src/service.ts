@@ -28,8 +28,6 @@ export function asDraft(e: TaxEntry): TaxEntryDraft {
 
 export interface DocumentServiceOptions {
   now?: () => string;
-  /** Where currency differences post when a correction applies settlements again. */
-  realizedFxAccountId?: Id | undefined;
 }
 
 export class DocumentService {
@@ -97,7 +95,7 @@ export class DocumentService {
   }
 
   private async prepareCorrection(req: SaveDraftRequest) {
-    return prepareCorrection(this.store, req, this.now(), this.options.realizedFxAccountId);
+    return prepareCorrection(this.store, req, this.now());
   }
 
   /** Creates a draft, or saves a new version of one. */

@@ -188,6 +188,16 @@ export class PgLedgerStore implements LedgerStore {
       // Whether a journal is reversed: the ones this commit reverses, and the ones its released settlements own.
       const reversed = await reversedAmong(client, this.orgId, [...new Set([...plan.journalIds,
         ...[...settlements.values()].flatMap((x) => [x.differenceJournalId, x.taxJournalId].filter((id): id is Id => id !== undefined))])]);
+      // The accounts on the document behind each deposit settlement's items (LED-9).
+      const documentAccounts = new Map<Id, Id[]>();
+      if (plan.documentAccountItemIds?.length) {
+        const { rows } = await client.query(
+          `select distinct i.id as item_id, l.account_id
+             from open_item i join document d on d.id = i.document_id and d.org_id = i.org_id
+             join journal_line l on l.journal_id = any(d.journal_ids) and l.org_id = i.org_id
+            where i.org_id = $1 and i.id = any($2::uuid[])`, [this.orgId, plan.documentAccountItemIds]);
+        for (const r of rows) documentAccounts.set(str(r.item_id), [...(documentAccounts.get(str(r.item_id)) ?? []), str(r.account_id)]);
+      }
       // Tax entries a return files, and returns a commit files or pays, read under the entity lock.
       const filedEntries = new Map<Id, Id>();
       const existingEntries = new Set<Id>();
@@ -307,6 +317,7 @@ export class PgLedgerStore implements LedgerStore {
         },
         settlement: (id: Id) => settlements.get(id),
         isReleased: (id: Id) => released.has(id),
+        documentAccounts: (itemId: Id) => documentAccounts.get(itemId) ?? [],
         settlementsOwning: (journalId: Id) => owners.filter((x) => x.differenceJournalId === journalId || x.taxJournalId === journalId),
         addTaxEntry: (e: TaxEntry) => { writes.taxEntries.push(e); existingEntries.add(e.id); entryEntity.set(e.id, e.entityId); },
         filedIn: (entryId: Id) => filedEntries.get(entryId),
@@ -486,12 +497,12 @@ export async function loadSetup(c: SqlClient, orgId: Id): Promise<InMemoryLedger
                             where b.org_id = $1 group by b.id, b.code`)) {
     s.addBook({ id: str(r.id), code: str(r.code), layerIds: r.layers as string[] });
   }
-  for (const r of await q(`select id, code, name, kind, functional_currency, fiscal_calendar_id, rounding_account_id
+  for (const r of await q(`select id, code, name, kind, functional_currency, fiscal_calendar_id, rounding_account_id, realized_fx_account_id
                              from entity where org_id = $1`)) {
     s.addEntity({
       id: str(r.id), code: str(r.code), name: str(r.name), kind: r.kind as never,
       functionalCurrency: str(r.functional_currency), calendarId: str(r.fiscal_calendar_id),
-      roundingAccountId: str(r.rounding_account_id ?? ""),
+      roundingAccountId: str(r.rounding_account_id ?? ""), realizedFxAccountId: opt(r.realized_fx_account_id),
     });
   }
   const rules = new Map<string, Record<string, "required" | "optional" | "not_allowed">>();
@@ -998,10 +1009,14 @@ async function applySetup(c: SqlClient, orgId: Id, change: SetupChange): Promise
     }
     case "entity": {
       const e = change.entity;
-      await c.query(
-        `insert into entity (id, org_id, code, name, kind, functional_currency, fiscal_calendar_id, rounding_account_id)
-         values ($1, $2, $3, $4, $5, $6, $7, $8)`,
-        [e.id, orgId, e.code, e.name, e.kind, e.functionalCurrency, e.calendarId, e.roundingAccountId]);
+      // entity.update changes only the name and the two accounts; the rest is fixed at creation.
+      await own(c, "entity",
+        `insert into entity (id, org_id, code, name, kind, functional_currency, fiscal_calendar_id, rounding_account_id, realized_fx_account_id)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+         on conflict (id) do update set name = excluded.name, rounding_account_id = excluded.rounding_account_id,
+           realized_fx_account_id = excluded.realized_fx_account_id
+         where entity.org_id = excluded.org_id`,
+        [e.id, orgId, e.code, e.name, e.kind, e.functionalCurrency, e.calendarId, e.roundingAccountId, e.realizedFxAccountId ?? null]);
       return;
     }
     case "layer":

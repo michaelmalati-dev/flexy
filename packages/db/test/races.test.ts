@@ -13,7 +13,7 @@ import { DATABASE_URL, newOrg, scratchDatabase, type Org } from "./support";
 type Ids = Record<"ap" | "acme" | "paperco" | "transit" | "cardTransit" | "fx" | "deposits", string>;
 
 async function world(o: Org, pool: SqlPool) {
-  const ids: Ids = { ap: randomUUID(), acme: randomUUID(), paperco: randomUUID(), transit: randomUUID(), cardTransit: randomUUID(), fx: randomUUID(), deposits: randomUUID() };
+  const ids: Ids = { ap: randomUUID(), acme: randomUUID(), paperco: randomUUID(), transit: randomUUID(), cardTransit: randomUUID(), fx: o.ids.fx!, deposits: randomUUID() };
   let n = 0;
   const run = async (command: SetupCommand) => {
     const r = await o.commands.execute({ key: `races-${n++}`, principalId: o.ids.michael!, command });
@@ -24,13 +24,12 @@ async function world(o: Org, pool: SqlPool) {
   await acct(ids.ap, "2000", "liability", { controlSubledger: "payables" });
   await acct(ids.transit, "1050", "asset", { controlSubledger: "payments_in_transit" });
   await acct(ids.cardTransit, "1060", "asset", { controlSubledger: "receipts_in_transit" });
-  await acct(ids.fx, "7900", "expense");
   await acct(ids.deposits, "2300", "liability", { controlSubledger: "customer_deposits" });
   await run({ type: "party.create", party: { id: ids.acme, name: "Acme Corp", roles: [{ role: "customer", controlAccountId: o.ids.receivables!, termsDays: 30 }] } });
   await run({ type: "party.create", party: { id: ids.paperco, name: "PaperCo", roles: [{ role: "supplier", controlAccountId: ids.ap, termsDays: 15 }] } });
   const docs = new PgDocumentStore(pool, o.orgId);
-  const service = new DocumentService(docs, o.engine, { now: () => "2026-12-03T20:00:00.000Z", realizedFxAccountId: ids.fx });
-  const payments = new PaymentService(docs, o.engine, { realizedFxAccountId: ids.fx });
+  const service = new DocumentService(docs, o.engine, { now: () => "2026-12-03T20:00:00.000Z" });
+  const payments = new PaymentService(docs, o.engine);
   const money = (key: string, direction: "in" | "out", via: string, amount: string, applications: { itemId: string; amount: string }[] = []) => payments.record({
     key, principalId: o.ids.michael!, entityId: o.ids.us!, partyId: direction === "in" ? ids.acme : ids.paperco, role: direction === "in" ? "customer" : "supplier",
     direction, date: "2026-12-05", currency: "USD", amount, via: { accountId: via }, applications,

@@ -229,6 +229,11 @@ export class InMemoryLedgerStore implements LedgerStore {
   settlementsOwning(journalId: Id): readonly Settlement[] {
     return this.allSettlements().filter((x) => x.differenceJournalId === journalId || x.taxJournalId === journalId);
   }
+  documentAccounts(itemId: Id): readonly Id[] {
+    const documentId = this.openItemMap.get(itemId)?.documentId;
+    const journalIds = documentId ? this.docStates.get(documentId)?.journalIds ?? [] : [];
+    return [...new Set(journalIds.flatMap((id) => this.journal(id)?.lines.map((l) => l.accountId) ?? []))];
+  }
   allSettlements(): readonly Settlement[] { return this.settlementOrder.map((id) => this.settlementMap.get(id)!); }
   allOpenItems(): readonly OpenItem[] { return [...this.openItemMap.values()]; }
   text(digest: string): { salt: string; body: string } | undefined { return this.texts.get(digest); }

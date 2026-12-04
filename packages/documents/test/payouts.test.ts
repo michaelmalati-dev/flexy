@@ -5,8 +5,8 @@
 import { describe, expect, it } from "vitest";
 import { checkInvariants, trialBalance } from "@flexy/ledger";
 import type { DocumentResult, MoneyResult } from "../src";
-import { A, BOT, MICHAEL, US } from "../../ledger/test/fixtures";
-import { ACME, AP, BOTH, FEES, RECEIPTS_TRANSIT, world } from "./world";
+import { A, BOT, MICHAEL, UK, US } from "../../ledger/test/fixtures";
+import { ACME, AP, BOTH, FEES, FX, RECEIPTS_TRANSIT, world } from "./world";
 
 type World = Awaited<ReturnType<typeof world>>;
 const show = (x: unknown) => JSON.stringify(x, (_, v) => (typeof v === "bigint" ? String(v) : v));
@@ -131,5 +131,86 @@ describe("netting (DOC-2)", () => {
     const ai = await w.payments.netting({ ...req, key: "n5", principalId: BOT, payables: [{ itemId: bill.item, amount: "500.00" }] });
     expect(ai.status).toBe("proposed");
     tiesOut(w);
+  });
+});
+
+describe("a chargeback on a foreign-currency receipt (#36 L5; LED-9, BNK-8)", () => {
+  const netUk = (w: World, accountId: string): bigint => {
+    const r = trialBalance(w.store, { entityIds: [UK] }).find((x) => x.accountId === accountId);
+    return r ? r.debit - r.credit : 0n;
+  };
+  /** A EUR 1,000.00 invoice in the UK entity, dated Dec 3 (0.8350): GBP 835.00. */
+  async function eurInvoice(w: World) {
+    const d = saved(await w.draft("invoice", "sales", { header: { entityId: UK, partyId: ACME, documentDate: "2026-12-03", currency: "EUR" }, lines: [{ accountId: A.software, description: "Order", quantity: "1", unitPrice: "1000.00" }] }));
+    saved(await w.service.approve(d.documentId, 1, MICHAEL));
+    return (await w.docs.openItemsFor(d.documentId))[0]!.item.id;
+  }
+  /** The EUR 1,000.00 card receipt on Dec 5; the processor holds GBP 833.30 for it. */
+  const eurCard = (w: World, item: string, via: { accountId: string; amount?: string }) => w.payments.record({
+    key: "card", principalId: MICHAEL, entityId: UK, partyId: ACME, role: "customer", direction: "in", date: "2026-12-05", currency: "EUR", amount: "1000.00",
+    via, applications: [{ itemId: item, amount: "1000.00" }],
+  });
+  const ukTiesOut = (w: World) => {
+    for (const accountId of [A.receivables, RECEIPTS_TRANSIT, "acct-1061"]) {
+      const open = w.store.allOpenItems().filter((i) => i.controlAccountId === accountId && i.entityId === UK).reduce((t, i) => t + w.store.itemBalance(i.id).functional, 0n);
+      expect([accountId, open]).toEqual([accountId, netUk(w, accountId)]);
+    }
+    expect(checkInvariants(w.store)).toEqual([]);
+  };
+
+  it("takes back what the processor held, at the receipt's own rate: the receipt ends at nil in both currencies and the payout nets to nil", async () => {
+    const w = await world();
+    const item = await eurInvoice(w);
+    const r = posted(await eurCard(w, item, { accountId: RECEIPTS_TRANSIT, amount: "833.30" }));
+    expect(netUk(w, FX)).toBe(170n);
+    const cb = posted(await w.payments.chargeback({ key: "cb", principalId: MICHAEL, receiptItemId: r.itemIds[0]!, transitAccountId: RECEIPTS_TRANSIT, date: "2026-12-20" }));
+    expect(w.store.itemBalance(r.itemIds[0]!)).toEqual({ tx: 0n, functional: 0n });
+    expect(w.store.itemBalance(item)).toEqual({ tx: 100000n, functional: 83500n });
+    // The chargeback sits in transit in the processor's currency, like the receipt it cancels.
+    expect(w.store.allOpenItems().find((i) => i.id === cb.itemIds[0])!.currency).toBe("GBP");
+    expect(w.store.itemBalance(cb.itemIds[0]!)).toEqual({ tx: -83330n, functional: -83330n });
+    expect([netUk(w, FX), netUk(w, RECEIPTS_TRANSIT), netUk(w, A.receivables)]).toEqual([0n, 0n, 83500n]);
+    posted(await w.payments.payout({ key: "po", principalId: MICHAEL, entityId: UK, itemIds: [r.itemIds[1]!, cb.itemIds[0]!], bankAccountId: A.cash, bankAmount: "0.00", date: "2026-12-21" }));
+    ukTiesOut(w);
+  });
+
+  it("posts the gap as a realized difference when the processor takes back another amount", async () => {
+    const w = await world();
+    const item = await eurInvoice(w);
+    const r = posted(await eurCard(w, item, { accountId: RECEIPTS_TRANSIT, amount: "833.30" }));
+    const cb = posted(await w.payments.chargeback({ key: "cb", principalId: MICHAEL, receiptItemId: r.itemIds[0]!, transitAccountId: RECEIPTS_TRANSIT, transitAmount: "840.00", date: "2026-12-20", fee: "15.00", feeAccountId: FEES }));
+    expect(w.store.itemBalance(r.itemIds[0]!)).toEqual({ tx: 0n, functional: 0n });
+    expect(w.store.itemBalance(cb.itemIds[0]!)).toEqual({ tx: -84000n, functional: -84000n });
+    // The fee is the processor's too, in its currency.
+    expect([w.store.allOpenItems().find((i) => i.id === cb.itemIds[1])!.currency, w.store.itemBalance(cb.itemIds[1]!).tx]).toEqual(["GBP", -1500n]);
+    // 840.00 taken back for a receipt worth 833.30: a 6.70 loss.
+    expect([netUk(w, FX), netUk(w, RECEIPTS_TRANSIT)]).toEqual([670n, -2170n]);
+    ukTiesOut(w);
+  });
+
+  it("in a euro in-transit account, posts the receipt's line at the receipt's rate and the rate gap to the entity's account (the review's case)", async () => {
+    const w = await world();
+    expect((await w.cmd({ type: "account.create", account: { id: "acct-1061", code: "1061", name: "Euro receipts in transit", type: "asset", statistical: false, activeFrom: "2020-01-01", dimensionRules: {}, controlSubledger: "receipts_in_transit", fixedCurrency: "EUR" } })).status).toBe("done");
+    const item = await eurInvoice(w);
+    // Received Dec 5 at the day's 0.8350 (GBP 835.00); charged back Dec 20 at 0.8333 (GBP 833.30).
+    const r = posted(await eurCard(w, item, { accountId: "acct-1061" }));
+    // A stated amount makes no sense when the account is in the receipt's currency.
+    expect(codes(await w.payments.chargeback({ key: "cb2", principalId: MICHAEL, receiptItemId: r.itemIds[0]!, transitAccountId: "acct-1061", transitAmount: "1.00", date: "2026-12-20" }))).toEqual(["AMOUNT_INVALID"]);
+    const cb = posted(await w.payments.chargeback({ key: "cb", principalId: MICHAEL, receiptItemId: r.itemIds[0]!, transitAccountId: "acct-1061", date: "2026-12-20" }));
+    expect(w.store.itemBalance(r.itemIds[0]!)).toEqual({ tx: 0n, functional: 0n });
+    expect(w.store.itemBalance(cb.itemIds[0]!)).toEqual({ tx: -100000n, functional: -83330n });
+    expect(byAccount(w, cb.journalIds.at(-1)!)).toEqual({ [A.receivables]: "Dr 83500", "acct-1061": "Cr 83330", [FX]: "Cr 170" });
+    ukTiesOut(w);
+  });
+
+  it("refuses with a code when a gap arises and the entity has no realized currency account", async () => {
+    const w = await world();
+    const item = await eurInvoice(w);
+    // Paid at the invoice's own rate, so only the chargeback needs the account.
+    const r = posted(await eurCard(w, item, { accountId: RECEIPTS_TRANSIT, amount: "835.00" }));
+    expect((await w.cmd({ type: "entity.update", entityId: UK, changes: { realizedFxAccountId: undefined } })).status).toBe("done");
+    expect(codes(await w.payments.chargeback({ key: "cb", principalId: MICHAEL, receiptItemId: r.itemIds[0]!, transitAccountId: RECEIPTS_TRANSIT, transitAmount: "840.00", date: "2026-12-20" }))).toEqual(["REALIZED_FX_ACCOUNT_MISSING"]);
+    posted(await w.payments.chargeback({ key: "cb-same", principalId: MICHAEL, receiptItemId: r.itemIds[0]!, transitAccountId: RECEIPTS_TRANSIT, date: "2026-12-20" }));
+    expect(w.store.itemBalance(r.itemIds[0]!)).toEqual({ tx: 0n, functional: 0n });
   });
 });

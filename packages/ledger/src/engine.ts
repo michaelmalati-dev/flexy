@@ -260,6 +260,7 @@ export class PostingEngine {
         ...settlements.flatMap((x) => [x.debitItemId, x.creditItemId]),
       ])].sort(),
       settlementIds: settlements.flatMap((x) => (x.releasesSettlementId ? [x.releasesSettlementId] : [])),
+      documentAccountItemIds: [...new Set(settlements.flatMap((x) => (x.type === "deposit" && x.differenceJournal !== undefined ? [x.debitItemId, x.creditItemId] : [])))].sort(),
       taxEntryIds: request.taxReturn?.action === "file" ? [...request.taxReturn.taxReturn.entryIds, ...(request.taxReturn.taxReturn.reportedEntryIds ?? [])] : [],
       taxReturnIds: request.taxReturn ? [request.taxReturn.action === "file" ? request.taxReturn.taxReturn.id : request.taxReturn.returnId] : [],
     };
@@ -304,6 +305,7 @@ export class PostingEngine {
         recheck.push(...checkOwnedJournalReversals(tx, snapshot, settlements));
         recheck.push(...checkSettlements(tx, snapshot, settlements, opened));
         recheck.push(...checkSettlementValues(tx, snapshot, settlements, opened));
+        recheck.push(...checkDifferenceAccounts(tx, snapshot, settlements));
         recheck.push(...checkItemsPastZero(tx, snapshot, settlements, opened));
         recheck.push(...checkTaxEntries(snapshot, request.taxEntries ?? []));
         const tr = request.taxReturn;
@@ -1119,6 +1121,50 @@ function checkSettlementValues(
     if (itemLine.functionalAmount !== diff) bad("SETTLEMENT_DIFFERENCE_INVALID", `The currency difference on this settlement is ${diff}, not ${itemLine.functionalAmount}`);
     working.set(itemLine.subledgerRecordId!, { tx: target.tx, functional: target.functional + itemLine.functionalAmount });
     return move();
+  });
+  return errors;
+}
+
+/**
+ * Under the locks: where a settlement's currency difference posts is set up,
+ * not chosen by the caller (LED-9). It posts to the entity's realized
+ * currency gain and loss account; an entity without one can't settle at a
+ * difference. A deposit application may instead adjust one of the target
+ * document's own income or expense accounts: a deposit paid before the
+ * document keeps its own rate, and the gap belongs to the document's income
+ * (decision 5).
+ */
+function checkDifferenceAccounts(tx: CommitTx, snapshot: Snapshot, settlements: readonly SettlementDraft[]): LedgerError[] {
+  const errors: LedgerError[] = [];
+  settlements.forEach((st, i) => {
+    if (st.releasesSettlementId || st.differenceJournal === undefined) return;
+    const own = snapshot.journals[st.differenceJournal]?.lines.filter((l) => l.engineLine === undefined) ?? [];
+    const itemLine = own.find((l) => l.subledgerRecordId !== undefined);
+    const gain = own.find((l) => l.subledgerRecordId === undefined);
+    if (!itemLine || !gain) return; // not a settlement journal's shape: refused in validation
+    const fx = tx.entity(st.entityId)?.realizedFxAccountId;
+    if (gain.accountId === fx) return;
+    if (st.type === "deposit") {
+      const onDocument = tx.documentAccounts(itemLine.subledgerRecordId!).some((id) => {
+        const a = tx.account(id);
+        return id === gain.accountId && a !== undefined && !a.controlSubledger && (a.type === "revenue" || a.type === "expense");
+      });
+      if (onDocument) return;
+      errors.push({
+        code: "SETTLEMENT_DIFFERENCE_INVALID", field: `settlements.${i}`,
+        message: "A deposit's rate difference posts to one of the document's own income or expense accounts, or to the entity's realized currency gain and loss account",
+      });
+    } else if (fx === undefined) {
+      errors.push({
+        code: "REALIZED_FX_ACCOUNT_MISSING", field: `settlements.${i}`,
+        message: "This settlement has a currency difference, and the entity has no realized currency gain and loss account; set one on the entity",
+      });
+    } else {
+      errors.push({
+        code: "SETTLEMENT_DIFFERENCE_INVALID", field: `settlements.${i}`,
+        message: "A currency difference posts to the entity's realized currency gain and loss account",
+      });
+    }
   });
   return errors;
 }

@@ -36,6 +36,7 @@ export const A = {
   rent: "acct-6100",
   supplies: "acct-6200",
   software: "acct-6300",
+  realizedFx: "acct-7900",
   rounding: "acct-7999",
   retired: "acct-8000",
   locked: "acct-8100",
@@ -63,8 +64,8 @@ export function setup(options: { withFunds?: boolean } = {}) {
     .addLayer({ id: TAXADJ, code: "TAX", kind: "adjustment" })
     .addBook({ id: "book-gaap", code: "GAAP", layerIds: [BASE] })
     .addBook({ id: "book-tax", code: "TAX", layerIds: [BASE, TAXADJ] })
-    .addEntity({ id: US, code: "US", name: "US Co", kind: "legal", functionalCurrency: "USD", calendarId: CAL, roundingAccountId: A.rounding })
-    .addEntity({ id: UK, code: "UK", name: "UK Ltd", kind: "legal", functionalCurrency: "GBP", calendarId: CAL, roundingAccountId: A.rounding })
+    .addEntity({ id: US, code: "US", name: "US Co", kind: "legal", functionalCurrency: "USD", calendarId: CAL, roundingAccountId: A.rounding, realizedFxAccountId: A.realizedFx })
+    .addEntity({ id: UK, code: "UK", name: "UK Ltd", kind: "legal", functionalCurrency: "GBP", calendarId: CAL, roundingAccountId: A.rounding, realizedFxAccountId: A.realizedFx })
     .addPrincipal({ id: MICHAEL, kind: "person", name: "Michael", roles: ["soft_close", "admin"] })
     .addPrincipal({ id: CLERK, kind: "person", name: "Clerk", roles: [] })
     .addPrincipal({ id: CONTROLLER, kind: "person", name: "Controller", roles: [] })
@@ -104,6 +105,7 @@ export function setup(options: { withFunds?: boolean } = {}) {
     .addAccount(account(A.rent, "6100", "Rent", "expense", { parentId: A.expenses, dimensionRules: { [DEPT]: "required" } }))
     .addAccount(account(A.supplies, "6200", "Office supplies", "expense", { parentId: A.expenses }))
     .addAccount(account(A.software, "6300", "Software", "expense", { parentId: A.expenses }))
+    .addAccount(account(A.realizedFx, "7900", "Realized currency gains and losses", "expense"))
     .addAccount(account(A.rounding, "7999", "Currency rounding", "expense"))
     .addAccount(account(A.retired, "8000", "Retired account", "expense", { activeTo: "2025-12-31" }))
     .addAccount(account(A.locked, "8100", "Locked account", "expense", { lockedFrom: "2026-12-01" }))
