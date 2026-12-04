@@ -91,9 +91,12 @@ export interface Account {
   dimensionRules: Readonly<Record<Id, DimensionRule>>;
   /**
    * Whether a foreign-currency balance on the account revalues at period
-   * end (LED-9). Advances and non-refundable deposits are not monetary; a
-   * refundable deposit, money in transit, receivables, payables and claims
-   * are. Unset reads as that default (isMonetary); account.create sets it.
+   * end (LED-9), when someone set it on purpose. Unset, the account's kind
+   * decides (isMonetary): cash and bank, receivables, payables, loans and
+   * notes, accrued liabilities, money in transit and refundable deposits are
+   * monetary; fixed assets, inventory, prepaid expenses, deferred revenue,
+   * intangibles, equity, advances and non-refundable deposits are not; an
+   * account its kind doesn't decide isn't, and runs report its balances.
    */
   monetary?: boolean | undefined;
   version: number;

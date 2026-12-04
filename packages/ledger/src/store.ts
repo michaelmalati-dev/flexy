@@ -77,11 +77,11 @@ export interface BalanceRow {
 /**
  * What a revaluation run reads (LED-9): the open items on its accounts, in a
  * currency other than the entity's, with something still open in their own
- * currency as of the period end, and what names each by then. Lines and
- * settlements dated later are left out, and so are the journals of the job's
- * own runs for the same entity and period (and their reversals, which carry
- * the same source), so a run reads the same however far an earlier run of
- * the period got.
+ * currency as of the period end, and what names each by then, in the base
+ * book layer. Lines and settlements dated later are left out, and so are the
+ * journals of the job's own runs for the same entity and period (and their
+ * reversals, which carry the same source), so a run reads the same however
+ * far an earlier run of the period got.
  */
 export interface RevaluationRead {
   /** The entity's last journal sequence number in the same snapshot. */
@@ -269,6 +269,12 @@ export interface LedgerStore {
   loadRevaluationRun(id: Id): Promise<RevaluationRun | undefined>;
   /** What a revaluation run reads, in one snapshot (RevaluationRead). `runId` isn't used. */
   loadRevaluationRead(scope: RevaluationScope): Promise<RevaluationRead>;
+  /**
+   * Balances in a currency other than the entity's on the date, per account,
+   * book layer and currency, for these accounts: what a revaluation run
+   * reports it left alone (LED-9). Balances at nil in both currencies are left out.
+   */
+  loadForeignBalances(entityId: Id, accountIds: readonly Id[], asOf: IsoDate): Promise<{ accountId: Id; layerId: Id; currency: string; tx: bigint; functional: bigint }[]>;
   /**
    * Runs `work` as one transaction: the organization lock in shared mode,
    * then every entity chain in the plan, held to the end (LED-14). If `work`

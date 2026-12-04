@@ -234,6 +234,21 @@ export class InMemoryLedgerStore implements LedgerStore {
   async loadRevaluationRuns(job: RevaluationJob, entityId: Id, periodId: Id) { return structuredClone(this.runsOf({ job, entityId, periodId })); }
   async loadRevaluationRun(id: Id) { const r = this.runs.find((x) => x.id === id); return r && structuredClone(r); }
   async loadRevaluationRead(scope: RevaluationScope) { return this.revaluationReadNow(scope); }
+  async loadForeignBalances(entityId: Id, accountIds: readonly Id[], asOf: IsoDate) {
+    const currency = this.entity(entityId)?.functionalCurrency;
+    const wanted = new Set(accountIds);
+    const sums = new Map<string, { accountId: Id; layerId: Id; currency: string; tx: bigint; functional: bigint }>();
+    for (const j of this.allJournals()) {
+      if (j.entityId !== entityId || j.effectiveDate > asOf) continue;
+      for (const l of j.lines) {
+        if (!wanted.has(l.accountId) || l.txCurrency === currency) continue;
+        const key = `${l.accountId}|${j.layerId}|${l.txCurrency}`;
+        const b = sums.get(key) ?? { accountId: l.accountId, layerId: j.layerId, currency: l.txCurrency, tx: 0n, functional: 0n };
+        sums.set(key, { ...b, tx: b.tx + l.txAmount, functional: b.functional + l.functionalAmount });
+      }
+    }
+    return [...sums.values()].filter((b) => b.tx !== 0n || b.functional !== 0n);
+  }
 
   // ---- synchronous reads, for tests and the checker ----
 
@@ -314,7 +329,8 @@ export class InMemoryLedgerStore implements LedgerStore {
     const own = new Set(this.runsOf(scope).map((r) => r.id));
     const sums = new Map<string, { itemId: Id; dimensions: Readonly<Record<Id, Id>>; tx: bigint; functional: bigint; moves: boolean }>();
     for (const j of this.allJournals()) {
-      if (j.entityId !== scope.entityId || j.effectiveDate > scope.asOf) continue;
+      // The base layer only: an adjustment layer's lines are reported, not revalued into the base.
+      if (j.entityId !== scope.entityId || j.effectiveDate > scope.asOf || j.layerId !== this.baseLayerId()) continue;
       if (j.source.type === scope.job && j.source.id !== undefined && own.has(j.source.id)) continue;
       for (const l of j.lines) {
         if (!l.subledgerRecordId || !candidates.has(l.subledgerRecordId)) continue;

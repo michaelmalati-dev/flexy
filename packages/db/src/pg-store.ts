@@ -85,6 +85,21 @@ export class PgLedgerStore implements LedgerStore {
     return this.withClient((c) => loadRevaluationRead(c, this.orgId, scope));
   }
 
+  /** Foreign-currency balances per account, layer and currency on a date: what a run reports it left alone. */
+  async loadForeignBalances(entityId: Id, accountIds: readonly Id[], asOf: string): Promise<{ accountId: Id; layerId: Id; currency: string; tx: bigint; functional: bigint }[]> {
+    if (!accountIds.length) return [];
+    return this.withClient(async (c) => {
+      const { rows } = await c.query(
+        `select l.account_id, l.book_layer_id, l.tx_currency, sum(l.tx_amount)::text as tx, sum(l.functional_amount)::text as fn
+           from journal_line l join entity e on e.id = l.entity_id and e.org_id = l.org_id
+          where l.org_id = $1 and l.entity_id = $2 and l.account_id = any($3::uuid[]) and l.effective_date <= $4
+            and l.tx_currency <> e.functional_currency
+          group by l.account_id, l.book_layer_id, l.tx_currency
+         having sum(l.tx_amount) <> 0 or sum(l.functional_amount) <> 0`, [this.orgId, entityId, [...accountIds], asOf]);
+      return rows.map((r) => ({ accountId: str(r.account_id), layerId: str(r.book_layer_id), currency: str(r.tx_currency).trim(), tx: big(r.tx), functional: big(r.fn) }));
+    });
+  }
+
   /** Every audit entry, for the audit-chain verifier. */
   async loadAuditEntries(): Promise<AuditEntry[]> {
     return this.withClient((c) => loadAudit(c, this.orgId, "", []));
@@ -669,7 +684,7 @@ export async function loadSetup(c: SqlClient, orgId: Id): Promise<InMemoryLedger
     rules.set(str(r.account_id), m);
   }
   for (const r of await q(`select a.id, a.code, a.name, a.account_type, a.parent_id, a.control_subledger, a.fixed_currency,
-                                  a.statistical, a.monetary, a.detail_type, a.active_from::text, a.active_to::text, a.locked_from::text, a.version,
+                                  a.statistical, a.monetary, a.monetary_chosen, a.detail_type, a.active_from::text, a.active_to::text, a.locked_from::text, a.version,
                                   (select json_agg(e.entity_id) from account_entity e where e.org_id = a.org_id and e.account_id = a.id) as entity_ids
                              from account a where a.org_id = $1`)) {
     s.addAccount({
@@ -677,7 +692,8 @@ export async function loadSetup(c: SqlClient, orgId: Id): Promise<InMemoryLedger
       detailType: opt(r.detail_type), parentId: opt(r.parent_id), controlSubledger: opt(r.control_subledger), fixedCurrency: opt(r.fixed_currency),
       statistical: r.statistical === true, activeFrom: str(r.active_from), activeTo: opt(r.active_to),
       lockedFrom: opt(r.locked_from), entityIds: (r.entity_ids as string[] | null) ?? undefined,
-      dimensionRules: rules.get(str(r.id)) ?? {}, monetary: r.monetary === true, version: Number(r.version),
+      // The flag as someone set it; unset, the account's kind decides (isMonetary).
+      dimensionRules: rules.get(str(r.id)) ?? {}, monetary: r.monetary_chosen === true ? r.monetary === true : undefined, version: Number(r.version),
     });
   }
   for (const r of await q(`select id, code, name, balancing, balancing_from::text, due_from_account_id, due_to_account_id
@@ -1123,15 +1139,16 @@ async function applySetup(c: SqlClient, orgId: Id, change: SetupChange): Promise
     case "account": {
       const a = change.account;
       await own(c, "account", `insert into account (id, org_id, code, name, account_type, detail_type, parent_id, control_subledger,
-                              fixed_currency, statistical, active_from, active_to, locked_from, version, monetary)
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+                              fixed_currency, statistical, active_from, active_to, locked_from, version, monetary, monetary_chosen)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
          on conflict (id) do update set code = excluded.code, name = excluded.name, account_type = excluded.account_type,
            detail_type = excluded.detail_type, parent_id = excluded.parent_id, control_subledger = excluded.control_subledger,
            fixed_currency = excluded.fixed_currency, statistical = excluded.statistical, active_from = excluded.active_from,
-           active_to = excluded.active_to, locked_from = excluded.locked_from, version = excluded.version, monetary = excluded.monetary
+           active_to = excluded.active_to, locked_from = excluded.locked_from, version = excluded.version, monetary = excluded.monetary,
+           monetary_chosen = excluded.monetary_chosen
          where account.org_id = excluded.org_id`,
         [a.id, orgId, a.code, a.name, a.type, a.detailType ?? null, a.parentId ?? null, a.controlSubledger ?? null,
-         a.fixedCurrency ?? null, a.statistical, a.activeFrom, a.activeTo ?? null, a.lockedFrom ?? null, a.version, isMonetary(a)]);
+         a.fixedCurrency ?? null, a.statistical, a.activeFrom, a.activeTo ?? null, a.lockedFrom ?? null, a.version, isMonetary(a), a.monetary !== undefined]);
       await c.query("delete from account_entity where org_id = $1 and account_id = $2", [orgId, a.id]);
       for (const e of a.entityIds ?? []) {
         await c.query("insert into account_entity (org_id, account_id, entity_id) values ($1, $2, $3)", [orgId, a.id, e]);
@@ -1347,6 +1364,7 @@ export async function loadRevaluationRead(c: SqlClient, orgId: Id, scope: Revalu
          join journal j on j.id = l.journal_id and j.org_id = l.org_id
          join open_item i on i.id = l.subledger_record_id and i.org_id = l.org_id
          join entity e on e.id = l.entity_id and e.org_id = l.org_id
+         join book_layer b on b.id = l.book_layer_id and b.org_id = l.org_id and b.kind = 'base'
         where l.org_id = $1 and l.entity_id = $2 and l.account_id = any($3::uuid[]) and l.effective_date <= $4
           and i.currency <> e.functional_currency
           and not (j.source_type = $5 and j.source_id in (select id from own))
