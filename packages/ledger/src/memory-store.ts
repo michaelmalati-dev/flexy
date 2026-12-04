@@ -669,7 +669,7 @@ export class InMemoryLedgerStore implements LedgerStore {
 }
 
 function cacheKey(j: PostedJournal, l: PostedJournal["lines"][number]): string {
-  return [j.entityId, j.layerId, l.accountId, l.dimensionSetId, l.txCurrency, l.unit ?? "", j.periodId].join("|");
+  return [j.entityId, j.layerId, l.accountId, l.dimensionSetId, l.txCurrency, l.unit ?? "", l.quantityScale ?? 0, j.periodId].join("|");
 }
 
 function addToCache(cache: Map<string, BalanceRow>, j: PostedJournal, l: PostedJournal["lines"][number]): void {
@@ -677,7 +677,7 @@ function addToCache(cache: Map<string, BalanceRow>, j: PostedJournal, l: PostedJ
   const key = cacheKey(j, l);
   const row = cache.get(key) ?? {
     entityId: j.entityId, layerId: j.layerId, accountId: l.accountId, dimensionSetId: l.dimensionSetId,
-    txCurrency: l.txCurrency, unit, periodId: j.periodId,
+    txCurrency: l.txCurrency, unit, quantityScale: l.quantityScale ?? 0, periodId: j.periodId,
     txDebit: 0n, txCredit: 0n, functionalDebit: 0n, functionalCredit: 0n,
     reportingDebit: 0n, reportingCredit: 0n, quantity: 0n, lineCount: 0,
   };

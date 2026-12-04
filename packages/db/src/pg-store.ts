@@ -89,14 +89,14 @@ export class PgLedgerStore implements LedgerStore {
         "select id from journal where org_id = $1 order by entity_id, sequence_no", [this.orgId]);
       const journals = await loadJournals(c, this.orgId, ids.map((r) => String(r.id)));
       const { rows } = await c.query(
-        `select entity_id, book_layer_id, account_id, dimension_set_id, tx_currency, unit, period_id,
+        `select entity_id, book_layer_id, account_id, dimension_set_id, tx_currency, unit, quantity_scale, period_id,
                 tx_debit, tx_credit, functional_debit, functional_credit, reporting_debit, reporting_credit,
                 quantity, line_count
            from balance_cache where org_id = $1 and ledger_version = 'actual'`, [this.orgId]);
       const cache: BalanceRow[] = rows.map((r) => ({
         entityId: str(r.entity_id), layerId: str(r.book_layer_id), accountId: str(r.account_id),
         dimensionSetId: str(r.dimension_set_id), txCurrency: str(r.tx_currency), unit: str(r.unit),
-        periodId: str(r.period_id),
+        quantityScale: Number(r.quantity_scale), periodId: str(r.period_id),
         txDebit: big(r.tx_debit), txCredit: big(r.tx_credit),
         functionalDebit: big(r.functional_debit), functionalCredit: big(r.functional_credit),
         reportingDebit: big(r.reporting_debit), reportingCredit: big(r.reporting_credit),
@@ -1017,12 +1017,15 @@ async function insertJournal(c: SqlClient, orgId: Id, j: PostedJournal): Promise
   }
 }
 
-/** Adds the posting's lines to the balance cache inside the same transaction (LED-14). */
+/**
+ * Adds the posting's lines to the balance cache inside the same transaction
+ * (LED-14). A unit's quantities at different scales go in different rows.
+ */
 async function upsertBalances(c: SqlClient, orgId: Id, journals: readonly PostedJournal[]): Promise<void> {
   const rows = new Map<string, { j: PostedJournal; l: PostedLine; v: bigint[] }>();
   for (const j of journals) {
     for (const l of j.lines) {
-      const key = [j.entityId, j.layerId, l.accountId, l.dimensionSetId, l.txCurrency, l.unit ?? "", j.periodId].join("|");
+      const key = [j.entityId, j.layerId, l.accountId, l.dimensionSetId, l.txCurrency, l.unit ?? "", l.quantityScale ?? 0, j.periodId].join("|");
       const r = rows.get(key) ?? { j, l, v: [0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n] };
       const split = (x: bigint) => (x >= 0n ? [x, 0n] : [0n, -x]);
       const [td, tc] = split(l.txAmount);
@@ -1035,11 +1038,11 @@ async function upsertBalances(c: SqlClient, orgId: Id, journals: readonly Posted
   }
   for (const { j, l, v } of rows.values()) {
     await c.query(
-      `insert into balance_cache (org_id, entity_id, book_layer_id, account_id, dimension_set_id, tx_currency, unit, period_id,
+      `insert into balance_cache (org_id, entity_id, book_layer_id, account_id, dimension_set_id, tx_currency, unit, quantity_scale, period_id,
                                   tx_debit, tx_credit, functional_debit, functional_credit, reporting_debit, reporting_credit,
                                   quantity, line_count)
-       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
-       on conflict (org_id, ledger_version, entity_id, book_layer_id, account_id, dimension_set_id, tx_currency, unit, period_id)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+       on conflict (org_id, ledger_version, entity_id, book_layer_id, account_id, dimension_set_id, tx_currency, unit, quantity_scale, period_id)
        do update set tx_debit = balance_cache.tx_debit + excluded.tx_debit,
                      tx_credit = balance_cache.tx_credit + excluded.tx_credit,
                      functional_debit = balance_cache.functional_debit + excluded.functional_debit,
@@ -1048,7 +1051,7 @@ async function upsertBalances(c: SqlClient, orgId: Id, journals: readonly Posted
                      reporting_credit = balance_cache.reporting_credit + excluded.reporting_credit,
                      quantity = balance_cache.quantity + excluded.quantity,
                      line_count = balance_cache.line_count + excluded.line_count`,
-      [orgId, j.entityId, j.layerId, l.accountId, l.dimensionSetId, l.txCurrency, l.unit ?? "", j.periodId,
+      [orgId, j.entityId, j.layerId, l.accountId, l.dimensionSetId, l.txCurrency, l.unit ?? "", l.quantityScale ?? 0, j.periodId,
        ...v.map(String)]);
   }
 }
