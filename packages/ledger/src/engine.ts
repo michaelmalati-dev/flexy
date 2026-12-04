@@ -10,7 +10,7 @@ import type {
   DraftJournal, DraftLine, Id, ItemBalance, JournalType, LedgerError, ErrorCode, OpenItem, SettlementDraft, TaxEntryDraft, PostedJournal, PostedLine, PostingRequest,
   PostingResult, Principal, Proposal, Rate, Snapshot, SnapshotJournal, SnapshotLine,
 } from "./model";
-import { abs, convert, normalizeDecimal, sum } from "./money";
+import { abs, convert, normalizeDecimal, rateProblem, sum } from "./money";
 import { dimensionSetId, isActiveOn } from "./setup";
 import type { CommitPlan, CommitTx, LedgerSetup, LedgerStore } from "./store";
 
@@ -121,11 +121,17 @@ export class PostingEngine {
       return refused({ code: "PROPOSAL_NOT_WAITING", message: "No waiting proposal with that ID" });
     }
     if (approver.kind === "ai_agent") return refused({ code: "AI_PROPOSE_ONLY", message: "An AI agent can never approve" });
+    // Agents' work is released by people (AI-6), not by rules, jobs or apps.
+    if (approver.kind !== "person") return refused({ code: "NOT_AUTHORIZED", message: "Only a person can release a proposal" });
     const proposer = setup.principal(proposal.proposedBy);
     const responsible = new Set([proposal.proposedBy, proposer?.ownerPrincipalId].filter(Boolean));
     if (responsible.has(approver.id)) {
       return refused({ code: "SELF_APPROVAL", message: "The proposer, or an agent's owner, can't approve their own proposal" });
     }
+    // The proposer is authorized again: it may have changed while the proposal waited.
+    if (!proposer) return refused({ code: "PRINCIPAL_UNKNOWN", message: "The proposer no longer exists" });
+    const unauthorized = authorize(proposer);
+    if (unauthorized.length > 0) return { status: "refused", errors: unauthorized };
 
     // Release reruns validation and authorization; it never re-enriches into
     // something different. If the snapshot no longer matches, it goes back.
@@ -238,7 +244,7 @@ export class PostingEngine {
         }
 
         // Repeat every state-dependent check under the locks.
-        const recheck = recheckUnderLock(tx, snapshot);
+        const recheck = recheckUnderLock(tx, snapshot, postedBy);
         // The document must still be where the request found it (invariant 12).
         const doc = ev ? tx.documentState(ev.documentId) : undefined;
         if (ev && (!doc || doc.status !== ev.expect.status || doc.version !== ev.expect.version || doc.eventCount !== ev.expect.eventCount
@@ -390,11 +396,16 @@ function buildSnapshot(s: LedgerSetup, request: PostingRequest): { snapshot: Sna
       if ((line.functionalAmount !== undefined || line.reportingAmount !== undefined) && !STATED_AMOUNT_TYPES.includes(type) && !differenceOnly) {
         lat({ code: "STATED_AMOUNT_NOT_ALLOWED", message: "Only opening, migration and reversal journals may state converted amounts, and settlement journals on lines with no transaction amount" });
       }
-      if (line.rate !== undefined && (txCurrency === functionalCurrency || line.functionalAmount !== undefined || !/^\d+(\.\d+)?$/.test(line.rate) || /^0+(\.0+)?$/.test(line.rate))) {
-        lat({ code: "RATE_INVALID", message: "A stated rate needs a foreign-currency line, a positive decimal, and no stated amount", field: "rate" });
+      // A stated rate must fit the rate columns exactly, or the stored
+      // journal wouldn't hash as posted (LED-2). A bad rate converts nothing.
+      const badRate = line.rate === undefined ? undefined : rateProblem(line.rate);
+      if (line.rate !== undefined && (txCurrency === functionalCurrency || line.functionalAmount !== undefined || badRate)) {
+        lat({ code: "RATE_INVALID", message: badRate ?? "A stated rate needs a foreign-currency line and no stated amount", field: "rate" });
       }
       if (line.functionalAmount !== undefined) {
         functionalAmount = line.functionalAmount;
+      } else if (line.rate !== undefined && badRate) {
+        functionalAmount = 0n;
       } else if (line.rate !== undefined && txCurrency !== functionalCurrency) {
         functionalRate = { from: txCurrency, to: functionalCurrency, date: draft.effectiveDate, type: "contract", rate: normalizeDecimal(line.rate), source: "transaction" };
         functionalAmount = convert(line.amount, txScale, functionalRate.rate, functionalScale);
@@ -679,8 +690,12 @@ function authorize(principal: Principal): LedgerError[] {
 }
 
 /** Step 8's repeat of every check that depends on the state of the ledger. */
-function recheckUnderLock(tx: CommitTx, snapshot: Snapshot): LedgerError[] {
+function recheckUnderLock(tx: CommitTx, snapshot: Snapshot, principalId: Id): LedgerError[] {
   const errors: LedgerError[] = [];
+  // The poster as of now: roles can change between validation and commit.
+  const principal = tx.principal(principalId);
+  if (!principal) errors.push({ code: "PRINCIPAL_UNKNOWN", message: "The poster no longer exists" });
+  else errors.push(...authorize(principal));
   for (const [key, version] of Object.entries(snapshot.setupVersions)) {
     const [kind, id] = key.split(":") as [string, string];
     const now = kind === "account" ? tx.account(id)?.version : tx.dimensionValue(id)?.version;
@@ -693,6 +708,8 @@ function recheckUnderLock(tx: CommitTx, snapshot: Snapshot): LedgerError[] {
       const status = moduleStatus(tx, j.entityId, j.periodId, module, j.layerId);
       if (status === "closed" || status === "not_yet_open") {
         errors.push({ code: "PERIOD_CLOSED", message: `The ${module} period closed while posting`, journal: ji });
+      } else if (status === "soft_closed" && (!principal || principal.kind === "ai_agent" || !principal.roles.includes("soft_close"))) {
+        errors.push({ code: "PERIOD_SOFT_CLOSED", message: `The ${module} period soft-closed while posting`, journal: ji });
       }
     }
     if (j.reversesJournalId && tx.isReversed(j.reversesJournalId)) {

@@ -70,3 +70,24 @@ export function normalizeDecimal(text: string): string {
   const body = scale === 0 ? s : `${s.slice(0, s.length - scale)}.${s.slice(s.length - scale)}`;
   return neg ? `-${body}` : body;
 }
+
+/**
+ * Rate limits shared by every store (LED-9). Rates live in numeric(30, 12)
+ * columns: a rate with more decimals would be rounded on insert, so the
+ * journal Postgres holds would differ from the one the engine converted and
+ * hashed, and a rate of 10^18 or more overflows. Rates beyond these limits
+ * are refused, never rounded.
+ */
+export const RATE_MAX_SCALE = 12;
+export const RATE_MAX_INTEGER_DIGITS = 17;
+
+/** Why a rate can't be used, or undefined if it is a positive exact decimal within the limits. */
+export function rateProblem(text: string): string | undefined {
+  if (!/^\d+(\.\d+)?$/.test(text)) return "A rate is a positive exact decimal, such as 0.8350";
+  const { digits, scale } = parseDecimal(normalizeDecimal(text));
+  if (digits <= 0n) return "A rate is a positive exact decimal, such as 0.8350";
+  if (scale > RATE_MAX_SCALE) return `A rate has at most ${RATE_MAX_SCALE} decimals`;
+  const integerDigits = (digits / pow10(scale)).toString().length;
+  if (digits >= pow10(scale) && integerDigits > RATE_MAX_INTEGER_DIGITS) return `A rate has at most ${RATE_MAX_INTEGER_DIGITS} digits before the point`;
+  return undefined;
+}

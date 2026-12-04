@@ -44,7 +44,29 @@ describe("lock holders (CLS-1, CLS-2)", () => {
     const { store, cmd } = withCommands();
     expect((await cmd(close(CONTROLLER), MICHAEL)).status).toBe("done");
     expect(store.periodLockHolder(US, DEC, "gl", "layer-base")).toBe(CONTROLLER);
-    expect(codes(await cmd(close("p-bot"), MICHAEL))).toEqual(["PRINCIPAL_UNKNOWN"]); // an AI agent can't hold a lock
+    expect(codes(await cmd(close("p-bot"), CONTROLLER))).toEqual(["PRINCIPAL_UNKNOWN"]); // an AI agent can't hold a lock
+  });
+
+  it("refuses a re-close by anyone but the lock holder, so the lock can't be taken over (#24)", async () => {
+    const { store, cmd } = withCommands();
+    expect((await cmd(close(), CONTROLLER)).status).toBe("done");
+    expect(codes(await cmd(reopen, CLERK))).toEqual(["LOCK_HOLDER_APPROVAL_REQUIRED"]);
+    // Re-closing, with or without naming a holder, would hand the clerk the lock.
+    expect(codes(await cmd(close(), CLERK))).toEqual(["LOCK_HOLDER_APPROVAL_REQUIRED"]);
+    expect(codes(await cmd(close(CLERK), CLERK))).toEqual(["LOCK_HOLDER_APPROVAL_REQUIRED"]);
+    expect(codes(await cmd(close(MICHAEL), CLERK))).toEqual(["LOCK_HOLDER_APPROVAL_REQUIRED"]);
+    expect(store.periodLockHolder(US, DEC, "gl", "layer-base")).toBe(CONTROLLER);
+    expect(codes(await cmd(reopen, CLERK))).toEqual(["LOCK_HOLDER_APPROVAL_REQUIRED"]);
+    expect(store.periodStatus(US, DEC, "gl", "layer-base")).toBe("closed");
+  });
+
+  it("lets the lock holder hand the lock to another person by re-closing", async () => {
+    const { store, cmd } = withCommands();
+    expect((await cmd(close(), CONTROLLER)).status).toBe("done");
+    expect((await cmd(close(MICHAEL), CONTROLLER)).status).toBe("done");
+    expect(store.periodLockHolder(US, DEC, "gl", "layer-base")).toBe(MICHAEL);
+    expect(codes(await cmd(reopen, CONTROLLER))).toEqual(["LOCK_HOLDER_APPROVAL_REQUIRED"]);
+    expect((await cmd(reopen, MICHAEL)).status).toBe("done");
   });
 });
 
