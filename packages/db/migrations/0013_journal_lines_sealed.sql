@@ -3,20 +3,37 @@
 -- The append-only triggers in 0001 stop UPDATE and DELETE, but an INSERT
 -- could still add a line to a journal committed long ago. Each journal now
 -- records the transaction that created it, and a line may only be added in
--- that same transaction. txid_current() is the top-level transaction ID, so
+-- that same transaction. pg_current_xact_id() is the top-level transaction ID, so
 -- savepoints don't change it.
 --
 -- The same trigger checks that a line agrees with its header and is well
 -- formed (review finding Database M2): the header fields copied onto the
 -- line, the currency scales, the tax code, and that the account, party and
--- counterparty entity belong to the line's organization.
+-- counterparty entity belong to the line's organization. A journal header
+-- must name its own organization's entity, period and book layer.
+--
+-- The stamp pairs the transaction ID with the server's start time. A
+-- transaction can't span a restart, and a logical dump restored to another
+-- server (the planned move to Supabase) restarts transaction IDs at a new
+-- start time, so an old stamp can never match a new transaction.
 
-alter table journal add column created_txid bigint;
+begin;
+
+alter table journal add column created_xact xid8, add column created_server timestamptz;
+comment on column journal.created_xact is
+  'Transaction that created the journal; with created_server, seals it at commit. Meaningless once restored elsewhere.';
 
 create function journal_stamp_txid() returns trigger language plpgsql as $$
 begin
   -- Ignore any value the caller supplies.
-  new.created_txid := txid_current();
+  new.created_xact := pg_current_xact_id();
+  new.created_server := pg_postmaster_start_time();
+  if not exists (select 1 from entity e where e.id = new.entity_id and e.org_id = new.org_id)
+     or not exists (select 1 from fiscal_period p where p.id = new.period_id and p.org_id = new.org_id)
+     or not exists (select 1 from book_layer b where b.id = new.book_layer_id and b.org_id = new.org_id) then
+    raise exception 'JOURNAL_FOREIGN_REFERENCE: journal % names another organization''s entity, period or layer', new.id
+      using errcode = 'P0001';
+  end if;
   return new;
 end;
 $$;
@@ -29,12 +46,13 @@ declare
   j record;
 begin
   select org_id, entity_id, book_layer_id, period_id, effective_date,
-         functional_currency, reporting_currency, created_txid
+         functional_currency, reporting_currency, created_xact, created_server
     into j from journal where id = new.journal_id;
   if not found then
     raise exception 'JOURNAL_SEALED: journal % not found', new.journal_id using errcode = 'P0001';
   end if;
-  if j.created_txid is distinct from txid_current() then
+  if j.created_xact is distinct from pg_current_xact_id()
+     or j.created_server is distinct from pg_postmaster_start_time() then
     raise exception 'JOURNAL_SEALED: journal % is posted; lines can''t be added to it', new.journal_id
       using errcode = 'P0001';
   end if;
@@ -68,3 +86,5 @@ $$;
 
 create trigger journal_line_sealed before insert on journal_line
   for each row execute function journal_line_sealed();
+
+commit;
