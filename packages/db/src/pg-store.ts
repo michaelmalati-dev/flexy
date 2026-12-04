@@ -18,10 +18,10 @@
 // Plain Postgres only, so Netlify Database and Supabase both work.
 
 import {
-  InMemoryLedgerStore, normalizeDecimal, withinAmountCap,
+  InMemoryLedgerStore, isMonetary, normalizeDecimal, withinAmountCap,
   type AuditEntry, type BalanceRow, type ChainHead, type CommitPlan, type CommitTx, type DocumentState, type Id, type ItemBalance, type ItemDueDate, type LedgerReader, type OpenItem, type Settlement, type TaxCode, type TaxEntry, type TaxReturn,
   type LedgerSetup, type LedgerStore, type PostedJournal, type PostedLine, type PostingRecord,
-  type PartyRole, type Proposal, type Rate, type SetupChange,
+  type PartyRole, type Proposal, type Rate, type RevaluationJob, type RevaluationRead, type RevaluationRun, type RevaluationScope, type SetupChange,
 } from "@flexy/ledger";
 import { beginAppTransaction } from "./app-role";
 import { fromJson, toJson } from "./json";
@@ -70,6 +70,19 @@ export class PgLedgerStore implements LedgerStore {
 
   async loadCommand(keyScope: string, key: string): Promise<AuditEntry | undefined> {
     return this.withClient(async (c) => (await loadAudit(c, this.orgId, "and key_scope = $2 and request_key = $3", [keyScope, key]))[0]);
+  }
+
+  async loadRevaluationRuns(job: RevaluationJob, entityId: Id, periodId: Id): Promise<RevaluationRun[]> {
+    return this.withClient((c) => loadRevaluationRuns(c, this.orgId, "and job = $2 and entity_id = $3 and period_id = $4", [job, entityId, periodId], () => true));
+  }
+
+  async loadRevaluationRun(id: Id): Promise<RevaluationRun | undefined> {
+    return this.withClient(async (c) => (await loadRevaluationRuns(c, this.orgId, "and id = $2", [id], () => true))[0]);
+  }
+
+  /** What a revaluation run reads, in one read-only transaction: one snapshot. */
+  async loadRevaluationRead(scope: RevaluationScope): Promise<RevaluationRead> {
+    return this.withClient((c) => loadRevaluationRead(c, this.orgId, scope));
   }
 
   /** Every audit entry, for the audit-chain verifier. */
@@ -255,6 +268,23 @@ export class PgLedgerStore implements LedgerStore {
         for (const r of reported) reportedTo.set(str(r.entry_id), (reportedTo.get(str(r.entry_id)) ?? new Set<string>()).add(str(r.authority)));
       }
       const returns = new Map((await loadTaxReturns(client, this.orgId, "and id = any($2::uuid[]) for update", [plan.taxReturnIds ?? []])).map((r) => [r.id, r]));
+      // A revaluation run's scope (LED-9): its runs, the plan's run in full, which of their journals still
+      // stand, and what the run reads, all under the entity's lock, which every posting to it takes.
+      const rv = plan.revaluation;
+      const runs = rv ? await loadRevaluationRuns(client, this.orgId, "and job = $2 and entity_id = $3 and period_id = $4", [rv.job, rv.entityId, rv.periodId], (id) => id === rv.runId) : [];
+      const standing = rv ? (await client.query(
+        `select j.id, j.source_id from journal j
+          where j.org_id = $1 and j.entity_id = $3 and j.journal_type = 'revaluation' and j.source_type = $2
+            and j.source_id in (select r.id::text from revaluation_run r where r.org_id = $1 and r.job = $2 and r.entity_id = $3 and r.period_id = $4)
+            and not exists (select 1 from journal x where x.org_id = $1 and x.reverses_journal_id = j.id)`,
+        [this.orgId, rv.job, rv.entityId, rv.periodId])).rows.map((r) => ({ journalId: str(r.id), runId: str(r.source_id) })) : [];
+      const read = rv ? await loadRevaluationRead(client, this.orgId, rv) : undefined;
+      const addedRuns: RevaluationRun[] = [];
+      const scoped = (): RevaluationScope => {
+        if (!rv) throw new Error("The commit plan has no revaluation scope");
+        return rv;
+      };
+
       const commands = new Map<string, AuditEntry>();
       if (plan.commandKey) {
         const [prior] = await loadAudit(client, this.orgId, "and key_scope = $2 and request_key = $3",
@@ -279,6 +309,7 @@ export class PgLedgerStore implements LedgerStore {
         returns: [] as TaxReturn[],
         reported: [] as { returnId: Id; entryId: Id; authority: string }[],
         paid: [] as { id: Id; postingId: Id }[],
+        runs: [] as RevaluationRun[],
       };
       const tx: CommitTx = Object.assign(Object.create(setup) as LedgerSetup, {
         findPosting: (keyScope: string, key: string) => postings.get(keyOf(keyScope, key)),
@@ -396,6 +427,15 @@ export class PgLedgerStore implements LedgerStore {
           returns.set(id, { ...r, status: "paid", remittancePostingId: postingId });
           writes.paid.push({ id, postingId });
         },
+        revaluationRuns: () => { scoped(); return [...runs, ...addedRuns].map((r) => ({ id: r.id, runNumber: r.runNumber })); },
+        revaluationRun: (id: Id) => addedRuns.find((r) => r.id === id) ?? (id === scoped().runId ? runs.find((r) => r.id === id) : undefined),
+        standingRevaluationJournals: () => { scoped(); return standing; },
+        revaluationRead: () => { scoped(); return read!; },
+        addRevaluationRun: (run: RevaluationRun) => {
+          if ([...runs, ...addedRuns].some((r) => r.id === run.id || r.runNumber === run.runNumber)) throw new Error("Unique violation: revaluation run");
+          addedRuns.push(run);
+          writes.runs.push(run);
+        },
         addSettlement: (st: Settlement) => {
           if (settlements.has(st.id)) throw new Error("Unique violation: settlement already exists");
           if (st.releasesSettlementId) {
@@ -462,6 +502,8 @@ export class PgLedgerStore implements LedgerStore {
           [st.id, this.orgId, st.entityId, st.type, st.debitItemId, st.creditItemId, String(st.amount), String(st.functionalAmount),
            st.date, st.releasesSettlementId ?? null, st.postingId, st.differenceJournalId ?? null, st.recordedAt, st.taxJournalId ?? null]);
       }
+      // After the posting that starts each run.
+      for (const run of writes.runs) await insertRevaluationRun(client, this.orgId, run);
       for (const seq of sequences.values()) {
         if (seq.value !== seq.start) {
           await client.query("update number_sequence set last_value = $3 where entity_id = $1 and key = $2",
@@ -571,12 +613,14 @@ export async function loadSetup(c: SqlClient, orgId: Id): Promise<InMemoryLedger
                             where b.org_id = $1 group by b.id, b.code`)) {
     s.addBook({ id: str(r.id), code: str(r.code), layerIds: r.layers as string[] });
   }
-  for (const r of await q(`select id, code, name, kind, functional_currency, fiscal_calendar_id, rounding_account_id, realized_fx_account_id
+  for (const r of await q(`select id, code, name, kind, functional_currency, fiscal_calendar_id, rounding_account_id, realized_fx_account_id,
+                                  unrealized_fx_account_id
                              from entity where org_id = $1`)) {
     s.addEntity({
       id: str(r.id), code: str(r.code), name: str(r.name), kind: r.kind as never,
       functionalCurrency: str(r.functional_currency), calendarId: str(r.fiscal_calendar_id),
       roundingAccountId: str(r.rounding_account_id ?? ""), realizedFxAccountId: opt(r.realized_fx_account_id),
+      unrealizedFxAccountId: opt(r.unrealized_fx_account_id),
     });
   }
   const rules = new Map<string, Record<string, "required" | "optional" | "not_allowed">>();
@@ -587,7 +631,7 @@ export async function loadSetup(c: SqlClient, orgId: Id): Promise<InMemoryLedger
     rules.set(str(r.account_id), m);
   }
   for (const r of await q(`select a.id, a.code, a.name, a.account_type, a.parent_id, a.control_subledger, a.fixed_currency,
-                                  a.statistical, a.detail_type, a.active_from::text, a.active_to::text, a.locked_from::text, a.version,
+                                  a.statistical, a.monetary, a.detail_type, a.active_from::text, a.active_to::text, a.locked_from::text, a.version,
                                   (select json_agg(e.entity_id) from account_entity e where e.org_id = a.org_id and e.account_id = a.id) as entity_ids
                              from account a where a.org_id = $1`)) {
     s.addAccount({
@@ -595,7 +639,7 @@ export async function loadSetup(c: SqlClient, orgId: Id): Promise<InMemoryLedger
       detailType: opt(r.detail_type), parentId: opt(r.parent_id), controlSubledger: opt(r.control_subledger), fixedCurrency: opt(r.fixed_currency),
       statistical: r.statistical === true, activeFrom: str(r.active_from), activeTo: opt(r.active_to),
       lockedFrom: opt(r.locked_from), entityIds: (r.entity_ids as string[] | null) ?? undefined,
-      dimensionRules: rules.get(str(r.id)) ?? {}, version: Number(r.version),
+      dimensionRules: rules.get(str(r.id)) ?? {}, monetary: r.monetary === true, version: Number(r.version),
     });
   }
   for (const r of await q(`select id, code, name, balancing, balancing_from::text, due_from_account_id, due_to_account_id
@@ -1034,15 +1078,15 @@ async function applySetup(c: SqlClient, orgId: Id, change: SetupChange): Promise
     case "account": {
       const a = change.account;
       await own(c, "account", `insert into account (id, org_id, code, name, account_type, detail_type, parent_id, control_subledger,
-                              fixed_currency, statistical, active_from, active_to, locked_from, version)
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+                              fixed_currency, statistical, active_from, active_to, locked_from, version, monetary)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
          on conflict (id) do update set code = excluded.code, name = excluded.name, account_type = excluded.account_type,
            detail_type = excluded.detail_type, parent_id = excluded.parent_id, control_subledger = excluded.control_subledger,
            fixed_currency = excluded.fixed_currency, statistical = excluded.statistical, active_from = excluded.active_from,
-           active_to = excluded.active_to, locked_from = excluded.locked_from, version = excluded.version
+           active_to = excluded.active_to, locked_from = excluded.locked_from, version = excluded.version, monetary = excluded.monetary
          where account.org_id = excluded.org_id`,
         [a.id, orgId, a.code, a.name, a.type, a.detailType ?? null, a.parentId ?? null, a.controlSubledger ?? null,
-         a.fixedCurrency ?? null, a.statistical, a.activeFrom, a.activeTo ?? null, a.lockedFrom ?? null, a.version]);
+         a.fixedCurrency ?? null, a.statistical, a.activeFrom, a.activeTo ?? null, a.lockedFrom ?? null, a.version, isMonetary(a)]);
       await c.query("delete from account_entity where org_id = $1 and account_id = $2", [orgId, a.id]);
       for (const e of a.entityIds ?? []) {
         await c.query("insert into account_entity (org_id, account_id, entity_id) values ($1, $2, $3)", [orgId, a.id, e]);
@@ -1126,16 +1170,18 @@ async function applySetup(c: SqlClient, orgId: Id, change: SetupChange): Promise
     case "entity": {
       const e = change.entity;
       await c.query(
-        `insert into entity (id, org_id, code, name, kind, functional_currency, fiscal_calendar_id, rounding_account_id, realized_fx_account_id)
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
-        [e.id, orgId, e.code, e.name, e.kind, e.functionalCurrency, e.calendarId, e.roundingAccountId, e.realizedFxAccountId ?? null]);
+        `insert into entity (id, org_id, code, name, kind, functional_currency, fiscal_calendar_id, rounding_account_id, realized_fx_account_id,
+                             unrealized_fx_account_id)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+        [e.id, orgId, e.code, e.name, e.kind, e.functionalCurrency, e.calendarId, e.roundingAccountId, e.realizedFxAccountId ?? null,
+         e.unrealizedFxAccountId ?? null]);
       return;
     }
     case "entitySettings": {
-      // entity.update changes only the name and the two accounts of an entity that exists; it never creates one.
+      // entity.update changes only the name and the engine's accounts of an entity that exists; it never creates one.
       const { rowCount } = await c.query(
-        "update entity set name = $3, rounding_account_id = $4, realized_fx_account_id = $5 where org_id = $1 and id = $2",
-        [orgId, change.entityId, change.name, change.roundingAccountId, change.realizedFxAccountId ?? null]);
+        "update entity set name = $3, rounding_account_id = $4, realized_fx_account_id = $5, unrealized_fx_account_id = $6 where org_id = $1 and id = $2",
+        [orgId, change.entityId, change.name, change.roundingAccountId, change.realizedFxAccountId ?? null, change.unrealizedFxAccountId ?? null]);
       if (rowCount !== 1) throw new Error(`Entity ${change.entityId} doesn't exist`);
       return;
     }
@@ -1184,6 +1230,105 @@ async function applySetup(c: SqlClient, orgId: Id, change: SetupChange): Promise
       return;
     }
   }
+}
+
+// ---------------------------------------------------------------------------
+// Revaluation runs (LED-9)
+// ---------------------------------------------------------------------------
+
+/** Runs matching `where`, oldest first, with positions for the runs `full` names. */
+async function loadRevaluationRuns(c: SqlClient, orgId: Id, where: string, params: unknown[], full: (id: Id) => boolean): Promise<RevaluationRun[]> {
+  const { rows } = await c.query(
+    `select id, job, entity_id, period_id, run_number, posting_id, principal_id, read_through, parts, rates::text as rates,
+            to_char(started_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') as started_at
+       from revaluation_run where org_id = $1 ${where} order by run_number`, [orgId, ...params]);
+  const runs: RevaluationRun[] = rows.map((r) => ({
+    id: str(r.id), job: r.job as RevaluationJob, entityId: str(r.entity_id), periodId: str(r.period_id), runNumber: Number(r.run_number),
+    postingId: str(r.posting_id), principalId: str(r.principal_id), readThrough: Number(r.read_through), parts: Number(r.parts),
+    rates: fromJson(str(r.rates)), positions: [], startedAt: str(r.started_at),
+  }));
+  const wanted = runs.filter((r) => full(r.id));
+  if (!wanted.length) return runs;
+  const { rows: positions } = await c.query(
+    `select run_id, item_id, account_id, party_id, dimensions::text as dimensions, currency, tx_amount::text as tx, functional_amount::text as fn, part
+       from revaluation_position where org_id = $1 and run_id = any($2::uuid[]) order by run_id, position_no`, [orgId, wanted.map((r) => r.id)]);
+  const byRun = new Map(wanted.map((r) => [r.id, [] as RevaluationRun["positions"][number][]]));
+  for (const p of positions) {
+    byRun.get(str(p.run_id))!.push(stripUndefined({
+      itemId: opt(p.item_id), accountId: str(p.account_id), partyId: opt(p.party_id), dimensions: fromJson<Record<Id, Id>>(str(p.dimensions)),
+      currency: str(p.currency).trim(), tx: big(p.tx), functional: big(p.fn), part: Number(p.part),
+    }));
+  }
+  return runs.map((r) => (byRun.has(r.id) ? { ...r, positions: byRun.get(r.id)! } : r));
+}
+
+/** A run and what it read, written by the posting that starts it. */
+async function insertRevaluationRun(c: SqlClient, orgId: Id, run: RevaluationRun): Promise<void> {
+  await c.query(
+    `insert into revaluation_run (id, org_id, job, entity_id, period_id, run_number, posting_id, principal_id, read_through, parts, rates, started_at)
+     values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12)`,
+    [run.id, orgId, run.job, run.entityId, run.periodId, run.runNumber, run.postingId, run.principalId, run.readThrough, run.parts,
+     JSON.stringify(run.rates), run.startedAt]);
+  if (!run.positions.length) return;
+  const p = run.positions;
+  await c.query(
+    `insert into revaluation_position (run_id, position_no, org_id, item_id, account_id, party_id, dimensions, currency, tx_amount, functional_amount, part)
+     select $1, t.n, $2, t.item, t.account, t.party, t.dims::jsonb, t.cur, t.tx, t.fn, t.part
+       from unnest($3::uuid[], $4::uuid[], $5::uuid[], $6::text[], $7::text[], $8::bigint[], $9::bigint[], $10::integer[])
+            with ordinality as t(item, account, party, dims, cur, tx, fn, part, n)`,
+    [run.id, orgId, p.map((x) => x.itemId ?? null), p.map((x) => x.accountId), p.map((x) => x.partyId ?? null),
+     p.map((x) => JSON.stringify(x.dimensions)), p.map((x) => x.currency), p.map((x) => String(x.tx)), p.map((x) => String(x.functional)),
+     p.map((x) => x.part)]);
+}
+
+/**
+ * What a revaluation run reads (RevaluationRead): the foreign-currency items
+ * on its accounts with lines on or before the date, per item and dimension
+ * set, and their settlements by then, leaving out the journals of the job's
+ * own runs for the entity and period, and only items with something left
+ * open. In a commit, read under the entity's lock; outside, in one snapshot.
+ */
+export async function loadRevaluationRead(c: SqlClient, orgId: Id, scope: RevaluationScope): Promise<RevaluationRead> {
+  const { rows: head } = await c.query("select last_sequence_no from entity_chain where org_id = $1 and entity_id = $2", [orgId, scope.entityId]);
+  const readThrough = head[0] ? Number(head[0].last_sequence_no) : 0;
+  if (!scope.accountIds.length) return { readThrough, items: [], lines: [], settlements: [] };
+  const { rows } = await c.query(
+    `with own as (
+       select r.id::text as id from revaluation_run r where r.org_id = $1 and r.job = $5 and r.entity_id = $2 and r.period_id = $6),
+     lines as (
+       select l.subledger_record_id as item_id, l.dimension_set_id, sum(l.tx_amount) as tx, sum(l.functional_amount) as fn,
+              bool_or(l.tx_amount <> 0) as moves
+         from journal_line l
+         join journal j on j.id = l.journal_id and j.org_id = l.org_id
+         join open_item i on i.id = l.subledger_record_id and i.org_id = l.org_id
+         join entity e on e.id = l.entity_id and e.org_id = l.org_id
+        where l.org_id = $1 and l.entity_id = $2 and l.account_id = any($3::uuid[]) and l.effective_date <= $4
+          and i.currency <> e.functional_currency
+          and not (j.source_type = $5 and j.source_id in (select id from own))
+        group by l.subledger_record_id, l.dimension_set_id),
+     settled as (
+       select item_id, sum(tx) as tx, sum(fn) as fn from (
+         select s.debit_item_id as item_id, -s.amount as tx, -s.functional_amount as fn from settlement s
+          where s.org_id = $1 and s.entity_id = $2 and s.settlement_date <= $4 and s.debit_item_id in (select item_id from lines)
+         union all
+         select s.credit_item_id, s.amount, s.functional_amount from settlement s
+          where s.org_id = $1 and s.entity_id = $2 and s.settlement_date <= $4 and s.credit_item_id in (select item_id from lines)
+       ) x group by item_id),
+     open as (
+       select item_id from (select item_id, tx from lines union all select item_id, tx from settled) t group by item_id having sum(tx) <> 0)
+     select 'line' as kind, item_id, dimension_set_id, tx::text as tx, fn::text as fn, moves from lines where item_id in (select item_id from open)
+     union all
+     select 'settled', item_id, null, tx::text, fn::text, null from settled where item_id in (select item_id from open)`,
+    [orgId, scope.entityId, [...scope.accountIds], scope.asOf, scope.job, scope.periodId]);
+  const sets = await loadDimensionSets(c, orgId, rows.filter((r) => r.kind === "line").map((r) => str(r.dimension_set_id)));
+  const items = await loadOpenItems(c, orgId, [...new Set(rows.map((r) => str(r.item_id)))]);
+  return {
+    readThrough, items,
+    lines: rows.filter((r) => r.kind === "line").map((r) => ({
+      itemId: str(r.item_id), dimensions: sets.get(str(r.dimension_set_id)) ?? {}, tx: big(r.tx), functional: big(r.fn), moves: r.moves === true,
+    })),
+    settlements: rows.filter((r) => r.kind === "settled").map((r) => ({ itemId: str(r.item_id), tx: big(r.tx), functional: big(r.fn) })),
+  };
 }
 
 async function insertAudit(c: SqlClient, orgId: Id, a: AuditEntry): Promise<void> {
@@ -1287,6 +1432,10 @@ export const UNIQUE_SUBJECTS: Readonly<Record<string, string>> = {
   document_version_pkey: "document version",
   open_item_pkey: "open item",
   audit_log_command_key: "command key",
+  revaluation_run_pkey: "revaluation run",
+  revaluation_run_posting_id_key: "revaluation run",
+  revaluation_run_org_id_job_entity_id_period_id_run_number_key: "revaluation run",
+  revaluation_position_pkey: "revaluation run",
 };
 
 function isPgError(e: unknown): e is Error & { code?: string; constraint?: string } {

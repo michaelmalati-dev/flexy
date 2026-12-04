@@ -12,6 +12,7 @@ import type {
   PostingResult, Principal, Proposal, Rate, Snapshot, SnapshotJournal, SnapshotLine, TaxReturnEvent,
 } from "./model";
 import { AMOUNT_MAX, QUANTITY_MAX_SCALE, RATE_MAX_SCALE, abs, convert, isFraction, normalizeDecimal, parseDecimal, pow10, rateProblem, roundDiv, sum, withinAmountCap } from "./money";
+import { checkRevaluation, mayRevalue, revaluationJournalProblems, revaluationRequestProblems, revaluationScope, REVALUATION_ROLES } from "./revaluation";
 import { dimensionSetId, isActiveOn } from "./setup";
 import type { CommitPlan, CommitTx, LedgerSetup, LedgerStore } from "./store";
 
@@ -53,6 +54,7 @@ interface RequestFacts {
   settlements: readonly SettlementDraft[];
   taxEntries: readonly TaxEntryDraft[];
   taxReturn?: TaxReturnEvent | undefined;
+  revaluation?: PostingRequest["revaluation"];
 }
 
 export class PostingEngine {
@@ -286,7 +288,12 @@ export class PostingEngine {
       taxEntryIds: request.taxReturn?.action === "file" ? [...request.taxReturn.taxReturn.entryIds, ...(request.taxReturn.taxReturn.reportedEntryIds ?? [])] : [],
       taxReturnIds: request.taxReturn ? [request.taxReturn.action === "file" ? request.taxReturn.taxReturn.id : request.taxReturn.returnId] : [],
       ...(lockAudit ? { auditScopes: [null], commandKey: returnKeyOf(keyScope, request.key) } : {}),
+      ...(snapshot.revaluation ? { revaluation: snapshot.revaluation } : {}),
     };
+    // A revaluation run reads its entity's ledger under the entity's lock, even when it posts nothing (LED-9).
+    if (snapshot.revaluation && !plan.entityIds.includes(snapshot.revaluation.entityId)) {
+      plan.entityIds = [...plan.entityIds, snapshot.revaluation.entityId].sort();
+    }
     // A return locks its entity's tax, so it takes the entity's chain lock even when nothing posts.
     if (request.taxReturn?.action === "file" && !plan.entityIds.includes(request.taxReturn.taxReturn.entityId)) {
       plan.entityIds = [...plan.entityIds, request.taxReturn.taxReturn.entityId].sort();
@@ -371,6 +378,8 @@ export class PostingEngine {
           const r = tx.taxReturn(tr.returnId);
           if (!r || r.status !== "filed") recheck.push({ code: "TAX_RETURN_INVALID", message: r ? "That return is already paid" : "No such return" });
         }
+        // What a revaluation run read is still what the ledger holds, and the run still stands (LED-9).
+        recheck.push(...checkRevaluation(tx, snapshot, request));
         if (recheck.length > 0) return { status: "refused", errors: recheck } as const;
 
         const postingId = uuidv7();
@@ -406,6 +415,14 @@ export class PostingEngine {
         }
         // Open items go in before the settlements that pair them.
         for (const item of newItems) tx.addOpenItem(item);
+        // A run starts as the job's next number for its entity and period, under the entity's lock (LED-9).
+        const rv = request.revaluation;
+        if (rv?.start) {
+          const runNumber = tx.revaluationRuns().reduce((n, r) => Math.max(n, r.runNumber), 0) + 1;
+          tx.addRevaluationRun({
+            ...rv.start, id: rv.runId, job: rv.job, entityId: rv.entityId, periodId: rv.periodId, runNumber, postingId, principalId: postedBy, startedAt: recordedAt,
+          });
+        }
         // The journals are appended above, so item balances already include their lines.
         if (request.taxReturn?.action === "file") tx.addTaxReturn(request.taxReturn.taxReturn);
         if (request.taxReturn?.action === "remit") tx.markTaxReturnPaid(request.taxReturn.returnId, postingId);
@@ -522,8 +539,10 @@ function buildSnapshot(s: LedgerSetup, request: PostingRequest): { snapshot: Sna
       let toFunctional: ExactRate | undefined;
       let reportingConverted = false;
       const differenceOnly = type === "settlement" && line.amount === 0n && line.functionalAmount !== undefined && line.reportingAmount === undefined;
-      if ((line.functionalAmount !== undefined || line.reportingAmount !== undefined) && !STATED_AMOUNT_TYPES.includes(type) && !differenceOnly) {
-        lat({ code: "STATED_AMOUNT_NOT_ALLOWED", message: "Only opening, migration and reversal journals may state converted amounts, and settlement journals on lines with no transaction amount" });
+      // A revaluation line moves home-currency value only (LED-9).
+      const revalued = type === "revaluation" && line.amount === 0n && line.functionalAmount !== undefined && line.reportingAmount === undefined;
+      if ((line.functionalAmount !== undefined || line.reportingAmount !== undefined) && !STATED_AMOUNT_TYPES.includes(type) && !differenceOnly && !revalued) {
+        lat({ code: "STATED_AMOUNT_NOT_ALLOWED", message: "Only opening, migration and reversal journals may state converted amounts, and settlement and revaluation journals on lines with no transaction amount" });
       }
       // A stated rate must fit the rate columns exactly, or the stored
       // journal wouldn't hash as posted (LED-2). A bad rate converts nothing.
@@ -549,6 +568,10 @@ function buildSnapshot(s: LedgerSetup, request: PostingRequest): { snapshot: Sna
       }
       if (line.reportingAmount !== undefined) {
         reportingAmount = line.reportingAmount;
+      } else if (revalued) {
+        // Revaluation moves the functional amount; translation (consolidation) moves reporting amounts.
+        // Where the reporting currency is the entity's own, the two are one amount.
+        reportingAmount = reportingCurrency === functionalCurrency ? rescale(functionalAmount, functionalScale, reportingScale) : 0n;
       } else if ((differenceOnly || line.rate !== undefined) && reportingCurrency !== functionalCurrency && txCurrency !== reportingCurrency) {
         // A currency difference has no transaction amount, and a stated rate fixes the
         // home-currency value; either way, convert the home-currency value.
@@ -630,10 +653,15 @@ function buildSnapshot(s: LedgerSetup, request: PostingRequest): { snapshot: Sna
     return journal;
   });
 
+  // A revaluation run's scope, read again under the commit's locks (LED-9).
+  const scoped = request.revaluation ? revaluationScope(s, request.revaluation) : undefined;
+  if (scoped) errors.push(...scoped.errors);
+
   return {
     snapshot: {
       source: request.source, module, ...(request.otherModules?.length ? { otherModules: [...request.otherModules] } : {}),
       correctionId: request.correctionId, journals, setupVersions,
+      ...(scoped?.scope ? { revaluation: scoped.scope } : {}),
     },
     errors,
   };
@@ -837,6 +865,9 @@ function validate(s: LedgerSetup, snapshot: Snapshot, principal: Principal, reve
     if (j.type === "settlement") {
       for (const m of settlementJournalProblems(s, j, ji, request.settlements)) typeRefused(m);
     }
+    if (j.type === "revaluation") {
+      for (const m of revaluationJournalProblems(principal, snapshot, j, request.revaluation)) typeRefused(m);
+    }
 
     // Migration journals are exempt by name. So is a reversal: it mirrors a
     // posted journal exactly (checked below), so it restores the funds to
@@ -847,6 +878,10 @@ function validate(s: LedgerSetup, snapshot: Snapshot, principal: Principal, reve
       const fact = reversals.get(j.reversesJournalId);
       if (!fact?.exists) at({ code: "JOURNAL_UNKNOWN", message: "The journal to reverse doesn't exist" });
       else if (fact.reversed) at({ code: "JOURNAL_ALREADY_REVERSED", message: "That journal has already been reversed" });
+      // A revaluation is undone by its period's next run, so only those who may run it reverse it (LED-9).
+      if (fact?.original?.type === "revaluation" && !mayRevalue(principal)) {
+        typeRefused(`Only ${REVALUATION_ROLES.join(" or ")} can reverse a revaluation journal, and never an AI agent`);
+      }
       if (fact?.original) {
         for (const m of reversalMismatches(fact.original, j)) {
           at({ code: "REVERSAL_MISMATCH", message: `A reversal mirrors its original exactly: ${m.problem}`, line: m.lineNo, field: m.field });
@@ -932,6 +967,8 @@ function validate(s: LedgerSetup, snapshot: Snapshot, principal: Principal, reve
       }
     }
   });
+
+  errors.push(...revaluationRequestProblems(principal, snapshot, request.revaluation));
 
   // Settlements and tax entries are stored in 64-bit columns too.
   request.settlements.forEach((st, i) => {
@@ -1470,7 +1507,7 @@ function depositBehind(tx: CommitTx, snapshot: Snapshot, opened: ReadonlyMap<Id,
 }
 
 function factsOf(request: PostingRequest): RequestFacts {
-  return { settlements: request.settlements ?? [], taxEntries: request.taxEntries ?? [], taxReturn: request.taxReturn };
+  return { settlements: request.settlements ?? [], taxEntries: request.taxEntries ?? [], taxReturn: request.taxReturn, revaluation: request.revaluation };
 }
 
 function refused(error: LedgerError): PostingResult {
@@ -1514,6 +1551,7 @@ function duplicateError(what: string): LedgerError | undefined {
     ["return already paid", "TAX_RETURN_INVALID", "That return is already paid"],
     ["document version", "DOCUMENT_STALE", "The document changed while this was being posted; open it again"],
     ["open item", "DUPLICATE_RECORD", "That open item already exists"],
+    ["revaluation run", "DUPLICATE_RECORD", "That revaluation run already exists"],
   ];
   for (const [phrase, code, message] of known) {
     if (what.startsWith(phrase)) return { code, message };
