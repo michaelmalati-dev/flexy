@@ -7,7 +7,6 @@
 | `intentHash` | Uses it as the request hash, in place of a hash of the content (LED-12). | Replay someone else's posting by sending its key and intent with any content, or dodge IDEMPOTENCY_CONFLICT. |
 | `response` | Stores it with the posting and returns it on every replay. | Store an answer of their choosing (item and settlement IDs) that later replays repeat. |
 | `keyScope: "natural"` | Scopes the key to the organization, not to the principal. | Take or collide with keys the services derive, such as `doc:<id>:<n>:approve`, and block or replay document events. |
-
 | `returnAgentProposal` | Lets a person's posting return an AI agent's waiting proposal under the same key and go ahead. | Throw away an agent's proposal that a person was meant to decide on. |
 
 The same goes for `keyScope: "natural"` on `CommandRequest`.

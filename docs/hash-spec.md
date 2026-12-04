@@ -39,7 +39,7 @@ Reference implementation: `journalHash()` in `packages/ledger/src/engine.ts`; ve
 
 ## Audit entries (hash version 1)
 
-Setup commands (CTL-6) write one audit entry each, chained the same way: the organization has one chain for the chart, dimensions, rates and tax codes, and each entity has its own for period status. The hashed content is `v`, `prevHash`, `id`, `scopeEntityId`, `sequenceNo`, `principalId`, `command`, `targetType`, `targetId`, `oldValue`, `newValue`, `recordedAt`, `keyScope`, `key` and `requestHash`, in canonical JSON as above.
+Setup commands (CTL-6) write one audit entry each, chained the same way: the organization has one chain for the chart, dimensions, rates and tax codes, and each entity has its own for period status. A person's posting that returns an AI agent's waiting proposal (`returnAgentProposal`) writes one entry to the organization's chain in the same commit: command `proposal.return`, target the proposal, the person as principal, the agent and the old status in `oldValue`, and the replacing posting and the reason in `newValue`. Its key is `proposal.return:` and the posting's key, in the posting's key scope. The hashed content is `v`, `prevHash`, `id`, `scopeEntityId`, `sequenceNo`, `principalId`, `command`, `targetType`, `targetId`, `oldValue`, `newValue`, `recordedAt`, `keyScope`, `key` and `requestHash`, in canonical JSON as above.
 
 Reference implementation: `auditHash()` in `packages/ledger/src/commands.ts`; verifier: `verifyAuditChains()` in `packages/ledger/src/verify.ts`.
 

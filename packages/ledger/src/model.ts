@@ -538,7 +538,9 @@ export interface PostingRequest {
    * for something else returns that proposal to the agent, in the same
    * commit, and goes ahead: the person wins, and the agent proposes again on
    * what the person left. Without it the key is taken (IDEMPOTENCY_CONFLICT).
-   * Never applies to a person's proposal or to a posting by an agent.
+   * Never applies to a person's proposal or to a posting by an agent. The
+   * return is logged in the organization's audit chain (`proposal.return`).
+   * The document service sets it on approve, unapprove, void and corrections.
    * Service-only: see `intentHash`.
    */
   returnAgentProposal?: boolean | undefined;
@@ -783,7 +785,8 @@ export interface AuditEntry {
   scopeEntityId?: Id | undefined;
   sequenceNo: number;
   principalId: Id;
-  command: SetupCommand["type"];
+  /** The setup command, or "proposal.return": a person's posting returned an AI agent's proposal (see `returnAgentProposal`). */
+  command: SetupCommand["type"] | "proposal.return";
   targetType: string;
   targetId: string;
   oldValue?: unknown;
