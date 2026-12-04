@@ -442,7 +442,7 @@ export class PostingEngine {
           const unhashed: Omit<PostedJournal, "hash"> = {
             id, postingId, entityId: sj.entityId, layerId: sj.layerId, sequenceNo: head.sequenceNo + 1,
             effectiveDate: sj.effectiveDate, periodId: sj.periodId, recordedAt, type: sj.type, module: sj.module,
-            source: snapshot.source, postingGroupId, reversesJournalId: sj.reversesJournalId,
+            source: journalSource(snapshot.source), postingGroupId, reversesJournalId: sj.reversesJournalId,
             correctionId: snapshot.correctionId, postedBy, approvedBy,
             functionalCurrency: sj.functionalCurrency, reportingCurrency: sj.reportingCurrency,
             descriptionDigest: sj.description ? storeText(tx, sj.description) : undefined,
@@ -1807,13 +1807,27 @@ export function reversalDraft(original: PostedJournal, effectiveDate?: string): 
   };
 }
 
+/** A journal's source as the hash and both stores keep it: its type, ID and version (docs/hash-spec.md). */
+function journalSource(s: PostedJournal["source"]): PostedJournal["source"] {
+  return { type: s.type, ...(s.id === undefined ? {} : { id: s.id }), ...(s.version === undefined ? {} : { version: s.version }) };
+}
+
 /**
  * The journal hash: SHA-256 over the canonical JSON of the journal's fixed
  * content, including the previous journal's hash (LED-2). See docs/hash-spec.md.
  */
 export function journalHash(j: Omit<PostedJournal, "hash">): string {
+  return sha256Hex(canonicalJson(journalHashContent(j)));
+}
+
+/**
+ * What the journal hash covers, as docs/hash-spec.md publishes it (version
+ * 1): the lines in line-number order, the source as its type, ID and version,
+ * each rate as its decimal in shortest form.
+ */
+export function journalHashContent(j: Omit<PostedJournal, "hash">): unknown {
   const rate = (r: Rate | undefined) => (r ? normalizeDecimal(r.rate) : undefined);
-  return sha256Hex(canonicalJson({
+  return {
     v: j.hashVersion,
     prevHash: j.prevHash,
     id: j.id,
@@ -1825,7 +1839,7 @@ export function journalHash(j: Omit<PostedJournal, "hash">): string {
     recordedAt: j.recordedAt,
     type: j.type,
     module: j.module,
-    source: j.source,
+    source: journalSource(j.source),
     postingGroupId: j.postingGroupId,
     reversesJournalId: j.reversesJournalId,
     correctionId: j.correctionId,
@@ -1834,7 +1848,7 @@ export function journalHash(j: Omit<PostedJournal, "hash">): string {
     functionalCurrency: j.functionalCurrency,
     reportingCurrency: j.reportingCurrency,
     descriptionDigest: j.descriptionDigest,
-    lines: j.lines.map((l) => ({
+    lines: [...j.lines].sort((a, b) => a.lineNo - b.lineNo).map((l) => ({
       lineNo: l.lineNo, accountId: l.accountId, dimensionSetId: l.dimensionSetId, partyId: l.partyId,
       txCurrency: l.txCurrency, txScale: l.txScale, txAmount: l.txAmount,
       functionalRate: rate(l.functionalRate), functionalScale: l.functionalScale, functionalAmount: l.functionalAmount,
@@ -1843,5 +1857,5 @@ export function journalHash(j: Omit<PostedJournal, "hash">): string {
       descriptionDigest: l.descriptionDigest, engineLine: l.engineLine,
       subledgerKind: l.subledgerKind, subledgerRecordId: l.subledgerRecordId,
     })),
-  }));
+  };
 }

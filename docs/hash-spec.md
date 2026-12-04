@@ -13,29 +13,121 @@ where `content` includes the previous journal's hash, so changing any journal br
 - Object keys sorted by UTF-16 code unit order (JavaScript's default sort).
 - Fields whose value is undefined are left out. `null` is not used.
 - Integers that are amounts or quantities are written as decimal strings (`"-120000"`), never as JSON numbers, so no reader loses precision.
-- Other numbers (scales, sequence numbers, line numbers) are JSON numbers.
+- Other numbers (the version, scales, sequence numbers, line numbers, a source's version) are JSON numbers. All are whole.
+- Strings are written as JavaScript's `JSON.stringify` writes them: only `"`, `\` and control characters are escaped. Other characters, non-ASCII ones included, are written as they are.
 - No whitespace. UTF-8.
+
+For this content, that is exactly RFC 8785 (the JSON Canonicalization Scheme), so a JCS library gives the same bytes.
 
 ## Content (version 1)
 
-| Field | Meaning |
+The content is one JSON object. A member whose value is undefined is left out.
+
+| Member | Value |
 | --- | --- |
-| `v` | Hash version, `1` |
-| `prevHash` | The previous journal's hash in this entity |
-| `id`, `entityId`, `layerId`, `sequenceNo` | Identity and position |
-| `effectiveDate`, `periodId`, `recordedAt` | The two dates (LED-11) |
-| `type`, `module`, `source` | Journal type, close module, and `{type, id, version}` of its source |
-| `postingGroupId`, `reversesJournalId`, `correctionId` | Links between journals |
-| `postedBy`, `approvedBy` | Principals (CTL-6) |
+| `v` | Hash version: `1` |
+| `prevHash` | The previous journal's hash in this entity; 64 zeros for the first |
+| `id`, `entityId`, `layerId`, `sequenceNo` | Identity and position; sequence numbers start at 1 |
+| `effectiveDate`, `periodId` | The accounting date, `YYYY-MM-DD`, and its period |
+| `recordedAt` | When it posted, in UTC to the millisecond: `YYYY-MM-DDTHH:MM:SS.sssZ` (LED-11) |
+| `type`, `module` | Journal type and close module |
+| `source` | Its source as an object with `type`, `id` and `version`. A member the source doesn't have is left out, and nothing else is hashed |
+| `postingGroupId` | The posting's ID when one posting wrote two or more journals; left out otherwise |
+| `reversesJournalId`, `correctionId` | Links between journals |
+| `postedBy`, `approvedBy` | Principals (CTL-6). Approvers in the order they approved; `[]` for none |
 | `functionalCurrency`, `reportingCurrency` | Currencies at posting |
 | `descriptionDigest` | SHA-256 of `salt:text`; the words and salt sit in a side table and can be redacted |
-| `lines` | In line-number order, each with: `lineNo`, `accountId`, `dimensionSetId`, `partyId`, `txCurrency`, `txScale`, `txAmount`, `functionalRate`, `functionalScale`, `functionalAmount`, `reportingRate`, `reportingScale`, `reportingAmount`, `taxCode`, `quantity`, `quantityScale`, `unit`, `descriptionDigest`, `engineLine` |
+| `lines` | The lines sorted by line number, whatever order they are read in. Each line is an object: |
+
+| Member | Value |
+| --- | --- |
+| `lineNo` | The line number, from 1 |
+| `accountId`, `partyId` | The account, and the party when the line names one |
+| `dimensionSetId` | The ID derived from the line's sorted dimension pairs, so it stands for them |
+| `txCurrency`, `txScale`, `txAmount` | The transaction amount in minor units, and its currency and scale |
+| `functionalRate`, `functionalScale`, `functionalAmount` | The amount in the entity's currency. The rate is its decimal alone; its type, source and date aren't hashed |
+| `reportingRate`, `reportingScale`, `reportingAmount` | The same, in the reporting currency |
+| `taxCode` | The tax code |
+| `quantity`, `quantityScale`, `unit` | A quantity in minor units of its scale, and its unit |
+| `descriptionDigest` | As for the journal |
+| `engineLine` | `rounding` or `balancing` on a line the engine added |
+| `subledgerKind`, `subledgerRecordId` | On a control-account line: the subledger, and the open item the line moves (invariant 10) |
+
+Not hashed in version 1: the journal's `postingId` and each line's `id`. A line's dimension pairs are covered by `dimensionSetId`.
 
 Rates are the exact decimals used, in shortest form: no trailing fractional zeros (`"0.835"` for a rate entered as `0.8350`), so a rate read back from a `numeric` column hashes the same.
 
 Review state, bank matches and payment status sit beside the line and are not hashed. A later version adds fields under a new `v`, so old hashes still verify.
 
-Reference implementation: `journalHash()` in `packages/ledger/src/engine.ts`; verifier: `verifyChains()` in `packages/ledger/src/verify.ts`.
+Reference implementation: `journalHash()` in `packages/ledger/src/engine.ts` (`journalHashContent()` gives the content as an object); verifier: `verifyChains()` in `packages/ledger/src/verify.ts`.
+
+## Example (version 1)
+
+A UK entity's invoice for EUR 120.00 at 0.8350 (GBP 100.20) and 1.0599 (USD 127.19). The receivables line names its open item; the other line has none of the optional members. The content, with whitespace added for reading (the hashed bytes are the same JSON with none):
+
+```json
+{
+  "approvedBy": [],
+  "effectiveDate": "2026-12-03",
+  "entityId": "0193a1b2-0000-7000-8000-0000000000e1",
+  "functionalCurrency": "GBP",
+  "id": "0193a1b2-0000-7000-8000-000000000002",
+  "layerId": "0193a1b2-0000-7000-8000-0000000000b1",
+  "lines": [
+    {
+      "accountId": "0193a1b2-0000-7000-8000-0000000000f1",
+      "dimensionSetId": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "functionalAmount": "10020",
+      "functionalRate": "0.835",
+      "functionalScale": 2,
+      "lineNo": 1,
+      "partyId": "0193a1b2-0000-7000-8000-0000000000a9",
+      "reportingAmount": "12719",
+      "reportingRate": "1.0599",
+      "reportingScale": 2,
+      "subledgerKind": "receivables",
+      "subledgerRecordId": "0193a1b2-0000-7000-8000-0000000000c2",
+      "taxCode": "OUT_OF_SCOPE",
+      "txAmount": "12000",
+      "txCurrency": "EUR",
+      "txScale": 2
+    },
+    {
+      "accountId": "0193a1b2-0000-7000-8000-0000000000f2",
+      "dimensionSetId": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "functionalAmount": "-10020",
+      "functionalRate": "0.835",
+      "functionalScale": 2,
+      "lineNo": 2,
+      "reportingAmount": "-12719",
+      "reportingRate": "1.0599",
+      "reportingScale": 2,
+      "taxCode": "OUT_OF_SCOPE",
+      "txAmount": "-12000",
+      "txCurrency": "EUR",
+      "txScale": 2
+    }
+  ],
+  "module": "receivables",
+  "periodId": "0193a1b2-0000-7000-8000-0000000000d1",
+  "postedBy": "0193a1b2-0000-7000-8000-0000000000a1",
+  "prevHash": "9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f9f",
+  "recordedAt": "2026-12-03T19:00:00.000Z",
+  "reportingCurrency": "USD",
+  "sequenceNo": 2,
+  "source": {
+    "id": "0193a1b2-0000-7000-8000-0000000000c1",
+    "type": "invoice",
+    "version": 1
+  },
+  "type": "standard",
+  "v": 1
+}
+```
+
+`hash = 249add629bcc64b302d1a073adfa43a762858b21522db3805b7423988b470514`
+
+`packages/ledger/test/hash-spec.test.ts` reads this file: it checks that the tables above list exactly the members `journalHash()` covers, and that the code gives this content and this hash.
 
 ## Audit entries (hash version 1)
 
@@ -47,6 +139,7 @@ Reference implementation: `auditHash()` in `packages/ledger/src/commands.ts`; ve
 
 - Copying chain heads to an append-only log outside the database, and timestamping them.
 - A standalone verifier script that reads an export.
+- Version 2, with each line's `id` and the journal's `postingId`. Nothing points at a line ID yet. Once something does (a bank match, BNK), a swapped line ID should break the hash. Adding them changes every hash, so they need a new `v`: journals hashed as version 1 keep verifying under version 1's members, and the verifier picks the members by `v`.
 
 ## Request hashes (form 1)
 
