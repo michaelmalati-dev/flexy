@@ -164,9 +164,19 @@ export interface LedgerStore {
   /**
    * Runs `work` as one transaction: the organization lock in shared mode,
    * then every entity chain in the plan, held to the end (LED-14). If `work`
-   * throws, nothing it wrote is kept. A duplicate request key or a second
-   * reversal of one journal throws an Error whose message starts with
-   * "Unique violation".
+   * throws, nothing it wrote is kept.
+   *
+   * One request key names one outcome across postings and proposals
+   * (LED-12): the store holds every key in the plan for the whole commit, so
+   * two commits with the same key run one after the other and the second
+   * sees what the first stored.
+   *
+   * A duplicate throws an Error whose message starts with "Unique violation: "
+   * and then says what was duplicated, in these words, so the engine can
+   * refuse by name: "request key", "journal already reversed", "settlement
+   * already released", "settlement", "tax entry already filed", "tax entry
+   * already reported", "tax entry", "tax return", "return already paid",
+   * "document version", "document number", "open item", "command key".
    */
   commit<T>(plan: CommitPlan, work: (tx: CommitTx) => T): Promise<T>;
 }

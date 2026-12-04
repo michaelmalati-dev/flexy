@@ -56,7 +56,7 @@ export class PostingEngine {
     const principal = setup.principal(request.principalId);
     if (!principal) return refused({ code: "PRINCIPAL_UNKNOWN", message: "Unknown principal" });
     const keyScope = scopeOf(request);
-    const requestHash = requestHashOf(request);
+    const requestHash = requestHashOf(request, setup);
 
     if (request.mode !== "validate") {
       const replay = await this.replay(keyScope, request.key, requestHash);
@@ -259,7 +259,8 @@ export class PostingEngine {
         ...snapshot.journals.flatMap((j) => j.lines.flatMap((l) => (l.subledgerRecordId ? [l.subledgerRecordId] : []))),
         ...settlements.flatMap((x) => [x.debitItemId, x.creditItemId]),
       ])].sort(),
-      settlementIds: settlements.flatMap((x) => (x.releasesSettlementId ? [x.releasesSettlementId] : [])),
+      // Released settlements, and the new ones' own IDs so a duplicate is seen under the locks.
+      settlementIds: [...new Set(settlements.flatMap((x) => (x.releasesSettlementId ? [x.id, x.releasesSettlementId] : [x.id])))],
       taxEntryIds: request.taxReturn?.action === "file" ? [...request.taxReturn.taxReturn.entryIds, ...(request.taxReturn.taxReturn.reportedEntryIds ?? [])] : [],
       taxReturnIds: request.taxReturn ? [request.taxReturn.action === "file" ? request.taxReturn.taxReturn.id : request.taxReturn.returnId] : [],
     };
@@ -277,6 +278,11 @@ export class PostingEngine {
           }
           return { status: "posted", postingId: existing.id, journalIds: existing.journalIds, token, replay: true, response: existing.response } as const;
         }
+        // One key names one outcome (LED-12): a live proposal under this key,
+        // other than the one being released, holds it. The catch below
+        // answers with that proposal, or a conflict if its content differs.
+        const held = tx.findProposalByKey(keyScope, request.key);
+        if (held && held.id !== proposal?.id) throw new Error("Unique violation: request key");
 
         // Repeat every state-dependent check under the locks.
         const recheck = recheckUnderLock(tx, snapshot, postedBy);
@@ -381,11 +387,12 @@ export class PostingEngine {
         return { status: "posted", postingId, journalIds, token, replay: false, number, response: request.response } as const;
       });
     } catch (e) {
-      // A concurrent request with the same key, or a second reversal, lost the race.
+      // A concurrent request with the same key lost the race: it gets the winner's answer.
+      // Any other duplicate is refused by what was duplicated.
       if (isUniqueViolation(e)) {
         const replay = await this.replay(keyScope, request.key, requestHash);
         if (replay) return replay;
-        return refused({ code: "JOURNAL_ALREADY_REVERSED", message: (e as Error).message });
+        return refused(duplicateError((e as Error).message));
       }
       throw e;
     }
@@ -1097,6 +1104,30 @@ function isUniqueViolation(e: unknown): boolean {
   return e instanceof Error && e.message.startsWith("Unique violation");
 }
 
+/**
+ * The refusal for a store's "Unique violation: <what>" (see LedgerStore.commit).
+ * The more specific phrases come first.
+ */
+function duplicateError(message: string): LedgerError {
+  const what = message.replace(/^Unique violation:?\s*/, "");
+  const known: readonly [string, ErrorCode, string][] = [
+    ["journal already reversed", "JOURNAL_ALREADY_REVERSED", "That journal has already been reversed"],
+    ["settlement already released", "SETTLEMENT_RELEASE_INVALID", "That settlement is already released"],
+    ["settlement", "SETTLEMENT_INVALID", "That settlement already exists"],
+    ["tax entry already filed", "TAX_ENTRY_FILED", "An entry in this return was filed in another while it was prepared; prepare it again"],
+    ["tax entry already reported", "TAX_ENTRY_REPORTED", "An entry this return reports was already reported to its authorities; prepare it again"],
+    ["tax return", "TAX_RETURN_INVALID", "That return is already filed"],
+    ["return already paid", "TAX_RETURN_INVALID", "That return is already paid"],
+    ["document version", "DOCUMENT_STALE", "The document changed while this was being posted; open it again"],
+    ["document number", "DOCUMENT_STALE", "The document's number was taken while this was being posted; try again"],
+  ];
+  for (const [phrase, code, text] of known) {
+    if (what.startsWith(phrase)) return { code, message: text };
+  }
+  if (what.startsWith("request key")) return { code: "DUPLICATE_RECORD", message: "This request key was in use while this was being posted; send the request again" };
+  return { code: "DUPLICATE_RECORD", message: `A record with the same identity already exists: ${what}` };
+}
+
 function scopeOf(request: PostingRequest): string {
   return request.keyScope === "natural" ? "natural" : request.principalId;
 }
@@ -1110,12 +1141,42 @@ function intentRequestHash(intentHash: string): string {
   return hashOf({ intentHash });
 }
 
-/** The request's content, without mode or token, so validate→post keeps one key. */
-export function requestHashOf(request: PostingRequest): string {
+/**
+ * The request's content, without mode or token, so validate→post keeps one key.
+ *
+ * Defaults are filled in before hashing (LED-12), so a retry that spells one
+ * out hashes the same as one that leaves it out: key scope "caller", module
+ * "gl", each journal's layer (the base layer) and type, each line's currency
+ * (its entity's functional currency), tax code and dimensions, and the empty
+ * lists. The layer and currency defaults need setup; without it they are
+ * left as sent.
+ */
+export function requestHashOf(request: PostingRequest, s?: Pick<LedgerSetup, "entity" | "baseLayerId">): string {
   // A service's intent stands for the request: what it builds depends on state that moves.
   if (request.intentHash !== undefined) return intentRequestHash(request.intentHash);
   const { mode: _mode, token: _token, ...content } = request;
-  return hashOf(content);
+  return hashOf({
+    ...content,
+    keyScope: content.keyScope ?? "caller",
+    module: content.module ?? "gl",
+    openItems: content.openItems ?? [],
+    settlements: content.settlements ?? [],
+    taxEntries: content.taxEntries ?? [],
+    journals: content.journals.map((j) => {
+      const functionalCurrency = s?.entity(j.entityId)?.functionalCurrency;
+      return {
+        ...j,
+        layerId: j.layerId ?? s?.baseLayerId(),
+        type: j.type ?? (j.reversesJournalId ? "reversal" : "standard"),
+        lines: j.lines.map((l) => ({
+          ...l,
+          currency: l.currency ?? functionalCurrency,
+          taxCode: l.taxCode ?? OUT_OF_SCOPE,
+          dimensions: l.dimensions ?? {},
+        })),
+      };
+    }),
+  });
 }
 
 function rescale(amount: bigint, from: number, to: number): bigint {
