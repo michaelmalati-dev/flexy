@@ -49,6 +49,8 @@ export interface LedgerSetup {
   taxCodeExists(code: string): boolean;
   /** A tax code with its components and dated rates. */
   taxCode(code: string): TaxCode | undefined;
+  /** Every tax code. */
+  allTaxCodes(): readonly TaxCode[];
   /** The account that holds or ever held this code (LED-13); codes are never reused. */
   codeOwner(code: string): Id | undefined;
   /** Every module status recorded for one entity, period and layer. */
@@ -75,13 +77,16 @@ export interface BalanceRow {
 }
 
 /**
- * What a revaluation run reads (LED-9): the open items on its accounts, in a
- * currency other than the entity's, with something still open in their own
- * currency as of the period end, and what names each by then. Lines and
+ * What a revaluation run reads (LED-9), as of the period end. Lines and
  * settlements dated later are left out, and so are the journals of the job's
  * own runs for the same entity and period (and their reversals, which carry
  * the same source), so a run reads the same however far an earlier run of
  * the period got.
+ *
+ * For open items: the items on its accounts, in a currency other than the
+ * entity's, with something still open in their own currency, and what names
+ * each. For balances: each account's lines in a currency other than the
+ * entity's, with anything left in either currency.
  */
 export interface RevaluationRead {
   /** The entity's last journal sequence number in the same snapshot. */
@@ -91,6 +96,8 @@ export interface RevaluationRead {
   lines: readonly { itemId: Id; dimensions: Readonly<Record<Id, Id>>; tx: bigint; functional: bigint; moves: boolean }[];
   /** Per item: what its settlements took off it (debit side) or put on it (credit side), net. */
   settlements: readonly { itemId: Id; tx: bigint; functional: bigint }[];
+  /** Per account, transaction currency and dimension set: the lines' totals, and whether any moved the currency. */
+  balances: readonly { accountId: Id; currency: string; dimensions: Readonly<Record<Id, Id>>; tx: bigint; functional: bigint; moves: boolean }[];
 }
 
 export interface ChainHead {

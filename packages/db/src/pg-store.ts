@@ -1291,7 +1291,31 @@ async function insertRevaluationRun(c: SqlClient, orgId: Id, run: RevaluationRun
 export async function loadRevaluationRead(c: SqlClient, orgId: Id, scope: RevaluationScope): Promise<RevaluationRead> {
   const { rows: head } = await c.query("select last_sequence_no from entity_chain where org_id = $1 and entity_id = $2", [orgId, scope.entityId]);
   const readThrough = head[0] ? Number(head[0].last_sequence_no) : 0;
-  if (!scope.accountIds.length) return { readThrough, items: [], lines: [], settlements: [] };
+  if (!scope.accountIds.length) return { readThrough, items: [], lines: [], settlements: [], balances: [] };
+  if (scope.job === "revaluation.balances") {
+    // Each account's lines in a currency other than the entity's, per currency and dimension set.
+    const { rows } = await c.query(
+      `select l.account_id, l.tx_currency, l.dimension_set_id, sum(l.tx_amount)::text as tx, sum(l.functional_amount)::text as fn,
+              bool_or(l.tx_amount <> 0) as moves
+         from journal_line l
+         join journal j on j.id = l.journal_id and j.org_id = l.org_id
+         join entity e on e.id = l.entity_id and e.org_id = l.org_id
+        where l.org_id = $1 and l.entity_id = $2 and l.account_id = any($3::uuid[]) and l.effective_date <= $4
+          and l.tx_currency <> e.functional_currency
+          and not (j.source_type = $5 and j.source_id in (
+            select r.id::text from revaluation_run r where r.org_id = $1 and r.job = $5 and r.entity_id = $2 and r.period_id = $6))
+        group by l.account_id, l.tx_currency, l.dimension_set_id
+       having sum(l.tx_amount) <> 0 or sum(l.functional_amount) <> 0`,
+      [orgId, scope.entityId, [...scope.accountIds], scope.asOf, scope.job, scope.periodId]);
+    const sets = await loadDimensionSets(c, orgId, rows.map((r) => str(r.dimension_set_id)));
+    return {
+      readThrough, items: [], lines: [], settlements: [],
+      balances: rows.map((r) => ({
+        accountId: str(r.account_id), currency: str(r.tx_currency).trim(), dimensions: sets.get(str(r.dimension_set_id)) ?? {},
+        tx: big(r.tx), functional: big(r.fn), moves: r.moves === true,
+      })),
+    };
+  }
   const { rows } = await c.query(
     `with own as (
        select r.id::text as id from revaluation_run r where r.org_id = $1 and r.job = $5 and r.entity_id = $2 and r.period_id = $6),
@@ -1328,6 +1352,7 @@ export async function loadRevaluationRead(c: SqlClient, orgId: Id, scope: Revalu
       itemId: str(r.item_id), dimensions: sets.get(str(r.dimension_set_id)) ?? {}, tx: big(r.tx), functional: big(r.fn), moves: r.moves === true,
     })),
     settlements: rows.filter((r) => r.kind === "settled").map((r) => ({ itemId: str(r.item_id), tx: big(r.tx), functional: big(r.fn) })),
+    balances: [],
   };
 }
 
