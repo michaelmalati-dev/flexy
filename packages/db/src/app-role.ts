@@ -1,9 +1,15 @@
 // Every application transaction runs as the restricted role flexy_app
-// (issue #22). The connection may log in as the database owner, but inside
-// the transaction it has only flexy_app's grants: row-level security scopes
-// every read and write to one organization, posted rows can't be updated or
-// deleted, and no trigger can be switched off. Migrations still run as the
-// owner, outside these transactions.
+// (issue #22). Inside the transaction the store's SQL has only flexy_app's
+// grants: row-level security scopes every read and write to one
+// organization, posted rows can't be updated or deleted, and triggers can't
+// be switched off.
+//
+// This guards against mistakes in the stores' fixed SQL (a missing
+// `where org_id`), not against hostile SQL on the same connection: RESET ROLE
+// returns to the login role, and app.org_id can be set again. So the API
+// should log in as a role that owns nothing and is only a member of
+// flexy_app, and the org ID passed to the stores must come from the
+// authenticated session. See docs/database-roles.md.
 
 import type { Id } from "@flexy/ledger";
 import type { SqlClient, SqlPool } from "./pg-store";
@@ -22,15 +28,17 @@ export async function appTransaction<T>(
   pool: SqlPool, orgId: Id, work: (c: SqlClient) => Promise<T>, options: { readOnly?: boolean } = {},
 ): Promise<T> {
   const c = await pool.connect();
+  let broken = false;
   try {
     await beginAppTransaction(c, orgId, options.readOnly ?? false);
     const result = await work(c);
     await c.query("commit");
     return result;
   } catch (e) {
-    try { await c.query("rollback"); } catch { /* connection gone */ }
+    // A connection whose rollback fails may still hold the role: don't pool it.
+    try { await c.query("rollback"); } catch { broken = true; }
     throw e;
   } finally {
-    c.release();
+    c.release(broken ? true : undefined);
   }
 }

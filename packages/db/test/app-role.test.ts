@@ -22,7 +22,7 @@ if (!DATABASE_URL) {
   describe("Application role", () => {
     it("runs store transactions as flexy_app, scoped to one organization", async () => {
       const a = await newOrg(db.pool);
-      const b = await newOrg(db.pool);
+      await newOrg(db.pool); // a second organization the first must not see
       await appTransaction(db.pool, a.orgId, async (c) => {
         const who = await c.query("select current_user as u");
         expect(who.rows[0]!.u).toBe("flexy_app");
@@ -32,7 +32,6 @@ if (!DATABASE_URL) {
         const accounts = await c.query("select distinct org_id from account");
         expect(accounts.rows.map((r) => r.org_id)).toEqual([a.orgId]);
       }, { readOnly: true });
-      expect(b.orgId).not.toBe(a.orgId);
     });
 
     it("can't disable a trigger or update a posted line", async () => {

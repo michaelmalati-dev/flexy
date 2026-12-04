@@ -18,10 +18,10 @@ import {
   type LedgerSetup, type LedgerStore, type PostedJournal, type PostedLine, type PostingRecord,
   type PartyRole, type Proposal, type Rate, type SetupChange,
 } from "@flexy/ledger";
+import { beginAppTransaction } from "./app-role";
 import { fromJson, toJson } from "./json";
 
 /** The part of node-postgres this store uses, so tests can swap the driver. */
-import { beginAppTransaction } from "./app-role";
 export interface SqlClient {
   query(text: string, values?: unknown[]): Promise<{ rows: Row[]; rowCount: number | null }>;
 }
@@ -408,16 +408,17 @@ export class PgLedgerStore implements LedgerStore {
 
   private async withClient<T>(fn: (c: SqlClient) => Promise<T>): Promise<T> {
     const c = await this.pool.connect();
+    let broken = false;
     try {
       await beginAppTransaction(c, this.orgId, true);
       const r = await fn(c);
       await c.query("commit");
       return r;
     } catch (e) {
-      try { await c.query("rollback"); } catch { /* connection gone */ }
+      try { await c.query("rollback"); } catch { broken = true; }
       throw e;
     } finally {
-      c.release();
+      c.release(broken ? true : undefined);
     }
   }
 }

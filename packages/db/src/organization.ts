@@ -26,6 +26,7 @@ export async function createOrganization(pool: SqlPool, input: NewOrganization):
   const orgId = uuidv7();
   const ownerId = uuidv7();
   const client = await pool.connect();
+  let broken = false;
   try {
     // The new organization's ID scopes the transaction, so row-level
     // security admits exactly its own first two rows.
@@ -37,10 +38,10 @@ export async function createOrganization(pool: SqlPool, input: NewOrganization):
       [ownerId, orgId, input.owner.name]);
     await client.query("commit");
   } catch (e) {
-    await client.query("rollback");
+    try { await client.query("rollback"); } catch { broken = true; }
     throw e;
   } finally {
-    client.release();
+    client.release(broken ? true : undefined);
   }
 
   const store = new PgLedgerStore(pool, orgId);
