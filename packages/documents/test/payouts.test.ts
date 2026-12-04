@@ -74,10 +74,13 @@ describe("worked example 4: a card receipt, a payout and a chargeback", () => {
     const later = [await invoice(w, "600.00"), await invoice(w, "300.00")];
     const n1 = posted(await card(w, "c4", "2026-12-21", "600.00", later[0]!.item));
     const n2 = posted(await card(w, "c5", "2026-12-21", "300.00", later[1]!.item));
-    expect(codes(await w.payments.payout({
+    const wrong = await w.payments.payout({
       key: "po2-wrong", principalId: MICHAEL, entityId: US, itemIds: [transit(n1), transit(n2), cb.itemIds[0]!, cb.itemIds[1]!],
       bankAccountId: A.cash, bankAmount: "358.00", fees: "26.40", feeAccountId: FEES, date: "2026-12-21",
-    }))).toEqual(["PAYOUT_MISMATCH"]);
+    });
+    expect(wrong.status === "refused" && wrong.errors.map((e) => [e.code, e.message])).toEqual([
+      ["PAYOUT_MISMATCH", "The items come to 385.00; the bank and fees come to 384.40, 0.60 short"],
+    ]);
     const payout2 = posted(await w.payments.payout({
       key: "po2", principalId: MICHAEL, entityId: US, itemIds: [transit(n1), transit(n2), cb.itemIds[0]!, cb.itemIds[1]!],
       bankAccountId: A.cash, bankAmount: "358.60", fees: "26.40", feeAccountId: FEES, date: "2026-12-21",
