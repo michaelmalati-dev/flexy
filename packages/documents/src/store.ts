@@ -1,5 +1,6 @@
 import type { Id, InMemoryLedgerStore, IsoDate, LedgerSetup, OpenItem, PostedJournal, Settlement, TaxEntry, TaxReturn } from "@flexy/ledger";
-import type { DocumentRecord, DocumentStatus, DocumentVersion } from "./model";
+import type { Direction, DocumentKind, DocumentRecord, DocumentStatus, DocumentVersion } from "./model";
+import { countedOutcomes, type SuggestionOutcome } from "./field-sources";
 
 /** An open item with what was owed and what is still open, worked out from the ledger lines that name it. */
 export interface OpenItemBalance {
@@ -77,6 +78,20 @@ export interface DocumentStore {
   taxReturnsForEntity(entityId: Id): Promise<TaxReturn[]>;
   /** An account's net balance in the entity's own currency, debit positive. */
   accountBalance(entityId: Id, accountId: Id): Promise<bigint>;
+  /**
+   * A party's approved documents of one type in one entity, at their current
+   * versions, most recent first: by document date, then when they were made.
+   * What history defaults read (field-sources.ts).
+   */
+  partyHistory(filter: { entityId: Id; partyId: Id; kind: DocumentKind; direction: Direction; limit: number }): Promise<DocumentVersion[]>;
+  /** Keeps the outcomes judged at an approval. The same outcome sent twice is kept once. */
+  saveOutcomes(outcomes: readonly SuggestionOutcome[]): Promise<void>;
+  /**
+   * The outcomes that count: those of approvals that posted, and of each
+   * suggestion only its latest (countedOutcomes), then those of this entity
+   * or party.
+   */
+  outcomes(filter: { entityId?: Id; partyId?: Id }): Promise<SuggestionOutcome[]>;
 }
 
 /** One entry of an open item's due-date history. The first has only the date the item was opened with. */
@@ -109,6 +124,7 @@ type StaticPart = Omit<DocumentRecord, "status" | "currentVersion" | "number" | 
 export class InMemoryDocumentStore implements DocumentStore {
   private readonly records = new Map<Id, StaticPart>();
   private readonly versions = new Map<string, DocumentVersion>();
+  private readonly outcomeRows: SuggestionOutcome[] = [];
 
   constructor(private readonly ledger: InMemoryLedgerStore) {}
 
@@ -201,6 +217,34 @@ export class InMemoryDocumentStore implements DocumentStore {
 
   async settlementsFor(itemId: Id) {
     return this.ledger.allSettlements().filter((x) => x.debitItemId === itemId || x.creditItemId === itemId);
+  }
+
+  async partyHistory(f: { entityId: Id; partyId: Id; kind: DocumentKind; direction: Direction; limit: number }) {
+    // Read in place and copied only once chosen: every save of a party's draft reads this.
+    const found: { v: DocumentVersion; key: string }[] = [];
+    for (const [id, r] of this.records) {
+      if (r.entityId !== f.entityId || r.kind !== f.kind || r.direction !== f.direction) continue;
+      const state = this.ledger.documentStateOf(id);
+      if (state?.status !== "approved") continue;
+      const v = this.versions.get(`${id}#${state.version}`) ?? (this.ledger.documentVersionOf(id, state.version) as DocumentVersion | undefined);
+      if (v?.header.partyId === f.partyId) found.push({ v, key: [v.header.documentDate, r.createdAt, id].join("|") });
+    }
+    return found.sort((a, b) => (a.key < b.key ? 1 : a.key > b.key ? -1 : 0)).slice(0, f.limit).map((x) => structuredClone(x.v));
+  }
+
+  async saveOutcomes(outcomes: readonly SuggestionOutcome[]) {
+    for (const o of outcomes) {
+      const same = this.outcomeRows.some((x) => x.suggestionId === o.suggestionId && x.approvalKey === o.approvalKey && x.approvalHash === o.approvalHash);
+      if (!same) this.outcomeRows.push(structuredClone(o));
+    }
+  }
+
+  async outcomes(f: { entityId?: Id; partyId?: Id }) {
+    // In the order Postgres reads them: when recorded, then by suggestion.
+    return countedOutcomes(this.outcomeRows, (key) => this.ledger.findPosting("natural", key)?.requestHash)
+      .filter((o) => (!f.entityId || o.entityId === f.entityId) && (!f.partyId || o.partyId === f.partyId))
+      .sort((a, b) => (a.recordedAt + a.suggestionId < b.recordedAt + b.suggestionId ? -1 : 1))
+      .map((o) => structuredClone(o));
   }
 
   private record(id: Id): DocumentRecord | undefined {

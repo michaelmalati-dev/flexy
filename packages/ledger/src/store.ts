@@ -1,3 +1,4 @@
+import type { DimensionDefaults } from "./dimension-defaults";
 import type {
   Account, AuditEntry, Book, DocumentState, ItemBalance, ItemDueDate, OpenItem, Settlement, TaxCode, TaxEntry, TaxReturn, BookLayer, Currency, Dimension, DimensionValue, Entity, FiscalCalendar, FiscalPeriod, Id, IsoDate,
   Item, MileageRate, Organization, Party, PeriodStatus, PostedJournal, PostingRecord, Principal, Proposal, Rate, ReopenRequest, RevaluationJob, RevaluationRun, RevaluationScope, SetupChange,
@@ -57,6 +58,8 @@ export interface LedgerSetup {
   codeOwner(code: string): Id | undefined;
   /** Every module status recorded for one entity, period and layer. */
   periodStatuses(entityId: Id, periodId: Id, layerId: Id): readonly { module: string; status: PeriodStatus }[];
+  /** Every set of dimension defaults: accounts' (for every entity or one) and people's (DIM-3, DIM-5). */
+  dimensionDefaults(): readonly DimensionDefaults[];
 }
 
 /**

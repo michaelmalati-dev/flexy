@@ -1,4 +1,5 @@
 import { ZERO_HASH } from "./canonical";
+import type { DimensionDefaults } from "./dimension-defaults";
 import { normalizeTaxComponents } from "./commands";
 import { byDateUnitCurrency } from "./mileage";
 import { BALANCE_MAX, BALANCE_MIN, withinAmountCap } from "./money";
@@ -29,6 +30,8 @@ export class InMemoryLedgerStore implements LedgerStore {
   private readonly lockEpochs = new Map<string, number>();
   private readonly reopenRequests = new Map<Id, ReopenRequest>();
   private readonly partyMap = new Map<Id, Party>();
+  /** Dimension defaults, one set per account (and entity) or person (DIM-3, DIM-5). */
+  private readonly dimDefaults = new Map<string, DimensionDefaults>();
   private readonly itemMap = new Map<Id, Item>();
   private readonly rates: Rate[] = [];
   private readonly mileage: MileageRate[] = [];
@@ -140,6 +143,13 @@ export class InMemoryLedgerStore implements LedgerStore {
   }
   addReopenRequest(r: ReopenRequest): this { this.reopenRequests.set(r.id, r); return this; }
   addParty(p: Party): this { this.partyMap.set(p.id, p); return this; }
+  /** Sets one set of dimension defaults; a set with no values removes it, as a command does. */
+  setDimensionDefaults(d: DimensionDefaults): this {
+    const key = [d.accountId ?? "", d.entityId ?? "", d.principalId ?? ""].join("|");
+    if (Object.keys(d.values).length === 0) this.dimDefaults.delete(key);
+    else this.dimDefaults.set(key, d);
+    return this;
+  }
   addItem(i: Item): this { this.itemMap.set(i.id, i); return this; }
   addRate(r: Rate): this { this.rates.push(r); return this; }
   addMileageRate(r: MileageRate): this { this.mileage.push(r); return this; }
@@ -195,6 +205,7 @@ export class InMemoryLedgerStore implements LedgerStore {
   reopenRequest(id: Id): ReopenRequest | undefined { return this.reopenRequests.get(id); }
   party(id: Id): Party | undefined { return this.partyMap.get(id); }
   parties(): readonly Party[] { return [...this.partyMap.values()]; }
+  dimensionDefaults(): readonly DimensionDefaults[] { return [...this.dimDefaults.values()]; }
   item(id: Id): Item | undefined { return this.itemMap.get(id); }
   items(): readonly Item[] { return [...this.itemMap.values()]; }
   rate(from: string, to: string, date: IsoDate): Rate | undefined {
@@ -821,6 +832,7 @@ export class InMemoryLedgerStore implements LedgerStore {
       case "principal": this.addPrincipal(c.principal); break;
       case "party": this.addParty(c.party); break;
       case "item": this.addItem(c.item); break;
+      case "dimensionDefaults": this.setDimensionDefaults(c.defaults); break;
     }
   }
 }

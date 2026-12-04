@@ -3,14 +3,14 @@
 // its value came from. Approval, posting and open items arrive in slice 2.
 
 import {
-  AMOUNT_MAX, EMPLOYEE_CLAIMS_SUBLEDGER, hashOf, parseDecimal, pow10, reversalDraft, roundDiv, uuidv7, withinAmountCap,
+  AMOUNT_MAX, EMPLOYEE_CLAIMS_SUBLEDGER, accountDimensionDefaults, hashOf, parseDecimal, personDimensionDefaults, pow10, requestHashOf, reversalDraft, roundDiv, uuidv7, withinAmountCap,
   type DraftLine, type Id, type LedgerError, type LedgerSetup, type OpenItem, type Party, type PartyRole,
   type PostingEngine, type PostingRequest, type PostingResult, type Settlement, type SettlementDraft, type TaxEntry, type TaxEntryDraft,
 } from "@flexy/ledger";
 import {
   DOCUMENT_TYPES,
   type DocumentError, type DocumentHeader, type DocumentLine, type DocumentRecord, type DocumentResult,
-  type DocumentVersion, type FieldSource, type SaveDraftRequest, type SettlementState,
+  type DocumentVersion, type SaveDraftRequest, type SettlementState,
 } from "./model";
 import { expectedStateOf, type DocumentStore, type OpenItemBalance } from "./store";
 import { prepareCorrection, type CorrectionKind } from "./corrections";
@@ -20,6 +20,10 @@ import { canonicalDecimal, formatMinor, toMinor } from "./payments";
 import { derivedUuid } from "./ids";
 import { resolveAddresses, type PriorVersion } from "./addresses";
 import { isReceiptReference, priceMileage, staleMileage, tripsAhead } from "./mileage";
+import {
+  HISTORY_DEPTH, LineSources, NO_HISTORY, aiCandidate, outcomesAt, partyHistoryOf, priorLineFor, suggestionInputProblems, taxCodeCandidates, usableValue,
+  type Candidate, type PartyHistory,
+} from "./field-sources";
 
 export { derivedUuid };
 
@@ -114,7 +118,12 @@ export class DocumentService {
 
     // A draft keeps the addresses it has; one that was issued and unapproved never gains any unasked (DOC-25).
     const last = existing ? await this.store.loadVersion(existing.id, existing.currentVersion) : undefined;
-    const built = build(s, req, last ? { version: last, issued: existing!.number !== undefined } : undefined);
+    // This party's history, source 5 of the defaults: its most recent approved documents of the same type.
+    const partyId = req.header.partyId;
+    const history = partyId && s.party(partyId) && s.entity(req.header.entityId)
+      ? partyHistoryOf(await this.store.partyHistory({ entityId: req.header.entityId, partyId, kind: req.kind, direction: req.direction, limit: HISTORY_DEPTH }))
+      : NO_HISTORY;
+    const built = build(s, req, last ? { version: last, issued: existing!.number !== undefined } : undefined, undefined, { history });
     if (built.errors.length) return { status: "refused", errors: built.errors };
 
     const id = existing?.id ?? uuidv7();
@@ -191,7 +200,7 @@ export class DocumentService {
     if ("errors" in plan) return { status: "refused", errors: plan.errors };
 
     // A person's approval returns an AI agent's proposal waiting under the key (Michael, Dec 3): the person wins.
-    const result = await this.submitEvent(r, {
+    const request: PostingRequest = {
       mode: "post", key: `doc:${documentId}:${r.eventCount}:approve`, keyScope: "natural", returnAgentProposal: true, principalId,
       intentHash: eventIntent("approve", documentId, version, principalId),
       source: { type: `document.${r.kind}.${r.direction}`, id: documentId, version },
@@ -202,7 +211,12 @@ export class DocumentService {
         documentId, expect: { status: r.status, version, eventCount: r.eventCount }, status: "approved",
         number: { key: type.prefix, prefix: type.prefix }, openItems: plan.openItems,
       },
-    });
+    };
+    // Each suggestion on this version is judged now, kept or changed, under the approval's key and hash. It
+    // counts once a posting with that key and hash exists, so a refused or returned approval counts nothing (AI-1).
+    const outcomes = outcomesAt(r, v, { key: request.key, hash: requestHashOf(request, s), at: this.now() });
+    if (outcomes.length) await this.store.saveOutcomes(outcomes);
+    const result = await this.submitEvent(r, request);
     return this.afterPosting(documentId, result, plan.lineMap);
   }
 
@@ -606,7 +620,7 @@ export function formatNumber(prefix: string, n: number): string {
  * lines' rates stay for the same trip date and unit (DOC-15).
  */
 export function build(
-  s: LedgerSetup, req: SaveDraftRequest, prior?: PriorVersion, keepRatesOf?: DocumentVersion,
+  s: LedgerSetup, req: SaveDraftRequest, prior?: PriorVersion, keepRatesOf?: DocumentVersion, context: { history?: PartyHistory } = {},
 ): { header: DocumentHeader; lines: DocumentLine[]; errors: DocumentError[] } {
   const errors: DocumentError[] = [];
   const fail = (e: DocumentError) => errors.push(e);
@@ -668,15 +682,24 @@ export function build(
     }
   }
 
+  const history = context.history ?? NO_HISTORY;
+  const lineIds = new Set<string>();
   const lines = req.lines.map((input, i): DocumentLine => {
     const lineNo = i + 1;
     const lf = (code: DocumentError["code"], message: string, field: string) => fail({ code, message, line: lineNo, field });
-    const sources: Record<string, FieldSource> = {};
-    const pick = <T>(field: string, entered: T | undefined, ...fallbacks: [FieldSource, T | undefined][]): T | undefined => {
-      if (entered !== undefined && entered !== "") { sources[field] = "entered"; return entered; }
-      for (const [src, v] of fallbacks) if (v !== undefined && v !== "") { sources[field] = src; return v; }
-      return undefined;
+    // The same line in the version the editor started from: its suggestions follow it (field-sources.ts).
+    const priorLine = priorLineFor(prior?.version, input.lineId, lineNo);
+    if (priorLine === null || (input.lineId !== undefined && lineIds.has(input.lineId))) lf("LINE_UNKNOWN", "That line isn't on the version you started from, or is listed twice", "lineId");
+    if (input.lineId !== undefined) lineIds.add(input.lineId);
+    for (const p of suggestionInputProblems(input)) lf("SUGGESTION_INVALID", p.message, p.field);
+    const fill = new LineSources(priorLine ?? undefined, priorLine ? undefined : input.origin);
+    const sources = fill.sources;
+    // History and AI offer values that are checked before use; an AI suggestion fills only what nothing else does.
+    const fromHistory = (field: string): Candidate | undefined => {
+      const c = history.at(lineNo, field);
+      return c?.value !== undefined && usableValue(s, h.entityId, field, c.value) ? c : undefined;
     };
+    const fromAi = (field: string) => aiCandidate(s, h.entityId, input.aiSuggestions, field, priorLine ?? undefined);
 
     const item = input.itemId ? s.item(input.itemId) : undefined;
     if (input.itemId && !item) lf("ITEM_UNKNOWN", "Unknown item", "itemId");
@@ -695,16 +718,37 @@ export function build(
       ? priceMileage(s, h.entityId, currency, input, keepRatesOf, isDate, (code, message, field) => lf(code, message, field)) : undefined;
     if (priced) sources.unitPrice = "mileage_rate";
 
-    const accountId = pick("accountId", input.accountId,
-      ["item", sales ? item?.incomeAccountId : item?.expenseAccountId], ["party", role?.defaultAccountId]);
-    const description = pick("description", input.description, ["item", item?.name]) ?? "";
-    const unitPrice = priced?.rate ?? pick("unitPrice", input.unitPrice, ["item", sales ? item?.salePrice : item?.purchasePrice]) ?? "0";
-    const taxCode = pick("taxCode", input.taxCode, ["item", sales ? item?.salesTaxCode : item?.purchaseTaxCode], ["party", role?.defaultTaxCode]);
+    const accountId = fill.pick("accountId", input.accountId, [
+      { source: "item", value: sales ? item?.incomeAccountId : item?.expenseAccountId }, { source: "party", value: role?.defaultAccountId },
+      fromHistory("accountId"), fromAi("accountId"),
+    ]);
+    const description = fill.pick("description", input.description, [{ source: "item", value: item?.name }, fromAi("description")]) ?? "";
+    const unitPrice = priced?.rate
+      ?? fill.pick("unitPrice", input.unitPrice, [{ source: "item", value: sales ? item?.salePrice : item?.purchasePrice }, fromAi("unitPrice")]) ?? "0";
+    const taxCode = fill.pick("taxCode", input.taxCode, [
+      ...taxCodeCandidates(sales ? item?.salesTaxCode : item?.purchaseTaxCode, role?.defaultTaxCode), fromAi("taxCode"),
+    ]);
     const quantity = input.quantity && input.quantity !== "" ? input.quantity : "1";
-    const dimensions: Record<Id, Id> = { ...(input.dimensions ?? {}) };
-    for (const d of Object.keys(dimensions)) sources[`dimensions.${d}`] = "entered";
-    for (const [d, v] of Object.entries(role?.defaultDimensions ?? {})) {
-      if (!(d in dimensions)) { dimensions[d] = v; sources[`dimensions.${d}`] = "party"; }
+    // Dimensions: entered, then the party's defaults, the account's (this entity's first) and the person's,
+    // this party's history, and an AI suggestion (DIM-5). No default fills a dimension the account doesn't allow (DIM-3).
+    const lineAccount = accountId ? s.account(accountId) : undefined;
+    const accountDefaults = lineAccount ? accountDimensionDefaults(s, lineAccount.id, h.entityId) : {};
+    const personDefaults = personDimensionDefaults(s, req.principalId);
+    const given = input.dimensions ?? {};
+    const dimensions: Record<Id, Id> = {};
+    const named = new Set([
+      ...Object.keys(given), ...Object.keys(role?.defaultDimensions ?? {}), ...Object.keys(accountDefaults), ...Object.keys(personDefaults),
+      ...history.dimensionsAt(lineNo), ...(input.aiSuggestions ?? []).flatMap((x) => (x.field?.startsWith("dimensions.") ? [x.field.slice("dimensions.".length)] : [])),
+      ...Object.keys(priorLine?.suggestions ?? {}).flatMap((f) => (f.startsWith("dimensions.") ? [f.slice("dimensions.".length)] : [])),
+    ]);
+    for (const d of [...named].sort()) {
+      const field = `dimensions.${d}`;
+      const offered: Candidate[] = lineAccount?.dimensionRules[d] === "not_allowed" ? [] : [
+        { source: "party", value: role?.defaultDimensions?.[d] }, { source: "account", value: accountDefaults[d] },
+        { source: "user", value: personDefaults[d] }, ...[fromHistory(field), fromAi(field)].filter((c): c is Candidate => c !== undefined),
+      ];
+      const v = fill.pick(field, given[d], offered);
+      if (v !== undefined) dimensions[d] = v;
     }
 
     if (accountId) {
@@ -732,6 +776,8 @@ export function build(
     return {
       lineNo, itemId: input.itemId, accountId, description, quantity, unitPrice, amount, taxCode, dimensions, sources,
       ...(receipt !== undefined ? { receipt } : {}), ...(priced ? { mileage: priced.mileage } : {}),
+      lineId: priorLine?.lineId ?? uuidv7(),
+      ...(Object.keys(fill.suggestions).length ? { suggestions: fill.suggestions } : {}),
     };
   });
   if (lines.every((l) => withinAmountCap(l.amount)) && !withinAmountCap(lines.reduce((t, l) => t + l.amount, 0n))) {
