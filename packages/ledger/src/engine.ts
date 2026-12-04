@@ -10,7 +10,7 @@ import type {
   DraftJournal, DraftLine, Id, ItemBalance, JournalType, LedgerError, ErrorCode, OpenItem, SettlementDraft, TaxEntryDraft, TaxReturn, PostedJournal, PostedLine, PostingRequest,
   PostingResult, Principal, Proposal, Rate, Snapshot, SnapshotJournal, SnapshotLine,
 } from "./model";
-import { abs, convert, normalizeDecimal, rateProblem, roundDiv, sum } from "./money";
+import { abs, convert, normalizeDecimal, rateProblem, ratio, roundDiv, sum } from "./money";
 import { dimensionSetId, isActiveOn } from "./setup";
 import type { CommitPlan, CommitTx, LedgerSetup, LedgerStore } from "./store";
 
@@ -260,7 +260,11 @@ export class PostingEngine {
         ...settlements.flatMap((x) => [x.debitItemId, x.creditItemId]),
       ])].sort(),
       settlementIds: settlements.flatMap((x) => (x.releasesSettlementId ? [x.releasesSettlementId] : [])),
-      taxEntryIds: request.taxReturn?.action === "file" ? [...request.taxReturn.taxReturn.entryIds, ...(request.taxReturn.taxReturn.reportedEntryIds ?? [])] : [],
+      taxEntryIds: [
+        ...(request.taxReturn?.action === "file" ? [...request.taxReturn.taxReturn.entryIds, ...(request.taxReturn.taxReturn.reportedEntryIds ?? [])] : []),
+        // The stored entries that this posting's entries undo, read under the locks.
+        ...(request.taxEntries ?? []).flatMap((x) => x.reverses ?? []),
+      ],
       // The return itself, and the returns whose credit it carries or settles with it.
       taxReturnIds: !request.taxReturn ? [] : request.taxReturn.action === "file"
         ? [request.taxReturn.taxReturn.id, ...(request.taxReturn.taxReturn.carriedReturnIds ?? [])]
@@ -405,7 +409,7 @@ export class PostingEngine {
         if (request.taxReturn?.action === "remit") {
           for (const id of [request.taxReturn.returnId, ...(request.taxReturn.carriedReturnIds ?? [])]) tx.markTaxReturnPaid(id, postingId);
         }
-        (request.taxEntries ?? []).forEach(({ journal, ...e }, i) => {
+        (request.taxEntries ?? []).forEach(({ journal, reverses: _reverses, ...e }, i) => {
           tx.addTaxEntry({ ...e, functionalBase: functionalBases[i], postingId, journalId: journal === undefined ? undefined : journalIds[journal] });
         });
         for (const { differenceJournal, taxJournal, ...st } of settlements) {
@@ -956,7 +960,7 @@ function checkTaxEntries(snapshot: Snapshot, entries: readonly TaxEntryDraft[]):
       return;
     }
     const line = snapshot.journals[e.journal]?.lines.find((l) => l.lineNo === e.lineNo);
-    if (!line || line.txAmount !== e.tax || line.taxCode !== e.taxCode) {
+    if (!line || line.txAmount !== e.tax || line.taxCode !== e.taxCode || line.txCurrency !== e.currency) {
       errors.push({ code: "TAX_ENTRY_MISMATCH", message: "A tax entry must match the tax line it records", field: `taxEntries.${i}` });
     }
   });
@@ -989,27 +993,49 @@ function carriedChain(tx: CommitTx, r: TaxReturn): TaxReturn[] | undefined {
 
 /**
  * Each tax entry's base in its entity's own currency, which returns add up
- * (LED-16, #36 M5). In the entity's currency it is the base. Otherwise an
- * entry that undoes an earlier one states the negation of what that one
- * stored, and any other is converted at the rate of its own tax line, or,
- * with no tax line, at the rate of the posting's other lines in the
- * currency, or the day's rate on the tax date.
+ * (LED-16, #36 M5). In the entity's currency it is the base.
+ *
+ * An entry that undoes stored entries gets the negation of what they stored,
+ * so the pair cancels exactly. Where one of them was stored before
+ * functional bases were, the caller states what it worked out for it.
+ *
+ * Any other entry is converted at the rate of its own tax line, or, with no
+ * tax line, at the rate of the first rated line in the currency among the
+ * posting's journals, or the day's rate on the tax date. Nothing else may
+ * state a functional base.
  */
 function functionalBasesOf(tx: CommitTx, snapshot: Snapshot, entries: readonly TaxEntryDraft[], errors: LedgerError[]): bigint[] {
   return entries.map((e, i) => {
     const bad = (message: string) => { errors.push({ code: "TAX_ENTRY_MISMATCH", message, field: `taxEntries.${i}` }); return e.base; };
     const home = tx.entity(e.entityId)?.functionalCurrency;
     if (!home) return bad("A tax entry names an entity that doesn't exist");
+    const undone = e.reverses?.length ? e.reverses.map((id) => tx.taxEntry(id)) : undefined;
+    if (undone) {
+      if (new Set(e.reverses).size !== undone.length || undone.some((o) => !o || o.entityId !== e.entityId || o.currency !== e.currency || o.taxCode !== e.taxCode)) {
+        return bad("A tax entry can only undo stored entries of the same entity, tax code and currency");
+      }
+      if (sum(undone.map((o) => o!.base)) !== -e.base) return bad("A tax entry that undoes others must carry the negation of their bases");
+    }
     if (e.currency === home) {
       return e.functionalBase !== undefined && e.functionalBase !== e.base ? bad(`In ${home}, a tax entry's functional base is its base`) : e.base;
     }
-    if (e.functionalBase !== undefined) return e.functionalBase;
+    if (undone) {
+      if (undone.every((o) => o!.functionalBase !== undefined)) {
+        const stored = -sum(undone.map((o) => o!.functionalBase!));
+        return e.functionalBase !== undefined && e.functionalBase !== stored ? bad("A tax entry that undoes others takes the negation of the functional bases they stored") : stored;
+      }
+      // An entry from before functional bases were stored: the caller worked out what it stood at.
+      if (e.functionalBase === undefined) return bad("State the functional base of an entry that undoes one stored without it");
+      if (e.functionalBase !== 0n && e.base !== 0n && (e.functionalBase > 0n) !== (e.base > 0n)) return bad("A tax entry's functional base has the sign of its base");
+      return e.functionalBase;
+    }
+    if (e.functionalBase !== undefined) return bad("Only a tax entry that undoes earlier ones states its functional base");
     const fromScale = tx.currency(e.currency)?.minorScale ?? 2;
     const toScale = tx.currency(home)?.minorScale ?? 2;
     const own = e.journal === undefined ? undefined : snapshot.journals[e.journal]?.lines.find((l) => l.lineNo === e.lineNo);
     if (own?.functionalRate) return convert(e.base, fromScale, own.functionalRate.rate, toScale);
     // A tax line with stated amounts has no rate of its own: use the one its amounts imply.
-    if (own && own.txAmount !== 0n) return roundDiv(e.base * own.functionalAmount, own.txAmount);
+    if (own && own.txAmount !== 0n) return ratio(e.base, own.functionalAmount, own.txAmount);
     const rate = snapshot.journals.filter((j) => j.entityId === e.entityId).flatMap((j) => j.lines)
       .find((l) => l.txCurrency === e.currency && l.functionalRate)?.functionalRate ?? tx.rate(e.currency, home, e.taxDate);
     return rate ? convert(e.base, fromScale, rate.rate, toScale) : bad(`No ${e.currency}→${home} rate to state the tax base in ${home}`);

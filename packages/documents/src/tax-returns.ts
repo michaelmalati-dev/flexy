@@ -15,12 +15,16 @@
 // amount due is less by it, and settling that return settles both.
 
 import {
-  convert, hashOf, roundDiv, type DraftLine, type Id, type IsoDate, type LedgerSetup, type OpenItem, type PostingEngine, type PostingResult, type TaxEntry, type TaxReturn,
+  hashOf, type DraftLine, type Id, type IsoDate, type LedgerSetup, type OpenItem, type PostingEngine, type PostingResult, type TaxEntry, type TaxReturn,
 } from "@flexy/ledger";
 import type { DocumentError } from "./model";
 import { formatMinor, toMinor } from "./payments";
 import { derivedUuid } from "./ids";
 import type { DocumentStore } from "./store";
+import { functionalBaseOf } from "./tax";
+
+/** How a problem starts when an old entry's rate can't be found (`file` refuses it as TAX_RATE_MISSING). */
+const RATE_MISSING = "No rate: ";
 
 export interface PrepareRequest {
   entityId: Id;
@@ -358,22 +362,15 @@ export class TaxReturnService {
 
   /**
    * An entry's base in the entity's currency (#36 M5): what the engine stored
-   * when it was written. A row from before that was stored is worked out the
-   * same way: at its tax line's rate (or the rate that line's amounts imply),
-   * or, with no tax line, at the day's rate on its tax date. With no rate at
-   * all the base can't be stated, and the return says so instead of filing.
+   * with it, or, for a row from before that was stored, what its own posting's
+   * rate gives (`functionalBaseOf`). With no rate to be found the base can't
+   * be stated, and the return says so instead of filing.
    */
   private async functionalBase(s: LedgerSetup, e: TaxEntry, problems: string[]): Promise<bigint> {
-    if (e.functionalBase !== undefined) return e.functionalBase;
-    const home = s.entity(e.entityId)?.functionalCurrency;
-    if (!home || e.currency === home) return e.base;
-    const fromScale = s.currency(e.currency)?.minorScale ?? 2, toScale = s.currency(home)?.minorScale ?? 2;
-    const line = e.journalId ? (await this.store.loadJournal(e.journalId))?.lines.find((l) => l.lineNo === e.lineNo) : undefined;
-    if (line?.functionalRate) return convert(e.base, fromScale, line.functionalRate.rate, toScale);
-    if (line && line.txAmount !== 0n) return roundDiv(e.base * line.functionalAmount, line.txAmount);
-    const rate = s.rate(e.currency, home, e.taxDate);
-    if (rate) return convert(e.base, fromScale, rate.rate, toScale);
-    problems.push(`A ${e.taxCode} entry dated ${e.taxDate} is in ${e.currency} and there is no ${e.currency} to ${home} rate to state its base in ${home}`);
+    const base = await functionalBaseOf(this.store, s, e);
+    if (base !== undefined) return base;
+    const home = s.entity(e.entityId)?.functionalCurrency ?? "";
+    problems.push(`${RATE_MISSING}A ${e.taxCode} entry dated ${e.taxDate} is in ${e.currency}, and the rate it posted at can't be found to state its base in ${home}`);
     return 0n;
   }
 

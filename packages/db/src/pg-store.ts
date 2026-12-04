@@ -20,6 +20,7 @@ import {
 } from "@flexy/ledger";
 import { beginAppTransaction } from "./app-role";
 import { fromJson, toJson } from "./json";
+import { loadPartyDetails, savePartyDetails } from "./party-contacts";
 
 /** The part of node-postgres this store uses, so tests can swap the driver. */
 export interface SqlClient {
@@ -185,7 +186,9 @@ export class PgLedgerStore implements LedgerStore {
       const existingEntries = new Set<Id>();
       const entryEntity = new Map<Id, Id>();
       const reportedTo = new Map<Id, Set<string>>();
+      const storedEntries = new Map<Id, TaxEntry>();
       if (plan.taxEntryIds?.length) {
+        for (const e of await loadTaxEntries(client, this.orgId, "and id = any($2::uuid[])", [plan.taxEntryIds])) storedEntries.set(e.id, e);
         const { rows } = await client.query(
           `select e.id, e.entity_id, r.return_id from tax_entry e left join tax_return_entry r on r.entry_id = e.id
             where e.org_id = $1 and e.id = any($2::uuid[])`, [this.orgId, plan.taxEntryIds]);
@@ -318,6 +321,7 @@ export class PgLedgerStore implements LedgerStore {
         filedIn: (entryId: Id) => filedEntries.get(entryId),
         reportedTo: (entryId: Id) => reportedTo.get(entryId) ?? new Set<string>(),
         taxEntryExists: (entryId: Id) => existingEntries.has(entryId),
+        taxEntry: (entryId: Id) => storedEntries.get(entryId) ?? writes.taxEntries.find((e) => e.id === entryId),
         taxEntryEntity: (entryId: Id) => entryEntity.get(entryId),
         taxEntryCount: (entityId: Id) => {
           const n = entryCounts.get(entityId);
@@ -589,9 +593,12 @@ export async function loadSetup(c: SqlClient, orgId: Id): Promise<InMemoryLedger
     });
     roles.set(str(r.party_id), list);
   }
+  const details = await loadPartyDetails(q);
   for (const r of await q("select id, name, tax_id, email, parent_id, archived, version from party where org_id = $1")) {
     s.addParty({
       id: str(r.id), name: str(r.name), roles: roles.get(str(r.id)) ?? [], taxId: opt(r.tax_id), email: opt(r.email),
+      contacts: details.contacts.get(str(r.id)) ?? [], addresses: details.addresses.get(str(r.id)) ?? [],
+      defaultRecipients: details.defaultRecipients.get(str(r.id)) ?? {},
       parentId: opt(r.parent_id), archived: r.archived === true, version: Number(r.version),
     });
   }
@@ -1052,6 +1059,7 @@ async function applySetup(c: SqlClient, orgId: Id, change: SetupChange): Promise
           [p.id, orgId, r.role, r.controlAccountId, r.termsDays, r.currency ?? null, r.defaultAccountId ?? null,
            r.defaultTaxCode ?? null, JSON.stringify(r.defaultDimensions ?? {})]);
       }
+      await savePartyDetails(c, orgId, p);
       return;
     }
     case "item": {

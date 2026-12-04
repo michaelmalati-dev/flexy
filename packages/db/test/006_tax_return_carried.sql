@@ -1,4 +1,4 @@
--- Credit carried between tax returns (migration 0024_tax_return_carried,
+-- Credit carried between tax returns (migration 0028,
 -- LED-16, #36 M3). Each block raises an exception, failing the run, if the
 -- guarantee does not hold. Uses its own organization.
 

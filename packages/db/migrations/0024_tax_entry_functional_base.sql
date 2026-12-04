@@ -17,7 +17,9 @@ alter table tax_entry add column functional_base bigint;
 alter table tax_entry add constraint tax_entry_functional_base_stated
   check (functional_base is not null) not valid;
 
-create function tax_entry_functional_base_guard() returns trigger language plpgsql as $$
+-- The search path is pinned so a temp table named "entity" can't stand in for the real one.
+create function tax_entry_functional_base_guard() returns trigger language plpgsql
+  set search_path = pg_catalog, public, pg_temp as $$
 begin
   if new.functional_base is distinct from new.base and new.currency = (select e.functional_currency from entity e where e.id = new.entity_id) then
     raise exception 'TAX_ENTRY_MISMATCH: in the entity''s own currency a tax entry''s functional base is its base';

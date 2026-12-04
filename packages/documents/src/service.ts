@@ -14,9 +14,10 @@ import {
 } from "./model";
 import { expectedStateOf, type DocumentStore, type OpenItemBalance } from "./store";
 import { prepareCorrection, type CorrectionKind } from "./corrections";
-import { reversingEntries, taxLines, untaxedReversals } from "./tax";
+import { reversingEntries, taxLines, untaxedReversals, withFunctionalBases } from "./tax";
 import { formatMinor, toMinor } from "./payments";
 import { derivedUuid } from "./ids";
+import { resolveAddresses, type PriorVersion } from "./addresses";
 
 export { derivedUuid };
 
@@ -122,7 +123,9 @@ export class DocumentService {
       }
     }
 
-    const built = build(s, req);
+    // A draft keeps the addresses it has; one that was issued and unapproved never gains any unasked (DOC-25).
+    const last = existing ? await this.store.loadVersion(existing.id, existing.currentVersion) : undefined;
+    const built = build(s, req, last ? { version: last, issued: existing!.number !== undefined } : undefined);
     if (built.errors.length) return { status: "refused", errors: built.errors };
 
     const id = existing?.id ?? uuidv7();
@@ -275,14 +278,15 @@ export class DocumentService {
     }
     const journals = [];
     const taxEntries: TaxEntryDraft[] = [];
+    const prior = await withFunctionalBases(this.store, await this.store.setup(), await this.store.taxEntriesFor(r.id));
     for (const id of r.journalIds) {
       const j = await this.store.loadJournal(id);
       if (!j) continue;
-      const own = (await this.store.taxEntriesFor(r.id)).filter((e) => e.journalId === id);
+      const own = prior.filter((e) => e.journalId === id);
       taxEntries.push(...reversingEntries(own.map(asDraft), journals.length, `${r.id}:${r.eventCount}:${event}`).map((e) => ({ ...e, id: derivedUuid(e.id) })));
       journals.push(reversalDraft(j));
     }
-    taxEntries.push(...untaxedReversals(await this.store.taxEntriesFor(r.id), `${r.id}:${r.eventCount}:${event}`));
+    taxEntries.push(...untaxedReversals(prior, `${r.id}:${r.eventCount}:${event}`));
     const result = await this.engine.submit({
       mode: "post", key: `doc:${documentId}:${r.eventCount}:${event}`, keyScope: "natural", principalId,
       intentHash: eventIntent(event, documentId, version, principalId),
@@ -502,7 +506,7 @@ export function formatNumber(prefix: string, n: number): string {
 // Building a version: defaults first, then exact amounts
 // ---------------------------------------------------------------------------
 
-export function build(s: LedgerSetup, req: SaveDraftRequest): { header: DocumentHeader; lines: DocumentLine[]; errors: DocumentError[] } {
+export function build(s: LedgerSetup, req: SaveDraftRequest, prior?: PriorVersion): { header: DocumentHeader; lines: DocumentLine[]; errors: DocumentError[] } {
   const errors: DocumentError[] = [];
   const fail = (e: DocumentError) => errors.push(e);
   const h = req.header;
@@ -533,6 +537,7 @@ export function build(s: LedgerSetup, req: SaveDraftRequest): { header: Document
     entityId: h.entityId, partyId: h.partyId, documentDate: h.documentDate, dueDate, currency,
     taxMode: h.taxMode ?? "exclusive", reference: h.reference, memo: h.memo,
     bankAccountId: h.bankAccountId, toBankAccountId: h.toBankAccountId, amount: h.amount, toAmount: h.toAmount,
+    ...resolveAddresses(party, req, prior, fail),
   };
   if (req.kind === "cash" || req.kind === "transfer") {
     const bank = (id: Id | undefined, field: string, what: string) => {
