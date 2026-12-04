@@ -54,6 +54,20 @@ export function abs(v: bigint): bigint {
 }
 
 /**
+ * The most one stored amount or quantity may be, either way: 10^15 minor
+ * units (LED-9). The database holds amounts and their running totals in
+ * 64-bit columns, so the engine refuses anything larger rather than let a
+ * commit fail on overflow.
+ */
+export const AMOUNT_MAX = 10n ** 15n;
+/** The most a balance-cache total may reach: what a 64-bit column holds (LED-14). */
+export const BALANCE_MAX = 2n ** 63n - 1n;
+
+export function withinAmountCap(v: bigint): boolean {
+  return v <= AMOUNT_MAX && v >= -AMOUNT_MAX;
+}
+
+/**
  * The shortest form of an exact decimal: no trailing fractional zeros and no
  * bare point. "0.835000000000" and "0.8350" both become "0.835", so a rate
  * read back from a numeric column hashes the same as the rate that was used.

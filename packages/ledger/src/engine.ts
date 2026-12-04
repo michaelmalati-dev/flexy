@@ -10,7 +10,7 @@ import type {
   DraftJournal, DraftLine, Id, ItemBalance, JournalType, LedgerError, ErrorCode, OpenItem, SettlementDraft, TaxEntryDraft, PostedJournal, PostedLine, PostingRequest,
   PostingResult, Principal, Proposal, Rate, Snapshot, SnapshotJournal, SnapshotLine,
 } from "./model";
-import { abs, convert, normalizeDecimal, rateProblem, roundDiv, sum } from "./money";
+import { AMOUNT_MAX, abs, convert, normalizeDecimal, rateProblem, roundDiv, sum, withinAmountCap } from "./money";
 import { dimensionSetId, isActiveOn } from "./setup";
 import type { CommitPlan, CommitTx, LedgerSetup, LedgerStore } from "./store";
 
@@ -40,6 +40,7 @@ interface ReversalFacts {
 interface RequestFacts {
   /** The request's settlements: each settlement journal belongs to exactly one. */
   settlements: readonly SettlementDraft[];
+  taxEntries: readonly TaxEntryDraft[];
 }
 
 export class PostingEngine {
@@ -387,6 +388,10 @@ export class PostingEngine {
         if (replay) return replay;
         return refused({ code: "JOURNAL_ALREADY_REVERSED", message: (e as Error).message });
       }
+      // The store refused a total past what its columns hold; nothing was written.
+      if (e instanceof Error && e.message.startsWith("Amount out of range")) {
+        return refused({ code: "BALANCE_TOO_LARGE", message: "An account's total for the period would be too large to store" });
+      }
       throw e;
     }
   }
@@ -694,6 +699,11 @@ function validate(s: LedgerSetup, snapshot: Snapshot, principal: Principal, reve
         if (l.quantity === undefined) lat({ code: "STATISTICAL_NEEDS_QUANTITY", message: "A statistical account needs a quantity and unit", field: "quantity" });
         if (l.txAmount !== 0n || l.functionalAmount !== 0n) lat({ code: "STATISTICAL_HAS_AMOUNT", message: "A statistical account holds quantities, not money", field: "amount" });
       }
+      // Every stored amount fits the cap, so sums stay inside 64-bit columns (LED-9).
+      // One error per line, naming the first amount that is too large.
+      const tooLarge = ([["amount", l.txAmount], ["functionalAmount", l.functionalAmount], ["reportingAmount", l.reportingAmount], ["quantity", l.quantity ?? 0n]] as const)
+        .find(([, v]) => !withinAmountCap(v));
+      if (tooLarge) lat({ code: "AMOUNT_TOO_LARGE", message: `An amount or quantity can't be more than ${AMOUNT_MAX} minor units`, field: tooLarge[0] });
       if (!s.taxCodeExists(l.taxCode)) lat({ code: "TAX_CODE_UNKNOWN", message: `Unknown tax code ${l.taxCode}`, field: "taxCode" });
 
       // Dimensions (DIM-3, DIM-7).
@@ -738,6 +748,18 @@ function validate(s: LedgerSetup, snapshot: Snapshot, principal: Principal, reve
         }
         if ([...byValue.values()].some((x) => x !== 0n)) at({ code: "UNBALANCED_DIMENSION", message: `${d.code} doesn't balance by value` });
       }
+    }
+  });
+
+  // Settlements and tax entries are stored in 64-bit columns too.
+  request.settlements.forEach((st, i) => {
+    if (!withinAmountCap(st.amount) || !withinAmountCap(st.functionalAmount)) {
+      errors.push({ code: "AMOUNT_TOO_LARGE", message: `An amount can't be more than ${AMOUNT_MAX} minor units`, field: `settlements.${i}` });
+    }
+  });
+  request.taxEntries.forEach((e, i) => {
+    if (!withinAmountCap(e.base) || !withinAmountCap(e.tax) || !withinAmountCap(e.nonRecoverable ?? 0n)) {
+      errors.push({ code: "AMOUNT_TOO_LARGE", message: `An amount can't be more than ${AMOUNT_MAX} minor units`, field: `taxEntries.${i}` });
     }
   });
 
@@ -1086,7 +1108,7 @@ function checkSettlementValues(
 }
 
 function factsOf(request: PostingRequest): RequestFacts {
-  return { settlements: request.settlements ?? [] };
+  return { settlements: request.settlements ?? [], taxEntries: request.taxEntries ?? [] };
 }
 
 function refused(error: LedgerError): PostingResult {

@@ -1,4 +1,5 @@
 import { ZERO_HASH } from "./canonical";
+import { BALANCE_MAX, withinAmountCap } from "./money";
 import type {
   Account, AuditEntry, Book, DocumentState, ItemBalance, OpenItem, Settlement, TaxCode, TaxEntry, TaxReturn, BookLayer, Currency, Dimension, DimensionValue, Entity, FiscalCalendar, FiscalPeriod, Id, IsoDate,
   Item, Organization, Party, PeriodStatus, PostedJournal, PostingRecord, Principal, Proposal, Rate, ReopenRequest, SetupChange,
@@ -299,6 +300,9 @@ export class InMemoryLedgerStore implements LedgerStore {
         if (j.sequenceNo !== head.sequenceNo + 1 || j.prevHash !== head.hash) {
           throw new Error("Chain violation: journal does not extend the entity's chain");
         }
+        if (j.lines.some((l) => ![l.txAmount, l.functionalAmount, l.reportingAmount, l.quantity ?? 0n].every(withinAmountCap))) {
+          throw new Error("Amount out of range: a line is above the amount cap");
+        }
         if (j.reversesJournalId) {
           if (this.isReversed(j.reversesJournalId)) throw new Error("Unique violation: journal already reversed");
           staged.reversed.add(j.reversesJournalId);
@@ -390,6 +394,24 @@ export class InMemoryLedgerStore implements LedgerStore {
 
     const result = work(tx);
 
+    // The balance cache's totals must fit 64-bit columns, as in Postgres,
+    // where the commit would fail on overflow (LED-14). Checked before
+    // anything is applied, so a refused commit writes nothing.
+    const touched = new Map<string, BalanceRow>();
+    for (const j of staged.journals) {
+      for (const l of j.lines) {
+        const key = cacheKey(j, l);
+        const before = touched.get(key) ?? this.cache.get(key);
+        if (before) touched.set(key, before);
+        addToCache(touched, j, l);
+      }
+    }
+    for (const r of touched.values()) {
+      if ([r.txDebit, r.txCredit, r.functionalDebit, r.functionalCredit, r.reportingDebit, r.reportingCredit, r.quantity, -r.quantity].some((v) => v > BALANCE_MAX)) {
+        throw new Error("Amount out of range: a balance total is past what the cache can hold");
+      }
+    }
+
     // Apply atomically.
     for (const [k, v] of staged.postings) this.postings.set(k, v);
     for (const j of staged.journals) {
@@ -449,9 +471,13 @@ export class InMemoryLedgerStore implements LedgerStore {
   }
 }
 
+function cacheKey(j: PostedJournal, l: PostedJournal["lines"][number]): string {
+  return [j.entityId, j.layerId, l.accountId, l.dimensionSetId, l.txCurrency, l.unit ?? "", j.periodId].join("|");
+}
+
 function addToCache(cache: Map<string, BalanceRow>, j: PostedJournal, l: PostedJournal["lines"][number]): void {
   const unit = l.unit ?? "";
-  const key = [j.entityId, j.layerId, l.accountId, l.dimensionSetId, l.txCurrency, unit, j.periodId].join("|");
+  const key = cacheKey(j, l);
   const row = cache.get(key) ?? {
     entityId: j.entityId, layerId: j.layerId, accountId: l.accountId, dimensionSetId: l.dimensionSetId,
     txCurrency: l.txCurrency, unit, periodId: j.periodId,

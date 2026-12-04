@@ -13,7 +13,7 @@
 // Plain Postgres only, so Netlify Database and Supabase both work.
 
 import {
-  InMemoryLedgerStore, normalizeDecimal,
+  InMemoryLedgerStore, normalizeDecimal, withinAmountCap,
   type AuditEntry, type BalanceRow, type ChainHead, type CommitPlan, type CommitTx, type DocumentState, type Id, type ItemBalance, type LedgerReader, type OpenItem, type Settlement, type TaxCode, type TaxEntry, type TaxReturn,
   type LedgerSetup, type LedgerStore, type PostedJournal, type PostedLine, type PostingRecord,
   type PartyRole, type Proposal, type Rate, type SetupChange,
@@ -242,6 +242,9 @@ export class PgLedgerStore implements LedgerStore {
           if (!head || j.sequenceNo !== head.sequenceNo + 1 || j.prevHash !== head.hash) {
             throw new Error("Chain violation: journal does not extend the entity's chain");
           }
+          if (j.lines.some((l) => ![l.txAmount, l.functionalAmount, l.reportingAmount, l.quantity ?? 0n].every(withinAmountCap))) {
+            throw new Error("Amount out of range: a line is above the amount cap");
+          }
           if (j.reversesJournalId) {
             if (reversed.has(j.reversesJournalId)) throw new Error("Unique violation: journal already reversed");
             reversed.add(j.reversesJournalId);
@@ -425,6 +428,11 @@ export class PgLedgerStore implements LedgerStore {
       try { await client.query("rollback"); } catch { broken = true; }
       if (isPgError(e) && e.code === "23505") {
         throw new Error(`Unique violation: ${e.constraint ?? e.message}`);
+      }
+      // A total past what a bigint column holds (22003), or a line above the cap (0018).
+      // The transaction is rolled back, so nothing is left behind (LED-14).
+      if (isPgError(e) && (e.code === "22003" || (e.code === "23514" && e.constraint === "journal_line_amount_cap"))) {
+        throw new Error(`Amount out of range: ${e.message}`);
       }
       throw e;
     } finally {

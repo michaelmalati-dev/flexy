@@ -166,7 +166,9 @@ export interface LedgerStore {
    * then every entity chain in the plan, held to the end (LED-14). If `work`
    * throws, nothing it wrote is kept. A duplicate request key or a second
    * reversal of one journal throws an Error whose message starts with
-   * "Unique violation".
+   * "Unique violation". A line above the amount cap, or a balance total
+   * past what the cache can hold, throws an Error whose message starts with
+   * "Amount out of range" (LED-9, LED-14).
    */
   commit<T>(plan: CommitPlan, work: (tx: CommitTx) => T): Promise<T>;
 }
