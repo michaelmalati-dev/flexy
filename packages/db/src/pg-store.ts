@@ -14,7 +14,7 @@
 
 import {
   InMemoryLedgerStore, inTaxEntryScope, normalizeDecimal, taxEntryScopeKey, withinAmountCap,
-  type AuditEntry, type BalanceRow, type ChainHead, type CommitPlan, type CommitTx, type DocumentState, type Id, type ItemBalance, type LedgerReader, type OpenItem, type Settlement, type TaxCode, type TaxEntry, type TaxReturn,
+  type AuditEntry, type BalanceRow, type ChainHead, type CommitPlan, type CommitTx, type DocumentState, type Id, type ItemBalance, type ItemDueDate, type LedgerReader, type OpenItem, type Settlement, type TaxCode, type TaxEntry, type TaxReturn,
   type LedgerSetup, type LedgerStore, type PostedJournal, type PostedLine, type PostingRecord,
   type PartyRole, type Proposal, type Rate, type SetupChange, type TaxEntryScope,
 } from "@flexy/ledger";
@@ -285,6 +285,7 @@ export class PgLedgerStore implements LedgerStore {
         documents: new Map<Id, DocumentState>(),
         versions: [] as { documentId: Id; version: number; payload: unknown }[],
         openItems: [] as OpenItem[],
+        dueDates: [] as ItemDueDate[],
         settlements: [] as Settlement[],
         taxEntries: [] as TaxEntry[],
         returns: [] as TaxReturn[],
@@ -359,6 +360,11 @@ export class PgLedgerStore implements LedgerStore {
           if (openItems.has(item.id)) throw new Error("Unique violation: open item");
           openItems.set(item.id, item);
           writes.openItems.push(item);
+        },
+        setItemDueDate: (change: ItemDueDate) => {
+          const item = openItems.get(change.itemId);
+          if (!item?.documentId || !documents.has(item.documentId)) throw new Error("That item's document was not locked for this commit");
+          writes.dueDates.push(change);
         },
         itemBalance: (id: Id): ItemBalance => {
           if (!(plan.openItemIds ?? []).includes(id)) throw new Error("That open item was not loaded for this commit");
@@ -494,6 +500,13 @@ export class PgLedgerStore implements LedgerStore {
         }
       }
       for (const v of writes.versions) await insertDocumentVersion(client, this.orgId, v.documentId, v.version, v.payload);
+      // After the versions they name. The primary key refuses a second change for one version.
+      for (const d of writes.dueDates) {
+        await client.query(
+          `insert into open_item_due_date (item_id, document_id, document_version, org_id, due_date, posting_id, recorded_at)
+           values ($1, $2, $3, $4, $5, $6, $7)`,
+          [d.itemId, openItems.get(d.itemId)!.documentId, d.documentVersion, this.orgId, d.dueDate ?? null, d.postingId, d.recordedAt]);
+      }
       for (const d of writes.documents.values()) {
         await client.query(
           `update document set status = $3, number = $4, journal_ids = $5::uuid[], event_count = $6, current_version = $7
@@ -833,7 +846,15 @@ async function insertDocumentVersion(c: SqlClient, orgId: Id, documentId: Id, ve
     [documentId, version, orgId, toJson(v.header), toJson(v.lines), String(v.subtotal), v.savedBy, v.savedAt]);
 }
 
-export const OPEN_ITEM_COLUMNS = `id, entity_id, party_id, control_account_id, subledger, currency, document_id, due_date::text,
+/**
+ * For `select ... from open_item` with no alias. The due date is the latest
+ * change in open_item_due_date, or the date the item was opened with.
+ */
+export const OPEN_ITEM_COLUMNS = `id, entity_id, party_id, control_account_id, subledger, currency, document_id,
+                                  (select d.due_date from (
+                                     select h.due_date, h.document_version from open_item_due_date h where h.item_id = open_item.id
+                                     union all select open_item.due_date, 0
+                                   ) d order by d.document_version desc limit 1)::text as due_date,
                                   opened_on::text, kind, reference`;
 
 /** Open items by ID. */

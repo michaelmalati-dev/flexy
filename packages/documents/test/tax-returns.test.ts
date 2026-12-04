@@ -7,7 +7,7 @@ import { describe, expect, it, vi } from "vitest";
 import { checkInvariants, reversalDraft, trialBalance, type DraftJournal, type PostingRequest, type SetupCommand, type TaxEntry, type TaxEntryDraft } from "@flexy/ledger";
 import { TaxReturnService, functionalBaseOf, type DocumentResult, type PreparedReturn } from "../src";
 import { A, BOT, CONTROLLER, MICHAEL, UK, US } from "../../ledger/test/fixtures";
-import { ACME, AP, PAPERCO, TRANSIT, world } from "./world";
+import { ACME, AP, BADDEBT, PAPERCO, TRANSIT, world } from "./world";
 
 type World = Awaited<ReturnType<typeof world>>;
 const show = (x: unknown) => JSON.stringify(x, (_, v) => (typeof v === "bigint" ? String(v) : v));
@@ -624,6 +624,23 @@ describe("return bases in the entity's currency (LED-16, #36 M5)", () => {
     const r = await w.engine.submit({ mode: "post", key: "wrong-currency", principalId: MICHAEL, source: journal.source, module: journal.module,
       journals: [reversalDraft(journal)], taxEntries: [{ ...taxed, id: "00000000-0000-8000-8000-0000000000ad", base: -taxed.base, tax: -taxed.tax, functionalBase: undefined, currency: "GBP", journal: 0, reverses: [taxed.id] }] });
     expect(r.status === "refused" && r.errors.map((x) => x.code)).toContain("TAX_ENTRY_MISMATCH");
+  });
+
+  it("releases a write-off whose share of tax not yet due was taken off before 0024, undoing exactly what it stood at (#72's release path)", async () => {
+    const w = await uk();
+    await cashCode(w);
+    const cash = await doc(w, "invoice", "sales", "1000.00", "VATCASH", "2026-12-02"); // 1,200.00 with VAT not yet due
+    const item = (await w.docs.openItemsFor(cash.documentId))[0]!.item.id;
+    const beforeWriteOff = ukEntries(w).length;
+    expect((await w.payments.adjust({ key: "wo", principalId: MICHAEL, itemId: item, amount: "600.00", accountId: BADDEBT, type: "write_off", date: "2026-12-07", reason: "Gone away" })).status).toBe("posted");
+    const cancelled = ukEntries(w).slice(beforeWriteOff); // the written-off share of VAT not yet due
+    expect(cancelled.length).toBeGreaterThan(0);
+    const writeOff = (await w.docs.settlementsFor(item)).find((x) => x.type === "write_off")!;
+    const stored = age(w);
+    const before = ukEntries(w).length;
+    expect((await w.payments.release({ key: "undo", principalId: MICHAEL, settlementId: writeOff.id, date: "2026-12-09" })).status).toBe("posted");
+    // The release puts that share back: each row it writes is the negation of what a cancelled row was worked out to stand at.
+    expect(ukEntries(w).slice(before).map((e) => e.functionalBase)).toEqual(cancelled.map((e) => -stored.get(e.id)!));
   });
 
   // --- Round 2 of the review of #70: each guard on `reverses` and on the old-row figure, alone ---

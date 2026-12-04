@@ -1,5 +1,5 @@
 import type {
-  Account, AuditEntry, Book, DocumentState, ItemBalance, OpenItem, Settlement, TaxCode, TaxEntry, TaxReturn, BookLayer, Currency, Dimension, DimensionValue, Entity, FiscalCalendar, FiscalPeriod, Id, IsoDate,
+  Account, AuditEntry, Book, DocumentState, ItemBalance, ItemDueDate, OpenItem, Settlement, TaxCode, TaxEntry, TaxReturn, BookLayer, Currency, Dimension, DimensionValue, Entity, FiscalCalendar, FiscalPeriod, Id, IsoDate,
   Item, Organization, Party, PeriodStatus, PostedJournal, PostingRecord, Principal, Proposal, Rate, ReopenRequest, SetupChange,
 } from "./model";
 
@@ -162,6 +162,8 @@ export interface CommitTx extends LedgerSetup {
   allocateNumber(entityId: Id, key: string): number;
   openItem(id: Id): OpenItem | undefined;
   addOpenItem(item: OpenItem): void;
+  /** Records a new due date for an item, as history. The item then reads with this date. */
+  setItemDueDate(change: ItemDueDate): void;
   /** What is open on an item as committed: its lines less its settlements. */
   itemBalance(id: Id): ItemBalance;
   /**
