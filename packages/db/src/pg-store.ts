@@ -8,6 +8,11 @@
 //   5. run the engine's commit step against that loaded state
 //   6. insert what it wrote, update chain heads and the balance cache, COMMIT
 //
+// Lock order, the same for every commit so none can deadlock another: the
+// organization, then request keys, then each entity's chain by entity ID, then
+// the audit chain, then rows: documents by ID, number sequences by entity and
+// key, the one tax return, then dimension sets by ID.
+//
 // Unique constraints back up the locks: a duplicate request key or a second
 // reversal raises 23505, which this store reports as "Unique violation".
 // Plain Postgres only, so Netlify Database and Supabase both work.
@@ -420,6 +425,8 @@ export class PgLedgerStore implements LedgerStore {
           [i.id, this.orgId, i.entityId, i.partyId, i.controlAccountId, i.subledger, i.currency, i.documentId ?? null,
            i.dueDate ?? null, i.openedOn, i.kind ?? null, i.reference ?? null]);
       }
+      // Rows two commits can share go in by ID, after the organization and chain locks.
+      await insertDimensionSets(client, this.orgId, writes.journals);
       for (const j of writes.journals) await insertJournal(client, this.orgId, j);
       for (const e of writes.taxEntries) {
         await client.query(
@@ -910,16 +917,29 @@ export async function loadSettlements(c: SqlClient, orgId: Id, where: string, pa
   }));
 }
 
-async function insertJournal(c: SqlClient, orgId: Id, j: PostedJournal): Promise<void> {
-  for (const l of j.lines) {
-    // The set's ID is the same in every organization; each owns its own row (0020).
-    await c.query("insert into dimension_set (id, org_id) values ($1, $2) on conflict (org_id, id) do nothing", [l.dimensionSetId, orgId]);
-    for (const [dimensionId, valueId] of Object.entries(l.dimensions)) {
+/**
+ * Writes the dimension sets a commit's lines use, before any journal, in set-ID
+ * order (#87). Sets are the one kind of row two postings to DIFFERENT entities
+ * of an organization can both create: they hold different chain locks, so they
+ * run side by side. Inserting in line order let one take set X then wait for Y
+ * while the other held Y and waited for X, and Postgres aborted one (40P01).
+ * In one order for every commit, the second simply waits for the first.
+ * The set ID is the same in every organization; each owns its own row (0020).
+ */
+async function insertDimensionSets(c: SqlClient, orgId: Id, journals: readonly PostedJournal[]): Promise<void> {
+  const sets = new Map<string, Record<Id, Id>>();
+  for (const j of journals) for (const l of j.lines) sets.set(l.dimensionSetId, l.dimensions);
+  for (const setId of [...sets.keys()].sort()) {
+    await c.query("insert into dimension_set (id, org_id) values ($1, $2) on conflict (org_id, id) do nothing", [setId, orgId]);
+    for (const [dimensionId, valueId] of Object.entries(sets.get(setId)!).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
       await c.query(
         "insert into dimension_set_member (org_id, set_id, dimension_id, value_id) values ($1, $2, $3, $4) on conflict do nothing",
-        [orgId, l.dimensionSetId, dimensionId, valueId]);
+        [orgId, setId, dimensionId, valueId]);
     }
   }
+}
+
+async function insertJournal(c: SqlClient, orgId: Id, j: PostedJournal): Promise<void> {
   await c.query(
     `insert into journal (id, org_id, posting_id, entity_id, book_layer_id, sequence_no, effective_date, period_id,
                           recorded_at, journal_type, module, source_type, source_id, source_version, posting_group_id,
