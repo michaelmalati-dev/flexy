@@ -77,6 +77,35 @@ describe("the entity's realized currency gain and loss account (#62, LED-9)", ()
   });
 });
 
+describe("a deposit is told from the ledger, not from the settlement's type (review of #83)", () => {
+  it("finds the deposit behind an applied item an earlier request opened, and holds its gap by date", async () => {
+    const w = world();
+    w.store.addAccount({ id: "acct-2300", code: "2300", name: "Customer deposits", type: "liability", controlSubledger: "customer_deposits", statistical: false, activeFrom: "1900-01-01", dimensionRules: {}, version: 1 });
+    const item = (id: string, openedOn: string, extra: Partial<OpenItem> = {}): OpenItem => ({ ...eur(id), openedOn, ...extra });
+    const deposit = (id: string) => item(id, "2026-12-16", { controlAccountId: "acct-2300", subledger: "customer_deposits" });
+    const depLine = (amount: bigint, id: string) => line("acct-2300", amount, { currency: "EUR", rate: "0.8333", partyId: "party-1", subledgerRecordId: id });
+    // Two deposits paid Dec 16 at 0.8333; invoices of Dec 3 and Dec 20 at 0.8350; no documents.
+    const opened = await w.engine.submit(post("open", [
+      journal([line(A.eurBank, 20000n, { currency: "EUR", rate: "0.8333" }), depLine(-10000n, "dep1"), depLine(-10000n, "dep2")], { entityId: UK, effectiveDate: "2026-12-16" }),
+      journal([eurLine(10000n, { subledgerRecordId: "before", rate: "0.835" }), eurLine(10000n, { subledgerRecordId: "after", rate: "0.835" }), line(A.sales, -20000n, { currency: "EUR", rate: "0.835" })], { entityId: UK, effectiveDate: "2026-12-16" }),
+    ], { principalId: CLERK, source: { type: "money.in" }, openItems: [deposit("dep1"), deposit("dep2"), item("before", "2026-12-03"), item("after", "2026-12-20")] }));
+    expect(codes(opened)).toEqual([]);
+    // Each deposit moved onto receivables at its own rate, in a request of its own.
+    const moved = await w.engine.submit(post("move", [
+      journal([depLine(10000n, "dep1"), eurLine(-10000n, { rate: "0.8333", subledgerRecordId: "moved1" }), depLine(10000n, "dep2"), eurLine(-10000n, { rate: "0.8333", subledgerRecordId: "moved2" })], { entityId: UK, effectiveDate: "2026-12-16" }),
+    ], { principalId: CLERK, source: { type: "settlement.deposit" }, openItems: [item("moved1", "2026-12-16"), item("moved2", "2026-12-16")] }));
+    expect(codes(moved)).toEqual([]);
+    const apply = (key: string, target: string, source: string, account: string) => post(key, [
+      journal([line(account, 0n, { functionalAmount: 17n, partyId: "party-1" }), eurLine(0n, { functionalAmount: -17n, subledgerRecordId: target })], { type: "settlement", entityId: UK, effectiveDate: "2026-12-20" }),
+    ], { principalId: CLERK, source: { type: "settlement.deposit" }, settlements: [{ id: `st-${key}`, entityId: UK, type: "deposit", debitItemId: target, creditItemId: source, amount: 10000n, functionalAmount: 8333n, date: "2026-12-20", differenceJournal: 0 }] });
+    // Paid after the Dec 3 invoice: a currency difference like any payment's.
+    expect(codes(await w.engine.submit(apply("b-sales", "before", "moved1", A.sales)))).toEqual(["SETTLEMENT_DIFFERENCE_INVALID"]);
+    expect(codes(await w.engine.submit(apply("b-fx", "before", "moved1", A.realizedFx)))).toEqual([]);
+    // Paid before the Dec 20 invoice: only the document's own income will do, and this item has no document.
+    expect(codes(await w.engine.submit(apply("a-fx", "after", "moved2", A.realizedFx)))).toEqual(["SETTLEMENT_DIFFERENCE_INVALID"]);
+  });
+});
+
 describe("entity.update changes only an entity's name and engine accounts (review of #83)", () => {
   it("refuses any other field with a code, and never creates an entity", async () => {
     const w = world();

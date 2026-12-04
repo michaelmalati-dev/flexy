@@ -338,10 +338,15 @@ export class InMemoryLedgerStore implements LedgerStore {
       settlements: new Set(plan.settlementIds ?? []),
       taxEntries: new Set(plan.taxEntryIds ?? []),
       taxReturns: new Set(plan.taxReturnIds ?? []),
+      depositItems: new Set(plan.depositItemIds ?? []),
     };
     const need = (ok: boolean, what: string): void => {
       if (store.strict && !ok) throw new Error(`Not in the commit plan: ${what}`);
     };
+    // The items named by the journals that opened the plan's deposit items, which the Postgres store loads with them.
+    let named: Set<Id> | undefined;
+    const openingNamed = (): Set<Id> => (named ??= new Set([...listed.depositItems].flatMap((id) =>
+      store.openingJournal(id)?.lines.flatMap((l) => (l.subledgerRecordId ? [l.subledgerRecordId] : [])) ?? [])));
     const tx: CommitTx = Object.assign(Object.create(this) as InMemoryLedgerStore, {
       findPosting(keyScope: string, key: string) {
         need(listed.keys.has(`${keyScope}\u0000${key}`), `request key ${key}`);
@@ -489,7 +494,7 @@ export class InMemoryLedgerStore implements LedgerStore {
       },
       openItem(id: Id) {
         const own = staged.openItems.get(id);
-        need(own !== undefined || listed.openItems.has(id), `open item ${id}`);
+        need(own !== undefined || listed.openItems.has(id) || openingNamed().has(id), `open item ${id}`);
         return own ?? store.openItemMap.get(id);
       },
       addOpenItem(item: OpenItem) {
@@ -502,8 +507,16 @@ export class InMemoryLedgerStore implements LedgerStore {
         return { ...(staged.totals.get(id) ?? store.itemBalance(id)) };
       },
       itemOpening(id: Id) {
-        need(listed.openItems.has(id), `open item ${id}`);
+        need(listed.openItems.has(id) || openingNamed().has(id), `open item ${id}`);
         return staged.openings.get(id) ?? store.itemOpening(id);
+      },
+      documentAccounts(itemId: Id) {
+        need(listed.depositItems.has(itemId), `deposit item ${itemId}`);
+        return store.documentAccounts(itemId);
+      },
+      openingJournal(itemId: Id) {
+        need(listed.depositItems.has(itemId), `deposit item ${itemId}`);
+        return store.openingJournal(itemId);
       },
       settlement(id: Id) {
         const own = staged.settlements.find((x) => x.id === id);
