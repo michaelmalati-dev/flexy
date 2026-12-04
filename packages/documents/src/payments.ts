@@ -13,7 +13,7 @@ import {
 import type { DocumentError } from "./model";
 import { derivedUuid } from "./service";
 import { cancelTaxDue, moveTaxDue, undoSettlementPostings } from "./tax-due";
-import type { DocumentStore, OpenItemBalance } from "./store";
+import type { DocumentStore, KeyedPosting, OpenItemBalance } from "./store";
 
 export interface PaymentServiceOptions {
   /** Where realized currency differences post, unless a request names another account. */
@@ -177,11 +177,80 @@ export class PaymentService {
     private readonly options: PaymentServiceOptions = {},
   ) {}
 
+  // Every keyed request answers a retry with the posting its key already made
+  // (LED-12). The checks below read balances before the engine sees the
+  // request, so a twin that committed first can make them refuse: the
+  // refusal gives way to the twin's result when the key posted the same kind
+  // of thing. Refusals from the engine itself, such as a key reused for
+  // different content, stand.
+
+  /** Records a receipt or payment, and applies it in the same commit when the person picked what it pays. */
+  record(req: MoneyRequest): Promise<MoneyResult> {
+    const id = derivedUuid(`money:${req.principalId}:${req.key}`);
+    return this.keyed(req, () => this.recordNow(req), (t) => t.source?.type === `money.${req.direction}` && t.source.id === id);
+  }
+
+  /** Applies a deposit or advance to an invoice or bill (DOC-14). */
+  applyDeposit(req: ApplyDepositRequest): Promise<MoneyResult> {
+    return this.keyed(req, () => this.applyDepositNow(req), (t) => t.source?.type === "settlement.deposit" && t.source.id === req.depositItemId);
+  }
+
+  /** Applies a payment, receipt or credit to an invoice or bill, later than the money arrived. */
+  apply(req: ApplyRequest): Promise<MoneyResult> {
+    return this.keyed(req, () => this.applyNow(req), (t) => (t.source === undefined || t.source.type === "settlement")
+      && t.settlements.length === 1 && !t.settlements[0]!.releasesSettlementId
+      && [req.targetItemId, req.sourceItemId].every((id) => id === t.settlements[0]!.debitItemId || id === t.settlements[0]!.creditItemId));
+  }
+
+  /** Settles part of an item with a discount or a write-off. */
+  adjust(req: AdjustRequest): Promise<MoneyResult> {
+    return this.keyed(req, () => this.adjustNow(req), (t) => t.source?.type === `settlement.${req.type}`
+      && t.settlements.some((x) => x.debitItemId === req.itemId || x.creditItemId === req.itemId));
+  }
+
+  /** Undoes a settlement. */
+  release(req: ReleaseRequest): Promise<MoneyResult> {
+    return this.keyed(req, () => this.releaseNow(req), (t) => (t.source === undefined || t.source.type === "settlement.release")
+      && t.settlements.some((x) => x.releasesSettlementId === req.settlementId));
+  }
+
+  /** Clears an in-transit item against the bank line. */
+  clear(req: ClearRequest): Promise<MoneyResult> {
+    return this.keyed(req, () => this.clearNow(req), (t) => t.source?.type === "bank.match" && t.source.id === req.itemId);
+  }
+
+  /** A processor's payout matched to its bank line. */
+  payout(req: PayoutRequest): Promise<MoneyResult> {
+    return this.keyed(req, () => this.payoutNow(req), (t) => t.source?.type === "bank.payout");
+  }
+
+  /** A card receipt reversed by the customer's bank. */
+  chargeback(req: ChargebackRequest): Promise<MoneyResult> {
+    return this.keyed(req, () => this.chargebackNow(req), (t) => t.source?.type === "money.chargeback" && t.source.id === req.receiptItemId);
+  }
+
+  /** Nets one party's receivables against its payables (DOC-2). */
+  netting(req: NettingRequest): Promise<MoneyResult> {
+    return this.keyed(req, () => this.nettingNow(req), (t) => t.source?.type === "netting");
+  }
+
+  /** Engine refusals, which stand even when the key already posted. */
+  private readonly fromEngine = new WeakSet<object>();
+
+  private async keyed(req: { key: string; principalId: Id }, run: () => Promise<MoneyResult>, same: (t: KeyedPosting) => boolean): Promise<MoneyResult> {
+    const r = await run();
+    if (r.status !== "refused" || this.fromEngine.has(r)) return r;
+    // Money requests take the principal's key scope.
+    const twin = await this.store.postingByKey(req.principalId, req.key);
+    if (!twin || twin.principalId !== req.principalId || !same(twin)) return r;
+    return { status: "posted", itemIds: [...twin.openedItemIds], settlementIds: twin.settlements.map((x) => x.id), journalIds: [...twin.journalIds] };
+  }
+
   /**
    * Records a receipt or payment, and applies it in the same commit when the
    * person picked what it pays ("usually settled at once means one commit").
    */
-  async record(req: MoneyRequest): Promise<MoneyResult> {
+  private async recordNow(req: MoneyRequest): Promise<MoneyResult> {
     const s = await this.store.setup();
     const entity = s.entity(req.entityId);
     const party = s.party(req.partyId);
@@ -297,7 +366,7 @@ export class PaymentService {
    * decision 5, review finding 16); dated after, the gap is a currency
    * difference, as with any payment.
    */
-  async applyDeposit(req: ApplyDepositRequest): Promise<MoneyResult> {
+  private async applyDepositNow(req: ApplyDepositRequest): Promise<MoneyResult> {
     const s = await this.store.setup();
     const w = await this.workingItems([req.depositItemId, req.targetItemId]);
     const dep = w.get(req.depositItemId);
@@ -368,7 +437,7 @@ export class PaymentService {
   }
 
   /** Applies a payment, receipt or credit to an invoice or bill, later than the money arrived. */
-  async apply(req: ApplyRequest): Promise<MoneyResult> {
+  private async applyNow(req: ApplyRequest): Promise<MoneyResult> {
     const s = await this.store.setup();
     const w = await this.workingItems([req.targetItemId, req.sourceItemId]);
     const target = w.get(req.targetItemId);
@@ -391,7 +460,7 @@ export class PaymentService {
   }
 
   /** Settles part of an item with a discount or a write-off, which posts against an income or expense account. */
-  async adjust(req: AdjustRequest): Promise<MoneyResult> {
+  private async adjustNow(req: AdjustRequest): Promise<MoneyResult> {
     const s = await this.store.setup();
     if (req.type === "write_off" && !req.reason?.trim()) return refusedOne("REASON_REQUIRED", "A write-off needs a reason", "reason");
     if (!s.account(req.accountId)) return refusedOne("ACCOUNT_REQUIRED", "Choose the account it posts to", "accountId");
@@ -419,7 +488,7 @@ export class PaymentService {
    * Undoes a settlement: a second record with the amounts negated, and a
    * reversal of what the settlement posted, both dated the day it is made.
    */
-  async release(req: ReleaseRequest): Promise<MoneyResult> {
+  private async releaseNow(req: ReleaseRequest): Promise<MoneyResult> {
     const st = await this.store.loadSettlement(req.settlementId);
     if (!st || st.releasesSettlementId) return refusedOne("SETTLEMENT_UNKNOWN", "No such settlement", "settlementId");
     const journals: DraftJournal[] = [];
@@ -440,7 +509,7 @@ export class PaymentService {
    * The bank line arrives for money in transit: clears the in-transit item
    * against the bank, and posts any gap, such as the bank's own rate (example 3).
    */
-  async clear(req: ClearRequest): Promise<MoneyResult> {
+  private async clearNow(req: ClearRequest): Promise<MoneyResult> {
     const s = await this.store.setup();
     const w = (await this.workingItems([req.itemId])).get(req.itemId);
     if (!w || w.item.kind !== "in_transit") return refusedOne("ITEM_UNKNOWN", "That isn't money in transit", "itemId");
@@ -477,7 +546,7 @@ export class PaymentService {
    * receipt it pays out and every chargeback or fee it deducts clears, the
    * fees post, and the bank takes the rest. It must add up exactly.
    */
-  async payout(req: PayoutRequest): Promise<MoneyResult> {
+  private async payoutNow(req: PayoutRequest): Promise<MoneyResult> {
     const s = await this.store.setup();
     const entity = s.entity(req.entityId);
     const bank = s.account(req.bankAccountId);
@@ -516,7 +585,7 @@ export class PaymentService {
    * settlements release, so what it paid reopens with its original due date;
    * the processor takes the money back out of transit, with any fee.
    */
-  async chargeback(req: ChargebackRequest): Promise<MoneyResult> {
+  private async chargebackNow(req: ChargebackRequest): Promise<MoneyResult> {
     const s = await this.store.setup();
     const receipt = (await this.workingItems([req.receiptItemId])).get(req.receiptItemId);
     if (!receipt || receipt.item.kind !== "receipt") return refusedOne("ITEM_UNKNOWN", "That isn't a receipt", "receiptItemId");
@@ -571,7 +640,7 @@ export class PaymentService {
    * in one currency; posts a debit to payables and a credit to receivables,
    * and settles every item listed. Routes for approval like a payment.
    */
-  async netting(req: NettingRequest): Promise<MoneyResult> {
+  private async nettingNow(req: NettingRequest): Promise<MoneyResult> {
     const s = await this.store.setup();
     const party = s.party(req.partyId);
     const customer = party?.roles.find((r) => r.role === "customer");
@@ -640,7 +709,11 @@ export class PaymentService {
     const r: PostingResult = await this.engine.submit(request);
     if (r.status === "posted") return { status: "posted", itemIds, settlementIds, journalIds: [...r.journalIds] };
     if (r.status === "proposed") return { status: "proposed", proposalId: r.proposalId };
-    if (r.status === "refused") return { status: "refused", errors: r.errors.map((e: LedgerError) => ({ code: e.code, message: e.message, field: e.field })) };
+    if (r.status === "refused") {
+      const out: MoneyResult = { status: "refused", errors: r.errors.map((e: LedgerError) => ({ code: e.code, message: e.message, field: e.field })) };
+      this.fromEngine.add(out);
+      return out;
+    }
     return refusedOne("POSTING_REFUSED", "Nothing was posted");
   }
 }

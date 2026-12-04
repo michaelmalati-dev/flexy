@@ -1,4 +1,4 @@
-import type { Id, InMemoryLedgerStore, LedgerSetup, OpenItem, PostedJournal, Settlement, TaxEntry, TaxReturn } from "@flexy/ledger";
+import type { Id, InMemoryLedgerStore, LedgerSetup, OpenItem, PostedJournal, PostingRequest, Settlement, TaxEntry, TaxReturn } from "@flexy/ledger";
 import type { DocumentRecord, DocumentStatus, DocumentVersion } from "./model";
 
 /** An open item with what was owed and what is still open, worked out from the ledger lines that name it. */
@@ -10,6 +10,22 @@ export interface OpenItemBalance {
   open: bigint;
   /** The same in home currency. */
   openFunctional: bigint;
+}
+
+/**
+ * What a posting committed under a request key, so a retry whose twin
+ * committed first can be answered with the twin's result (LED-12).
+ */
+export interface KeyedPosting {
+  postingId: Id;
+  principalId: Id;
+  journalIds: readonly Id[];
+  /** The source its journals carry; undefined when it posted no journal. */
+  source?: PostingRequest["source"] | undefined;
+  /** Items whose first line is in this posting, in line order. */
+  openedItemIds: Id[];
+  /** Settlements and releases it recorded. */
+  settlements: Settlement[];
 }
 
 /** Which open items to read. */
@@ -59,6 +75,8 @@ export interface DocumentStore {
   loadTaxReturn(id: Id): Promise<TaxReturn | undefined>;
   /** An account's net balance in the entity's own currency, debit positive. */
   accountBalance(entityId: Id, accountId: Id): Promise<bigint>;
+  /** The posting committed under a request key, if any. */
+  postingByKey(keyScope: string, key: string): Promise<KeyedPosting | undefined>;
 }
 
 type StaticPart = Omit<DocumentRecord, "status" | "currentVersion" | "number" | "journalIds" | "eventCount">;
@@ -133,6 +151,26 @@ export class InMemoryDocumentStore implements DocumentStore {
   async accountBalance(entityId: Id, accountId: Id) {
     return this.ledger.balanceRows().filter((r) => r.entityId === entityId && r.accountId === accountId)
       .reduce((t, r) => t + r.functionalDebit - r.functionalCredit, 0n);
+  }
+
+  async postingByKey(keyScope: string, key: string): Promise<KeyedPosting | undefined> {
+    const p = await this.ledger.loadPosting(keyScope, key);
+    if (!p) return undefined;
+    const mine = new Set(p.journalIds);
+    const journals = p.journalIds.map((id) => this.ledger.journal(id)).filter((j): j is PostedJournal => j !== undefined);
+    const firstJournal = new Map<Id, Id>();
+    for (const j of this.ledger.allJournals()) for (const l of j.lines) {
+      if (l.subledgerRecordId && !firstJournal.has(l.subledgerRecordId)) firstJournal.set(l.subledgerRecordId, j.id);
+    }
+    const openedItemIds: Id[] = [];
+    for (const j of journals) for (const l of j.lines) {
+      const id = l.subledgerRecordId;
+      if (id && !openedItemIds.includes(id) && mine.has(firstJournal.get(id) ?? "")) openedItemIds.push(id);
+    }
+    return {
+      postingId: p.id, principalId: p.principalId, journalIds: [...p.journalIds], source: journals[0]?.source, openedItemIds,
+      settlements: this.ledger.allSettlements().filter((x) => x.postingId === p.id),
+    };
   }
 
   async settlementsFor(itemId: Id) {

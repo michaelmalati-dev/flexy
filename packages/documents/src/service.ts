@@ -43,6 +43,13 @@ export class DocumentService {
    * settlements by what changed, all in one commit.
    */
   async correct(req: SaveDraftRequest): Promise<DocumentResult> {
+    const r = await this.correctNow(req);
+    if (!stateRefusal(r) || !req.documentId) return r;
+    const expected = req.expectedVersion;
+    return (await this.twinEvent(req.documentId, req.principalId, "correct", (d) => d.status === "approved" && expected !== undefined && d.currentVersion === expected + 1)) ?? r;
+  }
+
+  private async correctNow(req: SaveDraftRequest): Promise<DocumentResult> {
     const c = await this.prepareCorrection(req);
     if ("result" in c) return c.result;
     if (!c.request) {
@@ -164,6 +171,12 @@ export class DocumentService {
    * An AI agent's approval becomes a proposal, like any posting (AI-4).
    */
   async approve(documentId: Id, version: number, principalId: Id): Promise<DocumentResult> {
+    const r = await this.approveNow(documentId, version, principalId);
+    if (!stateRefusal(r)) return r;
+    return (await this.twinEvent(documentId, principalId, "approve", (d) => d.status === "approved" && d.currentVersion === version)) ?? r;
+  }
+
+  private async approveNow(documentId: Id, version: number, principalId: Id): Promise<DocumentResult> {
     const r = await this.store.loadDocument(documentId);
     if (!r) return refused({ code: "DOCUMENT_UNKNOWN", message: "No such document" });
     if (r.status !== "draft" && r.status !== "submitted") return refused({ code: "NOT_A_DRAFT", message: `This document is already ${r.status}` });
@@ -221,6 +234,27 @@ export class DocumentService {
   }
 
   private async reverse(documentId: Id, version: number, principalId: Id, to: "draft" | "voided", event: string): Promise<DocumentResult> {
+    const r = await this.reverseNow(documentId, version, principalId, to, event);
+    if (!stateRefusal(r)) return r;
+    return (await this.twinEvent(documentId, principalId, event, (d) => d.status === to && d.currentVersion === version)) ?? r;
+  }
+
+  /**
+   * A retry whose twin committed first (LED-12). The checks above read the
+   * document before the engine sees the request, and the request key counts
+   * the document's events, so a twin that committed first both fails them and
+   * moves the key on. If the document's last event is this event by this
+   * person, posted under the key this request would have had, answer with it.
+   */
+  private async twinEvent(documentId: Id, principalId: Id, event: string, landed: (d: DocumentRecord) => boolean): Promise<DocumentResult | undefined> {
+    const d = await this.store.loadDocument(documentId);
+    if (!d || d.eventCount === 0 || !landed(d)) return undefined;
+    const twin = await this.store.postingByKey("natural", `doc:${documentId}:${d.eventCount - 1}:${event}`);
+    if (!twin || twin.principalId !== principalId) return undefined;
+    return this.afterPosting(documentId, { status: "posted", postingId: twin.postingId, journalIds: twin.journalIds, token: "", replay: true }, () => undefined);
+  }
+
+  private async reverseNow(documentId: Id, version: number, principalId: Id, to: "draft" | "voided", event: string): Promise<DocumentResult> {
     const r = await this.store.loadDocument(documentId);
     if (!r) return refused({ code: "DOCUMENT_UNKNOWN", message: "No such document" });
     if (r.status !== "approved") return refused({ code: "NOT_APPROVED", message: `Only an approved document can be ${event === "void" ? "voided" : "unapproved"}; this one is ${r.status}` });
@@ -411,6 +445,11 @@ function exactRatio(toMinorUnits: bigint, toScale: number, fromMinorUnits: bigin
 }
 
 function abs(x: bigint): bigint { return x < 0n ? -x : x; }
+
+/** A refusal from the service's own reading of the document, which a twin that committed first can cause. */
+function stateRefusal(r: DocumentResult): boolean {
+  return r.status === "refused" && r.errors.length > 0 && r.errors.every((e) => e.code === "VERSION_STALE" || e.code === "NOT_A_DRAFT" || e.code === "NOT_APPROVED");
+}
 
 /** A stable UUID-shaped ID from a name (version 8, the custom variant). */
 export function derivedUuid(name: string): string {

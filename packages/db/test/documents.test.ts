@@ -25,6 +25,24 @@ async function withParties(o: Org) {
   await run({ type: "item.create", item: { id: ids.widget, code: "WIDGET", name: "Widget", unit: "each", salePrice: "0.125", currency: "USD", incomeAccountId: o.ids.software!, tracked: true } });
 }
 
+/** A Postgres store where a twin request commits just before this request's next read (LED-12). */
+class RacyPgStore extends PgDocumentStore {
+  before: { openItems?: (() => Promise<unknown>) | undefined; loadDocument?: (() => Promise<unknown>) | undefined } = {};
+  private async fire(name: "openItems" | "loadDocument"): Promise<void> {
+    const f = this.before[name];
+    this.before[name] = undefined;
+    if (f) await f();
+  }
+  override async openItems(...args: Parameters<PgDocumentStore["openItems"]>): ReturnType<PgDocumentStore["openItems"]> {
+    await this.fire("openItems");
+    return super.openItems(...args);
+  }
+  override async loadDocument(...args: Parameters<PgDocumentStore["loadDocument"]>): ReturnType<PgDocumentStore["loadDocument"]> {
+    await this.fire("loadDocument");
+    return super.loadDocument(...args);
+  }
+}
+
 if (!DATABASE_URL) {
   describe("Documents on Postgres", () => {
     it("is skipped: set DATABASE_URL to run it", () => {});
@@ -134,6 +152,33 @@ if (!DATABASE_URL) {
                 (select sum(x.functional_amount)::text from journal_line x where x.org_id = $1 and x.subledger_record_id is not null) as items
            from journal_line l where l.org_id = $1 and l.account_id = $2`, [o.orgId, o.ids.receivables]);
       expect(rows[0]).toEqual({ ledger: "50000", items: "50000" });
+    });
+
+    it("answers a retry whose twin committed between its reads with the twin's result, for a payment and an approval", async () => {
+      const o = await newOrg(db.pool);
+      await withParties(o);
+      const docs = new RacyPgStore(db.pool, o.orgId);
+      const service = new DocumentService(docs, o.engine);
+      const payments = new PaymentService(docs, o.engine);
+      const me = o.ids.michael!;
+      const bill = await service.saveDraft({ kind: "invoice", direction: "purchase", principalId: me, header: { entityId: o.ids.us!, partyId: ids.paperco, documentDate: "2026-12-03" }, lines: [{ accountId: o.ids.supplies!, description: "Paper", quantity: "1", unitPrice: "300.00" }] });
+      if (bill.status !== "saved") throw new Error(JSON.stringify(bill));
+
+      let first: unknown;
+      docs.before.loadDocument = async () => { first = await service.approve(bill.documentId, 1, me); };
+      const again = await service.approve(bill.documentId, 1, me);
+      expect([again.status, again.status === "saved" && again.record.number]).toEqual(["saved", "BILL-000001"]);
+      expect(again.status === "saved" && first !== undefined && (first as typeof again).status === "saved" && again.record.journalIds).toEqual((first as Extract<typeof again, { status: "saved" }>).record.journalIds);
+
+      const billItem = (await docs.openItemsFor(bill.documentId))[0]!.item.id;
+      const pay = { key: "pay", principalId: me, entityId: o.ids.us!, partyId: ids.paperco, role: "supplier" as const, direction: "out" as const,
+        date: "2026-12-10", currency: "USD", amount: "300.00", via: { accountId: o.ids.cash! }, applications: [{ itemId: billItem, amount: "300.00" }] };
+      let twin: unknown;
+      docs.before.openItems = async () => { twin = await payments.record(pay); };
+      const retry = await payments.record(pay);
+      expect(retry).toEqual(twin);
+      expect(retry.status).toBe("posted");
+      expect((await docs.settlementsFor(billItem)).length).toBe(1);
     });
 
     it("posts worked example 3 on Postgres: a euro bill paid from sterling, the loss on the bill's item, the bank's rate", async () => {

@@ -136,7 +136,11 @@ describe("unapprove and void (DOC-3)", () => {
     saved(await service.approve(d.documentId, 1, MICHAEL));
     expect(saved(await service.void(d.documentId, 1, MICHAEL)).record).toMatchObject({ status: "voided", number: "BILL-000001" });
     expect(codes(await service.approve(d.documentId, 1, MICHAEL))).toEqual(["NOT_A_DRAFT"]);
-    expect(codes(await service.void(d.documentId, 1, MICHAEL))).toEqual(["NOT_APPROVED"]);
+    // The same void again is a retry and gets the same answer (LED-12); anyone else is told it's voided.
+    expect(saved(await service.void(d.documentId, 1, MICHAEL)).record).toMatchObject({ status: "voided", eventCount: 2 });
+    store.addPrincipal({ id: CONTROLLER, kind: "person", name: "Controller", roles: [] });
+    expect(codes(await service.void(d.documentId, 1, CONTROLLER))).toEqual(["NOT_APPROVED"]);
+    expect(store.allJournals()).toHaveLength(2);
     expect(tb(store, AP)).toEqual({ debit: 0n, credit: 0n });
   });
 
