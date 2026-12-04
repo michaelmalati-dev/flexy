@@ -6,7 +6,7 @@
 // reverses what the first one posted.
 
 import {
-  abs, convert, hashOf, normalizeDecimal, parseDecimal, pow10, roundDiv,
+  DEPOSIT_SUBLEDGERS, abs, convert, engineAccountProblem, hashOf, normalizeDecimal, parseDecimal, pow10, roundDiv,
   type DraftJournal, type DraftLine, type Id, type IsoDate, type LedgerError, type LedgerSetup, type OpenItem,
   type PostingEngine, type PostingRequest, type PostingResult, type SettlementDraft, type SettlementType, type TaxEntryDraft,
 } from "@flexy/ledger";
@@ -55,8 +55,8 @@ export interface MoneyRequest {
   depositAccountId?: Id | undefined;
 }
 
-/** Control accounts that hold deposits and advances, by the subledger that owns them. */
-export const DEPOSIT_SUBLEDGERS = ["customer_deposits", "customer_deposits_refundable", "supplier_advances"] as const;
+/** Control accounts that hold deposits and advances, by the subledger that owns them: the engine's own list. */
+export { DEPOSIT_SUBLEDGERS } from "@flexy/ledger";
 
 export interface ApplyDepositRequest {
   key: string;
@@ -529,7 +529,12 @@ export class PaymentService {
       { accountId: bank.id, amount: bankLine, currency: bankCurrency, partyId: w.item.partyId },
     ];
     if (gap !== 0n) {
-      const diff = req.differenceAccountId ?? entity.realizedFxAccountId;
+      let diff = req.differenceAccountId;
+      if (diff === undefined && entity.realizedFxAccountId !== undefined) {
+        const fx = realizedFxAccount(s, entity.id, laterOf(req.date, w.item.openedOn));
+        if ("error" in fx) return { status: "refused", errors: [{ ...fx.error, field: "differenceAccountId" }] };
+        diff = fx.accountId;
+      }
       if (!diff || !s.account(diff)) return refusedOne("ACCOUNT_REQUIRED", "Choose where the difference posts", "differenceAccountId");
       lines.splice(1, 0, { accountId: diff, amount: gap, currency: bankCurrency, partyId: w.item.partyId });
     }
@@ -661,11 +666,9 @@ export class PaymentService {
     ];
     const gap = side * (transitValue - value);
     if (gap !== 0n) {
-      const fx = entity.realizedFxAccountId;
-      if (!fx || !s.account(fx)) {
-        return refusedOne("REALIZED_FX_ACCOUNT_MISSING", "This chargeback has a currency difference, and the entity has no realized currency gain and loss account; set one on the entity", "receiptItemId");
-      }
-      lines.push({ accountId: fx, amount: gap, currency: fc, partyId: base.partyId, description: "Realized currency difference" });
+      const fx = realizedFxAccount(s, entity.id, req.date);
+      if ("error" in fx) return { status: "refused", errors: [{ ...fx.error, field: "receiptItemId" }] };
+      lines.push({ accountId: fx.accountId, amount: gap, currency: fc, partyId: base.partyId, description: "Realized currency difference" });
     }
     journals.push({ entityId: base.entityId, effectiveDate: req.date, description: "Chargeback", lines });
     if (fee > 0n) {
@@ -810,10 +813,10 @@ export function pair(
   let differenceJournal: number | undefined;
   if (diff !== 0n) {
     // The entity's own account (LED-9); the engine refuses any other, except a deposit's document line.
-    const fx = differenceAccountId ?? s.entity(t.entityId)?.realizedFxAccountId;
-    if (!fx || !s.account(fx)) {
-      return { error: { code: "REALIZED_FX_ACCOUNT_MISSING", message: "This settlement has a currency difference, and the entity has no realized currency gain and loss account; set one on the entity" } };
-    }
+    const own = differenceAccountId === undefined ? realizedFxAccount(s, t.entityId, date) : { accountId: differenceAccountId };
+    if ("error" in own) return own;
+    const fx = own.accountId;
+    if (!s.account(fx)) return { error: { code: "ACCOUNT_REQUIRED", message: "The account for the deposit's rate gap doesn't exist" } };
     differenceJournal = journals.length;
     journals.push({
       entityId: t.entityId, effectiveDate: date, type: "settlement",
@@ -834,6 +837,25 @@ export function pair(
       amount: a, functionalAmount: moved, date, differenceJournal,
     },
   };
+}
+
+/**
+ * The entity's realized currency account, checked when a difference needs it
+ * (review of #83). Setup checked it, but the account can change after: made a
+ * parent, locked or retired. The posting would then be refused for a reason
+ * that names something else, so say what is wrong with the entity's setting.
+ */
+function realizedFxAccount(s: LedgerSetup, entityId: Id, on: IsoDate): { accountId: Id } | { error: DocumentError } {
+  const entity = s.entity(entityId);
+  const a = entity?.realizedFxAccountId ? s.account(entity.realizedFxAccountId) : undefined;
+  if (!entity || !a) {
+    return { error: { code: "REALIZED_FX_ACCOUNT_MISSING", message: "This has a currency difference, and the entity has no realized currency gain and loss account; set one on the entity" } };
+  }
+  const problem = engineAccountProblem(s, entity, a, on);
+  if (problem) {
+    return { error: { code: "REALIZED_FX_ACCOUNT_INVALID", message: `The entity's realized currency gain and loss account, ${a.code}, ${problem}; set another on the entity` } };
+  }
+  return { accountId: a.id };
 }
 
 /** A discount or write-off: a journal that opens an offsetting item, and the settlement that pairs it with the target. */

@@ -146,6 +146,22 @@ describe("worked example 3: a euro bill paid from a sterling account", () => {
     expect([euros, net(w, AP, UK), net(w, FX, UK), net(w, TRANSIT, UK)]).toEqual([0n, 0n, 1950n, 0n]);
     tiesOut(w);
   });
+
+  it("clears at a gap only to an entity account that can take it: made a parent after setup, the clear says so (round 2 of #83)", async () => {
+    const w = await world();
+    const bill = saved(await w.draft("invoice", "purchase", { header: { entityId: UK, partyId: PAPERCO, documentDate: "2026-12-03", currency: "EUR" }, lines: [{ accountId: A.supplies, description: "Paper", quantity: "1", unitPrice: "1200.00" }] }));
+    saved(await w.service.approve(bill.documentId, 1, MICHAEL));
+    const pay = posted(await w.payments.record({
+      key: "eur-pay", principalId: MICHAEL, entityId: UK, partyId: PAPERCO, role: "supplier", direction: "out",
+      date: "2026-12-10", currency: "EUR", amount: "1200.00", via: { accountId: TRANSIT, amount: "1020.00" },
+      applications: [{ itemId: await invoiceItem(w, bill.documentId), amount: "1200.00" }],
+    }));
+    expect((await w.cmd({ type: "account.create", account: { id: "acct-7901", code: "7901", name: "Gains", type: "expense", statistical: false, activeFrom: "2020-01-01", dimensionRules: {}, parentId: FX } })).status).toBe("done");
+    const transit = pay.itemIds.find((id) => w.store.openItemById(id)!.kind === "in_transit")!;
+    const refused = await w.payments.clear({ key: "bank-eur", principalId: MICHAEL, itemId: transit, bankAccountId: A.cash, bankAmount: "1021.50", date: "2026-12-12" });
+    expect(refused.status === "refused" && refused.errors.map((e) => [e.code, e.field])).toEqual([["REALIZED_FX_ACCOUNT_INVALID", "differenceAccountId"]]);
+    posted(await w.payments.clear({ key: "bank-eur-2", principalId: MICHAEL, itemId: transit, bankAccountId: A.cash, bankAmount: "1021.50", date: "2026-12-12", differenceAccountId: "acct-7901" }));
+  });
 });
 
 describe("settling later, releasing and refusing", () => {

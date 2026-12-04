@@ -1311,8 +1311,10 @@ function checkDifferenceAccounts(
     const deposit = st.type === "deposit" ? depositBehind(tx, snapshot, opened, targetId === st.debitItemId ? st.creditItemId : st.debitItemId) : undefined;
     if (target && deposit && deposit.openedOn <= target.openedOn) {
       // The document's accounts as this commit leaves them: a correction's replacement, or what is posted.
+      // A settlement journal is never the document's, so a gap can't qualify its own account.
       const accounts = documentEvent && target.documentId === documentEvent.documentId
-        ? (documentEvent.documentJournals ?? snapshot.journals.map((_, k) => k)).flatMap((k) => snapshot.journals[k]?.lines.map((l) => l.accountId) ?? [])
+        ? (documentEvent.documentJournals ?? snapshot.journals.map((_, k) => k))
+          .flatMap((k) => (snapshot.journals[k]?.type === "settlement" ? [] : snapshot.journals[k]?.lines.map((l) => l.accountId) ?? []))
         : tx.documentAccounts(targetId);
       // Validation already holds the gain line to an income or expense account.
       if (!accounts.includes(gain.accountId)) {
@@ -1332,12 +1334,21 @@ function checkDifferenceAccounts(
 }
 
 /**
+ * Control accounts that hold deposits and advances, by the subledger that
+ * owns them (DOC-14): customer deposits, refundable customer deposits and
+ * supplier advances. A deposit keeps the rate of the day it was paid
+ * (decision 5), so a settlement against one is told apart (depositBehind).
+ */
+export const DEPOSIT_SUBLEDGERS = ["customer_deposits", "customer_deposits_refundable", "supplier_advances"] as const;
+
+/**
  * The deposit or advance behind a settlement's source item, if it is one. A
- * deposit application opens the item with a journal that also closes part of
- * an earlier item of the same party, in the same currency, on another control
- * account: the deposit's own. Anything else, such as a receipt straight from
- * the bank or in transit, or a netting that opens both its items, has no
- * deposit behind it.
+ * deposit application opens the item with a journal that also draws on an
+ * earlier item of the same party, in the same currency, on a deposit or
+ * advance account (DEPOSIT_SUBLEDGERS): its line moves that item toward nil.
+ * Anything else, such as a receipt straight from the bank or in transit, a
+ * bill moved onto receivables, a netting that opens both its items, or a
+ * journal that adds to a deposit, has no deposit behind it.
  */
 function depositBehind(tx: CommitTx, snapshot: Snapshot, opened: ReadonlyMap<Id, OpenItem>, sourceId: Id): OpenItem | undefined {
   const source = opened.get(sourceId) ?? tx.openItem(sourceId);
@@ -1350,8 +1361,8 @@ function depositBehind(tx: CommitTx, snapshot: Snapshot, opened: ReadonlyMap<Id,
     if (!id || id === sourceId || opened.has(id) || l.txAmount === 0n) continue;
     const d = tx.openItem(id);
     const side = tx.itemOpening(id);
-    if (d && d.controlAccountId !== source.controlAccountId && d.partyId === source.partyId && d.entityId === source.entityId
-      && d.currency === source.currency && side !== 0n && (l.txAmount > 0n) !== (side > 0n)) return d;
+    if (d && DEPOSIT_SUBLEDGERS.includes(tx.account(d.controlAccountId)?.controlSubledger as never) && d.partyId === source.partyId
+      && d.entityId === source.entityId && d.currency === source.currency && side !== 0n && (l.txAmount > 0n) !== (side > 0n)) return d;
   }
   return undefined;
 }
