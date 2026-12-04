@@ -58,7 +58,7 @@ export class PostingEngine {
     const principal = setup.principal(request.principalId);
     if (!principal) return refused({ code: "PRINCIPAL_UNKNOWN", message: "Unknown principal" });
     const keyScope = scopeOf(request);
-    const requestHash = requestHashOf(request);
+    const requestHash = requestHashOf(request, setup);
 
     if (request.mode !== "validate") {
       const replay = await this.replay(keyScope, request.key, requestHash);
@@ -100,10 +100,8 @@ export class PostingEngine {
           tx.saveProposal(proposal);
         });
       } catch (e) {
-        if (isUniqueViolation(e)) {
-          const replay = await this.replay(keyScope, request.key, requestHash);
-          if (replay) return replay;
-        }
+        const answer = await this.afterUniqueViolation(e, keyScope, request.key, requestHash);
+        if (answer) return answer;
         throw e;
       }
       return { status: "proposed", proposalId: proposal.id, token, replay: false };
@@ -276,6 +274,11 @@ export class PostingEngine {
           }
           return { status: "posted", postingId: existing.id, journalIds: existing.journalIds, token, replay: true, response: existing.response } as const;
         }
+        // One key names one outcome (LED-12): a live proposal under this key,
+        // other than the one being released, holds it. The catch below
+        // answers with that proposal, or a conflict if its content differs.
+        const held = tx.findProposalByKey(keyScope, request.key);
+        if (held && held.id !== proposal?.id) throw new Error("Unique violation: request key");
 
         // Repeat every state-dependent check under the locks.
         const recheck = recheckUnderLock(tx, snapshot, postedBy);
@@ -378,14 +381,30 @@ export class PostingEngine {
         return { status: "posted", postingId, journalIds, token, replay: false, number, response: request.response } as const;
       });
     } catch (e) {
-      // A concurrent request with the same key, or a second reversal, lost the race.
-      if (isUniqueViolation(e)) {
-        const replay = await this.replay(keyScope, request.key, requestHash);
-        if (replay) return replay;
-        return refused({ code: "JOURNAL_ALREADY_REVERSED", message: (e as Error).message });
-      }
+      const answer = await this.afterUniqueViolation(e, keyScope, request.key, requestHash);
+      if (answer) return answer;
       throw e;
     }
+  }
+
+  /**
+   * What a store's "Unique violation" becomes (LED-12). Only a violation of
+   * the request key is answered with a replay: the same key lost a race, so
+   * it gets the winner's answer. Any other duplicate is refused by what was
+   * duplicated, on a direct post and on a release alike; a replay there would
+   * answer a release with its own waiting proposal. A violation the engine
+   * has no name for isn't a duplicate the caller sent: it is returned as
+   * undefined so the caller rethrows it.
+   */
+  private async afterUniqueViolation(e: unknown, keyScope: string, key: string, requestHash: string): Promise<PostingResult | undefined> {
+    if (!isUniqueViolation(e)) return undefined;
+    const what = (e as Error).message.replace(/^Unique violation:?\s*/, "");
+    if (what.startsWith("request key")) {
+      return (await this.replay(keyScope, key, requestHash))
+        ?? refused({ code: "DUPLICATE_RECORD", message: "This request key was in use while this was being posted; send the request again" });
+    }
+    const error = duplicateError(what);
+    return error ? refused(error) : undefined;
   }
 }
 
@@ -1120,6 +1139,30 @@ function isUniqueViolation(e: unknown): boolean {
   return e instanceof Error && e.message.startsWith("Unique violation");
 }
 
+/**
+ * The refusal for what a store says was duplicated (the words listed on
+ * LedgerStore.commit), or undefined for anything else. The more specific
+ * phrases come first.
+ */
+function duplicateError(what: string): LedgerError | undefined {
+  const known: readonly [string, ErrorCode, string][] = [
+    ["journal already reversed", "JOURNAL_ALREADY_REVERSED", "That journal has already been reversed"],
+    ["settlement already released", "SETTLEMENT_RELEASE_INVALID", "That settlement is already released"],
+    ["settlement", "SETTLEMENT_INVALID", "That settlement already exists"],
+    ["tax entry already filed", "TAX_ENTRY_FILED", "An entry in this return was filed in another while it was prepared; prepare it again"],
+    ["tax entry already reported", "TAX_ENTRY_REPORTED", "An entry this return reports was already reported to its authorities; prepare it again"],
+    ["tax entry", "DUPLICATE_RECORD", "That tax entry already exists"],
+    ["tax return", "TAX_RETURN_INVALID", "That return is already filed"],
+    ["return already paid", "TAX_RETURN_INVALID", "That return is already paid"],
+    ["document version", "DOCUMENT_STALE", "The document changed while this was being posted; open it again"],
+    ["open item", "DUPLICATE_RECORD", "That open item already exists"],
+  ];
+  for (const [phrase, code, message] of known) {
+    if (what.startsWith(phrase)) return { code, message };
+  }
+  return undefined;
+}
+
 function scopeOf(request: PostingRequest): string {
   return request.keyScope === "natural" ? "natural" : request.principalId;
 }
@@ -1133,12 +1176,44 @@ function intentRequestHash(intentHash: string): string {
   return hashOf({ intentHash });
 }
 
-/** The request's content, without mode or token, so validate→post keeps one key. */
-export function requestHashOf(request: PostingRequest): string {
+/**
+ * The request's content, without mode or token, so validate→post keeps one key.
+ *
+ * Defaults are filled in before hashing (LED-12), so a retry that spells one
+ * out hashes the same as one that leaves it out: key scope "caller", module
+ * "gl", each journal's layer (the base layer) and type, each line's currency
+ * (its entity's functional currency), tax code and dimensions, and the empty
+ * lists. A stated rate is hashed in its shortest form. The form is written
+ * down in docs/hash-spec.md; change both together.
+ */
+export function requestHashOf(request: PostingRequest, s: Pick<LedgerSetup, "entity" | "baseLayerId">): string {
   // A service's intent stands for the request: what it builds depends on state that moves.
-  if (request.intentHash !== undefined) return intentRequestHash(request.intentHash);
+  if (request.intentHash != null) return intentRequestHash(request.intentHash);
   const { mode: _mode, token: _token, ...content } = request;
-  return hashOf(content);
+  return hashOf({
+    ...content,
+    keyScope: content.keyScope ?? "caller",
+    module: content.module ?? "gl",
+    openItems: content.openItems ?? [],
+    settlements: content.settlements ?? [],
+    taxEntries: content.taxEntries ?? [],
+    journals: content.journals.map((j) => {
+      const functionalCurrency = s.entity(j.entityId)?.functionalCurrency;
+      return {
+        ...j,
+        layerId: j.layerId ?? s.baseLayerId(),
+        type: j.type ?? (j.reversesJournalId ? "reversal" : "standard"),
+        lines: j.lines.map((l) => ({
+          ...l,
+          currency: l.currency ?? functionalCurrency,
+          taxCode: l.taxCode ?? OUT_OF_SCOPE,
+          dimensions: l.dimensions ?? {},
+          // "1.06" and "1.060" are one rate; a rate the engine will refuse is hashed as sent.
+          rate: l.rate !== undefined && rateProblem(l.rate) === undefined ? normalizeDecimal(l.rate) : l.rate,
+        })),
+      };
+    }),
+  });
 }
 
 function rescale(amount: bigint, from: number, to: number): bigint {
