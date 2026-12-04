@@ -29,7 +29,11 @@ export const APP_ROLE = "flexy_app";
 export async function beginAppTransaction(c: SqlClient, orgId: Id, readOnly = false): Promise<void> {
   await c.query(readOnly ? "begin isolation level repeatable read read only" : "begin");
   await c.query(`set local role ${APP_ROLE}`);
-  await c.query("select set_config('app.org_id', $1, true)", [orgId]);
+  // Dates are read back as text, which Postgres writes in the session's
+  // DateStyle. Pinned for this transaction, as app.org_id is, so a date reads
+  // as YYYY-MM-DD whatever the server or role default (LED-2, LED-11), and a
+  // transaction pooler that shares sessions can't carry it to another.
+  await c.query("select set_config('app.org_id', $1, true), set_config('datestyle', 'ISO, MDY', true)", [orgId]);
 }
 
 /** Run `work` in one application transaction: commit on success, roll back on error. */
