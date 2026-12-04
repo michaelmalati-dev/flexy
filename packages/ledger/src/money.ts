@@ -43,6 +43,11 @@ export function convert(amount: bigint, fromScale: number, rate: string, toScale
   return roundDiv(amount * r.digits * pow10(toScale), pow10(fromScale + r.scale));
 }
 
+/** `amount` × `n` / `d`, rounded half away from zero, whatever the sign of `d` (which must not be 0). */
+export function ratio(amount: bigint, n: bigint, d: bigint): bigint {
+  return d < 0n ? roundDiv(-amount * n, -d) : roundDiv(amount * n, d);
+}
+
 export function sum(values: Iterable<bigint>): bigint {
   let total = 0n;
   for (const v of values) total += v;

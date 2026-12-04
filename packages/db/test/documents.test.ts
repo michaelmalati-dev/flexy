@@ -493,6 +493,72 @@ if (!DATABASE_URL) {
       await expect(insert("GBP", "-1")).rejects.toThrow(/TAX_ENTRY_MISMATCH/);
     });
 
+    it("undoes rows from before 0024 exactly on Postgres: a voided EUR bill and credit note, and a sale unapproved before the migration (review of #70)", async () => {
+      const o = await newOrg(db.pool);
+      await withParties(o);
+      const vat = randomUUID();
+      const run = async (key: string, command: SetupCommand) => {
+        const r = await o.commands.execute({ key, principalId: o.ids.michael!, command });
+        if (r.status !== "done") throw new Error(JSON.stringify(r));
+      };
+      await run("acct-vat", { type: "account.create", account: { id: vat, code: "2210", name: "VAT payable", type: "liability", statistical: false, activeFrom: "2020-01-01", dimensionRules: {} } });
+      await run("vat", { type: "taxCode.create", code: "VAT20", name: "VAT 20%", kind: "taxable", components: [
+        { id: "vat", name: "VAT", authority: "HMRC", accountId: vat, rates: [{ from: "2026-01-01", rate: "0.2" }], boxes: { base: "6", tax: "1" } }] });
+      await run("zero", { type: "taxCode.create", code: "ZERO", name: "Zero-rated", kind: "zero_rated" });
+      const docs = new PgDocumentStore(db.pool, o.orgId);
+      const service = new DocumentService(docs, o.engine);
+      const returns = new TaxReturnService(docs, o.engine);
+      const post = async (kind: "invoice" | "credit_note", direction: "sales" | "purchase", amount: string, taxCode = "VAT20", date = "2026-12-15") => {
+        const d = await service.saveDraft({ kind, direction, principalId: o.ids.michael!, header: { entityId: o.ids.uk!, partyId: direction === "sales" ? ids.acme : ids.paperco, documentDate: date, currency: "EUR" },
+          lines: [{ accountId: direction === "sales" ? o.ids.software! : o.ids.supplies!, description: "Goods", quantity: "1", unitPrice: amount, taxCode }] });
+        if (d.status !== "saved") throw new Error(JSON.stringify(d));
+        const a = await service.approve(d.documentId, 1, o.ids.michael!);
+        if (a.status !== "saved") throw new Error(JSON.stringify(a));
+        return d.documentId;
+      };
+      const figures = async () => {
+        const p = await returns.prepare({ entityId: o.ids.uk!, authorities: ["HMRC"], from: "2026-12-01", to: "2026-12-31" });
+        if (p.status !== "prepared") throw new Error(JSON.stringify(p));
+        return [p.figures, p.problems];
+      };
+      const saved = async (r: Promise<{ status: string }>) => { const x = await r; if (x.status !== "saved") throw new Error(JSON.stringify(x)); };
+      const bill = await post("invoice", "purchase", "600.01");
+      const credit = await post("credit_note", "sales", "100.01");
+      const undone = await post("invoice", "sales", "333.33");
+      await saved(service.unapprove(undone, 1, o.ids.michael!));
+      const zero = await post("invoice", "sales", "300.00", "ZERO", "2026-12-02"); // 0.8350
+      const fresh = await figures();
+      expect(fresh).toEqual([{ "box.1": "-11667", "box.6": "41665", "purchases.base.taxable": "49999", "purchases.tax.HMRC.vat": "-10000", "sales.base.taxable": "-8334", "sales.base.zero_rated": "25050", "sales.tax.HMRC.vat": "-1667" }, []]);
+      // Make them rows from before 0024: no functional base. Only the migration's own role can do this.
+      const stored = (await db.pool.query("select id, functional_base::text as fb from tax_entry where org_id = $1", [o.orgId])).rows;
+      const c = await db.pool.connect();
+      try {
+        await c.query("begin");
+        await c.query("alter table tax_entry drop constraint tax_entry_functional_base_stated");
+        await c.query("set local session_replication_role = replica");
+        await c.query("update tax_entry set functional_base = null where org_id = $1", [o.orgId]);
+        await c.query("set local session_replication_role = origin");
+        await c.query("alter table tax_entry add constraint tax_entry_functional_base_stated check (functional_base is not null) not valid");
+        await c.query("commit");
+      } finally {
+        c.release();
+      }
+      // The return works each old row out to what it would have stored: the same figures, and the old unapproved pair cancels.
+      expect(await figures()).toEqual(fresh);
+      // Voiding and correcting old documents posts, and each reversal stores exactly the negation of its original.
+      await saved(service.void(bill, 1, o.ids.michael!));
+      await saved(service.void(credit, 1, o.ids.michael!));
+      const v = (await docs.loadVersion(zero, 1))!;
+      await saved(service.correct({ documentId: zero, expectedVersion: 1, kind: "invoice", direction: "sales", principalId: o.ids.michael!,
+        header: { ...v.header, documentDate: "2026-12-15" }, lines: [{ accountId: o.ids.software!, description: "Goods", quantity: "1", unitPrice: "300.00", taxCode: "ZERO" }] }));
+      expect((await figures())[0]).toEqual({ "box.1": "0", "box.6": "0", "purchases.base.taxable": "0", "purchases.tax.HMRC.vat": "0", "sales.base.taxable": "0", "sales.base.zero_rated": "24999", "sales.tax.HMRC.vat": "0" });
+      const old = new Map(stored.map((r) => [String(r.id), BigInt(String(r.fb))]));
+      const now = (await db.pool.query("select id, functional_base::text as fb from tax_entry where org_id = $1", [o.orgId])).rows;
+      expect(now.filter((r) => !old.has(String(r.id))).every((r) => r.fb !== null)).toBe(true);
+      // Old rows at what they stood at, plus the new rows: only the corrected zero-rated sale is left, at Dec 15's rate.
+      expect(now.reduce((t, r) => t + (r.fb === null ? old.get(String(r.id))! : BigInt(String(r.fb))), 0n)).toBe(-24999n);
+    });
+
     it("keeps base groups and reported zero-rated sales on Postgres: State and City file separately, each counting a base once", async () => {
       const o = await newOrg(db.pool);
       await withParties(o);

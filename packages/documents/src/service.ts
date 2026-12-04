@@ -14,7 +14,7 @@ import {
 } from "./model";
 import { expectedStateOf, type DocumentStore, type OpenItemBalance } from "./store";
 import { prepareCorrection, type CorrectionKind } from "./corrections";
-import { reversingEntries, taxLines, untaxedReversals } from "./tax";
+import { reversingEntries, taxLines, untaxedReversals, withFunctionalBases } from "./tax";
 import { formatMinor, toMinor } from "./payments";
 import { derivedUuid } from "./ids";
 import { resolveAddresses, type PriorVersion } from "./addresses";
@@ -278,14 +278,15 @@ export class DocumentService {
     }
     const journals = [];
     const taxEntries: TaxEntryDraft[] = [];
+    const prior = await withFunctionalBases(this.store, await this.store.setup(), await this.store.taxEntriesFor(r.id));
     for (const id of r.journalIds) {
       const j = await this.store.loadJournal(id);
       if (!j) continue;
-      const own = (await this.store.taxEntriesFor(r.id)).filter((e) => e.journalId === id);
+      const own = prior.filter((e) => e.journalId === id);
       taxEntries.push(...reversingEntries(own.map(asDraft), journals.length, `${r.id}:${r.eventCount}:${event}`).map((e) => ({ ...e, id: derivedUuid(e.id) })));
       journals.push(reversalDraft(j));
     }
-    taxEntries.push(...untaxedReversals(await this.store.taxEntriesFor(r.id), `${r.id}:${r.eventCount}:${event}`));
+    taxEntries.push(...untaxedReversals(prior, `${r.id}:${r.eventCount}:${event}`));
     const result = await this.engine.submit({
       mode: "post", key: `doc:${documentId}:${r.eventCount}:${event}`, keyScope: "natural", principalId,
       intentHash: eventIntent(event, documentId, version, principalId),
