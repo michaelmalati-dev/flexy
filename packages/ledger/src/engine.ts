@@ -61,10 +61,11 @@ export class PostingEngine {
 
     // ---- 6. Authorize ----------------------------------------------------
     errors.push(...authorize(principal));
-    if (errors.length > 0) return { status: "refused", errors };
+    if (errors.length > 0) return (await this.replayBeforeRefusal(request, keyScope, requestHash)) ?? { status: "refused", errors };
 
     if (request.token !== undefined && request.token !== token) {
-      return refused({ code: "SNAPSHOT_STALE", message: "The ledger or setup changed since this was validated; validate again" });
+      return (await this.replayBeforeRefusal(request, keyScope, requestHash))
+        ?? refused({ code: "SNAPSHOT_STALE", message: "The ledger or setup changed since this was validated; validate again" });
     }
     if (request.mode === "validate") return { status: "valid", snapshot, token };
 
@@ -97,7 +98,18 @@ export class PostingEngine {
     // ---- 9. Publish: change feed, webhooks and outbox arrive with M5/M7. ---
   }
 
-  /** Releases a waiting proposal. Approvers sign its snapshot hash (CTL-4, AI-6). */
+  /**
+   * Releases a waiting proposal. Approvers sign its snapshot hash (CTL-4, AI-6).
+   *
+   * Unlike submit(), a refusal here never turns into a replay. approve() takes
+   * no request key from its caller: it is one person's decision about one
+   * proposal, not a retryable request. If a second approver loses a race to
+   * the first, telling them "posted" would record a release they didn't make
+   * (approvedBy names only the winner). Their refusal is safe to act on: a
+   * retry finds the proposal released and gets PROPOSAL_NOT_WAITING. Under
+   * the commit lock, the posting key check still returns the committed
+   * posting rather than posting twice.
+   */
   async approve(proposalId: Id, approverId: Id): Promise<PostingResult> {
     const setup = await this.store.setup();
     const proposal = await this.store.loadProposal(proposalId);
@@ -176,6 +188,16 @@ export class PostingEngine {
       return { status: "proposed", proposalId: proposal.id, token: proposal.snapshotHash, replay: true };
     }
     return undefined;
+  }
+
+  /**
+   * A twin of this request may have committed after the replay check at step
+   * 1, so validation saw its effects (an original already reversed, an item
+   * already settled). The retry gets the twin's result, not a refusal (LED-12).
+   */
+  private async replayBeforeRefusal(request: PostingRequest, keyScope: string, requestHash: string): Promise<PostingResult | undefined> {
+    if (request.mode === "validate") return undefined;
+    return this.replay(keyScope, request.key, requestHash);
   }
 
   private async reversalFacts(snapshot: Snapshot): Promise<ReversalFacts> {
