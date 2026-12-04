@@ -175,6 +175,7 @@ export class PgLedgerStore implements LedgerStore {
       const openItems = new Map((await loadOpenItems(client, this.orgId, plan.openItemIds ?? [])).map((i) => [i.id, i]));
       // What is open on each item, read under the entity locks taken above.
       const itemTotals = await loadItemBalances(client, this.orgId, plan.openItemIds ?? []);
+      const itemOpenings = await loadItemOpenings(client, this.orgId, plan.openItemIds ?? []);
       const settlements = new Map((await loadSettlements(client, this.orgId, "and id = any($2::uuid[])", [plan.settlementIds ?? []])).map((x) => [x.id, x]));
       const released = new Set((await client.query(
         "select releases_settlement_id from settlement where org_id = $1 and releases_settlement_id = any($2::uuid[])",
@@ -289,6 +290,10 @@ export class PgLedgerStore implements LedgerStore {
         itemBalance: (id: Id): ItemBalance => {
           if (!(plan.openItemIds ?? []).includes(id)) throw new Error("That open item was not loaded for this commit");
           return { ...(itemTotals.get(id) ?? { tx: 0n, functional: 0n }) };
+        },
+        itemOpening: (id: Id): bigint => {
+          if (!(plan.openItemIds ?? []).includes(id)) throw new Error("That open item was not loaded for this commit");
+          return itemOpenings.get(id) ?? 0n;
         },
         settlement: (id: Id) => settlements.get(id),
         isReleased: (id: Id) => released.has(id),
@@ -743,6 +748,19 @@ export async function loadItemBalances(c: SqlClient, orgId: Id, ids: readonly Id
        select credit_item_id, amount, functional_amount from settlement where org_id = $1 and credit_item_id = any($2::uuid[]))
      select item_id, sum(tx)::text as tx, sum(fn)::text as fn from moves group by item_id`, [orgId, ids]);
   for (const r of rows) out.set(str(r.item_id), { tx: big(r.tx), functional: big(r.fn) });
+  return out;
+}
+
+/** Each item's opening: the transaction amount of the first line with an amount that named it. */
+export async function loadItemOpenings(c: SqlClient, orgId: Id, ids: readonly Id[]): Promise<Map<Id, bigint>> {
+  const out = new Map<Id, bigint>();
+  if (!ids.length) return out;
+  const { rows } = await c.query(
+    `select distinct on (l.subledger_record_id) l.subledger_record_id as item_id, l.tx_amount::text as tx
+       from journal_line l join journal j on j.id = l.journal_id
+      where l.org_id = $1 and l.subledger_record_id = any($2::uuid[]) and l.tx_amount <> 0
+      order by l.subledger_record_id, j.sequence_no, l.line_no`, [orgId, ids]);
+  for (const r of rows) out.set(str(r.item_id), big(r.tx));
   return out;
 }
 

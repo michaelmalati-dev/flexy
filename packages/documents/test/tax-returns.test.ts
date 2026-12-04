@@ -213,19 +213,18 @@ describe("re-review of the return figures (LED-16, #36 M4)", () => {
     expect((await both(w, "2026-12-01", "2026-12-10")).figures["sales.base.taxable"]).toBe("100000");
   });
 
-  it("counts a reversal and a replacement that carry the same base in one correction", async () => {
+  it("counts the reversal and the replacement of one correction each once", async () => {
+    // A reversal and replacement with equal bases (a sign flip) is now refused by TOTAL_CHANGES_SIDE (#56);
+    // each still has its own base group, so both count, once each, alongside the original.
     const w = await setup();
     const inv = await sell(w, "invoice", "2026-12-02", "200.00");
     const v = (await w.docs.loadVersion(inv.documentId, 1))!;
     saved(await w.service.correct({
       documentId: inv.documentId, expectedVersion: 1, kind: "invoice", direction: "sales", principalId: MICHAEL, header: { ...v.header },
-      lines: [
-        { accountId: A.software, description: "Goods", quantity: "1", unitPrice: "100.00", taxCode: "SALES" },
-        { accountId: A.software, description: "Returned", quantity: "-3", unitPrice: "100.00", taxCode: "SALES" },
-      ],
+      lines: [{ accountId: A.software, description: "Goods", quantity: "1", unitPrice: "100.00", taxCode: "SALES" }],
     }));
     const p = await both(w, "2026-12-01", "2026-12-10");
-    expect([p.figures["sales.base.taxable"], p.figures["box.1"]]).toEqual(["-20000", "-20000"]);
+    expect([p.figures["sales.base.taxable"], p.figures["box.1"]]).toEqual(["10000", "10000"]);
   });
 
   it("counts a base once when State is due on the invoice and City on payment", async () => {

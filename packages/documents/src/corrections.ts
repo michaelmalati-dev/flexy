@@ -73,14 +73,26 @@ export async function prepareCorrection(
   if ("errors" in plan) return { result: { status: "refused", errors: plan.errors } };
   // The total is what the control account takes, tax included: a change of tax code or tax mode can
   // move it with the subtotal unchanged, and then settlements must give way as for any amount change.
-  if (kind === "coding") {
-    const newControl = plan.lines.filter((l) => l.subledgerRecordId).reduce((t, l) => t + l.amount, 0n);
-    let oldControl = 0n;
-    for (const id of record.journalIds) {
-      for (const l of (await store.loadJournal(id))?.lines ?? []) if (l.subledgerRecordId) oldControl += l.txAmount;
-    }
-    if (newControl !== oldControl) kind = "amount";
+  const newControl = plan.lines.filter((l) => l.subledgerRecordId).reduce((t, l) => t + l.amount, 0n);
+  let oldControl = 0n;
+  for (const id of record.journalIds) {
+    for (const l of (await store.loadJournal(id))?.lines ?? []) if (l.subledgerRecordId) oldControl += l.txAmount;
   }
+  // A correction keeps the document on its side: an invoice corrected below zero is a credit note.
+  if (oldControl !== 0n && newControl !== 0n && (newControl > 0n) !== (oldControl > 0n)) {
+    // The remedy is the opposite document in the same direction; expense claims have none.
+    const opposite = record.kind === "credit_note" ? "invoice" : record.kind === "invoice" ? "credit_note" : undefined;
+    const remedy = opposite ? DOCUMENT_TYPES[opposite][record.direction]?.label : undefined;
+    const label = DOCUMENT_TYPES[record.kind][record.direction]?.label.toLowerCase() ?? "document";
+    return refused({
+      code: "TOTAL_CHANGES_SIDE",
+      message: remedy
+        ? `A correction can't take this ${label}'s total past zero; issue a ${remedy.toLowerCase()} for the difference instead`
+        : `A correction can't take this ${label}'s total past zero; void it and enter the right document instead`,
+      field: "lines",
+    });
+  }
+  if (kind === "coding" && newControl !== oldControl) kind = "amount";
   if (record.kind === "cash" || record.kind === "transfer") return cashCorrection(store, record, next, kind, plan, req.principalId, correctionIntent(req));
   const [oldBalance] = await store.openItemsFor(record.id).then((items) => items.filter((i) => i.open !== 0n || i.original !== 0n).slice(-1));
   if (!oldBalance) return refused({ code: "DOCUMENT_UNKNOWN", message: "This document has no open item to correct" });
