@@ -14,7 +14,7 @@ function codes(r: CommandResult | PostingResult): string[] {
 
 /** An empty organization with one admin, as the bootstrap leaves it. */
 function emptyOrg() {
-  const store = new InMemoryLedgerStore({ id: "org", name: "New Co", reportingCurrency: "USD" })
+  const store = new InMemoryLedgerStore({ id: "org", name: "New Co", reportingCurrency: "USD" }, { strict: true })
     .addCurrency({ code: "USD", minorScale: 2 })
     .addCurrency({ code: "CAD", minorScale: 2 })
     .addPrincipal({ id: "owner", kind: "person", name: "Owner", roles: ["admin"] })

@@ -166,7 +166,7 @@ describe("review of #43: reversal edge cases", () => {
       line(A.supplies, 100n, { dimensions: { [FUND]: GRANT } }), line(A.cash, -100n, { dimensions: { [FUND]: OPERATING } }),
     ], { type: "migration" })], { source: { type: "migration" } })));
     posted(await engine.reverse({ journalId: m.journalIds[0]!, key: "rev", principalId: MICHAEL }));
-    expect(checkInvariants(store, [FUND])).toEqual([]);
+    expect(checkInvariants(store, store.dimensions())).toEqual([]);
   });
 
   it("names the field that differs: party, dimension set, tax code, quantity", async () => {
@@ -382,7 +382,7 @@ describe("re-review of #43: reversal chains", () => {
     ], { type: "migration" })], { source: { type: "migration" } })));
     const v = posted(await engine.reverse({ journalId: m.journalIds[0]!, key: "rv", principalId: MICHAEL }));
     posted(await engine.reverse({ journalId: v.journalIds[0]!, key: "rvv", principalId: MICHAEL }));
-    expect(checkInvariants(store, [FUND])).toEqual([]);
+    expect(checkInvariants(store, store.dimensions())).toEqual([]);
   });
 });
 

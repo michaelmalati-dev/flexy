@@ -8,6 +8,7 @@ import { afterAll, describe, expect, it } from "vitest";
 import { CommandEngine, InMemoryLedgerStore, verifyAuditChains, type PartyAddress, type PartyContact, type SetupCommand } from "@flexy/ledger";
 import { DocumentService } from "@flexy/documents";
 import { appTransaction, PgDocumentStore } from "../src";
+import { savePartyDetails } from "../src/party-contacts";
 import { DATABASE_URL, newOrg, scratchDatabase, type Org } from "./support";
 
 async function failure(p: Promise<unknown>): Promise<string> {
@@ -244,6 +245,38 @@ if (!DATABASE_URL) {
       expect(v3.billTo).toBeNull();
       expect(v3.shipTo).toEqual(postal(x.dock));
       expect(v3.memo).toBe("Per call");
+    });
+
+    it("the store's own SQL names the organization: run as the owner, with no row-level security, it can't touch another organization's rows", async () => {
+      const a = await newOrg(db.pool);
+      const x = await customer(a);
+      const b = await newOrg(db.pool);
+      const count = async () => (await db.pool.query(
+        `select (select count(*) from party_contact where party_id = $1)::int as contacts,
+                (select count(*) from party_address where party_id = $1)::int as addresses,
+                (select count(*) from party_default_recipient where party_id = $1)::int as recipients`, [x.acme])).rows[0];
+      const before = await count();
+      expect(before).toEqual({ contacts: 2, addresses: 3, recipients: 3 });
+      // The pool's own role owns the tables, so no policy applies here: only the SQL's org_id keeps B out.
+      const who = await db.pool.query("select current_user as u");
+      expect(who.rows[0]!.u).not.toBe("flexy_app");
+      // Organization B saving a party that carries A's party ID, with empty lists, must remove nothing of A's.
+      const c = await db.pool.connect();
+      try {
+        await savePartyDetails(c, b.orgId, { id: x.acme, name: "Not Acme", roles: [], contacts: [], addresses: [], defaultRecipients: {}, archived: false, version: 1 });
+      } finally {
+        c.release();
+      }
+      expect(await count()).toEqual(before);
+      expect((await a.store.setup()).party(x.acme)).toMatchObject({ contacts: [x.sam, x.jo], addresses: [x.hq, x.dock, x.yard] });
+      // The same call under A's own organization does replace them.
+      const own = await db.pool.connect();
+      try {
+        await savePartyDetails(own, a.orgId, { id: x.acme, name: "Acme Corp", roles: [], contacts: [], addresses: [], defaultRecipients: {}, archived: false, version: 2 });
+      } finally {
+        own.release();
+      }
+      expect(await count()).toEqual({ contacts: 0, addresses: 0, recipients: 0 });
     });
   });
 }
