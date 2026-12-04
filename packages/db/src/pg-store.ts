@@ -20,6 +20,7 @@ import {
 } from "@flexy/ledger";
 import { beginAppTransaction } from "./app-role";
 import { fromJson, toJson } from "./json";
+import { loadPartyDetails, savePartyDetails } from "./party-contacts";
 
 /** The part of node-postgres this store uses, so tests can swap the driver. */
 export interface SqlClient {
@@ -560,9 +561,12 @@ export async function loadSetup(c: SqlClient, orgId: Id): Promise<InMemoryLedger
     });
     roles.set(str(r.party_id), list);
   }
+  const details = await loadPartyDetails(q);
   for (const r of await q("select id, name, tax_id, email, parent_id, archived, version from party where org_id = $1")) {
     s.addParty({
       id: str(r.id), name: str(r.name), roles: roles.get(str(r.id)) ?? [], taxId: opt(r.tax_id), email: opt(r.email),
+      contacts: details.contacts.get(str(r.id)) ?? [], addresses: details.addresses.get(str(r.id)) ?? [],
+      defaultRecipients: details.defaultRecipients.get(str(r.id)) ?? {},
       parentId: opt(r.parent_id), archived: r.archived === true, version: Number(r.version),
     });
   }
@@ -1022,6 +1026,7 @@ async function applySetup(c: SqlClient, orgId: Id, change: SetupChange): Promise
           [p.id, orgId, r.role, r.controlAccountId, r.termsDays, r.currency ?? null, r.defaultAccountId ?? null,
            r.defaultTaxCode ?? null, JSON.stringify(r.defaultDimensions ?? {})]);
       }
+      await savePartyDetails(c, orgId, p);
       return;
     }
     case "item": {

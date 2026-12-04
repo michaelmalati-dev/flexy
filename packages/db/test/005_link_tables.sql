@@ -21,6 +21,12 @@ declare
   par uuid := (p || '3' || n)::uuid;
 begin
   insert into fiscal_calendar (id, org_id, name, kind) values (cal, o, 'Calendar', 'monthly');
+  -- A poster, a period and a posting, for the journal in K3.
+  insert into principal (id, org_id, kind, name) values ((p || '4' || n)::uuid, o, 'person', 'Poster');
+  insert into fiscal_period (id, org_id, calendar_id, fiscal_year, period_number, kind, start_date, end_date)
+    values ((p || 'f' || n)::uuid, o, cal, 2026, 12, 'normal', '2026-12-01', '2026-12-31');
+  insert into posting (id, org_id, key_scope, request_key, request_hash, principal_id, result)
+    values ((p || '6' || n)::uuid, o, 'natural', 'link-' || n, repeat('e', 64), (p || '4' || n)::uuid, '{}');
   insert into entity (id, org_id, code, name, functional_currency, fiscal_calendar_id) values (ent, o, 'US', 'US Co', 'USD', cal);
   insert into book_layer (id, org_id, code, kind) values (lay, o, 'BASE', 'base');
   insert into book (id, org_id, code, name) values (bk, o, 'GAAP', 'GAAP');
@@ -91,14 +97,23 @@ begin
   get diagnostics n = row_count;
   if n <> 0 then raise exception 'FAILED K2: the app role in A changed % of B''s value parents', n; end if;
 
-  -- A can't write a row that carries B's org_id (row-level security) ...
-  begin
-    insert into account_dimension_rule (org_id, account_id, dimension_id, entity_id, rule)
-      values ('00000000-0000-0000-0000-000000000052', '00000000-0000-0000-0000-0000000005a2',
-              '00000000-0000-0000-0000-000000000512', '00000000-0000-0000-0000-0000000005e2', 'optional');
-    raise exception 'FAILED K2: the app role in A inserted a rule for B';
-  exception when insufficient_privilege then null;
-  end;
+  -- A can't write a row that carries B's org_id, on any of the six tables: the
+  -- policy's WITH CHECK refuses it. Every other value in each row is B's own,
+  -- so nothing but the policy stands in the way.
+  foreach t in array array[
+    $q$insert into book_layer_member (org_id, book_id, layer_id) values ('00000000-0000-0000-0000-000000000052', '00000000-0000-0000-0000-0000000005d2', '00000000-0000-0000-0000-0000000005b2')$q$,
+    $q$insert into account_entity (org_id, account_id, entity_id) values ('00000000-0000-0000-0000-000000000052', '00000000-0000-0000-0000-0000000005a2', '00000000-0000-0000-0000-0000000005e2')$q$,
+    $q$insert into dimension_value_parent (org_id, value_id, parent_value_id, valid_from) values ('00000000-0000-0000-0000-000000000052', '00000000-0000-0000-0000-000000000522', '00000000-0000-0000-0000-000000000532', '2027-01-01')$q$,
+    $q$insert into account_dimension_rule (org_id, account_id, dimension_id, entity_id, rule) values ('00000000-0000-0000-0000-000000000052', '00000000-0000-0000-0000-0000000005a2', '00000000-0000-0000-0000-000000000512', '00000000-0000-0000-0000-0000000005e2', 'optional')$q$,
+    $q$insert into dimension_set (id, org_id) values (repeat('7', 64), '00000000-0000-0000-0000-000000000052')$q$,
+    $q$insert into dimension_set_member (org_id, set_id, dimension_id, value_id) values ('00000000-0000-0000-0000-000000000052', repeat('6', 63) || '2', '00000000-0000-0000-0000-000000000512', '00000000-0000-0000-0000-000000000522')$q$
+  ] loop
+    begin
+      execute t;
+      raise exception 'FAILED K2: the app role in A wrote a row for B: %', t;
+    exception when insufficient_privilege then null;
+    end;
+  end loop;
   reset role;
 end;
 $$;
@@ -142,6 +157,59 @@ begin
 end;
 $$;
 
+-- K3b (L2). A balance row and a journal line can only name a dimension set
+-- their own organization has. Set 666...2 exists in B only.
+do $$
+begin
+  begin
+    insert into balance_cache (org_id, entity_id, book_layer_id, account_id, dimension_set_id, tx_currency, period_id)
+      values ('00000000-0000-0000-0000-000000000051', '00000000-0000-0000-0000-0000000005e1', '00000000-0000-0000-0000-0000000005b1',
+              '00000000-0000-0000-0000-0000000005a1', repeat('6', 63) || '2', 'USD', '00000000-0000-0000-0000-0000000005f1');
+    raise exception 'FAILED K3b: a balance row names a dimension set of another organization';
+  exception when foreign_key_violation then null;
+  end;
+  begin
+    -- The journal and its line in one transaction, as a posting writes them.
+    insert into journal (id, org_id, posting_id, entity_id, book_layer_id, sequence_no, effective_date, period_id, recorded_at,
+                         journal_type, module, source_type, posted_by, functional_currency, reporting_currency, prev_hash, hash)
+      values ('00000000-0000-0000-0000-000000000571', '00000000-0000-0000-0000-000000000051', '00000000-0000-0000-0000-000000000561',
+              '00000000-0000-0000-0000-0000000005e1', '00000000-0000-0000-0000-0000000005b1', 1, '2026-12-03',
+              '00000000-0000-0000-0000-0000000005f1', now(), 'standard', 'gl', 'manual_journal',
+              '00000000-0000-0000-0000-000000000541', 'USD', 'USD', repeat('0', 64), repeat('5', 64));
+    insert into journal_line (id, journal_id, line_no, org_id, entity_id, book_layer_id, period_id, effective_date, account_id,
+                              dimension_set_id, tx_currency, tx_scale, tx_amount, functional_scale, functional_amount,
+                              reporting_scale, reporting_amount, tax_code)
+      values (gen_random_uuid(), '00000000-0000-0000-0000-000000000571', 1, '00000000-0000-0000-0000-000000000051',
+              '00000000-0000-0000-0000-0000000005e1', '00000000-0000-0000-0000-0000000005b1', '00000000-0000-0000-0000-0000000005f1',
+              '2026-12-03', '00000000-0000-0000-0000-0000000005a1', repeat('6', 63) || '2', 'USD', 2, 0, 2, 0, 2, 0, 'OUT_OF_SCOPE');
+    raise exception 'FAILED K3b: a journal line names a dimension set of another organization';
+  exception when foreign_key_violation then null;
+  end;
+end;
+$$;
+
+-- K5. dimension_set_member is still append-only after the migration's
+-- backfill, for the owner too: the trigger it switched off is back on.
+do $$
+declare
+  stmt text;
+begin
+  foreach stmt in array array[
+    $q$update dimension_set_member set value_id = value_id where org_id = '00000000-0000-0000-0000-000000000051'$q$,
+    $q$delete from dimension_set_member where org_id = '00000000-0000-0000-0000-000000000051'$q$
+  ] loop
+    begin
+      execute stmt;
+      raise exception 'NOT REFUSED';
+    exception when others then
+      if sqlerrm not like 'APPEND_ONLY%' then
+        raise exception 'FAILED K5: dimension_set_member is not append-only (%): %', sqlerrm, stmt;
+      end if;
+    end;
+  end loop;
+end;
+$$;
+
 -- K4 (M3). Every table with an org_id column has row-level security and the
 -- org_isolation policy, so a table added later can't be forgotten.
 do $$
@@ -158,4 +226,4 @@ begin
 end;
 $$;
 
-\echo 'link tables: all 4 checks passed'
+\echo 'link tables: all 6 checks passed'
