@@ -19,7 +19,7 @@ import {
 import type { DocumentError, DocumentRecord, DocumentResult, DocumentVersion, SaveDraftRequest } from "./model";
 import { DOCUMENT_TYPES } from "./model";
 import { formatMinor, laterOf, pair, type Working } from "./payments";
-import { asDraft, build, postingPlan, type Plan } from "./service";
+import { asDraft, build, correctionIntent, postingPlan, type Plan } from "./service";
 import { derivedUuid } from "./ids";
 import { reversingEntries, untaxedReversals } from "./tax";
 import { moveTaxDue, undoSettlementPostings } from "./tax-due";
@@ -81,7 +81,7 @@ export async function prepareCorrection(
     }
     if (newControl !== oldControl) kind = "amount";
   }
-  if (record.kind === "cash" || record.kind === "transfer") return cashCorrection(store, record, next, kind, plan, req.principalId);
+  if (record.kind === "cash" || record.kind === "transfer") return cashCorrection(store, record, next, kind, plan, req.principalId, correctionIntent(req));
   const [oldBalance] = await store.openItemsFor(record.id).then((items) => items.filter((i) => i.open !== 0n || i.original !== 0n).slice(-1));
   if (!oldBalance) return refused({ code: "DOCUMENT_UNKNOWN", message: "This document has no open item to correct" });
   const oldItem = oldBalance.item;
@@ -195,7 +195,7 @@ export async function prepareCorrection(
     mode: "post", key: `doc:${record.id}:${record.eventCount}:correct`, keyScope: "natural", principalId: req.principalId,
     source: { type: `document.${record.kind}.${record.direction}`, id: record.id, version: next.version },
     module: record.direction === "sales" ? "receivables" : "payables",
-    correctionId: derivedUuid(`correction:${record.id}:${record.eventCount}`),
+    correctionId: derivedUuid(`correction:${record.id}:${record.eventCount}`), intentHash: correctionIntent(req),
     journals, settlements, taxEntries,
     documentEvent: {
       documentId: record.id, expect: { status: "approved", version: record.currentVersion, eventCount: record.eventCount },
@@ -209,7 +209,7 @@ export async function prepareCorrection(
 
 /** Spend money, receive money and transfers have no open item: a reversal and a replacement, nothing to settle. */
 async function cashCorrection(
-  store: DocumentStore, record: DocumentRecord, next: DocumentVersion, kind: CorrectionKind, plan: Plan, principalId: Id,
+  store: DocumentStore, record: DocumentRecord, next: DocumentVersion, kind: CorrectionKind, plan: Plan, principalId: Id, intent: string,
 ): Promise<PreparedCorrection> {
   const journals: DraftJournal[] = [];
   const taxEntries: TaxEntryDraft[] = [];
@@ -231,7 +231,7 @@ async function cashCorrection(
     request: {
       mode: "post", key: `doc:${record.id}:${record.eventCount}:correct`, keyScope: "natural", principalId,
       source: { type: `document.${record.kind}.${record.direction}`, id: record.id, version: next.version },
-      module: "bank", correctionId: derivedUuid(`correction:${record.id}:${record.eventCount}`), journals, taxEntries,
+      module: "bank", correctionId: derivedUuid(`correction:${record.id}:${record.eventCount}`), intentHash: intent, journals, taxEntries,
       documentEvent: {
         documentId: record.id, expect: { status: "approved", version: record.currentVersion, eventCount: record.eventCount },
         status: "approved", number: { key: type.prefix, prefix: type.prefix }, version: { number: next.version, payload: next },

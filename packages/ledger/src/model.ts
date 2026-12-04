@@ -494,6 +494,22 @@ export interface PostingRequest {
   taxEntries?: readonly TaxEntryDraft[] | undefined;
   /** A tax return filed, or paid, in the same commit. */
   taxReturn?: TaxReturnEvent | undefined;
+  /**
+   * A hash of what the caller asked for, set by a service that builds the
+   * posting from the ledger's state (LED-12). When present it is the request
+   * hash: a retry with the same intent replays even though the state it
+   * would be built from has moved, and the same key with another intent is
+   * IDEMPOTENCY_CONFLICT.
+   */
+  intentHash?: string | undefined;
+  /** What the service answered, kept with the posting so a replay answers exactly the same. */
+  response?: PostingResponse | undefined;
+}
+
+/** A service's answer to a posting, stored with it for replays. */
+export interface PostingResponse {
+  itemIds?: readonly Id[] | undefined;
+  settlementIds?: readonly Id[] | undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -591,6 +607,8 @@ export interface PostingRecord {
   principalId: Id;
   journalIds: readonly Id[];
   committedAt: string;
+  /** The service's answer, when the request carried one. */
+  response?: PostingResponse | undefined;
 }
 
 export interface Proposal {
@@ -622,7 +640,7 @@ export type ErrorCode =
   | "STATED_AMOUNT_NOT_ALLOWED" | "UNBALANCED_FUNCTIONAL" | "UNBALANCED_REPORTING"
   | "UNBALANCED_TRANSACTION" | "UNBALANCED_DIMENSION" | "ROUNDING_WITH_BALANCING_DIMENSION"
   | "JOURNAL_UNKNOWN" | "JOURNAL_ALREADY_REVERSED"
-  | "NOT_AUTHORIZED" | "AI_PROPOSE_ONLY" | "SELF_APPROVAL" | "PROPOSAL_NOT_WAITING"
+  | "NOT_AUTHORIZED" | "APPROVER_NOT_PERSON" | "AI_PROPOSE_ONLY" | "SELF_APPROVAL" | "PROPOSAL_NOT_WAITING"
   | "SUBLEDGER_RECORD_MISSING" | "SUBLEDGER_RECORD_UNEXPECTED" | "SUBLEDGER_MISMATCH" | "DOCUMENT_STALE"
   | "SETTLEMENT_INVALID" | "SETTLEMENT_EXCEEDS_OPEN" | "SETTLEMENT_UNBALANCED" | "SETTLEMENT_RELEASE_INVALID" | "TAX_ENTRY_MISMATCH"
   | "TAX_ENTRY_FILED" | "TAX_RETURN_INVALID";
@@ -638,7 +656,7 @@ export interface LedgerError {
 export type PostingResult =
   | { status: "valid"; snapshot: Snapshot; token: string }
   | { status: "proposed"; proposalId: Id; token: string; replay: boolean }
-  | { status: "posted"; postingId: Id; journalIds: readonly Id[]; token: string; replay: boolean; number?: string | undefined }
+  | { status: "posted"; postingId: Id; journalIds: readonly Id[]; token: string; replay: boolean; number?: string | undefined; response?: PostingResponse | undefined }
   | { status: "refused"; errors: LedgerError[] };
 
 // ---------------------------------------------------------------------------
@@ -743,7 +761,7 @@ export type CommandErrorCode =
   | "PERIOD_NOT_FOUND" | "GL_CLOSES_LAST" | "MODULE_UNDER_CLOSED_GL" | "RATE_EXISTS" | "RATE_INVALID" | "TAX_CODE_UNKNOWN" | "TAX_COMPONENT_UNKNOWN" | "TAX_RATE_DATE" | "TAX_RATE_INVALID" | "TAX_CODE_INVALID"
   | "TAX_CODE_EXISTS" | "CALENDAR_EXISTS" | "CALENDAR_UNKNOWN" | "PERIODS_EXIST" | "ENTITY_EXISTS"
   | "LAYER_EXISTS" | "LAYER_KIND_UNSUPPORTED" | "BOOK_EXISTS" | "PRINCIPAL_EXISTS" | "PRINCIPAL_UNKNOWN_OWNER" | "LAST_ADMIN"
-  | "LOCK_HOLDER_APPROVAL_REQUIRED" | "NOT_LOCK_HOLDER" | "PERIOD_NOT_CLOSED" | "REOPEN_REQUEST_EXISTS"
+  | "LOCK_HOLDER_APPROVAL_REQUIRED" | "NOT_LOCK_HOLDER" | "REOPEN_REQUEST_STALE" | "PERIOD_NOT_CLOSED" | "REOPEN_REQUEST_EXISTS"
   | "REOPEN_REQUEST_UNKNOWN" | "REOPEN_NOT_WAITING" | "SELF_APPROVAL" | "CALENDAR_INVALID"
   | "PARTY_EXISTS" | "PARTY_UNKNOWN" | "PARTY_INVALID" | "ITEM_EXISTS" | "ITEM_UNKNOWN" | "ITEM_INVALID"
   | "ID_IN_USE";

@@ -273,8 +273,6 @@ describe("filing and paying a return like any posting", () => {
     const w = await setup();
     await sell(w, "invoice", "2026-12-02", "1000.00");
     const p = await prepared(w, "2026-12-01", "2026-12-10");
-    // An AI agent's filing waits for a person, like any posting.
-    expect((await w.returns.file({ prepared: p, principalId: BOT, filedOn: "2026-12-12" })).status).toBe("proposed");
     // Someone posts straight to the tax account, outside any document.
     expect((await w.engine.submit({ mode: "post", key: "stray", principalId: MICHAEL, source: { type: "manual_journal" },
       journals: [{ entityId: US, effectiveDate: "2026-12-05", lines: [{ accountId: TAX, amount: 1000n }, { accountId: A.cash, amount: -1000n }] }] })).status).toBe("posted");
@@ -284,6 +282,13 @@ describe("filing and paying a return like any posting", () => {
     // Check 1 is evaluated again at filing: the copy prepared before the stray posting is refused too (#36 M4).
     const late = await w.returns.file({ prepared: p, principalId: MICHAEL, filedOn: "2026-12-12" });
     expect(late.status === "refused" && late.errors.map((e) => e.code)).toEqual(["TAX_TIE_OUT"]);
+  });
+
+  it("turns an AI agent's filing into a proposal for a person", async () => {
+    const w = await setup();
+    await sell(w, "invoice", "2026-12-02", "1000.00");
+    const p = await prepared(w, "2026-12-01", "2026-12-10");
+    expect((await w.returns.file({ prepared: p, principalId: BOT, filedOn: "2026-12-12" })).status).toBe("proposed");
   });
 
   it("pays a return once, straight from the bank", async () => {
