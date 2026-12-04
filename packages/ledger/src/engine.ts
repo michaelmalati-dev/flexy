@@ -268,7 +268,11 @@ export class PostingEngine {
     };
     // A return locks its entity's tax, so it takes the entity's chain lock even when nothing posts.
     const returnEntity = request.taxReturn?.action === "file" ? request.taxReturn.taxReturn.entityId : request.taxReturn?.entityId;
-    if (returnEntity && !plan.entityIds.includes(returnEntity)) plan.entityIds = [...plan.entityIds, returnEntity].sort();
+    // So does any posting that writes tax entries: a return being filed counts them under that lock.
+    for (const id of [returnEntity, ...(request.taxEntries ?? []).map((e) => e.entityId)]) {
+      if (id && !plan.entityIds.includes(id)) plan.entityIds = [...plan.entityIds, id].sort();
+    }
+    if (request.taxReturn?.action === "file" && request.taxReturn.taxEntryCount !== undefined) plan.taxEntryCountEntityIds = [request.taxReturn.taxReturn.entityId];
     try {
       return await this.store.commit(plan, (tx) => {
         // The request key goes in first, under a unique constraint.
@@ -323,9 +327,14 @@ export class PostingEngine {
           for (const id of tr.taxReturn.reportedEntryIds ?? []) {
             if (!tx.taxEntryExists(id)) recheck.push({ code: "TAX_ENTRY_UNKNOWN", message: `Tax entry ${id} doesn't exist` });
             else if (tx.taxEntryEntity(id) !== tr.taxReturn.entityId) recheck.push({ code: "TAX_RETURN_INVALID", message: `Tax entry ${id} belongs to another entity` });
-            else if (tr.taxReturn.authorities.every((a) => tx.reportedTo(id).has(a))) {
-              recheck.push({ code: "TAX_ENTRY_REPORTED", message: "An entry this return reports was reported to its authorities by another return while it was prepared; prepare it again" });
+            // Never twice to one authority: a combined return reports an entry only when none of its authorities has had it.
+            else if (tr.taxReturn.authorities.some((a) => tx.reportedTo(id).has(a))) {
+              recheck.push({ code: "TAX_ENTRY_REPORTED", message: "An entry this return reports was reported to one of its authorities by another return while it was prepared; prepare it again" });
             }
+          }
+          // Prepared from the entity's tax entries as they stand now (an approval reaches here later than its proposal).
+          if (tr.taxEntryCount !== undefined && tr.taxEntryCount !== tx.taxEntryCount(tr.taxReturn.entityId)) {
+            recheck.push({ code: "TAX_RETURN_STALE", message: "The entity's tax entries have changed since this return was prepared; prepare it again and check the figures" });
           }
           // A credit carried from an earlier return: owed back, unsettled, for the same registration, carried once.
           const carried = tr.taxReturn.carriedReturnIds ?? [];
@@ -356,7 +365,12 @@ export class PostingEngine {
             }
           }
         }
-        if (recheck.length > 0) return { status: "refused", errors: recheck } as const;
+        if (recheck.length > 0) {
+          // A proposed filing that no longer matches the ledger can never be approved as it is: it
+          // returns to its proposer, which frees its request key so the return can be prepared and filed again.
+          if (proposal && tr?.action === "file" && recheck.some((e) => RETURNS_A_FILING.includes(e.code))) tx.saveProposal({ ...proposal, status: "returned" });
+          return { status: "refused", errors: recheck } as const;
+        }
 
         const postingId = uuidv7();
         const recordedAt = this.now();
@@ -948,6 +962,9 @@ function checkTaxEntries(snapshot: Snapshot, entries: readonly TaxEntryDraft[]):
   });
   return errors;
 }
+
+/** Refusals that mean a proposed tax-return filing is out of date, not that something can be fixed and approved. */
+const RETURNS_A_FILING: readonly ErrorCode[] = ["TAX_RETURN_STALE", "TAX_ENTRY_FILED", "TAX_ENTRY_REPORTED"];
 
 function sameAuthorities(a: readonly string[], b: readonly string[]): boolean {
   return a.length === b.length && a.every((x) => b.includes(x));

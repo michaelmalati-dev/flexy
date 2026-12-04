@@ -344,6 +344,7 @@ export class InMemoryLedgerStore implements LedgerStore {
       },
       taxEntryExists(entryId: Id) { return staged.taxEntries.some((e) => e.id === entryId) || store.taxEntryExists(entryId); },
       taxEntryEntity(entryId: Id) { return (staged.taxEntries.find((e) => e.id === entryId) ?? store.taxEntryList.find((e) => e.id === entryId))?.entityId; },
+      taxEntryCount(entityId: Id) { return [...store.taxEntryList, ...staged.taxEntries].filter((e) => e.entityId === entityId).length; },
       taxReturn(id: Id) { return staged.returns.get(id) ?? store.taxReturns.get(id); },
       carriedInto(returnId: Id) {
         return [...staged.returns.values(), ...store.taxReturns.values()].find((r) => r.carriedReturnIds?.includes(returnId))?.id;

@@ -610,6 +610,17 @@ if (!DATABASE_URL) {
       if (proposal.status !== "proposed") throw new Error(JSON.stringify(proposal));
       const mine = await returns.file({ prepared: next, principalId: o.ids.michael!, filedOn: "2026-12-21" });
       expect(mine.status === "refused" && [mine.errors.map((e) => e.code), mine.proposalId]).toEqual([["TAX_RETURN_PROPOSED"], proposal.proposalId]);
+      // A sale lands in the period while the proposal waits: approving it is refused as stale, the
+      // proposal returns to the agent, and its key is free for the return as the ledger gives it now (#63).
+      const late = await service.saveDraft({ kind: "invoice", direction: "sales", principalId: o.ids.michael!, header: { entityId: o.ids.us!, partyId: ids.acme, documentDate: "2026-12-15" }, lines: [{ accountId: o.ids.software!, description: "Work", quantity: "1", unitPrice: "200.00", taxCode: "SALES" }] });
+      if (late.status !== "saved") throw new Error(JSON.stringify(late));
+      expect((await service.approve(late.documentId, 1, o.ids.michael!)).status).toBe("saved");
+      expect(codes(await o.engine.approve(proposal.proposalId, o.ids.controller!))).toEqual(["TAX_RETURN_STALE"]);
+      expect((await db.pool.query("select status from proposal where id = $1", [proposal.proposalId])).rows[0]!.status).toBe("returned");
+      expect(await docs.loadTaxReturn(next.id)).toBeUndefined();
+      const fresh = await prep(["State"], "2026-12-11", "2026-12-20");
+      const refiled = await returns.file({ prepared: fresh, principalId: o.ids.michael!, filedOn: "2026-12-21" });
+      expect(refiled.status === "filed" && refiled.taxReturn.amountDue).toBe(1250n);
       let error = "";
       try { await db.pool.query("delete from tax_return_reported where org_id = $1", [o.orgId]); } catch (e) { error = (e as Error).message; }
       expect(error).toMatch(/APPEND_ONLY/);

@@ -482,7 +482,17 @@ export interface TaxReturn {
  * and the engine checks the list against what was filed.
  */
 export type TaxReturnEvent =
-  | { action: "file"; taxReturn: TaxReturn }
+  | {
+    action: "file"; taxReturn: TaxReturn;
+    /**
+     * How many tax entries the entity had when the return was prepared. Tax
+     * entries are only ever added, so the same count means the same entries.
+     * The engine checks it under the lock and refuses a return prepared from
+     * fewer (TAX_RETURN_STALE): what is filed, or approved later, is what the
+     * ledger gives at that moment (LED-16, AI-4).
+     */
+    taxEntryCount?: number | undefined;
+  }
   | { action: "remit"; returnId: Id; entityId?: Id | undefined; carriedReturnIds?: readonly Id[] | undefined };
 
 export interface DraftJournal {
@@ -670,7 +680,7 @@ export type ErrorCode =
   | "NOT_AUTHORIZED" | "APPROVER_NOT_PERSON" | "AI_PROPOSE_ONLY" | "SELF_APPROVAL" | "PROPOSAL_NOT_WAITING"
   | "SUBLEDGER_RECORD_MISSING" | "SUBLEDGER_RECORD_UNEXPECTED" | "SUBLEDGER_MISMATCH" | "DOCUMENT_STALE"
   | "SETTLEMENT_INVALID" | "SETTLEMENT_EXCEEDS_OPEN" | "SETTLEMENT_UNBALANCED" | "SETTLEMENT_RELEASE_INVALID" | "TAX_ENTRY_MISMATCH" | "SETTLEMENT_VALUE_MISMATCH" | "SETTLEMENT_DIFFERENCE_INVALID"
-  | "TAX_ENTRY_FILED" | "TAX_ENTRY_REPORTED" | "TAX_ENTRY_UNKNOWN" | "TAX_RETURN_INVALID" | "OPEN_ITEM_PAST_ZERO";
+  | "TAX_ENTRY_FILED" | "TAX_ENTRY_REPORTED" | "TAX_ENTRY_UNKNOWN" | "TAX_RETURN_INVALID" | "TAX_RETURN_STALE" | "OPEN_ITEM_PAST_ZERO";
 
 export interface LedgerError {
   code: ErrorCode;

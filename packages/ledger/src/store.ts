@@ -91,6 +91,8 @@ export interface CommitPlan {
   /** Tax entries and returns the commit files or pays, loaded under the locks. */
   taxEntryIds?: readonly Id[] | undefined;
   taxReturnIds?: readonly Id[] | undefined;
+  /** Entities whose tax entries the commit counts under the locks (a return being filed). */
+  taxEntryCountEntityIds?: readonly Id[] | undefined;
   /** Settlements the commit releases, loaded under the locks. */
   settlementIds?: readonly Id[] | undefined;
   /** Number sequences the commit may draw from, per locked document's entity. */
@@ -145,6 +147,8 @@ export interface CommitTx extends LedgerSetup {
   taxEntryExists(entryId: Id): boolean;
   /** The entity a tax entry belongs to, if it exists. */
   taxEntryEntity(entryId: Id): Id | undefined;
+  /** How many tax entries an entity has, counting this commit's. Answers for entities named in the plan. */
+  taxEntryCount(entityId: Id): number;
   taxReturn(id: Id): TaxReturn | undefined;
   /** The filed return that carried this return's credit, if any. Answers for returns named in the plan. */
   carriedInto(returnId: Id): Id | undefined;

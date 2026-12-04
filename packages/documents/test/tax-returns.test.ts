@@ -608,3 +608,141 @@ describe("tax owed back: carried into the next return, or refunded (LED-16, #36 
     expect(codesOf(await w.engine.submit({ mode: "post", key: "s3", principalId: MICHAEL, source: { type: "tax.return.remit" }, journals: [], taxReturn: { action: "remit", returnId: credit.id } }))).toEqual(["TAX_RETURN_INVALID"]);
   });
 });
+
+describe("review follow-ups for returns (#63, #61)", () => {
+  const codesOf = (r: { status: string; errors?: { code: string }[] }) => (r.status === "refused" ? r.errors!.map((e) => e.code) : [r.status]);
+  const prep = async (w: W, authorities: string[], from: string, to: string, returns = w.returns) => {
+    const p = await returns.prepare({ entityId: US, authorities, from, to });
+    if (p.status !== "prepared") throw new Error(show(p));
+    return p;
+  };
+  const file = async (w: W, p: PreparedReturn) => {
+    const r = await w.returns.file({ prepared: p, principalId: MICHAEL, filedOn: "2026-12-31" });
+    if (r.status !== "filed") throw new Error(show(r));
+    return r.taxReturn;
+  };
+  const pay = async (w: W, key: string, documentId: string, date: string, amount: string) => {
+    const item = (await w.docs.openItemsFor(documentId))[0]!.item.id;
+    expect((await w.payments.record({
+      key, principalId: MICHAEL, entityId: US, partyId: ACME, role: "customer", direction: "in", date, currency: "USD", amount,
+      via: { accountId: A.cash }, applications: [{ itemId: item, amount }],
+    })).status).toBe("posted");
+  };
+  const controller = (w: W) => w.store.addPrincipal({ id: CONTROLLER, kind: "person", name: "Controller", roles: [] });
+
+  it("approves an AI agent's filing only while it is what the ledger gives now: a sale since returns it to the agent (AI-4)", async () => {
+    const w = await setup();
+    controller(w);
+    await sell(w, "invoice", "2026-12-02", "1000.00");
+    const p = await prep(w, ["State", "City"], "2026-12-01", "2026-12-10");
+    const proposal = await w.returns.file({ prepared: p, principalId: BOT, filedOn: "2026-12-11" });
+    if (proposal.status !== "proposed") throw new Error(show(proposal));
+    // A sale in the period after the agent prepared it.
+    await sell(w, "invoice", "2026-12-04", "200.00");
+    expect(codesOf(await w.engine.approve(proposal.proposalId, CONTROLLER))).toEqual(["TAX_RETURN_STALE"]);
+    expect([w.store.taxReturn(p.id), w.store.proposal(proposal.proposalId)!.status]).toEqual([undefined, "returned"]);
+    expect(codesOf(await w.engine.approve(proposal.proposalId, CONTROLLER))).toEqual(["PROPOSAL_NOT_WAITING"]);
+    // The key is free: the agent proposes the return as it stands now, and that one is approved and filed.
+    const fresh = await prep(w, ["State", "City"], "2026-12-01", "2026-12-10");
+    const again = await w.returns.file({ prepared: fresh, principalId: BOT, filedOn: "2026-12-11" });
+    if (again.status !== "proposed") throw new Error(show(again));
+    expect(again.proposalId).not.toBe(proposal.proposalId);
+    expect(codesOf(await w.engine.approve(again.proposalId, CONTROLLER))).toEqual(["posted"]);
+    expect([w.store.taxReturn(p.id)!.amountDue, w.store.taxReturn(p.id)!.entryIds.length]).toEqual([9900n, 4]);
+  });
+
+  it("never reports a zero-rated sale twice to one authority: a combined return says to file the other authority alone first", async () => {
+    const w = await setup();
+    controller(w);
+    await sell(w, "invoice", "2026-12-03", "400.00", "ZERO");
+    // An agent's [State, City] filing waits while a person files City alone: approving it would report to City twice.
+    const both = await prep(w, ["State", "City"], "2026-12-01", "2026-12-10");
+    const proposal = await w.returns.file({ prepared: both, principalId: BOT, filedOn: "2026-12-11" });
+    if (proposal.status !== "proposed") throw new Error(show(proposal));
+    await file(w, await prep(w, ["City"], "2026-12-01", "2026-12-10"));
+    expect(codesOf(await w.engine.approve(proposal.proposalId, CONTROLLER))).toEqual(["TAX_ENTRY_REPORTED"]);
+    // Prepared now, the combined return reports nothing and says why; it can't be filed.
+    const combined = await prep(w, ["State", "City"], "2026-12-01", "2026-12-10");
+    expect([combined.reported, combined.figures["sales.base.zero_rated"]]).toEqual([[], undefined]);
+    expect(combined.problems).toEqual(["1 zero-rated or exempt entry dated 2026-12-03 is still to be reported to State but not to City, which had it already or began filing later. File a return for State alone first"]);
+    expect(codesOf(await w.returns.file({ prepared: combined, principalId: MICHAEL, filedOn: "2026-12-31" }))).toEqual(["TAX_RETURN_COMBINED"]);
+    // State alone catches up; then the combined return is clean and has nothing left to report.
+    const state = await prep(w, ["State"], "2026-12-01", "2026-12-10");
+    expect(state.figures["sales.base.zero_rated"]).toBe("40000");
+    await file(w, state);
+    const after = await prep(w, ["State", "City"], "2026-12-01", "2026-12-10");
+    expect([after.reported, after.problems]).toEqual([[], []]);
+    expect((await file(w, after)).reportedEntryIds).toBeUndefined();
+  });
+
+  it("gives City's tax its base on a combined return when State's entry was filed in a State-only return", async () => {
+    const w = await setup();
+    const inv = await sell(w, "invoice", "2026-12-02", "1000.00", "MIXED");
+    const state = await prep(w, ["State"], "2026-12-01", "2026-12-10");
+    expect(state.figures["sales.base.taxable"]).toBe("100000");
+    await file(w, state);
+    await pay(w, "p1", inv.documentId, "2026-12-12", "1200.00");
+    // City never saw the base on State's own return, so the payment period's combined return shows it.
+    const combined = await prep(w, ["State", "City"], "2026-12-11", "2026-12-20");
+    expect([combined.figures["sales.tax.City.city"], combined.figures["sales.base.taxable"]]).toEqual(["10000", "100000"]);
+  });
+
+  it("leaves zero-rated sales from before an authority's first return out of its adjustments", async () => {
+    const w = await setup();
+    await sell(w, "invoice", "2026-12-03", "400.00", "ZERO");
+    await sell(w, "invoice", "2026-12-12", "100.00", "ZERO");
+    // State's first return starts Dec 11: the Dec 3 sale predates it.
+    const first = await prep(w, ["State"], "2026-12-11", "2026-12-20");
+    expect([first.figures["sales.base.zero_rated"], first.reported.map((l) => l.entry.taxDate)]).toEqual(["10000", ["2026-12-12"]]);
+    await file(w, first);
+    // A late sale dated inside a filed period still joins the next return as an adjustment; the Dec 3 one never does.
+    await sell(w, "invoice", "2026-12-15", "50.00", "ZERO");
+    const next = await prep(w, ["State"], "2026-12-21", "2026-12-31");
+    expect([next.figures["sales.base.zero_rated"], next.reported.map((l) => l.adjustmentFor)]).toEqual(["5000", ["2026-12-15"]]);
+    // A return that starts earlier is itself the first one, and reports it.
+    expect((await prep(w, ["State"], "2026-12-01", "2026-12-10")).figures["sales.base.zero_rated"]).toBe("40000");
+  });
+
+  it("counts a base once for entries written before base groups were stored", async () => {
+    const w = await setup();
+    await sell(w, "invoice", "2026-12-02", "1000.00");
+    await sell(w, "invoice", "2026-12-02", "1000.00", "DISTRICT");
+    await sell(w, "invoice", "2026-12-03", "400.00", "ZERO");
+    const mixed = await sell(w, "invoice", "2026-12-04", "1000.00", "MIXED");
+    await pay(w, "p1", mixed.documentId, "2026-12-05", "1200.00");
+    const due = await sell(w, "invoice", "2026-12-06", "1000.00", "DUE2");
+    await pay(w, "p2", due.documentId, "2026-12-07", "1200.00");
+    // Rows from before migration 0017: the same entries with no base group.
+    const legacy: typeof w.docs = Object.assign(Object.create(w.docs) as typeof w.docs, {
+      taxEntriesForEntity: async (id: string) => (await w.docs.taxEntriesForEntity(id)).map(({ baseGroup: _g, ...e }) => e),
+    });
+    const old = new TaxReturnService(legacy, w.engine);
+    for (const authorities of [["State", "City", "District"], ["City"], ["State"]]) {
+      const [now, then] = [await prep(w, authorities, "2026-12-01", "2026-12-10"), await prep(w, authorities, "2026-12-01", "2026-12-10", old)];
+      expect(then.figures).toEqual(now.figures);
+    }
+    expect((await prep(w, ["State", "City", "District"], "2026-12-01", "2026-12-10", old)).figures["sales.base.taxable"]).toBe("400000");
+  });
+
+  it("replays a filing retried with a freshly built copy of the same figures (LED-12, #61)", async () => {
+    const w = await setup();
+    await sell(w, "invoice", "2026-12-02", "1000.00");
+    const p = await prep(w, ["State", "City"], "2026-12-01", "2026-12-10");
+    const req = { prepared: p, principalId: MICHAEL, filedOn: "2026-12-11", reference: "ST-1" };
+    const first = await w.returns.file(req);
+    expect(first.status).toBe("filed");
+    // The retry carries the same return and figures, but not the same lines or problems.
+    const copy: PreparedReturn = { ...p, figures: { ...p.figures }, lines: [], reported: [], problems: ["Checked again later"] };
+    expect(await w.returns.file({ ...req, prepared: copy })).toEqual(first);
+    // Other figures, another day, another reference or another person is not a retry.
+    expect(codesOf(await w.returns.file({ ...req, prepared: { ...copy, figures: { ...p.figures, "box.1": "1" } } }))).toEqual(["TAX_RETURN_FILED"]);
+    expect(codesOf(await w.returns.file({ ...req, reference: "ST-2" }))).toEqual(["TAX_RETURN_FILED"]);
+    expect(codesOf(await w.returns.file({ ...req, principalId: CONTROLLER }))).toEqual(["TAX_RETURN_FILED"]);
+    // While an agent's proposal waits, its own retry with a fresh copy gets the same proposal back.
+    await sell(w, "invoice", "2026-12-12", "1000.00");
+    const q = await prep(w, ["State", "City"], "2026-12-11", "2026-12-20");
+    const proposal = await w.returns.file({ prepared: q, principalId: BOT, filedOn: "2026-12-21" });
+    const retry = await w.returns.file({ prepared: { ...q, lines: [], problems: ["x"] }, principalId: BOT, filedOn: "2026-12-21" });
+    expect([proposal.status, retry]).toEqual(["proposed", { ...proposal, proposalId: (proposal as { proposalId: string }).proposalId }]);
+  });
+});

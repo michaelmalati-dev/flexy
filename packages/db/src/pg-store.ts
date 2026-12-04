@@ -198,6 +198,11 @@ export class PgLedgerStore implements LedgerStore {
           "select entry_id, authority from tax_return_reported where org_id = $1 and entry_id = any($2::uuid[])", [this.orgId, plan.taxEntryIds]);
         for (const r of reported) reportedTo.set(str(r.entry_id), (reportedTo.get(str(r.entry_id)) ?? new Set<string>()).add(str(r.authority)));
       }
+      const entryCounts = new Map<Id, number>();
+      for (const entityId of plan.taxEntryCountEntityIds ?? []) {
+        const { rows } = await client.query("select count(*)::int as n from tax_entry where org_id = $1 and entity_id = $2", [this.orgId, entityId]);
+        entryCounts.set(entityId, Number(rows[0]!.n));
+      }
       const returns = new Map((await loadTaxReturns(client, this.orgId, "and id = any($2::uuid[]) for update", [plan.taxReturnIds ?? []])).map((r) => [r.id, r]));
       // Which return carried each of those returns' credit, read after their rows are locked.
       const carriedInto = new Map<Id, Id>();
@@ -306,11 +311,19 @@ export class PgLedgerStore implements LedgerStore {
         },
         settlement: (id: Id) => settlements.get(id),
         isReleased: (id: Id) => released.has(id),
-        addTaxEntry: (e: TaxEntry) => { writes.taxEntries.push(e); existingEntries.add(e.id); entryEntity.set(e.id, e.entityId); },
+        addTaxEntry: (e: TaxEntry) => {
+          writes.taxEntries.push(e); existingEntries.add(e.id); entryEntity.set(e.id, e.entityId);
+          if (entryCounts.has(e.entityId)) entryCounts.set(e.entityId, entryCounts.get(e.entityId)! + 1);
+        },
         filedIn: (entryId: Id) => filedEntries.get(entryId),
         reportedTo: (entryId: Id) => reportedTo.get(entryId) ?? new Set<string>(),
         taxEntryExists: (entryId: Id) => existingEntries.has(entryId),
         taxEntryEntity: (entryId: Id) => entryEntity.get(entryId),
+        taxEntryCount: (entityId: Id) => {
+          const n = entryCounts.get(entityId);
+          if (n === undefined) throw new Error(`Tax entries of entity ${entityId} were not counted for this commit`);
+          return n;
+        },
         taxReturn: (id: Id) => returns.get(id),
         carriedInto: (returnId: Id) => carriedInto.get(returnId),
         addTaxReturn: (r: TaxReturn) => {
