@@ -51,6 +51,7 @@ export class InMemoryLedgerStore implements LedgerStore {
   private readonly releasedSet = new Set<Id>();
   /** Running totals per open item: its lines less its settlements. */
   private readonly itemTotals = new Map<Id, ItemBalance>();
+  private readonly itemOpenings = new Map<Id, bigint>();
   private readonly sequences = new Map<string, number>();
   private readonly openItemMap = new Map<Id, OpenItem>();
   private readonly audit: AuditEntry[] = [];
@@ -219,6 +220,7 @@ export class InMemoryLedgerStore implements LedgerStore {
   }
   openItemById(id: Id): OpenItem | undefined { return this.openItemMap.get(id); }
   itemBalance(id: Id): ItemBalance { return { ...(this.itemTotals.get(id) ?? { tx: 0n, functional: 0n }) }; }
+  itemOpening(id: Id): bigint { return this.itemOpenings.get(id) ?? 0n; }
   settlement(id: Id): Settlement | undefined { return this.settlementMap.get(id); }
   isReleased(id: Id): boolean { return this.releasedSet.has(id); }
   allSettlements(): readonly Settlement[] { return this.settlementOrder.map((id) => this.settlementMap.get(id)!); }
@@ -260,6 +262,7 @@ export class InMemoryLedgerStore implements LedgerStore {
       openItems: new Map<Id, OpenItem>(),
       settlements: [] as Settlement[],
       totals: new Map<Id, ItemBalance>(),
+      openings: new Map<Id, bigint>(),
       versions: new Map<string, unknown>(),
       taxEntries: [] as TaxEntry[],
       returns: new Map<Id, TaxReturn>(),
@@ -298,7 +301,11 @@ export class InMemoryLedgerStore implements LedgerStore {
         }
         staged.journals.push(deepFreeze(structuredClone(j)));
         staged.heads.set(j.entityId, { sequenceNo: j.sequenceNo, hash: j.hash });
-        for (const l of j.lines) if (l.subledgerRecordId) bump(l.subledgerRecordId, l.txAmount, l.functionalAmount);
+        for (const l of j.lines) {
+          if (!l.subledgerRecordId) continue;
+          bump(l.subledgerRecordId, l.txAmount, l.functionalAmount);
+          if (l.txAmount !== 0n && this.itemOpening(l.subledgerRecordId) === 0n) staged.openings.set(l.subledgerRecordId, l.txAmount);
+        }
       },
       storeText(digest: string, salt: string, body: string) { staged.texts.set(digest, { salt, body }); },
       saveProposal(p: Proposal) { staged.proposals.set(p.id, structuredClone(p)); },
@@ -355,6 +362,7 @@ export class InMemoryLedgerStore implements LedgerStore {
         staged.openItems.set(item.id, structuredClone(item));
       },
       itemBalance(id: Id) { return { ...(staged.totals.get(id) ?? store.itemBalance(id)) }; },
+      itemOpening(id: Id) { return staged.openings.get(id) ?? store.itemOpening(id); },
       settlement(id: Id) { return staged.settlements.find((x) => x.id === id) ?? store.settlement(id); },
       isReleased(id: Id) { return staged.settlements.some((x) => x.releasesSettlementId === id) || store.isReleased(id); },
       addSettlement(st: Settlement) {
@@ -394,6 +402,7 @@ export class InMemoryLedgerStore implements LedgerStore {
       if (st.releasesSettlementId) this.releasedSet.add(st.releasesSettlementId);
     }
     for (const [k, v] of staged.totals) this.itemTotals.set(k, v);
+    for (const [k, v] of staged.openings) this.itemOpenings.set(k, v);
     for (const [k, v] of staged.versions) this.docVersions.set(k, v);
     for (const e of staged.taxEntries) this.taxEntryList.push(e);
     for (const [id, r] of staged.returns) {
