@@ -10,9 +10,12 @@ import { checkInvariants, dimensionSetId, PostingEngine, verifyChains, type Post
 import { PgLedgerStore, type SqlClient, type SqlPool } from "../src";
 import { DATABASE_URL, newOrg, scratchDatabase, type Org } from "./support";
 
+/** How long a transaction waits at the gate for the others before going on alone. */
+const GATE_MS = 1500;
+
 /**
  * A pool that holds each transaction just after its first dimension-set
- * insert until `parties` transactions have got that far (or a moment has
+ * insert until `parties` transactions have got that far (or GATE_MS has
  * passed), so the overlap is forced rather than hoped for. The gate opens
  * once and stays open: build a new pool for each overlap to force.
  */
@@ -32,7 +35,7 @@ function meetAfterFirstSetInsert(pool: SqlPool, parties: number): SqlPool {
             seen = true;
             arrived += 1;
             if (arrived >= parties) open();
-            await Promise.race([gate, new Promise((resolve) => setTimeout(resolve, 1500))]);
+            await Promise.race([gate, new Promise((resolve) => setTimeout(resolve, GATE_MS))]);
           }
           return result;
         },
@@ -122,10 +125,16 @@ if (!DATABASE_URL) {
       expect(verifyChains(reader.allJournals()).ok).toBe(true);
     });
 
+    // Slower than vitest's 5 s default by design. With the fix, the second
+    // posting waits on the first's uncommitted set row, so it can't reach the
+    // gate, and the first goes on only when its gate times out: up to GATE_MS
+    // a round. Nothing hangs: every gate wait ends after GATE_MS. The timeout
+    // is those waits plus 10 s for the organization's setup and the postings.
+    const rounds = 3;
     it("round after round of brand-new sets, taken in opposite orders, all post", async () => {
       const o = await newOrg(db.pool);
       // Each round makes two new department values, so both sets are new every time.
-      for (let round = 0; round < 3; round++) {
+      for (let round = 0; round < rounds; round++) {
         const [a, b] = (await newValues(o, `R${round}`, 2)) as [string, string];
         // A new gate every round. A gate stays open once both have passed it,
         // so one shared gate would force only the first round.
@@ -137,7 +146,7 @@ if (!DATABASE_URL) {
         expect(results.map((r) => (r.status === "fulfilled" ? r.value.status : String(r.reason)))).toEqual(["posted", "posted"]);
       }
       expect(checkInvariants(await o.store.reader())).toEqual([]);
-    });
+    }, rounds * GATE_MS + 10_000);
 
     it("two journals per posting whose sets interleave, taken in opposite orders, both post", async () => {
       // The order must hold across the whole posting, not journal by journal.
