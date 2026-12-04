@@ -139,6 +139,19 @@ describe("balances with no open items revalue at the closing rate, with no rever
     expect(run!.positions).toEqual([]);
   });
 
+  it("leaves out a registration's not-yet-due account too, which no component names (LED-15)", async () => {
+    const w = world();
+    const PENDING = "acct-2201";
+    // Flagged monetary, so only its being a tax account keeps it out.
+    w.store.addAccount(account(PENDING, "2201", "VAT not yet due", "liability", { monetary: true }))
+      .addTaxRegistration({ id: "reg-us-hmrc", entityId: US, authority: "HMRC", validFrom: "2020-01-01", dueOn: "payment", notYetDueAccountId: PENDING, version: 1 });
+    // EUR 10.00 of VAT waiting for its payment, at 1.0599: owed at the amount fixed on the tax date when it falls due.
+    posted(await w.engine.submit(post("pending", [journal([line(PENDING, -1000n, { currency: "EUR", taxCode: "VAT20" }), line(A.cash, 1060n)], { entityId: US })])));
+    const r = done(await w.run("dec"));
+    expect([r.parts, r.journalIds]).toEqual([0, []]);
+    expect(net(w, PENDING)).toEqual({ tx: -1000n, functional: -1060n });
+  });
+
   it("a rerun reverses the earlier run and posts again", async () => {
     const w = world();
     await euros(w, "in", A.eurBank, 100000n, "2026-12-03");

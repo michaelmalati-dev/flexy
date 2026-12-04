@@ -159,8 +159,8 @@ export function unclassifiedAccounts(s: LedgerSetup, entityId: Id, job: Revaluat
  * A job's domain: asset and liability accounts open to the entity. The
  * open-items job reads control accounts; the balances job every other one
  * but tax accounts. Tax is owed at the amount fixed on the tax date, in the
- * authority's currency; the model has no authority currency yet, so every
- * authority's is the entity's own, and a tax account isn't revalued.
+ * authority's currency. Authorities record their currency now, but tax
+ * entries don't yet keep tax in it (#105), so a tax account isn't revalued.
  */
 function jobAccounts(s: LedgerSetup, entityId: Id, job: RevaluationJob): Account[] {
   const tax = job === "revaluation.balances" ? taxAccounts(s) : new Set<Id>();
@@ -168,9 +168,12 @@ function jobAccounts(s: LedgerSetup, entityId: Id, job: RevaluationJob): Account
     && (job === "revaluation.open_items" ? a.controlSubledger !== undefined : a.controlSubledger === undefined && !tax.has(a.id)));
 }
 
-/** The accounts tax codes post to: tax payable or recoverable, and tax not yet due. */
+/** The accounts tax posts to: tax payable or recoverable, and tax not yet due, a component's own or its registration's (LED-15). */
 export function taxAccounts(s: LedgerSetup): Set<Id> {
-  return new Set(s.allTaxCodes().flatMap((c) => c.components.flatMap((x) => [x.accountId, ...(x.notYetDueAccountId ? [x.notYetDueAccountId] : [])])));
+  return new Set([
+    ...s.allTaxCodes().flatMap((c) => c.components.flatMap((x) => [x.accountId, ...(x.notYetDueAccountId ? [x.notYetDueAccountId] : [])])),
+    ...s.taxRegistrations().flatMap((r) => (r.notYetDueAccountId ? [r.notYetDueAccountId] : [])),
+  ]);
 }
 
 /**

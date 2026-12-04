@@ -40,7 +40,7 @@ describe("tax-code rate limits (#55)", () => {
     expect(codes(await cmd(add("0.0700000000001", "2027-01-01")))).toEqual(["TAX_RATE_INVALID"]);
     expect(codes(await cmd(add(" 0.07", "2027-01-01")))).toEqual(["TAX_RATE_INVALID"]);
     expect((await cmd(add("0.07", "2027-01-01"))).status).toBe("done");
-    const rec: SetupCommand = { type: "taxCode.create", code: "REC", name: "R", kind: "taxable", components: [{ id: "c", name: "C", authority: "S", accountId: A.software, recoverable: "0.5000000000001", rates: [{ from: "2026-01-01", rate: "0.2" }] }] };
+    const rec: SetupCommand = { type: "taxCode.create", code: "REC", name: "R", kind: "taxable", components: [{ id: "c", name: "C", authority: "State", accountId: A.software, recoverable: "0.5000000000001", rates: [{ from: "2026-01-01", rate: "0.2" }] }] };
     expect(codes(await cmd(rec))).toEqual(["TAX_CODE_INVALID"]);
   });
 

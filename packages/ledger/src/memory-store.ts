@@ -3,7 +3,7 @@ import { normalizeTaxComponents } from "./commands";
 import { byDateUnitCurrency } from "./mileage";
 import { BALANCE_MAX, BALANCE_MIN, withinAmountCap } from "./money";
 import type {
-  Account, AuditEntry, Book, DocumentState, ItemBalance, ItemDueDate, OpenItem, Settlement, TaxCode, TaxEntry, TaxReturn, BookLayer, Currency, Dimension, DimensionValue, Entity, FiscalCalendar, FiscalPeriod, Id, IsoDate,
+  Account, AuditEntry, Book, DocumentState, ItemBalance, ItemDueDate, OpenItem, Settlement, TaxAuthority, TaxCode, TaxEntry, TaxRegistration, TaxReturn, BookLayer, Currency, Dimension, DimensionValue, Entity, FiscalCalendar, FiscalPeriod, Id, IsoDate,
   Item, MileageRate, Organization, Party, PeriodStatus, PostedJournal, PostingRecord, Principal, Proposal, Rate, ReopenRequest, RevaluationJob, RevaluationRun, RevaluationScope, SetupChange,
 } from "./model";
 import { inTaxEntryScope, taxEntryScopeKey as scopeKey, type AuditChainHead, type BalanceRow, type ChainHead, type CommitPlan, type CommitTx, type EntityChainHead, type LedgerSetup, type LedgerStore, type RevaluationRead, type TaxEntryScope } from "./store";
@@ -33,6 +33,8 @@ export class InMemoryLedgerStore implements LedgerStore {
   private readonly rates: Rate[] = [];
   private readonly mileage: MileageRate[] = [];
   private readonly taxCodes = new Map<string, TaxCode>();
+  private readonly authorities = new Map<string, TaxAuthority>();
+  private readonly registrations = new Map<Id, TaxRegistration>();
   private readonly taxEntryList: TaxEntry[] = [];
   private readonly taxReturns = new Map<Id, TaxReturn>();
   private readonly filed = new Map<Id, Id>();
@@ -148,6 +150,10 @@ export class InMemoryLedgerStore implements LedgerStore {
     this.taxCodes.set(code, { code, name: setup?.name ?? code, kind: setup?.kind ?? (code === "EXEMPT" ? "exempt" : "out_of_scope"), components: normalizeTaxComponents(setup?.components ?? []), version: setup?.version ?? 1 });
     return this;
   }
+  /** Loads a tax authority, or replaces one with the same code (LED-15). */
+  addTaxAuthority(a: TaxAuthority): this { this.authorities.set(a.code, stripUndefined(a)); return this; }
+  /** Loads a tax registration, or replaces one with the same ID (LED-15). */
+  addTaxRegistration(r: TaxRegistration): this { this.registrations.set(r.id, stripUndefined(r)); return this; }
 
   // ---- LedgerSetup ----
 
@@ -212,6 +218,13 @@ export class InMemoryLedgerStore implements LedgerStore {
   taxCodeExists(code: string): boolean { return this.taxCodes.has(code); }
   allTaxCodes(): readonly TaxCode[] { return [...this.taxCodes.values()]; }
   taxCode(code: string): TaxCode | undefined { return this.taxCodes.get(code); }
+  taxAuthority(code: string): TaxAuthority | undefined { return this.authorities.get(code); }
+  taxAuthorities(): readonly TaxAuthority[] { return [...this.authorities.values()].sort((a, b) => compareText(a.code, b.code)); }
+  taxRegistration(id: Id): TaxRegistration | undefined { return this.registrations.get(id); }
+  taxRegistrations(entityId?: Id): readonly TaxRegistration[] {
+    return [...this.registrations.values()].filter((r) => entityId === undefined || r.entityId === entityId)
+      .sort((a, b) => compareText(a.authority, b.authority) || compareText(a.validFrom, b.validFrom) || compareText(a.id, b.id));
+  }
   allTaxEntries(): readonly TaxEntry[] { return this.taxEntryList; }
   allTaxReturns(): readonly TaxReturn[] { return [...this.taxReturns.values()]; }
   filedIn(entryId: Id): Id | undefined { return this.filed.get(entryId); }
@@ -238,6 +251,7 @@ export class InMemoryLedgerStore implements LedgerStore {
   async loadProposal(id: Id) { return this.proposal(id); }
   async loadJournal(id: Id) { return this.journal(id); }
   async loadIsReversed(journalId: Id) { return this.isReversed(journalId); }
+  async loadTaxEntriesFor(documentId: Id) { return this.taxEntryList.filter((e) => e.documentId === documentId); }
   async loadCommand(keyScope: string, key: string) { return this.findCommand(keyScope, key); }
   async loadRevaluationRuns(job: RevaluationJob, entityId: Id, periodId: Id) { return structuredClone(this.runsOf({ job, entityId, periodId })); }
   async loadRevaluationRun(id: Id) { const r = this.runs.find((x) => x.id === id); return r && structuredClone(r); }
@@ -806,6 +820,8 @@ export class InMemoryLedgerStore implements LedgerStore {
       case "rate": this.rates.push(c.rate); break;
       case "mileageRate": this.addMileageRate(c.rate); break;
       case "taxCode": this.taxCodes.set(c.code, c.taxCode ?? { code: c.code, name: c.name, kind: c.code === "EXEMPT" ? "exempt" : "out_of_scope", components: [], version: 1 }); break;
+      case "taxAuthority": this.addTaxAuthority(c.authority); break;
+      case "taxRegistration": this.addTaxRegistration(c.registration); break;
       case "calendar": this.addCalendar(c.calendar); break;
       case "period": this.addPeriods([c.period]); break;
       case "entity": this.addEntity(c.entity); break;
@@ -849,6 +865,16 @@ function addToCache(cache: Map<string, BalanceRow>, j: PostedJournal, l: PostedJ
     reportingDebit: row.reportingDebit + rd, reportingCredit: row.reportingCredit + rc,
     quantity: row.quantity + (l.quantity ?? 0n), lineCount: row.lineCount + 1,
   });
+}
+
+/** Plain code-unit order, the same in every store whatever the database's collation. */
+function compareText(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/** A copy without the keys whose value is undefined, so a row reads back as the Postgres store reads it. */
+function stripUndefined<T extends object>(o: T): T {
+  return Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined)) as T;
 }
 
 function statusKey(entityId: Id, periodId: Id, module: string, layerId: Id): string {

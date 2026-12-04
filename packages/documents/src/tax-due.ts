@@ -1,8 +1,8 @@
 // Tax due on payment (LED-15; engine design, "Tax on every line"; documents
 // design, "Tax, returns and failures"; design review finding 12).
 //
-// Where a component falls due on payment, approval posts its tax to a
-// tax-not-yet-due account. Each cash, netting or deposit settlement then
+// Where the registration says tax falls due on payment, approval posts it to
+// a tax-not-yet-due account. Each cash, netting or deposit settlement then
 // moves the settled share to the tax account, as a tax entry dated on the
 // settlement, so it joins the return for that date. A write-off reverses the
 // unsettled share instead: that tax never falls due. Releasing a settlement
@@ -31,16 +31,24 @@ interface Pending {
   dueAccountId: Id;
 }
 
-/** What is still not yet due on a document, per component, counting this request's entries too. */
-async function pendingFor(store: DocumentStore, s: LedgerSetup, documentId: Id, extra: readonly TaxEntryDraft[]): Promise<Pending[]> {
+/**
+ * What is still not yet due on a document, per component and the account it
+ * waits in, counting this request's entries too (on `journals`). The account
+ * is the one each entry's line posted to: the registration's not-yet-due
+ * account can change, and tax waiting in the old one still moves from there.
+ */
+async function pendingFor(store: DocumentStore, s: LedgerSetup, documentId: Id, extra: readonly TaxEntryDraft[], journals: readonly DraftJournal[]): Promise<Pending[]> {
   const all: (TaxEntry | TaxEntryDraft)[] = [...(await store.taxEntriesFor(documentId)), ...extra.filter((e) => e.documentId === documentId)];
   const out = new Map<string, Pending>();
   for (const e of all) {
-    if (!e.notYetDue || !e.componentId) continue;
+    if (!e.notYetDue || !e.componentId || e.lineNo === undefined) continue;
     const c = s.taxCode(e.taxCode)?.components.find((x) => x.id === e.componentId);
-    if (!c?.notYetDueAccountId) continue;
-    const k = `${e.taxCode}:${e.componentId}`;
-    const p = out.get(k) ?? { componentId: e.componentId, tax: 0n, base: 0n, template: e, notYetDueAccountId: c.notYetDueAccountId, dueAccountId: c.accountId };
+    const waitsIn = "postingId" in e
+      ? (e.journalId ? (await store.loadJournal(e.journalId))?.lines.find((l) => l.lineNo === e.lineNo)?.accountId : undefined)
+      : (e.journal === undefined ? undefined : journals[e.journal]?.lines[e.lineNo - 1]?.accountId);
+    if (!c || !waitsIn) continue;
+    const k = `${e.taxCode}:${e.componentId}:${waitsIn}`;
+    const p = out.get(k) ?? { componentId: e.componentId, tax: 0n, base: 0n, template: e, notYetDueAccountId: waitsIn, dueAccountId: c.accountId };
     p.tax += e.tax;
     p.base += e.base;
     out.set(k, p);
@@ -79,13 +87,16 @@ async function shareJournal(
   store: DocumentStore, s: LedgerSetup, documentId: Id, entityId: Id, a: bigint, openBefore: bigint, date: IsoDate, seed: string,
   journals: DraftJournal[], taxEntries: TaxEntryDraft[], mode: "due" | "cancel", writeOffAccountId?: Id,
 ): Promise<number | undefined> {
-  const pending = await pendingFor(store, s, documentId, taxEntries);
+  const pending = await pendingFor(store, s, documentId, taxEntries, journals);
   if (!pending.length) return undefined;
   const whole = openBefore < 0n ? -openBefore : openBefore;
   if (whole === 0n) return undefined;
   const index = journals.length;
   const lines: DraftLine[] = [];
   const entries: TaxEntryDraft[] = [];
+  // A component's tax may wait in two accounts, or under two codes with the same component ID: each share is an entry of its own.
+  const idOf = (p: Pending, what: string) => derivedUuid(`${seed}:tax-due:${p.componentId}${pending.filter((x) => x.componentId === p.componentId).length > 1
+    ? `:${p.template.taxCode}:${p.notYetDueAccountId}` : ""}:${what}`);
   for (const p of pending) {
     const tax = a >= whole ? p.tax : roundDiv(p.tax * a, whole);
     const base = a >= whole ? p.base : roundDiv(p.base * a, whole);
@@ -97,11 +108,11 @@ async function shareJournal(
     };
     // Clear the share from not-yet-due...
     lines.push({ accountId: p.notYetDueAccountId, amount: -tax, currency: t.currency, taxCode: t.taxCode, description: "Tax no longer pending" });
-    entries.push({ ...common, id: derivedUuid(`${seed}:tax-due:${p.componentId}:pending`), base: -base, tax: -tax, notYetDue: true, lineNo: lines.length });
+    entries.push({ ...common, id: idOf(p, "pending"), base: -base, tax: -tax, notYetDue: true, lineNo: lines.length });
     // ...and make it due, or, on a write-off, charge it against the write-off.
     if (mode === "due") {
       lines.push({ accountId: p.dueAccountId, amount: tax, currency: t.currency, taxCode: t.taxCode, description: "Tax due on payment" });
-      entries.push({ ...common, id: derivedUuid(`${seed}:tax-due:${p.componentId}:due`), base, tax, lineNo: lines.length,
+      entries.push({ ...common, id: idOf(p, "due"), base, tax, lineNo: lines.length,
         // Each payment's share is a base of its own; a return that also holds the document's
         // own entries for the code (a component due on the invoice) counts those instead.
         baseGroup: `due:${documentId}:${t.taxCode}:${seed}` });

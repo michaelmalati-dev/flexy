@@ -191,3 +191,36 @@ export async function newOrg(pool: SqlPool): Promise<Org> {
     },
   };
 }
+
+/** One registration's dates and basis: due on the invoice, or on payment with the account its tax waits in. */
+export interface TaxBasis {
+  from: string;
+  to?: string | undefined;
+  dueOn: "invoice" | "payment";
+  notYetDueAccountId?: string | undefined;
+}
+
+/**
+ * The tax authorities the Postgres tests' codes name, as audited setup
+ * (LED-15): State and City in USD, HMRC in GBP. The US entity is registered
+ * with all three and the UK entity with HMRC, from 2020, with tax due on the
+ * invoice, unless `bases` gives the US entity's registrations with an
+ * authority, each from its own day.
+ */
+export async function taxSetup(o: Org, bases: Readonly<Record<string, readonly TaxBasis[]>> = {}): Promise<void> {
+  const run = async (command: SetupCommand) => {
+    const r = await o.commands.execute({ key: `tax-setup-${randomUUID()}`, principalId: o.ids.michael!, command });
+    if (r.status !== "done") throw new Error(`Setup command ${command.type} failed: ${JSON.stringify(r)}`);
+  };
+  for (const [code, level, currency] of [["State", "state", "USD"], ["City", "city", "USD"], ["HMRC", "country", "GBP"]] as const) {
+    await run({ type: "taxAuthority.create", authority: { code, name: code, level, currency } });
+  }
+  const invoice: readonly TaxBasis[] = [{ from: "2020-01-01", dueOn: "invoice" }];
+  for (const [entityId, authority] of [[o.ids.us!, "State"], [o.ids.us!, "City"], [o.ids.us!, "HMRC"], [o.ids.uk!, "HMRC"]] as const) {
+    for (const b of (entityId === o.ids.us ? bases[authority] : undefined) ?? invoice) {
+      await run({ type: "taxRegistration.create", registration: {
+        id: randomUUID(), entityId, authority, validFrom: b.from, validTo: b.to, filingFrequency: "monthly", dueOn: b.dueOn, notYetDueAccountId: b.notYetDueAccountId,
+      } });
+    }
+  }
+}

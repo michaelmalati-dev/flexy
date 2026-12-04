@@ -15,6 +15,6 @@ export { allocate, describeTaxCode, functionalBaseOf, rateOn, taxLines } from ".
 export { DISTANCE_SCALE, mileageRateOn } from "./mileage";
 export type { TaxResult } from "./tax";
 export { TaxReturnService } from "./tax-returns";
-export type { FileRequest, PrepareRequest, PreparedReturn, RemitRequest, ReturnLine } from "./tax-returns";
+export type { FileRequest, PrepareRequest, PreparedReturn, RemitRequest, ReturnLine, ReturnPeriod, ReturnScope } from "./tax-returns";
 export { ADDRESS_FIELDS } from "./addresses";
 export type { AddressField, AddressInputs, PriorVersion } from "./addresses";

@@ -1,8 +1,11 @@
 // Tax returns, filing and remittance (LED-16; documents design, "Return
 // periods", "The return", "Filing and remittance").
 //
-// A return covers one entity's registration with one or more authorities for
-// one period. It is built from tax entries, never from account balances:
+// A return covers one entity's registration for one period: the authority it
+// is registered with, and those under it that it files for (LED-16). It is
+// prepared for the registration, or, as before registrations, for an entity
+// and the authorities named; the same scope is the same return, with the same
+// ID. It is built from tax entries, never from account balances:
 //   - entries dated in the period, not yet filed, are the period's figures;
 //   - earlier entries not yet filed join as adjustments, with their own date;
 //   - an entry belongs to one return, once, and filing locks it.
@@ -15,7 +18,8 @@
 // amount due is less by it, and settling that return settles both.
 
 import {
-  hashOf, inTaxEntryScope, type DraftLine, type Id, type IsoDate, type LedgerSetup, type OpenItem, type PostingEngine, type PostingResult, type TaxEntry, type TaxReturn,
+  authoritiesFiledBy, hashOf, heldRegistration, inTaxEntryScope, withdrawn,
+  type DraftLine, type Id, type IsoDate, type LedgerSetup, type OpenItem, type PostingEngine, type PostingResult, type TaxEntry, type TaxReturn,
 } from "@flexy/ledger";
 import type { DocumentError } from "./model";
 import { formatMinor, toMinor } from "./payments";
@@ -26,12 +30,42 @@ import { functionalBaseOf } from "./tax";
 /** How a problem starts when an old entry's rate can't be found (`file` refuses it as TAX_RATE_MISSING). */
 const RATE_MISSING = "No rate: ";
 
+/**
+ * What to prepare: a registration's return for a period, or, without one, a
+ * return for an entity and the authorities named. Named with a registration,
+ * the entity and authorities must be the registration's.
+ */
 export interface PrepareRequest {
+  /** The registration the return is for: its entity's, for the authorities it files for over the period. */
+  registrationId?: Id | undefined;
+  entityId?: Id | undefined;
+  /** The authorities the return covers, such as a state and its cities. */
+  authorities?: readonly string[] | undefined;
+  from: IsoDate;
+  to: IsoDate;
+}
+
+/** A return's scope as prepared: its entity, authorities and period, and the registration it is for, if any. */
+export interface ReturnScope {
+  registrationId?: Id | undefined;
   entityId: Id;
-  /** The authorities this registration files for, such as a state and its cities. */
   authorities: readonly string[];
   from: IsoDate;
   to: IsoDate;
+}
+
+/**
+ * One of a registration's return periods, and whether returns filed it: open
+ * until filed returns of its entity for the registration's authority cover
+ * each of its days, whatever way they were prepared. A prepared return isn't
+ * kept, so "prepared" isn't a state here: prepare() runs its checks each time.
+ */
+export interface ReturnPeriod {
+  from: IsoDate;
+  to: IsoDate;
+  status: "open" | TaxReturn["status"];
+  /** The filed returns for the registration's authority that cover any of its days, earliest first. */
+  returnIds?: readonly Id[] | undefined;
 }
 
 export interface ReturnLine {
@@ -49,7 +83,7 @@ export interface ReturnLine {
 export interface PreparedReturn {
   status: "prepared";
   id: Id;
-  request: PrepareRequest;
+  request: ReturnScope;
   /** The entries this return files and locks. */
   lines: ReturnLine[];
   /** Zero-rated and exempt entries it reports in its figures without locking them: they carry no tax. */
@@ -114,12 +148,11 @@ export class TaxReturnService {
   }
 
   /** The return as the ledger gives it now, with how many tax entries it was built from and what stops it being filed. */
-  private async build(req: PrepareRequest): Promise<Built | { status: "refused"; errors: DocumentError[] }> {
-    if (req.from > req.to) return { status: "refused", errors: [{ code: "TAX_RETURN_INVALID", message: "The period ends before it starts", field: "to" }] };
-    if (!req.authorities.length) return { status: "refused", errors: [{ code: "TAX_RETURN_INVALID", message: "Name the authorities this return covers", field: "authorities" }] };
-    // Each authority once: a repeated one would file and report twice under one return.
-    req = { ...req, authorities: [...new Set(req.authorities)] };
+  private async build(asked: PrepareRequest): Promise<Built | { status: "refused"; errors: DocumentError[] }> {
+    if (asked.from > asked.to) return { status: "refused", errors: [{ code: "TAX_RETURN_INVALID", message: "The period ends before it starts", field: "to" }] };
     const s = await this.store.setup();
+    const req = scopeOf(s, asked);
+    if ("code" in req) return { status: "refused", errors: [req] };
     const entries = await this.store.taxEntriesForEntity(req.entityId);
     const returns = await this.store.taxReturnsForEntity(req.entityId);
     const filedIn = new Map(returns.flatMap((r) => r.entryIds.map((id) => [id, r] as const)));
@@ -138,10 +171,12 @@ export class TaxReturnService {
     const onInvoiceBy = new Map(req.authorities.map((a) => [a, new Set(entries.filter((e) => e.componentId && e.authority === a
       && !e.notYetDue && !groupOf(e)?.startsWith("due:") && (!filedIn.has(e.id) || filedIn.get(e.id)!.authorities.includes(a))).map(docCodeOf))] as const));
     // Zero-rated and exempt entries from before an authority's registration aren't adjustments (#63).
-    // With no registrations yet, it is taken to start at the authority's first return, or at its first
-    // entry if that is earlier: tax charged then shows it was registered, so a zero-rated sale of the
-    // same day is reported like the taxed one, which always joins.
-    const firstFrom = new Map(req.authorities.map((a) => [a, [
+    // A registration's return takes them from the day it starts (LED-16). Named without one, the
+    // authority is taken to start at its first return, or at its first entry if that is earlier: tax
+    // charged then shows it was registered, so a zero-rated sale of the same day is reported like the
+    // taxed one, which always joins.
+    const registeredFrom = req.registrationId === undefined ? undefined : s.taxRegistration(req.registrationId)!.validFrom;
+    const firstFrom = new Map(req.authorities.map((a) => [a, registeredFrom ?? [
       ...returns.filter((r) => r.authorities.includes(a)).map((r) => r.from),
       ...entries.filter((e) => e.authority === a && !e.notYetDue).map((e) => e.taxDate),
     ].reduce((d, x) => (x < d ? x : d), req.from)]));
@@ -167,7 +202,7 @@ export class TaxReturnService {
       if (!req.authorities.includes(e.authority) || filedIn.has(e.id) || e.taxDate > req.to || e.notYetDue) continue;
       lines.push({ entry: e, functional: await this.functionalTax(e), functionalBase: await this.functionalBase(s, e, baseProblems), adjustmentFor: e.taxDate < req.from ? e.taxDate : undefined });
     }
-    const id = derivedUuid(`tax-return:${req.entityId}:${[...req.authorities].sort().join(",")}:${req.from}:${req.to}`);
+    const id = returnIdOf(req);
     // "Less any credit carried from the last return": every return for these same authorities
     // that was owed back, has had no refund, and that no filed return has carried yet (#36 M3).
     const taken = new Set(returns.flatMap((r) => r.carriedReturnIds ?? []));
@@ -229,7 +264,7 @@ export class TaxReturnService {
     // Reported entries that go to fewer than all of the return's authorities.
     const partly = p.reported.filter((l) => l.authorities && l.authorities.length < p.request.authorities.length);
     const taxReturn: TaxReturn = {
-      id: p.id, entityId: p.request.entityId, authorities: p.request.authorities, from: p.request.from, to: p.request.to, status: "filed",
+      id: p.id, entityId: p.request.entityId, registrationId: p.request.registrationId, authorities: p.request.authorities, from: p.request.from, to: p.request.to, status: "filed",
       entryIds: p.lines.map((l) => l.entry.id), reportedEntryIds: p.reported.length ? p.reported.map((l) => l.entry.id).sort() : undefined,
       reportedAuthorities: partly.length ? Object.fromEntries(partly.map((l) => [l.entry.id, [...l.authorities!].sort()] as const).sort(([a], [b]) => (a < b ? -1 : 1))) : undefined,
       amountDue: p.amountDue, figures: p.figures, filedBy: req.principalId, filedOn: req.filedOn, reference: req.reference,
@@ -251,6 +286,39 @@ export class TaxReturnService {
     const again = await this.engine.replayOf("natural", key, intent);
     if (again?.status === "posted") return { status: "filed", taxReturn: (await this.store.loadTaxReturn(id))! };
     return refused("TAX_RETURN_FILED", "That return is already filed", "prepared");
+  }
+
+  /**
+   * A registration's return periods through the one holding `through` (LED-16;
+   * documents design, "Return periods"): calendar months, quarters, half years
+   * or years by its filing frequency, the first from the day it starts and the
+   * last to the day it ends. Each is open, or filed or paid by the returns
+   * that cover it (ReturnPeriod). A return can still be prepared for any
+   * period the registration covers; this is the calendar a screen offers.
+   */
+  async periods(registrationId: Id, through: IsoDate): Promise<ReturnPeriod[] | { status: "refused"; errors: DocumentError[] }> {
+    const s = await this.store.setup();
+    const reg = s.taxRegistration(registrationId);
+    if (!reg) return refused("TAX_RETURN_INVALID", "No such registration", "registrationId");
+    const months = reg.filingFrequency === undefined ? undefined : PERIOD_MONTHS[reg.filingFrequency];
+    if (months === undefined) return refused("TAX_RETURN_INVALID", "Record how often this registration files first", "registrationId");
+    // Every filed return of the entity for the registration's authority counts, whatever way it was prepared.
+    const filed = (await this.store.taxReturnsForEntity(reg.entityId)).filter((r) => r.authorities.includes(reg.authority))
+      .sort((a, b) => (a.from < b.from ? -1 : a.from > b.from ? 1 : a.to < b.to ? -1 : a.to > b.to ? 1 : 0));
+    const last = reg.validTo !== undefined && reg.validTo < through ? reg.validTo : through;
+    const out: ReturnPeriod[] = [];
+    for (let from = reg.validFrom; from <= last && !withdrawn(reg);) {
+      const end = periodEnd(from, months);
+      const to = reg.validTo !== undefined && reg.validTo < end ? reg.validTo : end;
+      const overlapping = filed.filter((r) => r.from <= to && r.to >= from);
+      // Filed when the returns that overlap it leave none of its days out; paid when each of them is.
+      let day = from;
+      for (const r of overlapping) if (r.from <= day && r.to >= day) day = nextDay(r.to);
+      const status = day <= to ? "open" : overlapping.every((r) => r.status === "paid") ? "paid" : "filed";
+      out.push({ from, to, status, ...(overlapping.length ? { returnIds: overlapping.map((r) => r.id) } : {}) });
+      from = nextDay(to);
+    }
+    return out;
   }
 
   /**
@@ -497,6 +565,56 @@ function figuresOf(
 /** A document's tax code and direction, the scope in which a component due on the invoice reports the base. */
 function docCodeOf(e: TaxEntry): string {
   return `${e.documentId ?? ""}|${e.taxCode}|${e.direction}`;
+}
+
+/**
+ * The scope a request names (LED-16). A registration gives its entity and the
+ * authorities it files for over the period; a return for it starts no earlier
+ * than the registration. Without one, the entity and authorities named, each
+ * authority once: a repeated one would file and report twice under one return.
+ */
+function scopeOf(s: LedgerSetup, req: PrepareRequest): ReturnScope | DocumentError {
+  const invalid = (message: string, field: string): DocumentError => ({ code: "TAX_RETURN_INVALID", message, field });
+  if (req.registrationId !== undefined) {
+    const reg = s.taxRegistration(req.registrationId);
+    if (!reg) return invalid("No such registration", "registrationId");
+    if (withdrawn(reg)) return invalid("That registration was withdrawn: it was never in force", "registrationId");
+    if (req.from < reg.validFrom) return invalid(`The registration starts on ${reg.validFrom}; its returns start on or after that day`, "from");
+    if (reg.validTo !== undefined && req.to > reg.validTo) return invalid(`The registration ended on ${reg.validTo}; its returns end on or before that day`, "to");
+    const authorities = authoritiesFiledBy(s, reg, req.from, req.to);
+    if (req.entityId !== undefined && req.entityId !== reg.entityId) return invalid("That registration belongs to another entity", "entityId");
+    if (req.authorities !== undefined && !sameAuthorities([...new Set(req.authorities)], authorities)) {
+      return invalid(`That registration files for ${authorities.join(", ")} over this period`, "authorities");
+    }
+    return { registrationId: reg.id, entityId: reg.entityId, authorities, from: req.from, to: req.to };
+  }
+  if (req.entityId === undefined) return invalid("Name the registration this return is for", "registrationId");
+  if (!req.authorities?.length) return invalid("Name the authorities this return covers", "authorities");
+  // Named this way while screens move to registrations: only for authorities the entity holds or held a registration covering.
+  const unheld = req.authorities.filter((a) => !heldRegistration(s, req.entityId!, a));
+  if (unheld.length) return invalid(`${s.entity(req.entityId)?.name ?? "The entity"} holds no registration covering ${unheld.join(", ")}`, "authorities");
+  return { entityId: req.entityId, authorities: [...new Set(req.authorities)], from: req.from, to: req.to };
+}
+
+/** A return's ID: the same entity, authorities and period are the same return, whichever way it was prepared. */
+function returnIdOf(scope: Pick<ReturnScope, "entityId" | "authorities" | "from" | "to">): Id {
+  return derivedUuid(`tax-return:${scope.entityId}:${[...scope.authorities].sort().join(",")}:${scope.from}:${scope.to}`);
+}
+
+/** How many months each filing frequency's periods last; they start in January. */
+const PERIOD_MONTHS: Readonly<Record<string, number>> = { monthly: 1, quarterly: 3, semiannual: 6, annual: 12 };
+
+/** The last day of the calendar month, quarter, half year or year that holds a date. */
+function periodEnd(date: IsoDate, months: number): IsoDate {
+  const d = new Date(`${date}T00:00:00Z`);
+  const endMonth = d.getUTCMonth() - (d.getUTCMonth() % months) + months;
+  return new Date(Date.UTC(d.getUTCFullYear(), endMonth, 0)).toISOString().slice(0, 10);
+}
+
+function nextDay(date: IsoDate): IsoDate {
+  const d = new Date(`${date}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + 1);
+  return d.toISOString().slice(0, 10);
 }
 
 /** What a person checks on a prepared return: its entries, what it reports, the credit it carries, the amount due and the figures. */

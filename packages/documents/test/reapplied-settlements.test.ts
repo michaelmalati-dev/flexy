@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { checkInvariants, trialBalance, type SetupCommand } from "@flexy/ledger";
 import type { DocumentResult, MoneyResult } from "../src";
 import { A, MICHAEL, UK, US } from "../../ledger/test/fixtures";
-import { ACME, BADDEBT, BOTH, DEPOSITS, DISCOUNTS, FX, world } from "./world";
+import { ACME, BADDEBT, BOTH, DEPOSITS, DISCOUNTS, FX, dueOnPayment, world } from "./world";
 
 type World = Awaited<ReturnType<typeof world>>;
 const show = (x: unknown) => JSON.stringify(x, (_, v) => (typeof v === "bigint" ? String(v) : v));
@@ -49,7 +49,9 @@ async function taxWorld() {
     await run({ type: "account.create", account: { id, code, name, type: "liability", statistical: false, activeFrom: "2020-01-01", dimensionRules: {} } });
   }
   await run({ type: "taxCode.create", code: "SALES", name: "Sales tax", kind: "taxable", components: [{ id: "state", name: "State", authority: "State", accountId: TAX, rates: [{ from: "2026-01-01", rate: "0.10" }] }] });
-  await run({ type: "taxCode.create", code: "VAT_CASH", name: "VAT, cash accounting", kind: "taxable", components: [{ id: "vat", name: "VAT", authority: "HMRC", accountId: VAT, dueOn: "payment", notYetDueAccountId: PENDING, rates: [{ from: "2026-01-01", rate: "0.2" }] }] });
+  await run({ type: "taxCode.create", code: "VAT_CASH", name: "VAT, cash accounting", kind: "taxable", components: [{ id: "vat", name: "VAT", authority: "HMRC", accountId: VAT, rates: [{ from: "2026-01-01", rate: "0.2" }] }] });
+  // Cash accounting: VAT falls due on payment, by the registration (LED-15).
+  await dueOnPayment(w, "HMRC", PENDING);
   const lines = (unitPrice: string, taxCode: string) => [{ accountId: A.software, description: "Work", quantity: "1", unitPrice, taxCode }];
   const invoice = async (unitPrice: string, taxCode: string, documentDate: string) => {
     const d = saved(await w.draft("invoice", "sales", { header: { entityId: US, partyId: ACME, documentDate }, lines: lines(unitPrice, taxCode) }));

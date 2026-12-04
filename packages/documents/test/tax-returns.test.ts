@@ -7,7 +7,7 @@ import { describe, expect, it, vi } from "vitest";
 import { checkInvariants, reversalDraft, trialBalance, type DraftJournal, type PostingRequest, type SetupCommand, type TaxEntry, type TaxEntryDraft } from "@flexy/ledger";
 import { TaxReturnService, functionalBaseOf, type DocumentResult, type PreparedReturn } from "../src";
 import { A, BOT, CONTROLLER, MICHAEL, UK, US } from "../../ledger/test/fixtures";
-import { ACME, AP, BADDEBT, PAPERCO, TRANSIT, world } from "./world";
+import { ACME, AP, BADDEBT, PAPERCO, TRANSIT, dueOnPayment, registerBases, world } from "./world";
 
 type World = Awaited<ReturnType<typeof world>>;
 const show = (x: unknown) => JSON.stringify(x, (_, v) => (typeof v === "bigint" ? String(v) : v));
@@ -30,13 +30,15 @@ async function setup() {
     { id: "district", name: "District", authority: "District", accountId: TAX, rates: [{ from: "2026-01-01", rate: "0" }] },
   ] });
   await run({ type: "account.create", account: { id: PENDING, code: "2201", name: "Sales tax not yet due", type: "liability", statistical: false, activeFrom: "2020-01-01", dimensionRules: {} } });
+  // Whether tax falls due on payment is each registration's (LED-15): the tests that use these codes put
+  // State and City on payment (DUE2), or City alone (MIXED), with dueOnPayment.
   await run({ type: "taxCode.create", code: "DUE2", name: "Two 10% components, due on payment", kind: "taxable", components: [
-    { id: "state", name: "State", authority: "State", accountId: TAX, dueOn: "payment", notYetDueAccountId: PENDING, rates: [{ from: "2026-01-01", rate: "0.1" }] },
-    { id: "city", name: "City", authority: "City", accountId: TAX, dueOn: "payment", notYetDueAccountId: PENDING, rates: [{ from: "2026-01-01", rate: "0.1" }] },
+    { id: "state", name: "State", authority: "State", accountId: TAX, notYetDueAccountId: PENDING, rates: [{ from: "2026-01-01", rate: "0.1" }] },
+    { id: "city", name: "City", authority: "City", accountId: TAX, notYetDueAccountId: PENDING, rates: [{ from: "2026-01-01", rate: "0.1" }] },
   ] });
   await run({ type: "taxCode.create", code: "MIXED", name: "State on invoice, City on payment", kind: "taxable", components: [
     { id: "state", name: "State", authority: "State", accountId: TAX, rates: [{ from: "2026-01-01", rate: "0.1" }] },
-    { id: "city", name: "City", authority: "City", accountId: TAX, dueOn: "payment", notYetDueAccountId: PENDING, rates: [{ from: "2026-01-01", rate: "0.1" }] },
+    { id: "city", name: "City", authority: "City", accountId: TAX, notYetDueAccountId: PENDING, rates: [{ from: "2026-01-01", rate: "0.1" }] },
   ] });
   await run({ type: "taxCode.create", code: "BOX2", name: "Two components, one base box", kind: "taxable", components: [
     { id: "state", name: "State", authority: "State", accountId: TAX, rates: [{ from: "2026-01-01", rate: "0.05" }], boxes: { base: "7" } },
@@ -206,6 +208,8 @@ describe("re-review of the return figures (LED-16, #36 M4)", () => {
 
   it("counts each payment's base when one payment settles a due-on-payment invoice in two applications", async () => {
     const w = await setup();
+    await dueOnPayment(w, "State", PENDING);
+    await dueOnPayment(w, "City", PENDING);
     const inv = await sell(w, "invoice", "2026-12-02", "1000.00", "DUE2");
     const item = (await w.docs.openItemsFor(inv.documentId))[0]!.item.id;
     expect((await w.payments.record({
@@ -252,6 +256,7 @@ describe("re-review of the return figures (LED-16, #36 M4)", () => {
 
   it("counts a base once when State is due on the invoice and City on payment", async () => {
     const w = await setup();
+    await dueOnPayment(w, "City", PENDING);
     const inv = await sell(w, "invoice", "2026-12-02", "1000.00", "MIXED");
     const item = (await w.docs.openItemsFor(inv.documentId))[0]!.item.id;
     expect((await w.payments.record({
@@ -303,6 +308,7 @@ describe("round-2 review of the return figures (LED-16)", () => {
 
   it("reports a mixed-timing base once across combined returns for different periods", async () => {
     const w = await setup();
+    await dueOnPayment(w, "City", PENDING);
     const inv = await sell(w, "invoice", "2026-12-02", "1000.00", "MIXED");
     const item = (await w.docs.openItemsFor(inv.documentId))[0]!.item.id;
     await payInvoice(w, "p1", item, "2026-12-05", "600.00");
@@ -481,8 +487,10 @@ describe("return bases in the entity's currency (LED-16, #36 M5)", () => {
     for (const command of [
       { type: "account.create", account: { id: CASH_VAT, code: "2211", name: "VAT not yet due", type: "liability", statistical: false, activeFrom: "2020-01-01", dimensionRules: {} } },
       { type: "taxCode.create", code: "VATCASH", name: "VAT 20% due on payment", kind: "taxable", components: [
-        { id: "vat", name: "VAT", authority: "HMRC", accountId: VAT, dueOn: "payment", notYetDueAccountId: CASH_VAT, rates: [{ from: "2026-01-01", rate: "0.2" }], boxes: { base: "6", tax: "1" } }] },
+        { id: "vat", name: "VAT", authority: "HMRC", accountId: VAT, notYetDueAccountId: CASH_VAT, rates: [{ from: "2026-01-01", rate: "0.2" }], boxes: { base: "6", tax: "1" } }] },
     ] as SetupCommand[]) expect((await w.cmd(command)).status).toBe("done");
+    // The UK entity's VAT falls due on payment to Dec 2 (its VATCASH sales), and on the invoice from Dec 3 (VAT20) (LED-15).
+    await registerBases(w, "HMRC", [{ from: "2020-01-01", to: "2026-12-02", dueOn: "payment", notYetDueAccountId: CASH_VAT }, { from: "2026-12-03", dueOn: "invoice" }], UK);
   };
   const payIn = async (w: UkWorld, key: string, documentId: string, date: string, amount: string) => {
     const item = (await w.docs.openItemsFor(documentId))[0]!.item.id;
@@ -519,7 +527,7 @@ describe("return bases in the entity's currency (LED-16, #36 M5)", () => {
     await cashCode(w);
     const bill = await doc(w, "invoice", "purchase", "600.01");
     const credit = await doc(w, "credit_note", "sales", "100.01");
-    const sale = await doc(w, "invoice", "sales", "333.33", "VAT20", "2026-12-02"); // 0.8350
+    const sale = await doc(w, "invoice", "sales", "333.33", "VAT20", "2026-12-03"); // 0.8350
     const cash = await doc(w, "invoice", "sales", "1000.00", "VATCASH", "2026-12-02");
     const settlement = await payIn(w, "pay", cash.documentId, "2026-12-16", "1200.00"); // due at 0.8333
     expect(baseFigures(await w.hmrc())).toEqual({ "box.6": "152828", "purchases.base.taxable": "49999", "sales.base.taxable": "102829" });
@@ -974,6 +982,7 @@ describe("review follow-ups for returns (#63, #61)", () => {
 
   it("gives City's tax its base on a combined return when State's entry was filed in a State-only return", async () => {
     const w = await setup();
+    await dueOnPayment(w, "City", PENDING);
     const inv = await sell(w, "invoice", "2026-12-02", "1000.00", "MIXED");
     const state = await prep(w, ["State"], "2026-12-01", "2026-12-10");
     expect(state.figures["sales.base.taxable"]).toBe("100000");
@@ -1002,6 +1011,9 @@ describe("review follow-ups for returns (#63, #61)", () => {
 
   it("counts a base once for entries written before base groups were stored", async () => {
     const w = await setup();
+    // City's tax falls due on payment from Dec 4 (MIXED), State's from Dec 6 (DUE2).
+    await dueOnPayment(w, "City", PENDING, "2026-12-04");
+    await dueOnPayment(w, "State", PENDING, "2026-12-06");
     await sell(w, "invoice", "2026-12-02", "1000.00");
     await sell(w, "invoice", "2026-12-02", "1000.00", "DISTRICT");
     await sell(w, "invoice", "2026-12-03", "400.00", "ZERO");
@@ -1069,6 +1081,9 @@ describe("review follow-ups for returns (#63, #61)", () => {
   it("approves an agent's filing after entries that can't join it: a sale after its period, or for an authority it doesn't cover (S2)", async () => {
     const w = await setup();
     controller(w);
+    // From Dec 6 State's and City's tax falls due on payment.
+    await dueOnPayment(w, "State", PENDING, "2026-12-06");
+    await dueOnPayment(w, "City", PENDING, "2026-12-06");
     expect((await w.cmd({ type: "taxCode.create", code: "COUNTY", name: "County", kind: "taxable", components: [
       { id: "county", name: "County", authority: "County", accountId: TAX, rates: [{ from: "2026-01-01", rate: "0.01" }] }] })).status).toBe("done");
     await sell(w, "invoice", "2026-12-02", "1000.00");
@@ -1118,6 +1133,7 @@ describe("review follow-ups for returns (#63, #61)", () => {
 
   it("shows each authority on a combined return the base its own tax is charged on, once: City's comes with its payment (S1)", async () => {
     const w = await setup();
+    await dueOnPayment(w, "City", PENDING);
     const inv = await sell(w, "invoice", "2026-12-02", "1000.00", "MIXED"); // State on the invoice, City on payment
     const first = await prep(w, ["State", "City"], "2026-12-01", "2026-12-10");
     // State's tax and base are on it. City's tax isn't due yet, and so neither is its base.
@@ -1136,6 +1152,7 @@ describe("review follow-ups for returns (#63, #61)", () => {
 
   it("still shows City its base when the invoice is corrected after State's own return (S1)", async () => {
     const w = await setup();
+    await dueOnPayment(w, "City", PENDING);
     const inv = await sell(w, "invoice", "2026-12-02", "1000.00", "MIXED");
     await file(w, await prep(w, ["State"], "2026-12-01", "2026-12-10"));
     await pay(w, "p1", inv.documentId, "2026-12-12", "1200.00");
@@ -1148,17 +1165,48 @@ describe("review follow-ups for returns (#63, #61)", () => {
       .toEqual(["10000", "100000", "10000", []]);
   });
 
-  it("shows an authority that taxes a code both on the invoice and on payment its base once (S1)", async () => {
+  it("shows an authority that taxes a code in two parts its base once, both parts following its registration (S1)", async () => {
+    // One part on the invoice and the other on payment can't arise any more: the registration decides for every component of its authority.
     const w = await setup();
-    expect((await w.cmd({ type: "taxCode.create", code: "SPLIT", name: "State in two parts, one due on payment", kind: "taxable", components: [
+    await dueOnPayment(w, "State", PENDING);
+    await dueOnPayment(w, "City", PENDING);
+    expect((await w.cmd({ type: "taxCode.create", code: "SPLIT", name: "State in two parts", kind: "taxable", components: [
       { id: "state", name: "State", authority: "State", accountId: TAX, rates: [{ from: "2026-01-01", rate: "0.05" }] },
-      { id: "state2", name: "State, on payment", authority: "State", accountId: TAX, dueOn: "payment", notYetDueAccountId: PENDING, rates: [{ from: "2026-01-01", rate: "0.05" }] },
-      { id: "city", name: "City", authority: "City", accountId: TAX, dueOn: "payment", notYetDueAccountId: PENDING, rates: [{ from: "2026-01-01", rate: "0.1" }] },
+      { id: "state2", name: "State, second part", authority: "State", accountId: TAX, rates: [{ from: "2026-01-01", rate: "0.05" }] },
+      { id: "city", name: "City", authority: "City", accountId: TAX, rates: [{ from: "2026-01-01", rate: "0.1" }] },
     ] })).status).toBe("done");
     const inv = await sell(w, "invoice", "2026-12-02", "1000.00", "SPLIT");
     await pay(w, "p1", inv.documentId, "2026-12-05", "1200.00");
     const both = await prep(w, ["State", "City"], "2026-12-01", "2026-12-10");
     expect([both.figures["sales.base.taxable"], both.figures["sales.base.taxable.State"], both.figures["sales.base.taxable.City"]]).toEqual(["100000", "100000", "100000"]);
+  });
+
+  it("shows an authority whose code taxed it both on the invoice and on payment, in rows written before registrations, its base once (S1)", async () => {
+    // Before registrations, each component said when its tax fell due: databases from then hold such rows (review of #125).
+    const w = await setup();
+    await dueOnPayment(w, "State", PENDING);
+    await dueOnPayment(w, "City", PENDING);
+    expect((await w.cmd({ type: "taxCode.create", code: "SPLIT", name: "State in two parts, one due on payment", kind: "taxable", components: [
+      { id: "state", name: "State", authority: "State", accountId: TAX, rates: [{ from: "2026-01-01", rate: "0.05" }] },
+      { id: "state2", name: "State, on payment", authority: "State", accountId: TAX, rates: [{ from: "2026-01-01", rate: "0.05" }] },
+      { id: "city", name: "City", authority: "City", accountId: TAX, rates: [{ from: "2026-01-01", rate: "0.1" }] },
+    ] })).status).toBe("done");
+    // The invoice posts as it did then: its first State part due on the invoice, in the tax account.
+    const submit = w.engine.submit.bind(w.engine);
+    vi.spyOn(w.engine, "submit").mockImplementationOnce((r: PostingRequest) => {
+      const at = r.taxEntries!.find((e) => e.componentId === "state")!;
+      return submit({
+        ...r, journals: r.journals.map((j, ji) => (ji !== at.journal ? j : { ...j, lines: j.lines.map((l, li) => (li + 1 === at.lineNo ? { ...l, accountId: TAX } : l)) })),
+        taxEntries: r.taxEntries!.map((e) => (e === at ? { ...e, notYetDue: undefined } : e)),
+      });
+    });
+    const inv = await sell(w, "invoice", "2026-12-02", "1000.00", "SPLIT");
+    expect(w.store.allTaxEntries().map((e) => [e.componentId, e.notYetDue])).toEqual([["state", undefined], ["state2", true], ["city", true]]);
+    expect(taxBalance(w)).toBe(-5000n);
+    await pay(w, "p1", inv.documentId, "2026-12-05", "1200.00");
+    const both = await prep(w, ["State", "City"], "2026-12-01", "2026-12-10");
+    expect([both.figures["sales.base.taxable"], both.figures["sales.base.taxable.State"], both.figures["sales.base.taxable.City"]]).toEqual(["100000", "100000", "100000"]);
+    expect(both.problems).toEqual([]);
   });
 
   it("refuses an entry reported twice to one authority, and authorities named for an entry the return doesn't report (S4)", async () => {
