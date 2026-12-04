@@ -51,4 +51,13 @@ describe("tax-code rate limits (#55)", () => {
     expect((await cmd({ type: "rate.add", rate: { from: "JPY", to: "GBP", date: "2026-12-01", type: "daily", rate: "0.005200", source: "test" } })).status).toBe("done");
     expect(store.rate("JPY", "GBP", "2026-12-01")!.rate).toBe("0.0052");
   });
+
+  it("normalizes rate text when a tax code is loaded into the store, as for rows stored before the commands did", () => {
+    const { store } = commands();
+    store.addTaxCode("OLD", { name: "Old", kind: "taxable", components: [
+      { id: "c", name: "C", authority: "State", accountId: A.software, recoverable: "0.50", rates: [{ from: "2026-01-01", rate: "0.06250" }, { from: "2027-01-01", rate: "0.070000000000" }] }] });
+    const c = store.taxCode("OLD")!.components[0]!;
+    expect(c.rates.map((r) => r.rate)).toEqual(["0.0625", "0.07"]);
+    expect(c.recoverable).toBe("0.5");
+  });
 });

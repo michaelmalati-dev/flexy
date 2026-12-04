@@ -1,4 +1,5 @@
 import { ZERO_HASH } from "./canonical";
+import { normalizeTaxComponents } from "./commands";
 import type {
   Account, AuditEntry, Book, DocumentState, ItemBalance, ItemDueDate, OpenItem, Settlement, TaxCode, TaxEntry, TaxReturn, BookLayer, Currency, Dimension, DimensionValue, Entity, FiscalCalendar, FiscalPeriod, Id, IsoDate,
   Item, Organization, Party, PeriodStatus, PostedJournal, PostingRecord, Principal, Proposal, Rate, ReopenRequest, SetupChange,
@@ -23,6 +24,7 @@ export class InMemoryLedgerStore implements LedgerStore {
   private readonly periodsById = new Map<Id, FiscalPeriod>();
   private readonly statuses = new Map<string, PeriodStatus>();
   private readonly lockHolders = new Map<string, Id>();
+  private readonly lockEpochs = new Map<string, number>();
   private readonly reopenRequests = new Map<Id, ReopenRequest>();
   private readonly partyMap = new Map<Id, Party>();
   private readonly itemMap = new Map<Id, Item>();
@@ -62,7 +64,18 @@ export class InMemoryLedgerStore implements LedgerStore {
   private readonly auditHeads = new Map<string, ChainHead>();
   private commitQueue: Promise<unknown> = Promise.resolve();
 
-  constructor(private readonly org: Organization) {}
+  /**
+   * In strict mode a commit's reads see only what its CommitPlan lists, as
+   * the Postgres store's do: that store loads the plan's rows under the locks
+   * and nothing else. A read of anything unlisted throws, so a plan that
+   * leaves something out fails here, not first in production (LED-14).
+   * Setup reads are never limited: both stores read all of setup.
+   */
+  private readonly strict: boolean;
+
+  constructor(private readonly org: Organization, options: { strict?: boolean } = {}) {
+    this.strict = options.strict === true;
+  }
 
   // ---- direct setup writes, for building fixtures. Live changes go through CommandEngine. ----
 
@@ -92,19 +105,41 @@ export class InMemoryLedgerStore implements LedgerStore {
   addDimensionValue(v: DimensionValue): this { this.dimValues.set(v.id, v); return this; }
   addCalendar(c: FiscalCalendar): this { this.calendars.set(c.id, c); return this; }
   addPeriods(ps: readonly FiscalPeriod[]): this { for (const p of ps) this.periodsById.set(p.id, p); return this; }
-  setPeriodStatus(entityId: Id, periodId: Id, status: PeriodStatus, module = "gl", layerId?: Id, lockHolderId?: Id): this {
+  /**
+   * Without a lock epoch, the epoch rises by one if the status or the holder
+   * changes. A given epoch is checked as the database checks it (migration
+   * 0026): it never goes down, and it rises with any change of status or
+   * holder. A row's first status may carry any epoch, as when rows are loaded.
+   */
+  setPeriodStatus(entityId: Id, periodId: Id, status: PeriodStatus, module = "gl", layerId?: Id, lockHolderId?: Id, lockEpoch?: number): this {
     const key = statusKey(entityId, periodId, module, layerId ?? this.baseLayerId());
+    const before = this.lockEpochs.get(key) ?? 0;
+    const changed = (this.statuses.get(key) ?? "not_yet_open") !== status || this.lockHolders.get(key) !== (lockHolderId || undefined);
+    const problem = this.lockEpochProblem(entityId, periodId, status, module, layerId ?? this.baseLayerId(), lockHolderId, lockEpoch);
+    if (problem) throw new Error(problem);
+    this.lockEpochs.set(key, lockEpoch ?? (changed ? before + 1 : before));
     this.statuses.set(key, status);
     if (lockHolderId) this.lockHolders.set(key, lockHolderId);
     else this.lockHolders.delete(key);
     return this;
   }
+  /** Why the database would refuse this status write for its lock epoch, in the database's words. */
+  private lockEpochProblem(entityId: Id, periodId: Id, status: PeriodStatus, module: string, layerId: Id, lockHolderId: Id | undefined, lockEpoch: number | undefined): string | undefined {
+    const key = statusKey(entityId, periodId, module, layerId);
+    if (lockEpoch === undefined || !this.statuses.has(key)) return undefined;
+    const before = this.lockEpochs.get(key) ?? 0;
+    if (lockEpoch < before) return "LOCK_EPOCH: a period's lock epoch never goes down";
+    const changed = this.statuses.get(key) !== status || this.lockHolders.get(key) !== (lockHolderId || undefined);
+    if (changed && lockEpoch <= before) return "LOCK_EPOCH: a change of a period's status or lock holder starts a new lock epoch";
+    return undefined;
+  }
   addReopenRequest(r: ReopenRequest): this { this.reopenRequests.set(r.id, r); return this; }
   addParty(p: Party): this { this.partyMap.set(p.id, p); return this; }
   addItem(i: Item): this { this.itemMap.set(i.id, i); return this; }
   addRate(r: Rate): this { this.rates.push(r); return this; }
+  /** Loads a tax code. Rate text is normalized here, so rows stored in an older form read like new ones (LED-9). */
   addTaxCode(code: string, setup?: Omit<TaxCode, "code" | "version"> & { version?: number }): this {
-    this.taxCodes.set(code, { code, name: setup?.name ?? code, kind: setup?.kind ?? (code === "EXEMPT" ? "exempt" : "out_of_scope"), components: setup?.components ?? [], version: setup?.version ?? 1 });
+    this.taxCodes.set(code, { code, name: setup?.name ?? code, kind: setup?.kind ?? (code === "EXEMPT" ? "exempt" : "out_of_scope"), components: normalizeTaxComponents(setup?.components ?? []), version: setup?.version ?? 1 });
     return this;
   }
 
@@ -146,6 +181,9 @@ export class InMemoryLedgerStore implements LedgerStore {
   }
   periodLockHolder(entityId: Id, periodId: Id, module: string, layerId: Id): Id | undefined {
     return this.lockHolders.get(statusKey(entityId, periodId, module, layerId));
+  }
+  periodLockEpoch(entityId: Id, periodId: Id, module: string, layerId: Id): number {
+    return this.lockEpochs.get(statusKey(entityId, periodId, module, layerId)) ?? 0;
   }
   reopenRequest(id: Id): ReopenRequest | undefined { return this.reopenRequests.get(id); }
   party(id: Id): Party | undefined { return this.partyMap.get(id); }
@@ -252,14 +290,14 @@ export class InMemoryLedgerStore implements LedgerStore {
 
   // ---- commit ----
 
-  async commit<T>(_plan: CommitPlan, work: (tx: CommitTx) => T): Promise<T> {
+  async commit<T>(plan: CommitPlan, work: (tx: CommitTx) => T): Promise<T> {
     // One commit at a time, like holding every chain lock (simplest safe model).
-    const run = this.commitQueue.then(() => this.runCommit(work));
+    const run = this.commitQueue.then(() => this.runCommit(plan, work));
     this.commitQueue = run.catch(() => undefined);
     return run;
   }
 
-  private runCommit<T>(work: (tx: CommitTx) => T): T {
+  private runCommit<T>(plan: CommitPlan, work: (tx: CommitTx) => T): T {
     const staged = {
       postings: new Map<string, PostingRecord>(),
       journals: [] as PostedJournal[],
@@ -287,14 +325,43 @@ export class InMemoryLedgerStore implements LedgerStore {
       staged.totals.set(id, { tx: t.tx + tx, functional: t.functional + functional });
     };
     const store = this;
+    // Strict mode: what the plan lists, plus what this commit itself wrote.
+    const listed = {
+      keys: new Set(plan.keys.map((k) => `${k.keyScope}\u0000${k.key}`)),
+      entities: new Set(plan.entityIds),
+      journals: new Set(plan.journalIds),
+      audit: new Set((plan.auditScopes ?? []).map((x) => x ?? "")),
+      command: plan.commandKey ? `${plan.commandKey.keyScope}\u0000${plan.commandKey.key}` : undefined,
+      documents: new Set(plan.documentIds ?? []),
+      numberKeys: new Set(plan.numberKeys ?? []),
+      openItems: new Set(plan.openItemIds ?? []),
+      settlements: new Set(plan.settlementIds ?? []),
+      taxEntries: new Set(plan.taxEntryIds ?? []),
+      taxReturns: new Set(plan.taxReturnIds ?? []),
+    };
+    const need = (ok: boolean, what: string): void => {
+      if (store.strict && !ok) throw new Error(`Not in the commit plan: ${what}`);
+    };
     const tx: CommitTx = Object.assign(Object.create(this) as InMemoryLedgerStore, {
       findPosting(keyScope: string, key: string) {
+        need(listed.keys.has(`${keyScope}\u0000${key}`), `request key ${key}`);
         return staged.postings.get(`${keyScope}\u0000${key}`) ?? store.findPosting(keyScope, key);
       },
-      chainHead(entityId: Id) { return staged.heads.get(entityId) ?? store.chainHead(entityId); },
-      isReversed(id: Id) { return staged.reversed.has(id) || store.isReversed(id); },
-      journal(id: Id) { return staged.journals.find((j) => j.id === id) ?? store.journal(id); },
+      chainHead(entityId: Id) {
+        need(listed.entities.has(entityId), `entity chain ${entityId}`);
+        return staged.heads.get(entityId) ?? store.chainHead(entityId);
+      },
+      isReversed(id: Id) {
+        need(listed.journals.has(id) || staged.reversed.has(id), `journal ${id}`);
+        return staged.reversed.has(id) || store.isReversed(id);
+      },
+      journal(id: Id) {
+        const own = staged.journals.find((j) => j.id === id);
+        need(own !== undefined || listed.journals.has(id), `journal ${id}`);
+        return own ?? store.journal(id);
+      },
       findProposalByKey(keyScope: string, key: string) {
+        need(listed.keys.has(`${keyScope}\u0000${key}`), `request key ${key}`);
         for (const p of staged.proposals.values()) {
           if (p.keyScope === keyScope && p.key === key && (p.status === "waiting" || p.status === "posted")) return p;
         }
@@ -325,9 +392,13 @@ export class InMemoryLedgerStore implements LedgerStore {
       storeText(digest: string, salt: string, body: string) { staged.texts.set(digest, { salt, body }); },
       saveProposal(p: Proposal) { staged.proposals.set(p.id, structuredClone(p)); },
       findCommand(keyScope: string, key: string) {
+        need(listed.command === `${keyScope}\u0000${key}`, `command key ${key}`);
         return staged.audit.find((a) => a.keyScope === keyScope && a.key === key) ?? store.findCommand(keyScope, key);
       },
-      auditHead(scope: Id | undefined) { return staged.auditHeads.get(scope ?? "") ?? store.auditHead(scope); },
+      auditHead(scope: Id | undefined) {
+        need(listed.audit.has(scope ?? ""), `audit chain ${scope ?? "of the organization"}`);
+        return staged.auditHeads.get(scope ?? "") ?? store.auditHead(scope);
+      },
       appendAudit(a: AuditEntry) {
         const head = this.auditHead(a.scopeEntityId);
         if (a.sequenceNo !== head.sequenceNo + 1 || a.prevHash !== head.hash) {
@@ -337,28 +408,52 @@ export class InMemoryLedgerStore implements LedgerStore {
         staged.audit.push(deepFreeze(structuredClone(a)));
         staged.auditHeads.set(a.scopeEntityId ?? "", { sequenceNo: a.sequenceNo, hash: a.hash });
       },
-      applySetup(change: SetupChange) { staged.setup.push(structuredClone(change)); },
-      documentState(id: Id) { return staged.docStates.get(id) ?? store.docStates.get(id); },
-      setDocumentState(state: DocumentState) { staged.docStates.set(state.id, structuredClone(state)); },
+      applySetup(change: SetupChange) {
+        if (change.kind === "periodStatus") {
+          // Refused here, before anything is kept, as the database refuses the row.
+          const problem = store.lockEpochProblem(change.entityId, change.periodId, change.status, change.module, change.layerId, change.lockHolderId, change.lockEpoch);
+          if (problem) throw new Error(problem);
+        }
+        staged.setup.push(structuredClone(change));
+      },
+      documentState(id: Id) {
+        need(listed.documents.has(id), `document ${id}`);
+        return staged.docStates.get(id) ?? store.docStates.get(id);
+      },
+      setDocumentState(state: DocumentState) {
+        need(listed.documents.has(state.id), `document ${state.id}`);
+        staged.docStates.set(state.id, structuredClone(state)); },
       addTaxEntry(entry: TaxEntry) {
         if (staged.taxEntries.some((x) => x.id === entry.id) || store.taxEntryList.some((x) => x.id === entry.id)) throw new Error(`Unique violation: tax entry ${entry.id}`);
         staged.taxEntries.push(deepFreeze(structuredClone(entry)));
       },
       filedIn(entryId: Id) {
+        need(listed.taxEntries.has(entryId) || staged.taxEntries.some((e) => e.id === entryId), `tax entry ${entryId}`);
         for (const r of staged.returns.values()) if (r.entryIds.includes(entryId)) return r.id;
         return store.filed.get(entryId);
       },
       reportedTo(entryId: Id) {
+        need(listed.taxEntries.has(entryId) || staged.taxEntries.some((e) => e.id === entryId), `tax entry ${entryId}`);
         const out = new Set(store.reportedTo(entryId));
         for (const x of staged.reported) if (x.entryId === entryId) out.add(x.authority);
         return out;
       },
-      taxEntryExists(entryId: Id) { return staged.taxEntries.some((e) => e.id === entryId) || store.taxEntryExists(entryId); },
-      taxEntryEntity(entryId: Id) { return (staged.taxEntries.find((e) => e.id === entryId) ?? store.taxEntryList.find((e) => e.id === entryId))?.entityId; },
-      taxReturn(id: Id) { return staged.returns.get(id) ?? store.taxReturns.get(id); },
+      taxEntryExists(entryId: Id) {
+        if (staged.taxEntries.some((e) => e.id === entryId)) return true;
+        need(listed.taxEntries.has(entryId), `tax entry ${entryId}`);
+        return store.taxEntryExists(entryId);
+      },
+      taxEntryEntity(entryId: Id) {
+        need(listed.taxEntries.has(entryId) || staged.taxEntries.some((e) => e.id === entryId), `tax entry ${entryId}`);
+        return (staged.taxEntries.find((e) => e.id === entryId) ?? store.taxEntryList.find((e) => e.id === entryId))?.entityId;
+      },
+      taxReturn(id: Id) {
+        need(listed.taxReturns.has(id) || staged.returns.has(id), `tax return ${id}`);
+        return staged.returns.get(id) ?? store.taxReturns.get(id);
+      },
       addTaxReturn(r: TaxReturn) {
         if (this.taxReturn(r.id)) throw new Error(`Unique violation: tax return ${r.id}`);
-        for (const e of r.entryIds) if (this.filedIn(e)) throw new Error(`Unique violation: tax entry ${e} already filed`);
+        for (const e of r.entryIds) if (this.filedIn(e)) throw new Error(`Unique violation: tax entry already filed: ${e}`);
         // One row per entry and authority, as the database's unique key: only the authorities that haven't had it.
         const rows = (r.reportedEntryIds ?? []).flatMap((e) => r.authorities.filter((a) => !this.reportedTo(e).has(a)).map((authority) => ({ entryId: e, authority })));
         if ((r.reportedEntryIds ?? []).some((e) => !rows.some((x) => x.entryId === e))) throw new Error("Unique violation: tax entry already reported to every authority");
@@ -371,32 +466,58 @@ export class InMemoryLedgerStore implements LedgerStore {
         staged.returns.set(id, { ...structuredClone(r), status: "paid", remittancePostingId: postingId });
       },
       saveDocumentVersion(id: Id, version: number, payload: unknown) {
+        need(listed.documents.has(id), `document ${id}`);
         const k = `${id}#${version}`;
         if (staged.versions.has(k) || store.docVersions.has(k)) throw new Error(`Unique violation: document version ${k}`);
         staged.versions.set(k, structuredClone(payload));
       },
       allocateNumber(entityId: Id, key: string) {
+        // A sequence is locked per listed document's entity and listed number key.
+        need(listed.numberKeys.has(key) && [...listed.documents].some((d) => (staged.docStates.get(d) ?? store.docStates.get(d))?.entityId === entityId),
+          `number sequence ${key}`);
         const k = `${entityId}|${key}`;
         const n = (staged.sequences.get(k) ?? store.sequences.get(k) ?? 0) + 1;
         staged.sequences.set(k, n);
         return n;
       },
-      openItem(id: Id) { return staged.openItems.get(id) ?? store.openItemById(id); },
+      openItem(id: Id) {
+        const own = staged.openItems.get(id);
+        need(own !== undefined || listed.openItems.has(id), `open item ${id}`);
+        return own ?? store.openItemById(id);
+      },
       setItemDueDate(change: ItemDueDate) {
+        // As in Postgres: the item is loaded, and its document locked, for this commit.
+        const item = this.openItem(change.itemId);
+        need(item?.documentId !== undefined && listed.documents.has(item.documentId), `document of open item ${change.itemId}`);
         const taken = (c: ItemDueDate) => c.itemId === change.itemId && c.documentVersion === change.documentVersion;
         if (staged.dueDates.some(taken) || store.dueDateChanges(change.itemId).some(taken)) throw new Error(`Unique violation: due date of ${change.itemId} at version ${change.documentVersion}`);
         staged.dueDates.push({ ...change });
       },
       addOpenItem(item: OpenItem) {
-        if (this.openItem(item.id)) throw new Error(`Unique violation: open item ${item.id}`);
+        // The unique key on the table, whatever the plan lists.
+        if (staged.openItems.has(item.id) || store.openItemMap.has(item.id)) throw new Error(`Unique violation: open item ${item.id}`);
         staged.openItems.set(item.id, structuredClone(item));
       },
-      itemBalance(id: Id) { return { ...(staged.totals.get(id) ?? store.itemBalance(id)) }; },
-      itemOpening(id: Id) { return staged.openings.get(id) ?? store.itemOpening(id); },
-      settlement(id: Id) { return staged.settlements.find((x) => x.id === id) ?? store.settlement(id); },
-      isReleased(id: Id) { return staged.settlements.some((x) => x.releasesSettlementId === id) || store.isReleased(id); },
+      itemBalance(id: Id) {
+        need(listed.openItems.has(id), `open item ${id}`);
+        return { ...(staged.totals.get(id) ?? store.itemBalance(id)) };
+      },
+      itemOpening(id: Id) {
+        need(listed.openItems.has(id), `open item ${id}`);
+        return staged.openings.get(id) ?? store.itemOpening(id);
+      },
+      settlement(id: Id) {
+        const own = staged.settlements.find((x) => x.id === id);
+        need(own !== undefined || listed.settlements.has(id), `settlement ${id}`);
+        return own ?? store.settlement(id);
+      },
+      isReleased(id: Id) {
+        need(listed.settlements.has(id) || staged.settlements.some((x) => x.releasesSettlementId === id), `settlement ${id}`);
+        return staged.settlements.some((x) => x.releasesSettlementId === id) || store.isReleased(id);
+      },
       addSettlement(st: Settlement) {
-        if (this.settlement(st.id)) throw new Error(`Unique violation: settlement ${st.id}`);
+        // The unique key on the table, whatever the plan lists.
+        if (staged.settlements.some((x) => x.id === st.id) || store.settlementMap.has(st.id)) throw new Error(`Unique violation: settlement ${st.id}`);
         if (st.releasesSettlementId && this.isReleased(st.releasesSettlementId)) throw new Error("Unique violation: settlement already released");
         staged.settlements.push(deepFreeze(structuredClone(st)));
         bump(st.debitItemId, -st.amount, -st.functionalAmount);
@@ -450,7 +571,7 @@ export class InMemoryLedgerStore implements LedgerStore {
       case "accountCode": this.codes.set(c.code, c.accountId); break;
       case "dimension": this.dims.set(c.dimension.id, c.dimension); break;
       case "dimensionValue": this.dimValues.set(c.value.id, c.value); break;
-      case "periodStatus": this.setPeriodStatus(c.entityId, c.periodId, c.status, c.module, c.layerId, c.lockHolderId); break;
+      case "periodStatus": this.setPeriodStatus(c.entityId, c.periodId, c.status, c.module, c.layerId, c.lockHolderId, c.lockEpoch); break;
       case "reopenRequest": this.addReopenRequest(c.request); break;
       case "rate": this.rates.push(c.rate); break;
       case "taxCode": this.taxCodes.set(c.code, c.taxCode ?? { code: c.code, name: c.name, kind: c.code === "EXEMPT" ? "exempt" : "out_of_scope", components: [], version: 1 }); break;

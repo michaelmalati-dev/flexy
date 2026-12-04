@@ -113,6 +113,15 @@ export class PgLedgerStore implements LedgerStore {
       const lockFn = plan.orgLock === "exclusive" ? "pg_advisory_xact_lock" : "pg_advisory_xact_lock_shared";
       await client.query(`select ${lockFn}(hashtextextended($1, 0))`, [`org:${this.orgId}`]);
 
+      // One request key names one outcome across postings and proposals
+      // (LED-12). They sit in two tables, so no one unique constraint covers
+      // both: hold each key for the commit instead. A second commit with the
+      // same key waits here, then reads what the first one stored. Keys are
+      // taken in order, and before the chains, so commits can't deadlock.
+      for (const k of [...new Set(plan.keys.map((x) => JSON.stringify([this.orgId, x.keyScope, x.key])))].sort()) {
+        await client.query("select pg_advisory_xact_lock(hashtextextended($1, 0))", [`key:${k}`]);
+      }
+
       // Lock the chains in entity-ID order so two postings can't deadlock.
       const heads = new Map<Id, ChainHead>();
       for (const entityId of [...plan.entityIds].sort()) {
@@ -287,7 +296,7 @@ export class PgLedgerStore implements LedgerStore {
         },
         openItem: (id: Id) => openItems.get(id),
         addOpenItem: (item: OpenItem) => {
-          if (openItems.has(item.id)) throw new Error("Unique violation: open item already exists");
+          if (openItems.has(item.id)) throw new Error("Unique violation: open item");
           openItems.set(item.id, item);
           writes.openItems.push(item);
         },
@@ -438,7 +447,12 @@ export class PgLedgerStore implements LedgerStore {
     } catch (e) {
       try { await client.query("rollback"); } catch { broken = true; }
       if (isPgError(e) && e.code === "23505") {
-        throw new Error(`Unique violation: ${e.constraint ?? e.message}`);
+        // A constraint with no name here guards the store's own promises (a chain
+        // sequence number, a journal hash, a document number). That isn't a
+        // duplicate the caller sent: raise it as it is.
+        const what = e.constraint ? UNIQUE_SUBJECTS[e.constraint] : undefined;
+        if (what === undefined) throw e;
+        throw new Error(`Unique violation: ${what}`, { cause: e });
       }
       throw e;
     } finally {
@@ -538,15 +552,15 @@ export async function loadSetup(c: SqlClient, orgId: Id): Promise<InMemoryLedger
     id: str(r.id), calendarId: str(r.calendar_id), fiscalYear: Number(r.fiscal_year), number: Number(r.period_number),
     kind: r.kind as never, start: str(r.start_date), end: str(r.end_date),
   })));
-  for (const r of await q("select entity_id, period_id, module, book_layer_id, status, lock_holder from period_status where org_id = $1")) {
-    s.setPeriodStatus(str(r.entity_id), str(r.period_id), r.status as never, str(r.module), str(r.book_layer_id), opt(r.lock_holder));
+  for (const r of await q("select entity_id, period_id, module, book_layer_id, status, lock_holder, lock_epoch from period_status where org_id = $1")) {
+    s.setPeriodStatus(str(r.entity_id), str(r.period_id), r.status as never, str(r.module), str(r.book_layer_id), opt(r.lock_holder), Number(r.lock_epoch));
   }
-  for (const r of await q(`select id, entity_id, period_id, module, book_layer_id, status, reason, requested_by, lock_holder_id, state, decided_by
+  for (const r of await q(`select id, entity_id, period_id, module, book_layer_id, status, reason, requested_by, lock_holder_id, lock_epoch, state, decided_by
                              from reopen_request where org_id = $1`)) {
     s.addReopenRequest({
       id: str(r.id), entityId: str(r.entity_id), periodId: str(r.period_id), module: str(r.module), layerId: str(r.book_layer_id),
       status: r.status as never, reason: str(r.reason), requestedBy: str(r.requested_by), lockHolderId: str(r.lock_holder_id),
-      state: r.state as never, decidedBy: opt(r.decided_by),
+      lockEpoch: Number(r.lock_epoch), state: r.state as never, decidedBy: opt(r.decided_by),
     });
   }
   for (const r of await q(`select from_currency, to_currency, rate_date::text, rate_type, rate::text, source
@@ -970,20 +984,20 @@ async function applySetup(c: SqlClient, orgId: Id, change: SetupChange): Promise
     }
     case "periodStatus":
       await c.query(
-        `insert into period_status (org_id, entity_id, period_id, module, book_layer_id, status, lock_holder)
-         values ($1, $2, $3, $4, $5, $6, $7)
+        `insert into period_status (org_id, entity_id, period_id, module, book_layer_id, status, lock_holder, lock_epoch)
+         values ($1, $2, $3, $4, $5, $6, $7, $8)
          on conflict (entity_id, period_id, module, book_layer_id)
-         do update set status = excluded.status, lock_holder = excluded.lock_holder, updated_at = now()`,
-        [orgId, change.entityId, change.periodId, change.module, change.layerId, change.status, change.lockHolderId ?? null]);
+         do update set status = excluded.status, lock_holder = excluded.lock_holder, lock_epoch = excluded.lock_epoch, updated_at = now()`,
+        [orgId, change.entityId, change.periodId, change.module, change.layerId, change.status, change.lockHolderId ?? null, change.lockEpoch]);
       return;
     case "reopenRequest": {
       const r = change.request;
       await own(c, "reopen_request", `insert into reopen_request (id, org_id, entity_id, period_id, module, book_layer_id, status, reason, requested_by,
-                                     lock_holder_id, state, decided_by)
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                                     lock_holder_id, state, decided_by, lock_epoch)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
          on conflict (id) do update set state = excluded.state, decided_by = excluded.decided_by, decided_at = now()
          where reopen_request.org_id = excluded.org_id`,
-        [r.id, orgId, r.entityId, r.periodId, r.module, r.layerId, r.status, r.reason, r.requestedBy, r.lockHolderId, r.state, r.decidedBy ?? null]);
+        [r.id, orgId, r.entityId, r.periodId, r.module, r.layerId, r.status, r.reason, r.requestedBy, r.lockHolderId, r.state, r.decidedBy ?? null, r.lockEpoch]);
       return;
     }
     case "rate":
@@ -1160,6 +1174,23 @@ function big(v: unknown): bigint {
 function stripUndefined<T extends object>(o: T): T {
   return Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined)) as T;
 }
+
+/** What each unique constraint guards, in the words LedgerStore.commit promises. */
+export const UNIQUE_SUBJECTS: Readonly<Record<string, string>> = {
+  posting_org_id_key_scope_request_key_key: "request key",
+  proposal_live_key: "request key",
+  journal_reverses_journal_id_key: "journal already reversed",
+  settlement_releases_settlement_id_key: "settlement already released",
+  settlement_pkey: "settlement",
+  tax_return_entry_pkey: "tax entry already filed",
+  tax_return_reported_pkey: "tax entry already reported",
+  tax_return_reported_org_id_entry_id_authority_key: "tax entry already reported",
+  tax_entry_pkey: "tax entry",
+  tax_return_pkey: "tax return",
+  document_version_pkey: "document version",
+  open_item_pkey: "open item",
+  audit_log_command_key: "command key",
+};
 
 function isPgError(e: unknown): e is Error & { code?: string; constraint?: string } {
   return e instanceof Error && "code" in e;

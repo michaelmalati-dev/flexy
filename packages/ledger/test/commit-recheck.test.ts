@@ -3,7 +3,7 @@
 // proposal, and the proposer is authorized again). CLS-1, AI-4, AI-6, CTL-4.
 
 import { describe, expect, it } from "vitest";
-import type { PostingResult } from "../src";
+import { approverProblems, type PostingResult, type Proposal } from "../src";
 import { BOT, CLERK, CONTROLLER, DEC, MICHAEL, US, post, setup, simple } from "./fixtures";
 
 function codes(r: PostingResult): string[] {
@@ -84,5 +84,61 @@ describe("principals rechecked under the locks (#55, from the #47 review)", () =
     interleave(store, () => store.addPrincipal({ id: CONTROLLER, kind: "app", name: "Controller app", roles: [] }));
     expect(codes(await engine.approve(p.proposalId, CONTROLLER))).toEqual(["APPROVER_NOT_PERSON"]);
     expect(store.allJournals()).toHaveLength(0);
+  });
+});
+
+describe("the approval role (CTL-4, #28 M3, #55)", () => {
+  async function proposed(principalId = BOT) {
+    const s = setup();
+    const p = await s.engine.submit(post("ai", [simple()], { principalId, mode: "propose" }));
+    if (p.status !== "proposed") throw new Error("expected proposed");
+    return { ...s, proposalId: p.proposalId };
+  }
+
+  it("refuses a person without approve_journals or admin, and lets either role release", async () => {
+    const { store, engine, proposalId } = await proposed();
+    expect(codes(await engine.approve(proposalId, CLERK))).toEqual(["NOT_AUTHORIZED"]);
+    expect(store.allJournals()).toHaveLength(0);
+    expect((await engine.approve(proposalId, CONTROLLER)).status).toBe("posted"); // approve_journals
+
+    const second = await proposed();
+    second.store.addPrincipal({ id: "p-admin", kind: "person", name: "Second admin", roles: ["admin"] });
+    expect((await second.engine.approve(second.proposalId, "p-admin")).status).toBe("posted");
+  });
+
+  it("refuses a person's approval of their own proposal, whatever their roles", async () => {
+    const { store, engine, proposalId } = await proposed(CONTROLLER);
+    expect(codes(await engine.approve(proposalId, CONTROLLER))).toEqual(["SELF_APPROVAL"]);
+    expect(store.allJournals()).toHaveLength(0);
+    store.addPrincipal({ id: "p-second", kind: "person", name: "Second approver", roles: ["approve_journals"] });
+    expect((await engine.approve(proposalId, "p-second")).status).toBe("posted");
+  });
+
+  it("refuses when the approver loses the role after the release was validated", async () => {
+    const { store, engine, proposalId } = await proposed();
+    interleave(store, () => store.addPrincipal({ id: CONTROLLER, kind: "person", name: "Controller", roles: [] }));
+    expect(codes(await engine.approve(proposalId, CONTROLLER))).toEqual(["NOT_AUTHORIZED"]);
+    expect(store.allJournals()).toHaveLength(0);
+  });
+
+  it("checks self-approval again under the locks: the approver became the agent's owner", async () => {
+    const { store, engine, proposalId } = await proposed();
+    interleave(store, () => store.addPrincipal({ id: BOT, kind: "ai_agent", name: "Categorizer", ownerPrincipalId: CONTROLLER, roles: [] }));
+    expect(codes(await engine.approve(proposalId, CONTROLLER))).toEqual(["SELF_APPROVAL"]);
+    expect(store.allJournals()).toHaveLength(0);
+  });
+
+  it("gives the same codes under the locks as at approval time", async () => {
+    const { store, engine, proposalId } = await proposed();
+    interleave(store, () => store.addPrincipal({ id: CONTROLLER, kind: "ai_agent", name: "Controller bot", ownerPrincipalId: CLERK, roles: ["approve_journals"] }));
+    expect(codes(await engine.approve(proposalId, CONTROLLER))).toEqual(["AI_PROPOSE_ONLY"]);
+    expect(store.allJournals()).toHaveLength(0);
+    // The shared check, asked about someone who no longer exists.
+    const proposal = { proposedBy: BOT } as Proposal;
+    expect(approverProblems(store, proposal, "p-gone").map((e) => e.code)).toEqual(["PRINCIPAL_UNKNOWN"]);
+    expect(approverProblems(store, proposal, MICHAEL).map((e) => e.code)).toEqual(["SELF_APPROVAL"]);
+    expect(approverProblems(store, proposal, CLERK).map((e) => e.code)).toEqual(["NOT_AUTHORIZED"]);
+    store.addPrincipal({ id: "p-second", kind: "person", name: "Second approver", roles: ["approve_journals"] });
+    expect(approverProblems(store, proposal, "p-second")).toEqual([]);
   });
 });

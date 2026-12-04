@@ -186,8 +186,9 @@ export class DocumentService {
     const plan = postingPlan(s, r, v);
     if ("errors" in plan) return { status: "refused", errors: plan.errors };
 
+    // A person's approval returns an AI agent's proposal waiting under the key (Michael, Dec 3): the person wins.
     const result = await this.submitEvent(r, {
-      mode: "post", key: `doc:${documentId}:${r.eventCount}:approve`, keyScope: "natural", principalId,
+      mode: "post", key: `doc:${documentId}:${r.eventCount}:approve`, keyScope: "natural", returnAgentProposal: true, principalId,
       intentHash: eventIntent("approve", documentId, version, principalId),
       source: { type: `document.${r.kind}.${r.direction}`, id: documentId, version },
       module: r.kind === "cash" || r.kind === "transfer" ? "bank" : r.direction === "sales" ? "receivables" : "payables",
@@ -291,8 +292,9 @@ export class DocumentService {
         }
       }
     }
+    // A person's unapprove or void returns an AI agent's proposal waiting under the key: the person wins.
     const result = await this.submitEvent(r, {
-      mode: "post", key: `doc:${documentId}:${r.eventCount}:${event}`, keyScope: "natural", principalId,
+      mode: "post", key: `doc:${documentId}:${r.eventCount}:${event}`, keyScope: "natural", returnAgentProposal: true, principalId,
       intentHash: eventIntent(event, documentId, version, principalId),
       source: { type: `document.${r.kind}.${r.direction}`, id: documentId, version },
       module: r.kind === "cash" || r.kind === "transfer" ? "bank" : r.direction === "sales" ? "receivables" : "payables",
