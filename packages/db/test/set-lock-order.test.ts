@@ -6,14 +6,15 @@
 
 import { afterAll, describe, expect, it } from "vitest";
 import { randomUUID } from "node:crypto";
-import { checkInvariants, PostingEngine, verifyChains, type PostingResult } from "@flexy/ledger";
+import { checkInvariants, dimensionSetId, PostingEngine, verifyChains, type PostingResult } from "@flexy/ledger";
 import { PgLedgerStore, type SqlClient, type SqlPool } from "../src";
 import { DATABASE_URL, newOrg, scratchDatabase, type Org } from "./support";
 
 /**
  * A pool that holds each transaction just after its first dimension-set
  * insert until `parties` transactions have got that far (or a moment has
- * passed), so the overlap is forced rather than hoped for.
+ * passed), so the overlap is forced rather than hoped for. The gate opens
+ * once and stays open: build a new pool for each overlap to force.
  */
 function meetAfterFirstSetInsert(pool: SqlPool, parties: number): SqlPool {
   let arrived = 0;
@@ -56,6 +57,40 @@ function post(engine: PostingEngine, o: Org, key: string, entityId: string, valu
   });
 }
 
+/**
+ * A posting of several journals in one entity. Each journal is a pair of
+ * department values: rent on the first, cash on the second. Every line names
+ * a value, so no line uses the empty set.
+ */
+function postJournals(engine: PostingEngine, o: Org, key: string, entityId: string, journals: [string, string][]): Promise<PostingResult> {
+  return engine.submit({
+    mode: "post", key, principalId: o.ids.michael!, source: { type: "manual_journal" },
+    journals: journals.map(([debit, credit]) => ({
+      entityId, effectiveDate: "2026-12-03",
+      lines: [
+        { accountId: o.ids.rent!, amount: 500n, dimensions: { [o.ids.dept!]: debit } },
+        { accountId: o.ids.cash!, amount: -500n, dimensions: { [o.ids.dept!]: credit } },
+      ],
+    })),
+  });
+}
+
+/** Makes `count` new department values, so the sets that use them are new too. */
+async function newValues(o: Org, prefix: string, count: number): Promise<string[]> {
+  const ids: string[] = [];
+  for (let n = 0; n < count; n++) {
+    const id = randomUUID();
+    const code = `${prefix}${n}`;
+    const r = await o.commands.execute({
+      key: `value-${code}`, principalId: o.ids.michael!,
+      command: { type: "dimensionValue.create", value: { id, dimensionId: o.ids.dept!, code, name: code, activeFrom: "1900-01-01", acceptsPostings: true } },
+    });
+    expect(r.status).toBe("done");
+    ids.push(id);
+  }
+  return ids;
+}
+
 if (!DATABASE_URL) {
   describe("Dimension-set lock order", () => {
     it("is skipped: set DATABASE_URL to run it", () => {});
@@ -89,18 +124,12 @@ if (!DATABASE_URL) {
 
     it("round after round of brand-new sets, taken in opposite orders, all post", async () => {
       const o = await newOrg(db.pool);
-      const engine = new PostingEngine(new PgLedgerStore(meetAfterFirstSetInsert(db.pool, 2), o.orgId));
       // Each round makes two new department values, so both sets are new every time.
       for (let round = 0; round < 3; round++) {
-        const a = randomUUID();
-        const b = randomUUID();
-        for (const [id, code] of [[a, `A${round}`], [b, `B${round}`]] as const) {
-          const r = await o.commands.execute({
-            key: `value-${code}`, principalId: o.ids.michael!,
-            command: { type: "dimensionValue.create", value: { id, dimensionId: o.ids.dept!, code, name: code, activeFrom: "1900-01-01", acceptsPostings: true } },
-          });
-          expect(r.status).toBe("done");
-        }
+        const [a, b] = (await newValues(o, `R${round}`, 2)) as [string, string];
+        // A new gate every round. A gate stays open once both have passed it,
+        // so one shared gate would force only the first round.
+        const engine = new PostingEngine(new PgLedgerStore(meetAfterFirstSetInsert(db.pool, 2), o.orgId));
         const results = await Promise.allSettled([
           post(engine, o, `us-${round}`, o.ids.us!, [a, b]),
           post(engine, o, `uk-${round}`, o.ids.uk!, [b, a]),
@@ -108,6 +137,31 @@ if (!DATABASE_URL) {
         expect(results.map((r) => (r.status === "fulfilled" ? r.value.status : String(r.reason)))).toEqual(["posted", "posted"]);
       }
       expect(checkInvariants(await o.store.reader())).toEqual([]);
+    });
+
+    it("two journals per posting whose sets interleave, taken in opposite orders, both post", async () => {
+      // The order must hold across the whole posting, not journal by journal.
+      // Sorted one journal at a time, US writes s1, s3, then s2, s4, and UK
+      // writes s2, s4, then s1, s3: each takes its first set and waits for the
+      // other's. Sorted across the posting, both write s1, s2, s3, s4.
+      const o = await newOrg(db.pool);
+      const setOf = (value: string) => dimensionSetId({ [o.ids.dept!]: value });
+      // Four values whose sets sort s1 < s2 < s3 < s4, the order the store writes them in.
+      const [s1, s2, s3, s4] = (await newValues(o, "S", 4)).sort((x, y) => (setOf(x) < setOf(y) ? -1 : 1)) as [string, string, string, string];
+
+      const engine = new PostingEngine(new PgLedgerStore(meetAfterFirstSetInsert(db.pool, 2), o.orgId));
+      const results = await Promise.allSettled([
+        // US: journal A on s1 and s3, journal B on s2 and s4.
+        postJournals(engine, o, "us", o.ids.us!, [[s1, s3], [s2, s4]]),
+        // UK: the same lines in the opposite order: journal A on s4 and s2, journal B on s3 and s1.
+        postJournals(engine, o, "uk", o.ids.uk!, [[s4, s2], [s3, s1]]),
+      ]);
+      expect(results.map((r) => (r.status === "fulfilled" ? r.value.status : String(r.reason)))).toEqual(["posted", "posted"]);
+
+      const reader = await o.store.reader();
+      expect(reader.allJournals().length).toBe(4);
+      expect(checkInvariants(reader)).toEqual([]);
+      expect(verifyChains(reader.allJournals()).ok).toBe(true);
     });
   });
 }
