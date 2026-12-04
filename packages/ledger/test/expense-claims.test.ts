@@ -54,7 +54,7 @@ describe("mileage rates are dated setup, kept through audited commands (DOC-15, 
       ["mileageRate", MICHAEL, { entityId: US, unit: "mi", currency: "USD", rate: "0.7", from: "2026-12-15", revision: 1 }],
       ["mileageRate", MICHAEL, { entityId: UK, unit: "km", currency: "GBP", rate: "0.28", from: "2026-04-06", revision: 1 }],
     ]);
-    expect(verifyAuditChains(store.allAuditEntries()).ok).toBe(true);
+    expect(verifyAuditChains(store.allAuditEntries(), store.auditChainHeads()).ok).toBe(true);
   });
 
   it("never changes a rate in force: a change is a new rate from a later date", async () => {
@@ -209,7 +209,7 @@ describe("the sign-in is recorded with its own command (S8)", () => {
     expect([entry.command, entry.principalId, entry.targetType, entry.targetId, entry.oldValue, entry.newValue]).toEqual([
       "party.setSignIn", "p-access", "party", ANN, { principalId: null, noSignIn: false }, { principalId: "p-ann", noSignIn: false },
     ]);
-    expect(verifyAuditChains(store.allAuditEntries()).ok).toBe(true);
+    expect(verifyAuditChains(store.allAuditEntries(), store.auditChainHeads()).ok).toBe(true);
     // Ann manages access, but can't unlink herself, mark herself "no login" or move the link; nor can her script.
     for (const change of [setSignIn({}), setSignIn({ noSignIn: true }), setSignIn({ principalId: "p-access" })]) {
       expect(codes(await cmd(change, "p-ann"))).toEqual(["SELF_APPROVAL"]);

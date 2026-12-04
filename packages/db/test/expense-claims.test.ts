@@ -132,12 +132,12 @@ if (!DATABASE_URL) {
         ["2027-01-01", 2, "0.725", "Typed 0.70 for 0.725"], ["2072-01-01", 1, "0.7", null], ["2072-01-01", 2, null, "Typed 2072 for 2027"],
       ]);
       expect(standingMileageRates(after.mileageRates(o.ids.us!)).map((r) => [r.from, r.rate])).toEqual([["2026-01-01", "0.655"], ["2026-12-15", "0.7"], ["2027-01-01", "0.725"]]);
-      const audit = await o.store.loadAuditEntries();
+      const { entries: audit, heads } = await o.store.loadAuditChains();
       expect(audit.filter((e) => e.command === "mileageRate.add").map((e) => e.newValue).slice(0, 2)).toEqual([
         { entityId: o.ids.us!, unit: "mi", currency: "USD", rate: "0.655", from: "2026-01-01", revision: 1 },
         { entityId: o.ids.us!, unit: "mi", currency: "USD", rate: "0.7", from: "2026-12-15", revision: 1 },
       ]);
-      expect(verifyAuditChains(audit).ok).toBe(true);
+      expect(verifyAuditChains(audit, heads).ok).toBe(true);
       const { rows } = await db.owner.query(
         "select valid_from::text, revision, rate::text, reason from mileage_rate where org_id = $1 order by valid_from, revision", [o.orgId]);
       expect(rows).toEqual([
@@ -154,7 +154,8 @@ if (!DATABASE_URL) {
         expect(codes(await c.run({ type: "mileageRate.withdraw", entityId: o.ids.us!, unit: "mi", currency: "USD", from: "2027-01-01", reason }))).toEqual(["REASON_INVALID"]);
       }
       expect((await db.owner.query("select count(*)::int as n from mileage_rate where org_id = $1", [o.orgId])).rows).toEqual([{ n: 6 }]);
-      expect(verifyAuditChains(await o.store.loadAuditEntries()).ok).toBe(true);
+      const log = await o.store.loadAuditChains();
+      expect(verifyAuditChains(log.entries, log.heads).ok).toBe(true);
     });
 
     it("posts a claim to the cent, with its receipts and distance, and refuses its own employee's approval", async () => {
