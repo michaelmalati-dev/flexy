@@ -91,7 +91,7 @@ export class PgLedgerStore implements LedgerStore {
         reportingDebit: big(r.reporting_debit), reportingCredit: big(r.reporting_credit),
         quantity: big(r.quantity), lineCount: Number(r.line_count),
       }));
-      const sets = await loadDimensionSets(c, cache.map((r) => r.dimensionSetId));
+      const sets = await loadDimensionSets(c, this.orgId, cache.map((r) => r.dimensionSetId));
       return {
         allJournals: () => journals,
         balanceRows: () => cache,
@@ -473,7 +473,7 @@ export async function loadSetup(c: SqlClient, orgId: Id): Promise<InMemoryLedger
     s.addLayer({ id: str(r.id), code: str(r.code), kind: r.kind as never });
   }
   for (const r of await q(`select b.id, b.code, coalesce(json_agg(m.layer_id) filter (where m.layer_id is not null), '[]') as layers
-                             from book b left join book_layer_member m on m.book_id = b.id
+                             from book b left join book_layer_member m on m.org_id = b.org_id and m.book_id = b.id
                             where b.org_id = $1 group by b.id, b.code`)) {
     s.addBook({ id: str(r.id), code: str(r.code), layerIds: r.layers as string[] });
   }
@@ -487,14 +487,14 @@ export async function loadSetup(c: SqlClient, orgId: Id): Promise<InMemoryLedger
   }
   const rules = new Map<string, Record<string, "required" | "optional" | "not_allowed">>();
   for (const r of await q(`select r.account_id, r.dimension_id, r.rule from account_dimension_rule r
-                             join account a on a.id = r.account_id where a.org_id = $1 and r.entity_id is null`)) {
+                             join account a on a.org_id = r.org_id and a.id = r.account_id where r.org_id = $1 and r.entity_id is null`)) {
     const m = rules.get(str(r.account_id)) ?? {};
     m[str(r.dimension_id)] = r.rule as never;
     rules.set(str(r.account_id), m);
   }
   for (const r of await q(`select a.id, a.code, a.name, a.account_type, a.parent_id, a.control_subledger, a.fixed_currency,
                                   a.statistical, a.detail_type, a.active_from::text, a.active_to::text, a.locked_from::text, a.version,
-                                  (select json_agg(e.entity_id) from account_entity e where e.account_id = a.id) as entity_ids
+                                  (select json_agg(e.entity_id) from account_entity e where e.org_id = a.org_id and e.account_id = a.id) as entity_ids
                              from account a where a.org_id = $1`)) {
     s.addAccount({
       id: str(r.id), code: str(r.code), name: str(r.name), type: r.account_type as never,
@@ -639,13 +639,13 @@ async function reversedAmong(c: SqlClient, orgId: Id, ids: readonly Id[]): Promi
   return new Set(rows.map((r) => str(r.reverses_journal_id)));
 }
 
-async function loadDimensionSets(c: SqlClient, ids: readonly string[]): Promise<Map<string, Record<Id, Id>>> {
+async function loadDimensionSets(c: SqlClient, orgId: Id, ids: readonly string[]): Promise<Map<string, Record<Id, Id>>> {
   const sets = new Map<string, Record<Id, Id>>();
   const unique = [...new Set(ids)];
   for (const id of unique) sets.set(id, {});
   if (unique.length === 0) return sets;
   const { rows } = await c.query(
-    "select set_id, dimension_id, value_id from dimension_set_member where set_id = any($1::char(64)[])", [unique]);
+    "select set_id, dimension_id, value_id from dimension_set_member where org_id = $1 and set_id = any($2::char(64)[])", [orgId, unique]);
   for (const r of rows) sets.get(str(r.set_id))![str(r.dimension_id)] = str(r.value_id);
   return sets;
 }
@@ -667,7 +667,7 @@ export async function loadJournals(c: SqlClient, orgId: Id, ids: readonly Id[]):
             reporting_scale, reporting_amount, tax_code, quantity, quantity_scale, unit, description_digest, engine_line,
             subledger_kind, subledger_record_id
        from journal_line where org_id = $1 and journal_id = any($2::uuid[]) order by journal_id, line_no`, [orgId, ids]);
-  const sets = await loadDimensionSets(c, lineRows.map((r) => str(r.dimension_set_id)));
+  const sets = await loadDimensionSets(c, orgId, lineRows.map((r) => str(r.dimension_set_id)));
   const byJournal = new Map<Id, PostedLine[]>();
   const head = new Map(heads.map((h) => [str(h.id), h]));
   for (const r of lineRows) {
@@ -814,11 +814,12 @@ export async function loadSettlements(c: SqlClient, orgId: Id, where: string, pa
 
 async function insertJournal(c: SqlClient, orgId: Id, j: PostedJournal): Promise<void> {
   for (const l of j.lines) {
-    await c.query("insert into dimension_set (id, org_id) values ($1, $2) on conflict (id) do nothing", [l.dimensionSetId, orgId]);
+    // The set's ID is the same in every organization; each owns its own row (0020).
+    await c.query("insert into dimension_set (id, org_id) values ($1, $2) on conflict (org_id, id) do nothing", [l.dimensionSetId, orgId]);
     for (const [dimensionId, valueId] of Object.entries(l.dimensions)) {
       await c.query(
-        "insert into dimension_set_member (set_id, dimension_id, value_id) values ($1, $2, $3) on conflict do nothing",
-        [l.dimensionSetId, dimensionId, valueId]);
+        "insert into dimension_set_member (org_id, set_id, dimension_id, value_id) values ($1, $2, $3, $4) on conflict do nothing",
+        [orgId, l.dimensionSetId, dimensionId, valueId]);
     }
   }
   await c.query(
@@ -907,13 +908,13 @@ async function applySetup(c: SqlClient, orgId: Id, change: SetupChange): Promise
          where account.org_id = excluded.org_id`,
         [a.id, orgId, a.code, a.name, a.type, a.detailType ?? null, a.parentId ?? null, a.controlSubledger ?? null,
          a.fixedCurrency ?? null, a.statistical, a.activeFrom, a.activeTo ?? null, a.lockedFrom ?? null, a.version]);
-      await c.query("delete from account_entity where account_id = $1", [a.id]);
+      await c.query("delete from account_entity where org_id = $1 and account_id = $2", [orgId, a.id]);
       for (const e of a.entityIds ?? []) {
-        await c.query("insert into account_entity (account_id, entity_id) values ($1, $2)", [a.id, e]);
+        await c.query("insert into account_entity (org_id, account_id, entity_id) values ($1, $2, $3)", [orgId, a.id, e]);
       }
-      await c.query("delete from account_dimension_rule where account_id = $1 and entity_id is null", [a.id]);
+      await c.query("delete from account_dimension_rule where org_id = $1 and account_id = $2 and entity_id is null", [orgId, a.id]);
       for (const [dimensionId, rule] of Object.entries(a.dimensionRules)) {
-        await c.query("insert into account_dimension_rule (account_id, dimension_id, rule) values ($1, $2, $3)", [a.id, dimensionId, rule]);
+        await c.query("insert into account_dimension_rule (org_id, account_id, dimension_id, rule) values ($1, $2, $3, $4)", [orgId, a.id, dimensionId, rule]);
       }
       return;
     }
@@ -1002,7 +1003,7 @@ async function applySetup(c: SqlClient, orgId: Id, change: SetupChange): Promise
     case "book":
       await c.query("insert into book (id, org_id, code, name) values ($1, $2, $3, $3)", [change.book.id, orgId, change.book.code]);
       for (const layerId of change.book.layerIds) {
-        await c.query("insert into book_layer_member (book_id, layer_id) values ($1, $2)", [change.book.id, layerId]);
+        await c.query("insert into book_layer_member (org_id, book_id, layer_id) values ($1, $2, $3)", [orgId, change.book.id, layerId]);
       }
       return;
     case "party": {
@@ -1012,7 +1013,7 @@ async function applySetup(c: SqlClient, orgId: Id, change: SetupChange): Promise
            parent_id = excluded.parent_id, archived = excluded.archived, version = excluded.version
          where party.org_id = excluded.org_id`,
         [p.id, orgId, p.name, p.taxId ?? null, p.email ?? null, p.parentId ?? null, p.archived, p.version]);
-      await c.query("delete from party_role where party_id = $1", [p.id]);
+      await c.query("delete from party_role where org_id = $1 and party_id = $2", [orgId, p.id]);
       for (const r of p.roles) {
         await c.query(
           `insert into party_role (party_id, org_id, role, control_account_id, terms_days, currency, default_account_id,
