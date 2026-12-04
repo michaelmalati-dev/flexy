@@ -15,7 +15,7 @@ import {
 import { asDraft } from "./service";
 import { derivedUuid } from "./ids";
 import type { DocumentStore } from "./store";
-import { reversingEntries } from "./tax";
+import { reversingEntries, withFunctionalBases } from "./tax";
 import type { Working } from "./payments";
 
 /** Settlement types that make tax due: money, netting and deposits, not discounts, write-offs or credit notes. */
@@ -141,7 +141,8 @@ export async function undoSettlementPostings(
       }
       const own: TaxEntry[] = [];
       for (const d of docs) own.push(...(await store.taxEntriesFor(d)).filter((e) => e.journalId === tj.id));
-      taxEntries.push(...reversingEntries(own.map(asDraft), journals.length, `release:${st.id}`).map((e) => ({ ...e, id: derivedUuid(e.id) })));
+      const withBases = await withFunctionalBases(store, await store.setup(), own);
+      taxEntries.push(...reversingEntries(withBases.map(asDraft), journals.length, `release:${st.id}`).map((e) => ({ ...e, id: derivedUuid(e.id) })));
       journals.push(reversalDraft(tj, laterOf(date, tj.effectiveDate)));
     }
   }

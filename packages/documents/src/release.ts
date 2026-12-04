@@ -14,7 +14,7 @@ import {
 import { derivedUuid } from "./ids";
 import { asDraft } from "./service";
 import type { DocumentStore } from "./store";
-import { reversingEntries } from "./tax";
+import { reversingEntries, withFunctionalBases } from "./tax";
 import { undoSettlementPostings } from "./tax-due";
 
 /** Item kinds that exist only to be settled against one document: their journal is undone with their settlement. */
@@ -99,7 +99,9 @@ export async function undoPostedItem(
   if (st.type !== "write_off") return;
   const documentId = pairItems.find((b) => b.item.id !== posted.item.id)?.item.documentId;
   if (!documentId) return;
-  const entries = (await store.taxEntriesFor(documentId)).filter((e) => e.journalId !== undefined && e.journalId !== st.taxJournalId);
+  // With their functional bases, so a row from before 0024 comes off at what it stood at (#36 M5).
+  const entries = await withFunctionalBases(store, await store.setup(),
+    (await store.taxEntriesFor(documentId)).filter((e) => e.journalId !== undefined && e.journalId !== st.taxJournalId));
   const seen = new Map<Id, PostedJournal | undefined>();
   for (const e of entries) if (!seen.has(e.journalId!)) seen.set(e.journalId!, await store.loadJournal(e.journalId!));
   for (const j of seen.values()) {

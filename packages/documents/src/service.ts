@@ -14,7 +14,7 @@ import {
 } from "./model";
 import { expectedStateOf, type DocumentStore, type OpenItemBalance } from "./store";
 import { prepareCorrection, type CorrectionKind } from "./corrections";
-import { reversingEntries, taxLines, untaxedReversals } from "./tax";
+import { reversingEntries, taxLines, untaxedReversals, withFunctionalBases } from "./tax";
 import { activeSettlements, firstOpenDay, releaseAll } from "./release";
 import { canonicalDecimal, formatMinor, toMinor } from "./payments";
 import { derivedUuid } from "./ids";
@@ -267,14 +267,15 @@ export class DocumentService {
     }
     const journals = [];
     const taxEntries: TaxEntryDraft[] = [];
+    const prior = await withFunctionalBases(this.store, await this.store.setup(), await this.store.taxEntriesFor(r.id));
     for (const id of r.journalIds) {
       const j = await this.store.loadJournal(id);
       if (!j) continue;
-      const own = (await this.store.taxEntriesFor(r.id)).filter((e) => e.journalId === id);
+      const own = prior.filter((e) => e.journalId === id);
       taxEntries.push(...reversingEntries(own.map(asDraft), journals.length, `${r.id}:${r.eventCount}:${event}`).map((e) => ({ ...e, id: derivedUuid(e.id) })));
       journals.push(reversalDraft(j));
     }
-    taxEntries.push(...untaxedReversals(await this.store.taxEntriesFor(r.id), `${r.id}:${r.eventCount}:${event}`));
+    taxEntries.push(...untaxedReversals(prior, `${r.id}:${r.eventCount}:${event}`));
     const module = r.kind === "cash" || r.kind === "transfer" ? "bank" : r.direction === "sales" ? "receivables" : "payables";
     // Void is final, so it releases every settlement still applied, in this commit (DOC-3), by the
     // same path as a release: the money goes back to its own item as a credit with the party, and
