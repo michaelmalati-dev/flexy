@@ -5,7 +5,7 @@ import type {
   Account, AuditEntry, Book, DocumentState, ItemBalance, ItemDueDate, OpenItem, Settlement, TaxCode, TaxEntry, TaxReturn, BookLayer, Currency, Dimension, DimensionValue, Entity, FiscalCalendar, FiscalPeriod, Id, IsoDate,
   Item, Organization, Party, PeriodStatus, PostedJournal, PostingRecord, Principal, Proposal, Rate, ReopenRequest, RevaluationJob, RevaluationRun, RevaluationScope, SetupChange,
 } from "./model";
-import { inTaxEntryScope, taxEntryScopeKey as scopeKey, type BalanceRow, type ChainHead, type CommitPlan, type CommitTx, type LedgerSetup, type LedgerStore, type RevaluationRead, type TaxEntryScope } from "./store";
+import { inTaxEntryScope, taxEntryScopeKey as scopeKey, type AuditChainHead, type BalanceRow, type ChainHead, type CommitPlan, type CommitTx, type EntityChainHead, type LedgerSetup, type LedgerStore, type RevaluationRead, type TaxEntryScope } from "./store";
 
 /**
  * An in-memory store for tests and for the engine's property tests. It
@@ -267,6 +267,8 @@ export class InMemoryLedgerStore implements LedgerStore {
   isReversed(journalId: Id): boolean { return this.reversed.has(journalId); }
   allJournals(): readonly PostedJournal[] { return this.journalOrder.map((id) => this.journals.get(id)!); }
   chainHead(entityId: Id): ChainHead { return this.heads.get(entityId) ?? { sequenceNo: 0, hash: ZERO_HASH }; }
+  /** Every entity chain's head, for the verifier (LED-2). */
+  chainHeads(): readonly EntityChainHead[] { return [...this.heads].map(([entityId, h]) => ({ entityId, ...h })); }
   findCommand(keyScope: string, key: string): AuditEntry | undefined {
     return this.audit.find((a) => a.keyScope === keyScope && a.key === key);
   }
@@ -274,6 +276,10 @@ export class InMemoryLedgerStore implements LedgerStore {
     return this.auditHeads.get(scopeEntityId ?? "") ?? { sequenceNo: 0, hash: ZERO_HASH };
   }
   allAuditEntries(): readonly AuditEntry[] { return this.audit; }
+  /** Every audit chain's head, for the verifier (CTL-6). */
+  auditChainHeads(): readonly AuditChainHead[] {
+    return [...this.auditHeads].map(([scope, h]) => ({ scopeEntityId: scope === "" ? undefined : scope, ...h }));
+  }
   documentStateOf(id: Id): DocumentState | undefined { return this.docStates.get(id); }
   /** Document versions written by a posting commit, for the in-memory document store. */
   documentVersionOf(id: Id, version: number): unknown { return this.docVersions.get(`${id}#${version}`); }

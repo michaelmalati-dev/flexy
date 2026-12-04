@@ -122,7 +122,7 @@ if (!DATABASE_URL) {
       const reader = await o.store.reader();
       expect(reader.allJournals().length).toBe(3);
       expect(checkInvariants(reader)).toEqual([]);
-      expect(verifyChains(reader.allJournals()).ok).toBe(true);
+      expect(verifyChains(reader.allJournals(), reader.chainHeads()).ok).toBe(true);
     });
 
     // Slower than vitest's 5 s default by design. With the fix, the second
@@ -170,7 +170,7 @@ if (!DATABASE_URL) {
       const reader = await o.store.reader();
       expect(reader.allJournals().length).toBe(4);
       expect(checkInvariants(reader)).toEqual([]);
-      expect(verifyChains(reader.allJournals()).ok).toBe(true);
+      expect(verifyChains(reader.allJournals(), reader.chainHeads()).ok).toBe(true);
     });
   });
 }

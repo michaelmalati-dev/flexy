@@ -767,7 +767,7 @@ async function onClick(e: Event): Promise<void> {
       return render();
     }
     case "verify": {
-      const j = verifyChains(store.allJournals()), a = verifyAuditChains(store.allAuditEntries()), inv = checkInvariants(store);
+      const j = verifyChains(store.allJournals(), store.chainHeads()), a = verifyAuditChains(store.allAuditEntries(), store.auditChainHeads()), inv = checkInvariants(store);
       state.verify = {
         ok: j.ok && a.ok && inv.length === 0,
         lines: [

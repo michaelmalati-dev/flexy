@@ -105,6 +105,16 @@ export interface ChainHead {
   hash: string;
 }
 
+/** An entity's journal chain head as stored (entity_chain): its last sequence number and hash. */
+export interface EntityChainHead extends ChainHead {
+  entityId: Id;
+}
+
+/** An audit chain's head as stored (audit_chain). No scope is the organization's chain. */
+export interface AuditChainHead extends ChainHead {
+  scopeEntityId?: Id | undefined;
+}
+
 /** What a commit will touch, so a database store can lock and prefetch it. */
 /**
  * The tax entries a return being filed is built from (#63): its entity's

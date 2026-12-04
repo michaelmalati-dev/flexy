@@ -43,6 +43,17 @@ Setup commands (CTL-6) write one audit entry each, chained the same way: the org
 
 Reference implementation: `auditHash()` in `packages/ledger/src/commands.ts`; verifier: `verifyAuditChains()` in `packages/ledger/src/verify.ts`.
 
+## Verifying a chain
+
+`verifyChains(journals, heads)` and `verifyAuditChains(entries, heads)` recompute every chain from the stored rows and check it against the heads stored beside them (`entity_chain` and `audit_chain`), read in the same snapshot. A chain passes when:
+
+- its sequence numbers run from 1 with no gap and no number used twice;
+- each row's `prevHash` is the hash of the row before it (64 zeros for the first);
+- each row's hash matches its content;
+- its last row is exactly its head: the same sequence number and the same hash. A chain with no rows has no head, or a head at 0 with 64 zeros.
+
+The rows alone can't show a deleted tail, a deleted chain, or a chain whose every hash was recomputed after an edit. The head can. Someone who can also rewrite the head can still hide an edit; catching that needs the heads copied outside the database (below).
+
 ## Not yet built
 
 - Copying chain heads to an append-only log outside the database, and timestamping them.

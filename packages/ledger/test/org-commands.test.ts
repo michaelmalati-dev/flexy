@@ -48,7 +48,7 @@ describe("building an organization through commands", () => {
       journals: [{ entityId: "us", effectiveDate: "2026-12-03", lines: [{ accountId: "rent", amount: 150000n }, { accountId: "cash", amount: -150000n }] }],
     });
     expect(r.status).toBe("posted");
-    expect(verifyAuditChains(store.allAuditEntries()).ok).toBe(true);
+    expect(verifyAuditChains(store.allAuditEntries(), store.auditChainHeads()).ok).toBe(true);
     expect(store.allAuditEntries().map((e) => e.command)).toEqual([
       "calendar.create", "account.create", "account.create", "account.create", "entity.create", "period.setStatus", "taxCode.create",
     ]);

@@ -20,7 +20,7 @@
 
 import {
   InMemoryLedgerStore, inTaxEntryScope, isMonetary, normalizeDecimal, taxEntryScopeKey, withinAmountCap,
-  type AuditEntry, type BalanceRow, type ChainHead, type CommitPlan, type CommitTx, type DocumentState, type Id, type ItemBalance, type ItemDueDate, type LedgerReader, type OpenItem, type Settlement, type TaxCode, type TaxEntry, type TaxReturn,
+  type AuditChainHead, type AuditEntry, type BalanceRow, type ChainHead, type CommitPlan, type CommitTx, type DocumentState, type EntityChainHead, type Id, type ItemBalance, type ItemDueDate, type LedgerReader, type OpenItem, type Settlement, type TaxCode, type TaxEntry, type TaxReturn,
   type LedgerSetup, type LedgerStore, type PostedJournal, type PostedLine, type PostingRecord,
   type PartyRole, type Proposal, type Rate, type RevaluationJob, type RevaluationRead, type RevaluationRun, type RevaluationScope, type SetupChange, type TaxEntryScope,
 } from "@flexy/ledger";
@@ -107,6 +107,23 @@ export class PgLedgerStore implements LedgerStore {
   }
 
   /**
+   * Every audit entry and every audit chain's stored head, in one snapshot,
+   * for verifyAuditChains (CTL-6). Read apart, a command committed between the
+   * two reads would look like a deleted entry.
+   */
+  async loadAuditChains(): Promise<{ entries: AuditEntry[]; heads: AuditChainHead[] }> {
+    return this.withClient(async (c) => {
+      const entries = await loadAudit(c, this.orgId, "", []);
+      const { rows } = await c.query(
+        "select scope_entity_id, last_sequence_no, last_hash from audit_chain where org_id = $1", [this.orgId]);
+      const heads = rows.map((r): AuditChainHead => ({
+        scopeEntityId: opt(r.scope_entity_id), sequenceNo: Number(r.last_sequence_no), hash: str(r.last_hash),
+      }));
+      return { entries, heads };
+    });
+  }
+
+  /**
    * Every journal, line, cache row and settlement, for the invariant checker
    * and reports. One read-only transaction, so one snapshot: a settlement
    * committed between two reads would look like an item at zero that still
@@ -133,9 +150,16 @@ export class PgLedgerStore implements LedgerStore {
       }));
       const sets = await loadDimensionSets(c, this.orgId, cache.map((r) => r.dimensionSetId));
       const settlements = await loadSettlements(c, this.orgId, "", []);
+      // The heads the verifier checks each chain against (LED-2), in the same snapshot as the journals.
+      const { rows: headRows } = await c.query(
+        "select entity_id, last_sequence_no, last_hash from entity_chain where org_id = $1", [this.orgId]);
+      const heads = headRows.map((r): EntityChainHead => ({
+        entityId: str(r.entity_id), sequenceNo: Number(r.last_sequence_no), hash: str(r.last_hash),
+      }));
       return {
         allSettlements: () => settlements,
         allJournals: () => journals,
+        chainHeads: () => heads,
         balanceRows: () => cache,
         dimensionSet: (id: string) => sets.get(id),
       };

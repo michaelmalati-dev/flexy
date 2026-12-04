@@ -30,7 +30,7 @@ function simple(o: Org, amount = 10000n, extra: Partial<DraftJournal> = {}): Dra
 async function provenFromDatabase(o: Org): Promise<void> {
   const reader = await o.store.reader();
   expect(checkInvariants(reader)).toEqual([]);
-  expect(verifyChains(reader.allJournals()).ok).toBe(true);
+  expect(verifyChains(reader.allJournals(), reader.chainHeads()).ok).toBe(true);
 }
 
 if (!DATABASE_URL) {
