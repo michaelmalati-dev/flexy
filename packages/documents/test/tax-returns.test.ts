@@ -716,6 +716,30 @@ describe("return bases in the entity's currency (LED-16, #36 M5)", () => {
     expect((await w.hmrc()).figures).toEqual(fresh.figures); // zero-rated 249.99, not 250.50
   });
 
+  it("picks a correction's own journal for a row from before base groups when the document has a negative line (#102)", async () => {
+    const w = await uk();
+    // 500.00 less 100.00, zero-rated, on Dec 2 (0.8350), then moved to Dec 15 (0.8333). Each journal of the
+    // correction has a line of each sign in the code; only the sum of its lines says whose journal it is.
+    const lines = [
+      { accountId: A.software, description: "Goods", quantity: "1", unitPrice: "500.00", taxCode: "ZERO" },
+      { accountId: A.software, description: "Returned", quantity: "-1", unitPrice: "100.00", taxCode: "ZERO" },
+    ];
+    const d = saved(await w.draft("invoice", "sales", { header: { entityId: UK, partyId: ACME, documentDate: "2026-12-02", currency: "EUR" }, lines }));
+    saved(await w.service.approve(d.documentId, 1, MICHAEL));
+    const v = (await w.docs.loadVersion(d.documentId, 1))!;
+    saved(await w.service.correct({ documentId: d.documentId, expectedVersion: 1, kind: "invoice", direction: "sales", principalId: MICHAEL,
+      header: { ...v.header, documentDate: "2026-12-15" }, lines }));
+    const fresh = await w.hmrc();
+    expect(fresh.figures["sales.base.zero_rated"]).toBe("33332");
+    const stored = age(w);
+    const list = (w.store as unknown as { taxEntryList: TaxEntry[] }).taxEntryList;
+    list.forEach((e, i) => { const { baseGroup: _g, ...old } = e; list[i] = old; });
+    const s = await w.docs.setup();
+    expect(await Promise.all(ukEntries(w).map((e) => functionalBaseOf(w.docs, s, e)))).toEqual([-33400n, 33400n, -33332n]);
+    expect(ukEntries(w).map((e) => stored.get(e.id))).toEqual([-33400n, 33400n, -33332n]);
+    expect((await w.hmrc()).figures).toEqual(fresh.figures); // 333.32, not 334.00
+  });
+
   it("says a rate is missing, not that the tax account doesn't tie out, when an old entry's rate can't be found", async () => {
     const w = await uk();
     // An entry with no journal at all in its posting, converted at the day's rate when it was written.
@@ -1184,5 +1208,68 @@ describe("review follow-ups for returns (#63, #61)", () => {
       taxEntries: [{ id: "00000000-0000-8000-8000-0000000000c1", entityId: US, taxCode: "ZERO", direction: "sales", kind: "zero_rated", currency: "USD", base: -100000n, tax: 0n, taxDate: "2026-12-15" }] });
     expect(r.status).toBe("posted");
     expect(commit.mock.calls.at(-1)![0].entityIds).toEqual([US]);
+  });
+});
+
+describe("review follow-ups for returns (#102)", () => {
+  const codesOf = (r: { status: string; errors?: { code: string }[] }) => (r.status === "refused" ? r.errors!.map((e) => e.code) : [r.status]);
+  const prep = async (w: W, authorities: string[], from: string, to: string) => {
+    const p = await w.returns.prepare({ entityId: US, authorities, from, to });
+    if (p.status !== "prepared") throw new Error(show(p));
+    return p;
+  };
+  const pay = async (w: W, key: string, documentId: string, date: string, amount: string) => {
+    const item = (await w.docs.openItemsFor(documentId))[0]!.item.id;
+    expect((await w.payments.record({
+      key, principalId: MICHAEL, entityId: US, partyId: ACME, role: "customer", direction: "in", date, currency: "USD", amount,
+      via: { accountId: A.cash }, applications: [{ itemId: item, amount }],
+    })).status).toBe("posted");
+  };
+  const code = async (w: W, command: SetupCommand) => expect((await w.cmd(command)).status).toBe("done");
+
+  it("counts a base once in a box that a component on the invoice and one due on payment both fill", async () => {
+    const w = await setup();
+    // State in two parts, the second due on payment, both reporting the base to box 1; City on payment, to box 2.
+    await code(w, { type: "taxCode.create", code: "SPLITBOX", name: "State in two parts, City on payment", kind: "taxable", components: [
+      { id: "state", name: "State", authority: "State", accountId: TAX, rates: [{ from: "2026-01-01", rate: "0.05" }], boxes: { base: "1" } },
+      { id: "state2", name: "State, on payment", authority: "State", accountId: TAX, dueOn: "payment", notYetDueAccountId: PENDING, rates: [{ from: "2026-01-01", rate: "0.05" }], boxes: { base: "1" } },
+      { id: "city", name: "City", authority: "City", accountId: TAX, dueOn: "payment", notYetDueAccountId: PENDING, rates: [{ from: "2026-01-01", rate: "0.1" }], boxes: { base: "2" } },
+    ] });
+    const inv = await sell(w, "invoice", "2026-12-02", "1000.00", "SPLITBOX"); // 1,200.00 with tax
+    await pay(w, "p1", inv.documentId, "2026-12-05", "600.00");
+    await pay(w, "p2", inv.documentId, "2026-12-08", "600.00");
+    const state = await prep(w, ["State"], "2026-12-01", "2026-12-10");
+    expect([state.figures["sales.base.taxable"], state.figures["box.1"], state.figures["box.2"]]).toEqual(["100000", "100000", undefined]);
+    // Nothing on the invoice fills box 2, so City's base reaches it with each payment.
+    const both = await prep(w, ["State", "City"], "2026-12-01", "2026-12-10");
+    expect([both.figures["sales.base.taxable"], both.figures["box.1"], both.figures["box.2"]]).toEqual(["100000", "100000", "100000"]);
+  });
+
+  it("counts a base once in a box two authorities share on a combined return, and shows it on City's own return with its payment", async () => {
+    const w = await setup();
+    await code(w, { type: "taxCode.create", code: "SHAREDBOX", name: "State on invoice, City on payment, one base box", kind: "taxable", components: [
+      { id: "state", name: "State", authority: "State", accountId: TAX, rates: [{ from: "2026-01-01", rate: "0.1" }], boxes: { base: "3" } },
+      { id: "city", name: "City", authority: "City", accountId: TAX, dueOn: "payment", notYetDueAccountId: PENDING, rates: [{ from: "2026-01-01", rate: "0.1" }], boxes: { base: "3" } },
+    ] });
+    const inv = await sell(w, "invoice", "2026-12-02", "1000.00", "SHAREDBOX");
+    await pay(w, "p1", inv.documentId, "2026-12-05", "1200.00");
+    const both = await prep(w, ["State", "City"], "2026-12-01", "2026-12-10");
+    expect([both.figures["sales.base.taxable"], both.figures["box.3"]]).toEqual(["100000", "100000"]);
+    const city = await prep(w, ["City"], "2026-12-01", "2026-12-10");
+    expect([city.figures["sales.base.taxable"], city.figures["box.3"]]).toEqual(["100000", "100000"]);
+  });
+
+  it("returns an agent's filing that reports an entry that doesn't exist (AI-4)", async () => {
+    const w = await setup();
+    w.store.addPrincipal({ id: CONTROLLER, kind: "person", name: "Controller", roles: ["approve_journals"] });
+    const r = await w.engine.submit({
+      mode: "post", key: "unknown-entry", principalId: BOT, source: { type: "tax.return.file" }, journals: [],
+      taxReturn: { action: "file", taxReturn: { id: "00000000-0000-8000-8000-000000000401", entityId: US, authorities: ["State"], from: "2026-12-01", to: "2026-12-31",
+        status: "filed", entryIds: [], reportedEntryIds: ["00000000-0000-8000-8000-000000000402"], amountDue: 0n, figures: {}, filedBy: BOT, filedOn: "2026-12-31" } },
+    });
+    if (r.status !== "proposed") throw new Error(show(r));
+    expect(codesOf(await w.engine.approve(r.proposalId, CONTROLLER))).toEqual(["TAX_ENTRY_UNKNOWN"]);
+    expect(w.store.proposal(r.proposalId)!.status).toBe("returned");
+    expect(codesOf(await w.engine.approve(r.proposalId, CONTROLLER))).toEqual(["PROPOSAL_NOT_WAITING"]);
   });
 });
