@@ -12,7 +12,7 @@ import {
   type DraftLine, type Id, type PostingResult, type RevaluationResult, type SetupCommand,
 } from "@flexy/ledger";
 import { DocumentService, PaymentService } from "@flexy/documents";
-import { PgDocumentStore } from "../src";
+import { PgDocumentStore, type SqlPool } from "../src";
 import { DATABASE_URL, newOrg, scratchDatabase } from "./support";
 
 const JOB = "revaluation.open_items";
@@ -32,6 +32,8 @@ if (!DATABASE_URL) {
 } else {
   const db = await scratchDatabase();
   afterAll(() => db.drop());
+  // Direct reads go through the owner's pool where the harness has one (#86); the stores use db.pool.
+  const direct: SqlPool = (db as unknown as { owner?: SqlPool }).owner ?? db.pool;
 
   /** newOrg plus payables, deposits and an unrealized account, a party, 2027 with January open, and a Dec 31 rate. */
   async function world(options: { partSize?: number } = {}) {
@@ -108,14 +110,14 @@ if (!DATABASE_URL) {
   describe("Postgres revaluation (LED-9)", () => {
     it("stores the monetary flag and the entity's unrealized account, and reads them back", async () => {
       const w = await world();
-      const row = async (id: Id) => (await db.pool.query("select monetary from account where id = $1", [id])).rows[0]!.monetary;
+      const row = async (id: Id) => (await direct.query("select monetary from account where id = $1", [id])).rows[0]!.monetary;
       expect([await row(w.ids.deposits), await row(w.ids.ap), await row(w.ids.unrealized)]).toEqual([false, true, true]);
       const setup = await w.o.store.setup();
       expect([setup.account(w.ids.deposits)!.monetary, setup.account(w.ids.ap)!.monetary]).toEqual([false, true]);
       const r = await w.o.commands.execute({ key: "flip", principalId: w.ids.michael!, command: { type: "account.update", accountId: w.ids.ap, changes: { monetary: false } } });
       expect(r.status).toBe("done");
       expect(await row(w.ids.ap)).toBe(false);
-      const entity = async () => (await db.pool.query("select unrealized_fx_account_id from entity where id = $1", [w.ids.uk])).rows[0]!.unrealized_fx_account_id;
+      const entity = async () => (await direct.query("select unrealized_fx_account_id from entity where id = $1", [w.ids.uk])).rows[0]!.unrealized_fx_account_id;
       expect(await entity()).toBe(w.ids.unrealized);
       expect((await w.o.store.setup()).entity(w.ids.uk!)!.unrealizedFxAccountId).toBe(w.ids.unrealized);
       const bad = await w.o.commands.execute({ key: "bad", principalId: w.ids.michael!, command: { type: "entity.update", entityId: w.ids.uk!, changes: { unrealizedFxAccountId: w.ids.receivables! } } });
@@ -132,9 +134,9 @@ if (!DATABASE_URL) {
       expect([first.runNumber, first.parts, first.journalIds.length]).toEqual([1, 1, 2]);
       expect(await w.itemBalance(inv, "2026-12-31")).toEqual({ tx: 100000n, functional: 84200n });
       expect(await w.itemBalance(inv)).toEqual({ tx: 100000n, functional: 83500n });
-      const { rows: runs } = await db.pool.query("select run_number, parts, read_through, rates->'EUR'->>'rate' as rate from revaluation_run where org_id = $1", [w.o.orgId]);
+      const { rows: runs } = await direct.query("select run_number, parts, read_through, rates->'EUR'->>'rate' as rate from revaluation_run where org_id = $1", [w.o.orgId]);
       expect(runs).toEqual([{ run_number: 1, parts: 1, read_through: "1", rate: "0.842" }]);
-      const { rows: positions } = await db.pool.query("select item_id, tx_amount, functional_amount, part from revaluation_position where org_id = $1", [w.o.orgId]);
+      const { rows: positions } = await direct.query("select item_id, tx_amount, functional_amount, part from revaluation_position where org_id = $1", [w.o.orgId]);
       expect(positions).toEqual([{ item_id: inv, tx_amount: "100000", functional_amount: "83500", part: 1 }]);
       // The part sits under its natural key; a retry replays it all.
       expect((await w.o.store.loadPosting("natural", revaluationPartKey(JOB, w.ids.uk!, w.ids.dec!, 1, 1)))?.journalIds).toEqual(first.journalIds);
@@ -173,7 +175,7 @@ if (!DATABASE_URL) {
       const close = await w.o.commands.execute({ key: "close-jan", principalId: w.ids.michael!, command: { type: "period.setStatus", entityId: w.ids.uk!, periodId: w.jan, module: "gl", status: "closed" } });
       expect(close.status).toBe("done");
       expect(codes(await w.revalue("dec"))).toEqual(["PERIOD_CLOSED"]);
-      const count = async (table: string) => Number((await db.pool.query(`select count(*) as n from ${table} where org_id = $1`, [w.o.orgId])).rows[0]!.n);
+      const count = async (table: string) => Number((await direct.query(`select count(*) as n from ${table} where org_id = $1`, [w.o.orgId])).rows[0]!.n);
       expect([await count("revaluation_run"), (await w.standing()).length]).toEqual([0, 0]);
     });
 
@@ -201,7 +203,7 @@ if (!DATABASE_URL) {
       const [x, y] = await Promise.all([w.revalue("same"), w.revalue("same")]);
       expect(done(x!).runId).toBe(done(y!).runId);
       expect(done(x!).journalIds).toEqual(done(y!).journalIds);
-      const count = Number((await db.pool.query("select count(*) as n from revaluation_run where org_id = $1", [w.o.orgId])).rows[0]!.n);
+      const count = Number((await direct.query("select count(*) as n from revaluation_run where org_id = $1", [w.o.orgId])).rows[0]!.n);
       expect([count, (await w.standing()).length]).toEqual([1, 4]);
     });
 
