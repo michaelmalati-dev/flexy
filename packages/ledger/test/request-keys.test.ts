@@ -5,7 +5,7 @@
 
 import { describe, expect, it } from "vitest";
 import { hashOf, requestHashOf, type OpenItem, type PostingRequest, type PostingResult, type SettlementDraft, type TaxEntryDraft } from "../src";
-import { A, BASE, CLERK, MICHAEL, TAXADJ, US, journal, line, post, setup, simple } from "./fixtures";
+import { A, BASE, CLERK, CONTROLLER, MICHAEL, TAXADJ, US, journal, line, post, setup, simple } from "./fixtures";
 
 function codes(r: PostingResult): string[] {
   return r.status === "refused" ? r.errors.map((e) => e.code) : [r.status];
@@ -186,7 +186,7 @@ describe("one key, one outcome across proposals and postings (#23 L5)", () => {
     expect(store.findPosting(post("k", []).principalId, "k")).toBeUndefined();
     // Releasing the proposal posts it once; the key then names that posting.
     const proposalId = r.status === "proposed" ? r.proposalId : "";
-    expect((await engine.approve(proposalId, CLERK)).status).toBe("posted");
+    expect((await engine.approve(proposalId, CONTROLLER)).status).toBe("posted");
     expect(await engine.submit(post("k", [simple()]))).toMatchObject({ status: "posted", replay: true });
     expect(store.allJournals()).toHaveLength(1);
   });
