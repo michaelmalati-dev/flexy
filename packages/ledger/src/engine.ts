@@ -313,6 +313,7 @@ export class PostingEngine {
           }
           for (const id of tr.taxReturn.entryIds) {
             if (!tx.taxEntryExists(id)) recheck.push({ code: "TAX_RETURN_INVALID", message: `Tax entry ${id} doesn't exist` });
+            else if (tx.taxEntryEntity(id) !== tr.taxReturn.entityId) recheck.push({ code: "TAX_RETURN_INVALID", message: `Tax entry ${id} belongs to another entity` });
             else if (tx.filedIn(id)) recheck.push({ code: "TAX_ENTRY_FILED", message: "An entry in this return was filed in another while it was prepared; prepare it again" });
           }
           // Zero-rated and exempt entries are reported, not locked: once to each authority (LED-16).

@@ -128,7 +128,7 @@ export class TaxReturnService {
       // An AI agent's filing of this return is waiting: a person decides on it rather than filing over it.
       const waiting = prior.status === "refused" ? await this.store.waitingProposalId("natural", key) : undefined;
       if (waiting) {
-        return { status: "refused", proposalId: waiting, errors: [{ code: "TAX_RETURN_PROPOSED", message: "An AI agent's filing of this return is waiting for approval; approve or reject it first", field: "prepared" }] };
+        return { status: "refused", proposalId: waiting, errors: [{ code: "TAX_RETURN_PROPOSED", message: "An AI agent's filing of this return is waiting for approval; approve it before filing again", field: "prepared" }] };
       }
       return notPosted(prior); // the proposal's replay, or a conflict
     }
