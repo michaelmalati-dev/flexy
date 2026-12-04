@@ -58,6 +58,10 @@ export interface DocumentStore {
   /** Entries already in a filed return, and entries in a paid one. */
   filedTaxEntryIds(entityId: Id): Promise<Set<Id>>;
   paidTaxEntryIds(entityId: Id): Promise<Set<Id>>;
+  /** A proposal waiting for approval under a request key, if any. */
+  waitingProposalId(keyScope: string, key: string): Promise<Id | undefined>;
+  /** Zero-rated and exempt entries filed returns reported without locking, with the authorities each was reported to. */
+  reportedTaxEntries(entityId: Id): Promise<Map<Id, Set<string>>>;
   loadTaxReturn(id: Id): Promise<TaxReturn | undefined>;
   /** An account's net balance in the entity's own currency, debit positive. */
   accountBalance(entityId: Id, accountId: Id): Promise<bigint>;
@@ -145,6 +149,18 @@ export class InMemoryDocumentStore implements DocumentStore {
   }
   async paidTaxEntryIds(entityId: Id) {
     return new Set(this.ledger.allTaxReturns().filter((r) => r.entityId === entityId && r.status === "paid").flatMap((r) => r.entryIds));
+  }
+  async waitingProposalId(keyScope: string, key: string) {
+    const p = await this.ledger.loadProposalByKey(keyScope, key);
+    return p?.status === "waiting" ? p.id : undefined;
+  }
+  async reportedTaxEntries(entityId: Id) {
+    const out = new Map<Id, Set<string>>();
+    for (const r of this.ledger.allTaxReturns()) {
+      if (r.entityId !== entityId) continue;
+      for (const id of r.reportedEntryIds ?? []) out.set(id, new Set(this.ledger.reportedTo(id)));
+    }
+    return out;
   }
   async loadTaxReturn(id: Id) { return this.ledger.taxReturn(id); }
   async accountBalance(entityId: Id, accountId: Id) {

@@ -3,7 +3,7 @@
 // its value came from. Approval, posting and open items arrive in slice 2.
 
 import {
-  hashOf, parseDecimal, pow10, reversalDraft, roundDiv, sha256Hex, uuidv7,
+  hashOf, parseDecimal, pow10, reversalDraft, roundDiv, uuidv7,
   type DraftLine, type Id, type LedgerError, type LedgerSetup, type OpenItem, type Party, type PartyRole,
   type PostingEngine, type PostingResult, type TaxEntry, type TaxEntryDraft,
 } from "@flexy/ledger";
@@ -14,8 +14,11 @@ import {
 } from "./model";
 import { expectedStateOf, type DocumentStore, type OpenItemBalance } from "./store";
 import { prepareCorrection, type CorrectionKind } from "./corrections";
-import { reversingEntries, taxLines } from "./tax";
+import { reversingEntries, taxLines, untaxedReversals } from "./tax";
 import { formatMinor, toMinor } from "./payments";
+import { derivedUuid } from "./ids";
+
+export { derivedUuid };
 
 /** A stored tax entry as a draft again, for reversing it. */
 export function asDraft(e: TaxEntry): TaxEntryDraft {
@@ -279,6 +282,7 @@ export class DocumentService {
       taxEntries.push(...reversingEntries(own.map(asDraft), journals.length, `${r.id}:${r.eventCount}:${event}`).map((e) => ({ ...e, id: derivedUuid(e.id) })));
       journals.push(reversalDraft(j));
     }
+    taxEntries.push(...untaxedReversals(await this.store.taxEntriesFor(r.id), `${r.id}:${r.eventCount}:${event}`));
     const result = await this.engine.submit({
       mode: "post", key: `doc:${documentId}:${r.eventCount}:${event}`, keyScope: "natural", principalId,
       intentHash: eventIntent(event, documentId, version, principalId),
@@ -477,13 +481,6 @@ export function correctionIntent(req: SaveDraftRequest): string {
 /** A refusal from the service's own reading of the document, which a twin that committed first can cause. */
 function stateRefusal(r: DocumentResult): boolean {
   return r.status === "refused" && r.errors.length > 0 && r.errors.every((e) => e.code === "VERSION_STALE" || e.code === "NOT_A_DRAFT" || e.code === "NOT_APPROVED");
-}
-
-/** A stable UUID-shaped ID from a name (version 8, the custom variant). */
-export function derivedUuid(name: string): string {
-  const h = sha256Hex(name);
-  const variant = ((parseInt(h[16]!, 16) & 0x3) | 0x8).toString(16);
-  return `${h.slice(0, 8)}-${h.slice(8, 12)}-8${h.slice(13, 16)}-${variant}${h.slice(17, 20)}-${h.slice(20, 32)}`;
 }
 
 export interface CorrectionPreview {

@@ -408,6 +408,14 @@ export interface TaxEntryDraft {
   journal?: number | undefined;
   lineNo?: number | undefined;
   boxes?: { base?: string | undefined; tax?: string | undefined } | undefined;
+  /**
+   * The entries that share one base (the components of one tax code on one
+   * document posting, or one payment's share of tax due on payment) carry the
+   * same group, so a return counts the base once per group. A group starting
+   * "due:" is tax that fell due on payment, whose base the document's own
+   * entries already report when a return holds both.
+   */
+  baseGroup?: string | undefined;
 }
 
 export interface TaxEntry extends Omit<TaxEntryDraft, "journal"> {
@@ -430,6 +438,12 @@ export interface TaxReturn {
   status: "filed" | "paid";
   /** Entries dated in the period, and earlier entries it takes as adjustments. */
   entryIds: readonly Id[];
+  /**
+   * Zero-rated and exempt entries it reported without locking them: they
+   * name no authority and carry no tax. Each authority of the return has
+   * reported them, so later returns for that authority leave them out.
+   */
+  reportedEntryIds?: readonly Id[] | undefined;
   /** The figures as filed, in the entity's currency: tax owed less tax recoverable. */
   amountDue: bigint;
   figures: Readonly<Record<string, string>>;
@@ -629,7 +643,7 @@ export type ErrorCode =
   | "NOT_AUTHORIZED" | "APPROVER_NOT_PERSON" | "AI_PROPOSE_ONLY" | "SELF_APPROVAL" | "PROPOSAL_NOT_WAITING"
   | "SUBLEDGER_RECORD_MISSING" | "SUBLEDGER_RECORD_UNEXPECTED" | "SUBLEDGER_MISMATCH" | "DOCUMENT_STALE"
   | "SETTLEMENT_INVALID" | "SETTLEMENT_EXCEEDS_OPEN" | "SETTLEMENT_UNBALANCED" | "SETTLEMENT_RELEASE_INVALID" | "TAX_ENTRY_MISMATCH" | "SETTLEMENT_VALUE_MISMATCH" | "SETTLEMENT_DIFFERENCE_INVALID"
-  | "TAX_ENTRY_FILED" | "TAX_RETURN_INVALID" | "OPEN_ITEM_PAST_ZERO";
+  | "TAX_ENTRY_FILED" | "TAX_ENTRY_REPORTED" | "TAX_ENTRY_UNKNOWN" | "TAX_RETURN_INVALID" | "OPEN_ITEM_PAST_ZERO";
 
 export interface LedgerError {
   code: ErrorCode;

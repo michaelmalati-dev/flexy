@@ -14,7 +14,7 @@ import {
 } from "@flexy/ledger";
 import type { DocumentError } from "./model";
 import { formatMinor, toMinor } from "./payments";
-import { derivedUuid } from "./service";
+import { derivedUuid } from "./ids";
 import type { DocumentStore } from "./store";
 
 export interface PrepareRequest {
@@ -37,7 +37,10 @@ export interface PreparedReturn {
   status: "prepared";
   id: Id;
   request: PrepareRequest;
+  /** The entries this return files and locks. */
   lines: ReturnLine[];
+  /** Zero-rated and exempt entries it reports in its figures without locking them: they carry no tax. */
+  reported: ReturnLine[];
   /** Tax owed less tax recoverable, in the entity's currency. Negative means the authority owes the business. */
   amountDue: bigint;
   /** Sales and purchase bases and tax by kind and component, and by return box. */
@@ -67,7 +70,8 @@ export interface RemitRequest {
   allowanceAccountId?: Id | undefined;
 }
 
-export type TaxResultOf<T> = T | { status: "refused"; errors: DocumentError[] } | { status: "proposed"; proposalId: Id };
+/** A refusal names the waiting proposal when an AI agent's filing of the same return holds it (TAX_RETURN_PROPOSED). */
+export type TaxResultOf<T> = T | { status: "refused"; errors: DocumentError[]; proposalId?: Id | undefined } | { status: "proposed"; proposalId: Id };
 
 export class TaxReturnService {
   constructor(private readonly store: DocumentStore, private readonly engine: PostingEngine) {}
@@ -76,19 +80,35 @@ export class TaxReturnService {
   async prepare(req: PrepareRequest): Promise<PreparedReturn | { status: "refused"; errors: DocumentError[] }> {
     if (req.from > req.to) return { status: "refused", errors: [{ code: "TAX_RETURN_INVALID", message: "The period ends before it starts", field: "to" }] };
     if (!req.authorities.length) return { status: "refused", errors: [{ code: "TAX_RETURN_INVALID", message: "Name the authorities this return covers", field: "authorities" }] };
+    // Each authority once: a repeated one would file and report twice under one return.
+    req = { ...req, authorities: [...new Set(req.authorities)] };
     const s = await this.store.setup();
     const entries = await this.store.taxEntriesForEntity(req.entityId);
     const filed = await this.store.filedTaxEntryIds(req.entityId);
+    const alreadyReported = await this.store.reportedTaxEntries(req.entityId);
+    // Documents whose code one of these authorities taxes on the invoice: those entries report the base.
+    const onInvoice = new Set(entries.filter((e) => e.componentId && e.authority && req.authorities.includes(e.authority)
+      && !e.notYetDue && !e.baseGroup?.startsWith("due:")).map(docCodeOf));
     const lines: ReturnLine[] = [];
+    const reported: ReturnLine[] = [];
     for (const e of entries) {
+      if (!e.authority) {
+        // Zero-rated and exempt sales and purchases name no authority and carry no tax, so no
+        // return locks them: each return reports those its authorities haven't reported yet,
+        // earlier ones as adjustments, so returns filed separately per authority all show them.
+        const by = alreadyReported.get(e.id);
+        if (e.taxDate > req.to || req.authorities.every((a) => by?.has(a))) continue;
+        reported.push({ entry: e, functional: 0n, adjustmentFor: e.taxDate < req.from ? e.taxDate : undefined });
+        continue;
+      }
       // Tax not yet due waits for its payment; the settlement's own entry joins the return.
-      if (!e.authority || !req.authorities.includes(e.authority) || filed.has(e.id) || e.taxDate > req.to || e.notYetDue) continue;
+      if (!req.authorities.includes(e.authority) || filed.has(e.id) || e.taxDate > req.to || e.notYetDue) continue;
       lines.push({ entry: e, functional: await this.functionalTax(e), adjustmentFor: e.taxDate < req.from ? e.taxDate : undefined });
     }
     const amountDue = -lines.reduce((t, l) => t + l.functional, 0n);
     return {
       status: "prepared", id: derivedUuid(`tax-return:${req.entityId}:${[...req.authorities].sort().join(",")}:${req.from}:${req.to}`),
-      request: req, lines, amountDue, figures: figuresOf(lines), problems: await this.tieOut(s, req.entityId),
+      request: req, lines, reported, amountDue, figures: figuresOf([...lines, ...reported], onInvoice), problems: await this.tieOut(s, req.entityId),
     };
   }
 
@@ -98,18 +118,39 @@ export class TaxReturnService {
    * elsewhere since it was prepared.
    */
   async file(req: FileRequest): Promise<TaxResultOf<{ status: "filed"; taxReturn: TaxReturn }>> {
-    const p = req.prepared;
     const intent = hashOf({ event: "tax.return.file", req });
-    const key = `tax-return:${p.id}:file`;
+    const key = `tax-return:${req.prepared.id}:file`;
     // A retry is answered from the key first (LED-12).
     const prior = await this.engine.replayOf("natural", key, intent);
-    if (prior?.status === "posted") return { status: "filed", taxReturn: (await this.store.loadTaxReturn(p.id))! };
-    if (prior) return notPosted(prior);
+    if (prior?.status === "posted") return { status: "filed", taxReturn: (await this.store.loadTaxReturn(req.prepared.id))! };
+    const filed = await this.store.loadTaxReturn(req.prepared.id);
+    if (prior && !filed) {
+      // An AI agent's filing of this return is waiting: a person decides on it rather than filing over it.
+      const waiting = prior.status === "refused" ? await this.store.waitingProposalId("natural", key) : undefined;
+      if (waiting) {
+        return { status: "refused", proposalId: waiting, errors: [{ code: "TAX_RETURN_PROPOSED", message: "An AI agent's filing of this return is waiting for approval; approve it before filing again", field: "prepared" }] };
+      }
+      return notPosted(prior); // the proposal's replay, or a conflict
+    }
+    if (filed) {
+      // Filed already. A twin of this very request that committed since the first look replays;
+      // anyone else is told it is filed, not that their copy is stale.
+      const again = prior ? undefined : await this.engine.replayOf("natural", key, intent);
+      if (again?.status === "posted") return { status: "filed", taxReturn: (await this.store.loadTaxReturn(req.prepared.id))! };
+      return refused("TAX_RETURN_FILED", "That return is already filed", "prepared");
+    }
+    // What is filed is what the ledger gives now, never the caller's copy (#36 M4): prepare
+    // again and refuse if anything the person saw has changed, or if check 1 fails now.
+    const p = await this.prepare(req.prepared.request);
+    if (p.status !== "prepared") return p;
+    if (signature(p) !== signature(req.prepared)) {
+      return refused("TAX_RETURN_STALE", "The return has changed since it was prepared; prepare it again and check the figures", "prepared");
+    }
     if (p.problems.length) return { status: "refused", errors: p.problems.map((message) => ({ code: "TAX_TIE_OUT", message })) };
     const taxReturn: TaxReturn = {
       id: p.id, entityId: p.request.entityId, authorities: p.request.authorities, from: p.request.from, to: p.request.to, status: "filed",
-      entryIds: p.lines.map((l) => l.entry.id), amountDue: p.amountDue, figures: p.figures, filedBy: req.principalId, filedOn: req.filedOn,
-      reference: req.reference,
+      entryIds: p.lines.map((l) => l.entry.id), reportedEntryIds: p.reported.length ? p.reported.map((l) => l.entry.id).sort() : undefined,
+      amountDue: p.amountDue, figures: p.figures, filedBy: req.principalId, filedOn: req.filedOn, reference: req.reference,
     };
     const r = await this.engine.submit({
       mode: "post", key, keyScope: "natural", principalId: req.principalId, intentHash: intent,
@@ -214,20 +255,52 @@ export class TaxReturnService {
 }
 
 /** Bases and tax by direction and kind, by component, and by the authority's own boxes. */
-function figuresOf(lines: readonly ReturnLine[]): Record<string, string> {
+function figuresOf(lines: readonly ReturnLine[], onInvoice: ReadonlySet<string>): Record<string, string> {
   const f = new Map<string, bigint>();
   const add = (k: string, v: bigint) => f.set(k, (f.get(k) ?? 0n) + v);
+  // Every component of a tax code carries the same base (State and City both
+  // tax the same 1,000.00 of sales). The entries that share a base are given one
+  // group when they are written, and each group's base counts once, in each
+  // base box once too. Tax that fell due on payment is a group per payment,
+  // unless one of the return's authorities taxes the document's code on the
+  // invoice (`onInvoice`, from every entry, filed or not): that entry reports
+  // the base, in whichever return it falls. Entries written before groups
+  // existed count one by one.
+  const counted = new Set<string>();
+  const boxed = new Set<string>();
+  const reportsBase = (e: TaxEntry) => {
+    if (e.direction === "self_assessed_input") return false;
+    if (e.baseGroup === undefined) return true;
+    if (e.baseGroup.startsWith("due:") && onInvoice.has(docCodeOf(e))) return false;
+    if (counted.has(e.baseGroup)) return false;
+    counted.add(e.baseGroup);
+    return true;
+  };
   for (const { entry: e, functional, adjustmentFor } of lines) {
     const side = e.direction === "sales" ? "sales" : "purchases";
     // Sales bases are credits; show them as positive sales.
     const base = e.direction === "sales" ? -e.base : e.base;
-    if (e.direction !== "self_assessed_input") add(`${side}.base.${e.kind}`, base);
+    if (reportsBase(e)) add(`${side}.base.${e.kind}`, base);
     if (e.componentId) add(`${side}.tax.${e.authority}.${e.componentId}`, -functional);
     if (adjustmentFor) add("adjustments", -functional);
-    if (e.boxes?.base && e.direction !== "self_assessed_input") add(`box.${e.boxes.base}`, base);
+    if (e.boxes?.base && e.direction !== "self_assessed_input") {
+      const k = `${e.boxes.base}|${e.baseGroup ?? e.id}`;
+      if (!boxed.has(k)) { boxed.add(k); add(`box.${e.boxes.base}`, base); }
+    }
     if (e.boxes?.tax) add(`box.${e.boxes.tax}`, -functional);
   }
   return Object.fromEntries([...f].sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => [k, String(v)]));
+}
+
+/** A document's tax code and direction, the scope in which a component due on the invoice reports the base. */
+function docCodeOf(e: TaxEntry): string {
+  return `${e.documentId ?? ""}|${e.taxCode}|${e.direction}`;
+}
+
+/** What a person checks on a prepared return: its entries, what it reports, the amount due and the figures. */
+function signature(p: PreparedReturn): string {
+  const line = (l: ReturnLine) => [l.entry.id, String(l.functional), l.adjustmentFor ?? ""];
+  return JSON.stringify([p.id, p.lines.map(line), (p.reported ?? []).map(line), String(p.amountDue), p.figures]);
 }
 
 /** The engine's result as the service's answer. */

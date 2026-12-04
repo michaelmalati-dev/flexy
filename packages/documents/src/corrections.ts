@@ -19,8 +19,9 @@ import {
 import type { DocumentError, DocumentRecord, DocumentResult, DocumentVersion, SaveDraftRequest } from "./model";
 import { DOCUMENT_TYPES } from "./model";
 import { formatMinor, laterOf, pair, type Working } from "./payments";
-import { asDraft, build, correctionIntent, derivedUuid, postingPlan, type Plan } from "./service";
-import { reversingEntries } from "./tax";
+import { asDraft, build, correctionIntent, postingPlan, type Plan } from "./service";
+import { derivedUuid } from "./ids";
+import { reversingEntries, untaxedReversals } from "./tax";
 import { moveTaxDue, undoSettlementPostings } from "./tax-due";
 import type { DocumentStore } from "./store";
 
@@ -111,6 +112,7 @@ export async function prepareCorrection(
       .map((e) => ({ ...e, id: derivedUuid(e.id) })));
     journals.push(reversalDraft(j));
   }
+  taxEntries.push(...untaxedReversals(priorEntries, `${record.id}:${record.eventCount}:correct`));
   const replacementIndex = journals.length;
   taxEntries.push(...plan.taxEntries.map((e) => ({ ...e, journal: e.lineNo === undefined ? undefined : replacementIndex })));
   journals.push({ entityId: record.entityId, effectiveDate: date, description: plan.description, lines: replacement });
@@ -231,6 +233,7 @@ async function cashCorrection(
       .map((e) => ({ ...e, id: derivedUuid(e.id) })));
     journals.push(reversalDraft(j));
   }
+  taxEntries.push(...untaxedReversals(prior, `${record.id}:${record.eventCount}:correct`));
   const replacementIndex = journals.length;
   journals.push({ entityId: record.entityId, effectiveDate: next.header.documentDate, description: plan.description, lines: plan.lines });
   taxEntries.push(...plan.taxEntries.map((e) => ({ ...e, journal: e.lineNo === undefined ? undefined : replacementIndex })));

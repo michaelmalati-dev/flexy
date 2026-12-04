@@ -12,7 +12,8 @@ import {
   roundDiv, reversalDraft,
   type DraftJournal, type DraftLine, type Id, type IsoDate, type LedgerSetup, type Settlement, type SettlementType, type TaxEntry, type TaxEntryDraft,
 } from "@flexy/ledger";
-import { asDraft, derivedUuid } from "./service";
+import { asDraft } from "./service";
+import { derivedUuid } from "./ids";
 import type { DocumentStore } from "./store";
 import { reversingEntries } from "./tax";
 import type { Working } from "./payments";
@@ -100,7 +101,10 @@ async function shareJournal(
     // ...and make it due, or, on a write-off, charge it against the write-off.
     if (mode === "due") {
       lines.push({ accountId: p.dueAccountId, amount: tax, currency: t.currency, taxCode: t.taxCode, description: "Tax due on payment" });
-      entries.push({ ...common, id: derivedUuid(`${seed}:tax-due:${p.componentId}:due`), base, tax, lineNo: lines.length });
+      entries.push({ ...common, id: derivedUuid(`${seed}:tax-due:${p.componentId}:due`), base, tax, lineNo: lines.length,
+        // Each payment's share is a base of its own; a return that also holds the document's
+        // own entries for the code (a component due on the invoice) counts those instead.
+        baseGroup: `due:${documentId}:${t.taxCode}:${seed}` });
     } else {
       lines.push({ accountId: writeOffAccountId!, amount: tax, currency: t.currency, description: "Tax that will never fall due" });
     }

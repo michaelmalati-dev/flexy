@@ -183,14 +183,20 @@ export class PgLedgerStore implements LedgerStore {
       // Tax entries a return files, and returns a commit files or pays, read under the entity lock.
       const filedEntries = new Map<Id, Id>();
       const existingEntries = new Set<Id>();
+      const entryEntity = new Map<Id, Id>();
+      const reportedTo = new Map<Id, Set<string>>();
       if (plan.taxEntryIds?.length) {
         const { rows } = await client.query(
-          `select e.id, r.return_id from tax_entry e left join tax_return_entry r on r.entry_id = e.id
+          `select e.id, e.entity_id, r.return_id from tax_entry e left join tax_return_entry r on r.entry_id = e.id
             where e.org_id = $1 and e.id = any($2::uuid[])`, [this.orgId, plan.taxEntryIds]);
         for (const r of rows) {
           existingEntries.add(str(r.id));
+          entryEntity.set(str(r.id), str(r.entity_id));
           if (r.return_id) filedEntries.set(str(r.id), str(r.return_id));
         }
+        const { rows: reported } = await client.query(
+          "select entry_id, authority from tax_return_reported where org_id = $1 and entry_id = any($2::uuid[])", [this.orgId, plan.taxEntryIds]);
+        for (const r of reported) reportedTo.set(str(r.entry_id), (reportedTo.get(str(r.entry_id)) ?? new Set<string>()).add(str(r.authority)));
       }
       const returns = new Map((await loadTaxReturns(client, this.orgId, "and id = any($2::uuid[]) for update", [plan.taxReturnIds ?? []])).map((r) => [r.id, r]));
       const commands = new Map<string, AuditEntry>();
@@ -214,6 +220,7 @@ export class PgLedgerStore implements LedgerStore {
         settlements: [] as Settlement[],
         taxEntries: [] as TaxEntry[],
         returns: [] as TaxReturn[],
+        reported: [] as { returnId: Id; entryId: Id; authority: string }[],
         paid: [] as { id: Id; postingId: Id }[],
       };
       const tx: CommitTx = Object.assign(Object.create(setup) as LedgerSetup, {
@@ -292,15 +299,25 @@ export class PgLedgerStore implements LedgerStore {
         },
         settlement: (id: Id) => settlements.get(id),
         isReleased: (id: Id) => released.has(id),
-        addTaxEntry: (e: TaxEntry) => { writes.taxEntries.push(e); existingEntries.add(e.id); },
+        addTaxEntry: (e: TaxEntry) => { writes.taxEntries.push(e); existingEntries.add(e.id); entryEntity.set(e.id, e.entityId); },
         filedIn: (entryId: Id) => filedEntries.get(entryId),
+        reportedTo: (entryId: Id) => reportedTo.get(entryId) ?? new Set<string>(),
         taxEntryExists: (entryId: Id) => existingEntries.has(entryId),
+        taxEntryEntity: (entryId: Id) => entryEntity.get(entryId),
         taxReturn: (id: Id) => returns.get(id),
         addTaxReturn: (r: TaxReturn) => {
           if (returns.has(r.id)) throw new Error("Unique violation: tax return already filed");
           for (const e of r.entryIds) {
             if (filedEntries.has(e)) throw new Error("Unique violation: tax entry already filed");
             filedEntries.set(e, r.id);
+          }
+          // One row per entry and authority that hasn't had it; the table's unique key backs this up.
+          for (const e of r.reportedEntryIds ?? []) {
+            const had = reportedTo.get(e) ?? new Set<string>();
+            const fresh = r.authorities.filter((a) => !had.has(a));
+            if (!fresh.length) throw new Error("Unique violation: tax entry already reported to every authority");
+            for (const a of fresh) writes.reported.push({ returnId: r.id, entryId: e, authority: a });
+            reportedTo.set(e, new Set([...had, ...fresh]));
           }
           returns.set(r.id, r);
           writes.returns.push(r);
@@ -344,11 +361,11 @@ export class PgLedgerStore implements LedgerStore {
       for (const e of writes.taxEntries) {
         await client.query(
           `insert into tax_entry (id, org_id, entity_id, document_id, posting_id, journal_id, line_no, tax_code, component_id, authority,
-                                  direction, kind, rate, currency, base, tax, non_recoverable, tax_date, boxes, not_yet_due)
-           values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19::jsonb, $20)`,
+                                  direction, kind, rate, currency, base, tax, non_recoverable, tax_date, boxes, not_yet_due, base_group)
+           values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19::jsonb, $20, $21)`,
           [e.id, this.orgId, e.entityId, e.documentId ?? null, e.postingId, e.journalId ?? null, e.journalId ? e.lineNo ?? null : null, e.taxCode,
            e.componentId ?? null, e.authority ?? null, e.direction, e.kind, e.rate ?? null, e.currency, String(e.base), String(e.tax),
-           e.nonRecoverable === undefined ? null : String(e.nonRecoverable), e.taxDate, e.boxes ? toJson(e.boxes) : null, e.notYetDue === true]);
+           e.nonRecoverable === undefined ? null : String(e.nonRecoverable), e.taxDate, e.boxes ? toJson(e.boxes) : null, e.notYetDue === true, e.baseGroup ?? null]);
       }
       for (const r of writes.returns) {
         await client.query(
@@ -358,6 +375,10 @@ export class PgLedgerStore implements LedgerStore {
         for (const e of r.entryIds) {
           await client.query("insert into tax_return_entry (entry_id, return_id, org_id) values ($1, $2, $3)", [e, r.id, this.orgId]);
         }
+
+      }
+      for (const x of writes.reported) {
+        await client.query("insert into tax_return_reported (return_id, entry_id, authority, org_id) values ($1, $2, $3, $4)", [x.returnId, x.entryId, x.authority, this.orgId]);
       }
       for (const p of writes.paid) {
         await client.query("update tax_return set status = 'paid', remittance_posting_id = $3 where org_id = $1 and id = $2", [this.orgId, p.id, p.postingId]);
@@ -749,7 +770,7 @@ export async function loadItemOpenings(c: SqlClient, orgId: Id, ids: readonly Id
 export async function loadTaxEntries(c: SqlClient, orgId: Id, where: string, params: unknown[]): Promise<TaxEntry[]> {
   const { rows } = await c.query(
     `select id, entity_id, document_id, posting_id, journal_id, line_no, tax_code, component_id, authority, direction, kind,
-            rate::text as rate, currency, base, tax, non_recoverable, tax_date::text, boxes::text as boxes, not_yet_due
+            rate::text as rate, currency, base, tax, non_recoverable, tax_date::text, boxes::text as boxes, not_yet_due, base_group
        from tax_entry where org_id = $1 ${where} order by tax_date, id`, [orgId, ...params]);
   return rows.map((r): TaxEntry => ({
     id: str(r.id), entityId: str(r.entity_id), documentId: opt(r.document_id), postingId: str(r.posting_id), journalId: opt(r.journal_id),
@@ -757,6 +778,7 @@ export async function loadTaxEntries(c: SqlClient, orgId: Id, where: string, par
     direction: r.direction as TaxEntry["direction"], kind: r.kind as TaxEntry["kind"], rate: r.rate === null ? undefined : normalizeDecimal(str(r.rate)),
     currency: str(r.currency).trim(), base: big(r.base), tax: big(r.tax), nonRecoverable: r.non_recoverable === null ? undefined : big(r.non_recoverable),
     taxDate: str(r.tax_date), boxes: r.boxes === null ? undefined : fromJson(str(r.boxes)), notYetDue: r.not_yet_due === true ? true : undefined,
+    baseGroup: opt(r.base_group),
   }));
 }
 
@@ -764,11 +786,13 @@ export async function loadTaxReturns(c: SqlClient, orgId: Id, where: string, par
   const { rows } = await c.query(
     `select id, entity_id, to_json(authorities) as authorities, period_from::text, period_to::text, status, amount_due, figures::text as figures,
             filed_by, filed_on::text, reference, remittance_posting_id,
-            (select to_json(coalesce(array_agg(entry_id order by entry_id), '{}')) from tax_return_entry e where e.return_id = tax_return.id) as entry_ids
+            (select to_json(coalesce(array_agg(entry_id order by entry_id), '{}')) from tax_return_entry e where e.return_id = tax_return.id) as entry_ids,
+            (select to_json(coalesce(array_agg(distinct entry_id order by entry_id), '{}')) from tax_return_reported e where e.return_id = tax_return.id) as reported_ids
        from tax_return where org_id = $1 ${where}`, [orgId, ...params]);
   return rows.map((r): TaxReturn => ({
     id: str(r.id), entityId: str(r.entity_id), authorities: r.authorities as string[], from: str(r.period_from), to: str(r.period_to),
-    status: r.status as TaxReturn["status"], entryIds: r.entry_ids as string[], amountDue: big(r.amount_due), figures: fromJson(str(r.figures)),
+    status: r.status as TaxReturn["status"], entryIds: r.entry_ids as string[],
+    reportedEntryIds: (r.reported_ids as string[]).length ? (r.reported_ids as string[]) : undefined, amountDue: big(r.amount_due), figures: fromJson(str(r.figures)),
     filedBy: str(r.filed_by), filedOn: str(r.filed_on), reference: opt(r.reference), remittancePostingId: opt(r.remittance_posting_id),
   }));
 }

@@ -260,7 +260,7 @@ export class PostingEngine {
         ...settlements.flatMap((x) => [x.debitItemId, x.creditItemId]),
       ])].sort(),
       settlementIds: settlements.flatMap((x) => (x.releasesSettlementId ? [x.releasesSettlementId] : [])),
-      taxEntryIds: request.taxReturn?.action === "file" ? request.taxReturn.taxReturn.entryIds : [],
+      taxEntryIds: request.taxReturn?.action === "file" ? [...request.taxReturn.taxReturn.entryIds, ...(request.taxReturn.taxReturn.reportedEntryIds ?? [])] : [],
       taxReturnIds: request.taxReturn ? [request.taxReturn.action === "file" ? request.taxReturn.taxReturn.id : request.taxReturn.returnId] : [],
     };
     // A return locks its entity's tax, so it takes the entity's chain lock even when nothing posts.
@@ -308,9 +308,21 @@ export class PostingEngine {
         const tr = request.taxReturn;
         if (tr?.action === "file") {
           if (tx.taxReturn(tr.taxReturn.id)) recheck.push({ code: "TAX_RETURN_INVALID", message: "That return is already filed" });
+          if (new Set(tr.taxReturn.authorities).size !== tr.taxReturn.authorities.length) {
+            recheck.push({ code: "TAX_RETURN_INVALID", message: "A return names each authority once" });
+          }
           for (const id of tr.taxReturn.entryIds) {
             if (!tx.taxEntryExists(id)) recheck.push({ code: "TAX_RETURN_INVALID", message: `Tax entry ${id} doesn't exist` });
+            else if (tx.taxEntryEntity(id) !== tr.taxReturn.entityId) recheck.push({ code: "TAX_RETURN_INVALID", message: `Tax entry ${id} belongs to another entity` });
             else if (tx.filedIn(id)) recheck.push({ code: "TAX_ENTRY_FILED", message: "An entry in this return was filed in another while it was prepared; prepare it again" });
+          }
+          // Zero-rated and exempt entries are reported, not locked: once to each authority (LED-16).
+          for (const id of tr.taxReturn.reportedEntryIds ?? []) {
+            if (!tx.taxEntryExists(id)) recheck.push({ code: "TAX_ENTRY_UNKNOWN", message: `Tax entry ${id} doesn't exist` });
+            else if (tx.taxEntryEntity(id) !== tr.taxReturn.entityId) recheck.push({ code: "TAX_RETURN_INVALID", message: `Tax entry ${id} belongs to another entity` });
+            else if (tr.taxReturn.authorities.every((a) => tx.reportedTo(id).has(a))) {
+              recheck.push({ code: "TAX_ENTRY_REPORTED", message: "An entry this return reports was reported to its authorities by another return while it was prepared; prepare it again" });
+            }
           }
         } else if (tr?.action === "remit") {
           const r = tx.taxReturn(tr.returnId);

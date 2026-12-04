@@ -136,6 +136,28 @@ export class PgDocumentStore implements DocumentStore {
   filedTaxEntryIds(entityId: Id): Promise<Set<Id>> { return this.returnEntries(entityId, false); }
   paidTaxEntryIds(entityId: Id): Promise<Set<Id>> { return this.returnEntries(entityId, true); }
 
+  waitingProposalId(keyScope: string, key: string): Promise<Id | undefined> {
+    return this.tx(async (c) => {
+      const { rows } = await c.query(
+        "select id from proposal where org_id = $1 and key_scope = $2 and request_key = $3 and status = 'waiting'", [this.orgId, keyScope, key]);
+      return rows[0] ? String(rows[0].id) : undefined;
+    }, true);
+  }
+
+  reportedTaxEntries(entityId: Id): Promise<Map<Id, Set<string>>> {
+    return this.tx(async (c) => {
+      const { rows } = await c.query(
+        `select e.entry_id, e.authority from tax_return_reported e join tax_return r on r.id = e.return_id
+          where r.org_id = $1 and r.entity_id = $2`, [this.orgId, entityId]);
+      const out = new Map<Id, Set<string>>();
+      for (const r of rows) {
+        const id = String(r.entry_id);
+        out.set(id, (out.get(id) ?? new Set<string>()).add(String(r.authority)));
+      }
+      return out;
+    }, true);
+  }
+
   loadTaxReturn(id: Id): Promise<TaxReturn | undefined> {
     return this.tx(async (c) => (await loadTaxReturns(c, this.orgId, "and id = $2", [id]))[0], true);
   }

@@ -6,13 +6,13 @@
 import { describe, expect, it } from "vitest";
 import { checkInvariants, trialBalance, type SetupCommand } from "@flexy/ledger";
 import { TaxReturnService, type DocumentResult, type PreparedReturn } from "../src";
-import { A, BOT, MICHAEL, US } from "../../ledger/test/fixtures";
-import { ACME, AP, TRANSIT, world } from "./world";
+import { A, BOT, CONTROLLER, MICHAEL, UK, US } from "../../ledger/test/fixtures";
+import { ACME, AP, PAPERCO, TRANSIT, world } from "./world";
 
 type World = Awaited<ReturnType<typeof world>>;
 const show = (x: unknown) => JSON.stringify(x, (_, v) => (typeof v === "bigint" ? String(v) : v));
 function saved(r: DocumentResult): Extract<DocumentResult, { status: "saved" }> { if (r.status !== "saved") throw new Error(show(r)); return r; }
-const TAX = "acct-2200", OTHER = "acct-4800", STATE = "party-state";
+const TAX = "acct-2200", OTHER = "acct-4800", STATE = "party-state", PENDING = "acct-2201";
 
 async function setup() {
   const w = await world();
@@ -24,12 +24,34 @@ async function setup() {
     { id: "state", name: "State", authority: "State", accountId: TAX, rates: [{ from: "2026-01-01", rate: "0.0625" }], boxes: { base: "1", tax: "2" } },
     { id: "city", name: "City", authority: "City", accountId: TAX, rates: [{ from: "2026-01-01", rate: "0.02" }], boxes: { tax: "3" } },
   ] });
+  await run({ type: "taxCode.create", code: "ZERO", name: "Zero-rated", kind: "zero_rated" });
+  await run({ type: "taxCode.create", code: "DISTRICT", name: "State and a 0% district", kind: "taxable", components: [
+    { id: "state", name: "State", authority: "State", accountId: TAX, rates: [{ from: "2026-01-01", rate: "0.0625" }] },
+    { id: "district", name: "District", authority: "District", accountId: TAX, rates: [{ from: "2026-01-01", rate: "0" }] },
+  ] });
+  await run({ type: "account.create", account: { id: PENDING, code: "2201", name: "Sales tax not yet due", type: "liability", statistical: false, activeFrom: "2020-01-01", dimensionRules: {} } });
+  await run({ type: "taxCode.create", code: "DUE2", name: "Two 10% components, due on payment", kind: "taxable", components: [
+    { id: "state", name: "State", authority: "State", accountId: TAX, dueOn: "payment", notYetDueAccountId: PENDING, rates: [{ from: "2026-01-01", rate: "0.1" }] },
+    { id: "city", name: "City", authority: "City", accountId: TAX, dueOn: "payment", notYetDueAccountId: PENDING, rates: [{ from: "2026-01-01", rate: "0.1" }] },
+  ] });
+  await run({ type: "taxCode.create", code: "MIXED", name: "State on invoice, City on payment", kind: "taxable", components: [
+    { id: "state", name: "State", authority: "State", accountId: TAX, rates: [{ from: "2026-01-01", rate: "0.1" }] },
+    { id: "city", name: "City", authority: "City", accountId: TAX, dueOn: "payment", notYetDueAccountId: PENDING, rates: [{ from: "2026-01-01", rate: "0.1" }] },
+  ] });
+  await run({ type: "taxCode.create", code: "BOX2", name: "Two components, one base box", kind: "taxable", components: [
+    { id: "state", name: "State", authority: "State", accountId: TAX, rates: [{ from: "2026-01-01", rate: "0.05" }], boxes: { base: "7" } },
+    { id: "city", name: "City", authority: "City", accountId: TAX, rates: [{ from: "2026-01-01", rate: "0.01" }], boxes: { base: "7" } },
+  ] });
+  await run({ type: "taxCode.create", code: "PURCH2", name: "State recoverable, city not", kind: "taxable", components: [
+    { id: "state", name: "State", authority: "State", accountId: TAX, rates: [{ from: "2026-01-01", rate: "0.0625" }] },
+    { id: "city", name: "City", authority: "City", accountId: TAX, recoverable: "0", rates: [{ from: "2026-01-01", rate: "0.05" }] },
+  ] });
   return { ...w, returns: new TaxReturnService(w.docs, w.engine) };
 }
 type W = Awaited<ReturnType<typeof setup>>;
 
-async function sell(w: W, kind: "invoice" | "credit_note", date: string, amount: string) {
-  const d = saved(await w.draft(kind, "sales", { header: { entityId: US, partyId: ACME, documentDate: date }, lines: [{ accountId: A.software, description: "Goods", quantity: "1", unitPrice: amount, taxCode: "SALES" }] }));
+async function sell(w: W, kind: "invoice" | "credit_note", date: string, amount: string, taxCode = "SALES") {
+  const d = saved(await w.draft(kind, "sales", { header: { entityId: US, partyId: ACME, documentDate: date }, lines: [{ accountId: A.software, description: "Goods", quantity: "1", unitPrice: amount, taxCode }] }));
   return saved(await w.service.approve(d.documentId, 1, MICHAEL));
 }
 function taxBalance(w: World): bigint {
@@ -54,7 +76,7 @@ describe("the design's example: a return, a remittance and a late credit note", 
     expect([first.amountDue, first.problems]).toEqual([41250n, []]);
     expect(first.figures).toEqual({
       "box.1": "500000", "box.2": "31250", "box.3": "10000",
-      "sales.base.taxable": "1000000", "sales.tax.City.city": "10000", "sales.tax.State.state": "31250",
+      "sales.base.taxable": "500000", "sales.tax.City.city": "10000", "sales.tax.State.state": "31250",
     });
     const filed = await w.returns.file({ prepared: first, principalId: MICHAEL, filedOn: "2026-12-12", reference: "ST-2026-12A" });
     expect(filed.status).toBe("filed");
@@ -85,6 +107,257 @@ describe("the design's example: a return, a remittance and a late credit note", 
   });
 });
 
+describe("return bases (LED-16)", () => {
+  it("counts a base once however many components tax it, and once on a return for one authority", async () => {
+    const w = await setup();
+    await sell(w, "invoice", "2026-12-02", "1000.00");
+    await sell(w, "credit_note", "2026-12-03", "100.00");
+    const both = await prepared(w, "2026-12-01", "2026-12-10");
+    expect([both.figures["sales.base.taxable"], both.figures["box.1"]]).toEqual(["90000", "90000"]);
+    const city = await w.returns.prepare({ entityId: US, authorities: ["City"], from: "2026-12-01", to: "2026-12-10" });
+    if (city.status !== "prepared") throw new Error(show(city));
+    expect([city.figures["sales.base.taxable"], city.figures["box.1"], city.amountDue]).toEqual(["90000", undefined, 1800n]);
+  });
+});
+
+describe("zero-rated and exempt sales on the return (LED-16)", () => {
+  it("reports zero-rated sales, and takes them off again when the invoice is corrected or voided", async () => {
+    const w = await setup();
+    await sell(w, "invoice", "2026-12-02", "1000.00");
+    const zero = await sell(w, "invoice", "2026-12-03", "400.00", "ZERO");
+    const p = await prepared(w, "2026-12-01", "2026-12-10");
+    expect([p.figures["sales.base.zero_rated"], p.figures["sales.base.taxable"], p.amountDue]).toEqual(["40000", "100000", 8250n]);
+
+    // Corrected to 300.00: the old 400.00 comes off and the new 300.00 goes on.
+    const v = (await w.docs.loadVersion(zero.documentId, 1))!;
+    const fixed = saved(await w.service.correct({
+      documentId: zero.documentId, expectedVersion: 1, kind: "invoice", direction: "sales", principalId: MICHAEL, header: { ...v.header },
+      lines: [{ accountId: A.software, description: "Goods", quantity: "1", unitPrice: "300.00", taxCode: "ZERO" }],
+    }));
+    expect((await prepared(w, "2026-12-01", "2026-12-10")).figures["sales.base.zero_rated"]).toBe("30000");
+
+    // Voided: nothing zero-rated is left to report.
+    saved(await w.service.void(zero.documentId, fixed.version, MICHAEL));
+    expect((await prepared(w, "2026-12-01", "2026-12-10")).figures["sales.base.zero_rated"]).toBe("0");
+    expect(checkInvariants(w.store)).toEqual([]);
+  });
+
+  it("takes zero-rated sales off when an invoice is unapproved", async () => {
+    const w = await setup();
+    const zero = await sell(w, "invoice", "2026-12-03", "400.00", "ZERO");
+    saved(await w.service.unapprove(zero.documentId, 1, MICHAEL));
+    expect((await prepared(w, "2026-12-01", "2026-12-10")).figures["sales.base.zero_rated"]).toBe("0");
+  });
+});
+
+describe("review of the return figures (LED-16)", () => {
+  async function buy(w: W, amount: string, taxCode: string) {
+    const d = saved(await w.draft("invoice", "purchase", { header: { entityId: US, partyId: PAPERCO, documentDate: "2026-12-03" }, lines: [{ accountId: A.supplies, description: "Parts", quantity: "1", unitPrice: amount, taxCode }] }));
+    return saved(await w.service.approve(d.documentId, 1, MICHAEL));
+  }
+
+  it("files State and City separately, each showing the zero-rated sales, and locks neither on them", async () => {
+    const w = await setup();
+    await sell(w, "invoice", "2026-12-02", "1000.00");
+    await sell(w, "invoice", "2026-12-03", "400.00", "ZERO");
+    const state = await w.returns.prepare({ entityId: US, authorities: ["State"], from: "2026-12-01", to: "2026-12-10" });
+    const city = await w.returns.prepare({ entityId: US, authorities: ["City"], from: "2026-12-01", to: "2026-12-10" });
+    if (state.status !== "prepared" || city.status !== "prepared") throw new Error(show([state, city]));
+    expect([state.figures["sales.base.zero_rated"], city.figures["sales.base.zero_rated"]]).toEqual(["40000", "40000"]);
+    const s1 = await w.returns.file({ prepared: state, principalId: MICHAEL, filedOn: "2026-12-12" });
+    const s2 = await w.returns.file({ prepared: city, principalId: MICHAEL, filedOn: "2026-12-12" });
+    expect([s1.status, s2.status]).toEqual(["filed", "filed"]);
+    expect([w.store.taxReturn(state.id)!.figures["sales.base.zero_rated"], w.store.taxReturn(city.id)!.figures["sales.base.zero_rated"]]).toEqual(["40000", "40000"]);
+  });
+
+  it("counts a base once when one component charges 0%", async () => {
+    const w = await setup();
+    await sell(w, "invoice", "2026-12-02", "1000.00", "DISTRICT");
+    const p = await w.returns.prepare({ entityId: US, authorities: ["State", "District"], from: "2026-12-01", to: "2026-12-10" });
+    if (p.status !== "prepared") throw new Error(show(p));
+    expect(p.figures["sales.base.taxable"]).toBe("100000");
+  });
+
+  it("counts a purchase base once when one component can't be recovered, and unapprove leaves no unrecoverable tax standing", async () => {
+    const w = await setup();
+    const bill = await buy(w, "1000.00", "PURCH2");
+    const p = await prepared(w, "2026-12-01", "2026-12-10");
+    expect(p.figures["purchases.base.taxable"]).toBe("100000");
+    saved(await w.service.unapprove(bill.documentId, 1, MICHAEL));
+    const entries = w.store.allTaxEntries().filter((e) => e.documentId === bill.documentId);
+    expect([entries.reduce((t, e) => t + e.base, 0n), entries.reduce((t, e) => t + (e.nonRecoverable ?? 0n), 0n)]).toEqual([0n, 0n]);
+  });
+});
+
+describe("re-review of the return figures (LED-16, #36 M4)", () => {
+  const both = (w: W, from: string, to: string) => prepared(w, from, to);
+  const one = async (w: W, authority: string, from: string, to: string) => {
+    const p = await w.returns.prepare({ entityId: US, authorities: [authority], from, to });
+    if (p.status !== "prepared") throw new Error(show(p));
+    return p;
+  };
+  const file = async (w: W, p: PreparedReturn) => {
+    const r = await w.returns.file({ prepared: p, principalId: MICHAEL, filedOn: "2026-12-31" });
+    if (r.status !== "filed") throw new Error(show(r));
+    return r;
+  };
+
+  it("counts each payment's base when one payment settles a due-on-payment invoice in two applications", async () => {
+    const w = await setup();
+    const inv = await sell(w, "invoice", "2026-12-02", "1000.00", "DUE2");
+    const item = (await w.docs.openItemsFor(inv.documentId))[0]!.item.id;
+    expect((await w.payments.record({
+      key: "pay", principalId: MICHAEL, entityId: US, partyId: ACME, role: "customer", direction: "in", date: "2026-12-05", currency: "USD", amount: "1200.00",
+      via: { accountId: A.cash }, applications: [{ itemId: item, amount: "600.00" }, { itemId: item, amount: "600.00" }],
+    })).status).toBe("posted");
+    expect((await both(w, "2026-12-01", "2026-12-10")).figures["sales.base.taxable"]).toBe("100000");
+  });
+
+  it("counts the reversal and the replacement of one correction each once", async () => {
+    // A reversal and replacement with equal bases (a sign flip) is now refused by TOTAL_CHANGES_SIDE (#56);
+    // each still has its own base group, so both count, once each, alongside the original.
+    const w = await setup();
+    const inv = await sell(w, "invoice", "2026-12-02", "200.00");
+    const v = (await w.docs.loadVersion(inv.documentId, 1))!;
+    saved(await w.service.correct({
+      documentId: inv.documentId, expectedVersion: 1, kind: "invoice", direction: "sales", principalId: MICHAEL, header: { ...v.header },
+      lines: [{ accountId: A.software, description: "Goods", quantity: "1", unitPrice: "100.00", taxCode: "SALES" }],
+    }));
+    const p = await both(w, "2026-12-01", "2026-12-10");
+    expect([p.figures["sales.base.taxable"], p.figures["box.1"]]).toEqual(["10000", "10000"]);
+  });
+
+  it("counts a correction's reversal and replacement once each when their bases are equal", async () => {
+    // 100.00 SALES + 300.00 ZERO corrected to -1 x 100.00 SALES + 300.00 ZERO: the total stays positive,
+    // and the SALES reversal and replacement both carry a base of 100.00 in one posting.
+    const w = await setup();
+    const d = saved(await w.draft("invoice", "sales", { header: { entityId: US, partyId: ACME, documentDate: "2026-12-02" }, lines: [
+      { accountId: A.software, description: "Taxed", quantity: "1", unitPrice: "100.00", taxCode: "SALES" },
+      { accountId: A.software, description: "Export", quantity: "1", unitPrice: "300.00", taxCode: "ZERO" },
+    ] }));
+    saved(await w.service.approve(d.documentId, 1, MICHAEL));
+    const v = (await w.docs.loadVersion(d.documentId, 1))!;
+    saved(await w.service.correct({
+      documentId: d.documentId, expectedVersion: 1, kind: "invoice", direction: "sales", principalId: MICHAEL, header: { ...v.header },
+      lines: [
+        { accountId: A.software, description: "Taxed", quantity: "-1", unitPrice: "100.00", taxCode: "SALES" },
+        { accountId: A.software, description: "Export", quantity: "1", unitPrice: "300.00", taxCode: "ZERO" },
+      ],
+    }));
+    const p = await both(w, "2026-12-01", "2026-12-10");
+    expect([p.figures["sales.base.taxable"], p.figures["box.1"]]).toEqual(["-10000", "-10000"]);
+  });
+
+  it("counts a base once when State is due on the invoice and City on payment", async () => {
+    const w = await setup();
+    const inv = await sell(w, "invoice", "2026-12-02", "1000.00", "MIXED");
+    const item = (await w.docs.openItemsFor(inv.documentId))[0]!.item.id;
+    expect((await w.payments.record({
+      key: "pay", principalId: MICHAEL, entityId: US, partyId: ACME, role: "customer", direction: "in", date: "2026-12-05", currency: "USD", amount: "1200.00",
+      via: { accountId: A.cash }, applications: [{ itemId: item, amount: "1200.00" }],
+    })).status).toBe("posted");
+    expect((await both(w, "2026-12-01", "2026-12-10")).figures["sales.base.taxable"]).toBe("100000");
+  });
+
+  it("brings zero-rated sales from a filed period into the next return, and never reports one twice to an authority", async () => {
+    const w = await setup();
+    const zero = await sell(w, "invoice", "2026-12-03", "400.00", "ZERO");
+    const first = await one(w, "State", "2026-12-01", "2026-12-10");
+    expect(first.reported.map((l) => l.entry.base)).toEqual([-40000n]);
+    await file(w, first);
+    expect(w.store.taxReturn(first.id)!.reportedEntryIds).toEqual(first.reported.map((l) => l.entry.id));
+    // A late sale dated in the filed period, and the void of the filed one.
+    await sell(w, "invoice", "2026-12-05", "100.00", "ZERO");
+    saved(await w.service.void(zero.documentId, 1, MICHAEL));
+    // An overlapping State return reports neither the filed sale again nor misses the late ones.
+    const next = await one(w, "State", "2026-12-05", "2026-12-31");
+    expect([next.figures["sales.base.zero_rated"], next.reported.map((l) => l.adjustmentFor)]).toEqual(["-30000", ["2026-12-03", undefined]]);
+    await file(w, next);
+    expect((await one(w, "State", "2026-12-11", "2026-12-31")).figures["sales.base.zero_rated"]).toBeUndefined();
+    // City has reported none of them yet.
+    expect((await one(w, "City", "2026-12-01", "2026-12-31")).figures["sales.base.zero_rated"]).toBe("10000");
+  });
+
+  it("files only what prepare gives now: an edited return, or one that went stale, is refused", async () => {
+    const w = await setup();
+    await sell(w, "invoice", "2026-12-02", "1000.00");
+    const p = await both(w, "2026-12-01", "2026-12-10");
+    const codesOf = (r: { status: string; errors?: { code: string }[] }) => (r.status === "refused" ? r.errors!.map((e) => e.code) : [r.status]);
+    expect(codesOf(await w.returns.file({ prepared: { ...p, amountDue: p.amountDue - 1n }, principalId: MICHAEL, filedOn: "2026-12-11" }))).toEqual(["TAX_RETURN_STALE"]);
+    expect(codesOf(await w.returns.file({ prepared: { ...p, figures: { ...p.figures, "box.1": "1" } }, principalId: MICHAEL, filedOn: "2026-12-11" }))).toEqual(["TAX_RETURN_STALE"]);
+    expect(codesOf(await w.returns.file({ prepared: { ...p, problems: [] , lines: p.lines.slice(1) }, principalId: MICHAEL, filedOn: "2026-12-11" }))).toEqual(["TAX_RETURN_STALE"]);
+    await sell(w, "invoice", "2026-12-04", "50.00", "ZERO");
+    expect(codesOf(await w.returns.file({ prepared: p, principalId: MICHAEL, filedOn: "2026-12-11" }))).toEqual(["TAX_RETURN_STALE"]);
+    expect(codesOf(await w.returns.file({ prepared: await both(w, "2026-12-01", "2026-12-10"), principalId: MICHAEL, filedOn: "2026-12-11" }))).toEqual(["filed"]);
+  });
+});
+
+describe("round-2 review of the return figures (LED-16)", () => {
+  const codesOf = (r: { status: string; errors?: { code: string }[] }) => (r.status === "refused" ? r.errors!.map((e) => e.code) : [r.status]);
+  const payInvoice = async (w: W, key: string, item: string, date: string, amount: string) => expect((await w.payments.record({
+    key, principalId: MICHAEL, entityId: US, partyId: ACME, role: "customer", direction: "in", date, currency: "USD", amount,
+    via: { accountId: A.cash }, applications: [{ itemId: item, amount }],
+  })).status).toBe("posted");
+
+  it("reports a mixed-timing base once across combined returns for different periods", async () => {
+    const w = await setup();
+    const inv = await sell(w, "invoice", "2026-12-02", "1000.00", "MIXED");
+    const item = (await w.docs.openItemsFor(inv.documentId))[0]!.item.id;
+    await payInvoice(w, "p1", item, "2026-12-05", "600.00");
+    const first = await prepared(w, "2026-12-01", "2026-12-15");
+    expect(first.figures["sales.base.taxable"]).toBe("100000");
+    expect((await w.returns.file({ prepared: first, principalId: MICHAEL, filedOn: "2026-12-16" })).status).toBe("filed");
+    await payInvoice(w, "p2", item, "2026-12-20", "500.00");
+    expect((await prepared(w, "2026-12-16", "2026-12-31")).figures["sales.base.taxable"]).toBeUndefined();
+    // City alone still reports the share that fell due in its period.
+    const city = await w.returns.prepare({ entityId: US, authorities: ["City"], from: "2026-12-16", to: "2026-12-31" });
+    expect(city.status === "prepared" && city.figures["sales.base.taxable"]).toBe("41667");
+  });
+
+  it("counts a base box shared by two components once", async () => {
+    const w = await setup();
+    await sell(w, "invoice", "2026-12-02", "1000.00", "BOX2");
+    expect((await prepared(w, "2026-12-01", "2026-12-10")).figures["box.7"]).toBe("100000");
+  });
+
+  it("refuses an AI agent's filing, approved later, that would report a zero-rated sale the authority already has", async () => {
+    const w = await setup();
+    await sell(w, "invoice", "2026-12-03", "400.00", "ZERO");
+    const state = (from: string, to: string) => w.returns.prepare({ entityId: US, authorities: ["State"], from, to });
+    const early = await state("2026-12-01", "2026-12-10");
+    if (early.status !== "prepared") throw new Error(show(early));
+    const proposal = await w.returns.file({ prepared: early, principalId: BOT, filedOn: "2026-12-11" });
+    if (proposal.status !== "proposed") throw new Error(show(proposal));
+    const month = await state("2026-12-01", "2026-12-31");
+    if (month.status !== "prepared") throw new Error(show(month));
+    expect((await w.returns.file({ prepared: month, principalId: MICHAEL, filedOn: "2026-12-31" })).status).toBe("filed");
+    w.store.addPrincipal({ id: CONTROLLER, kind: "person", name: "Controller", roles: [] });
+    expect(codesOf(await w.engine.approve(proposal.proposalId, CONTROLLER))).toEqual(["TAX_ENTRY_REPORTED"]);
+    expect(w.store.taxReturn(early.id)).toBeUndefined();
+  });
+
+  it("refuses a filing that reports an entry that doesn't exist", async () => {
+    const w = await setup();
+    const r = await w.engine.submit({
+      mode: "post", key: "bogus", principalId: MICHAEL, source: { type: "tax.return.file" }, journals: [],
+      taxReturn: { action: "file", taxReturn: { id: "00000000-0000-8000-8000-000000000001", entityId: US, authorities: ["State"], from: "2026-12-01", to: "2026-12-31",
+        status: "filed", entryIds: [], reportedEntryIds: ["00000000-0000-8000-8000-000000000002"], amountDue: 0n, figures: {}, filedBy: MICHAEL, filedOn: "2026-12-31" } },
+    });
+    expect(codesOf(r)).toEqual(["TAX_ENTRY_UNKNOWN"]);
+  });
+
+  it("replays a retried filing, and tells anyone else the return is filed", async () => {
+    const w = await setup();
+    await sell(w, "invoice", "2026-12-02", "1000.00");
+    const p = await prepared(w, "2026-12-01", "2026-12-10");
+    const req = { prepared: p, principalId: MICHAEL, filedOn: "2026-12-11" };
+    expect((await w.returns.file(req)).status).toBe("filed");
+    expect((await w.returns.file(req)).status).toBe("filed");
+    expect(codesOf(await w.returns.file({ ...req, filedOn: "2026-12-12" }))).toEqual(["TAX_RETURN_FILED"]);
+    expect(codesOf(await w.returns.file({ ...req, prepared: await prepared(w, "2026-12-01", "2026-12-10") }))).toEqual(["TAX_RETURN_FILED"]);
+  });
+});
+
 describe("filing and paying a return like any posting", () => {
   it("refuses a return whose tax account doesn't tie out, a second remittance, and an AI agent filing alone", async () => {
     const w = await setup();
@@ -96,7 +369,42 @@ describe("filing and paying a return like any posting", () => {
     const bad = await prepared(w, "2026-12-01", "2026-12-10");
     expect(bad.problems).toEqual(["Sales tax payable holds -72.50 USD, but its unremitted tax entries come to -82.50 USD"]);
     expect((await w.returns.file({ prepared: bad, principalId: MICHAEL, filedOn: "2026-12-12" })).status).toBe("refused");
-    expect((await w.returns.file({ prepared: p, principalId: BOT, filedOn: "2026-12-12" })).status).toBe("proposed");
+    // Check 1 is evaluated again at filing: the copy prepared before the stray posting is refused too (#36 M4).
+    const late = await w.returns.file({ prepared: p, principalId: MICHAEL, filedOn: "2026-12-12" });
+    expect(late.status === "refused" && late.errors.map((e) => e.code)).toEqual(["TAX_TIE_OUT"]);
+  });
+
+  it("turns an AI agent's filing into a proposal for a person, and tells a person filing it meanwhile to decide on it", async () => {
+    const w = await setup();
+    await sell(w, "invoice", "2026-12-02", "1000.00");
+    const p = await prepared(w, "2026-12-01", "2026-12-10");
+    const proposal = await w.returns.file({ prepared: p, principalId: BOT, filedOn: "2026-12-12" });
+    if (proposal.status !== "proposed") throw new Error(show(proposal));
+    for (const prepared_ of [p, await prepared(w, "2026-12-01", "2026-12-10")]) {
+      const mine = await w.returns.file({ prepared: prepared_, principalId: MICHAEL, filedOn: "2026-12-12" });
+      expect(mine.status === "refused" && [mine.errors.map((e) => e.code), mine.proposalId]).toEqual([["TAX_RETURN_PROPOSED"], proposal.proposalId]);
+    }
+  });
+
+  it("files each authority once: a repeated authority is dropped in prepare and refused by the engine", async () => {
+    const w = await setup();
+    await sell(w, "invoice", "2026-12-02", "1000.00");
+    const p = await w.returns.prepare({ entityId: US, authorities: ["State", "State", "City"], from: "2026-12-01", to: "2026-12-10" });
+    expect(p.status === "prepared" && p.request.authorities).toEqual(["State", "City"]);
+    const raw = (authorities: string[], reportedEntryIds: string[], entityId = US, entryIds: string[] = []) => w.engine.submit({
+      mode: "post", key: `raw-${authorities.join()}-${entityId}-${entryIds.length}`, principalId: MICHAEL, source: { type: "tax.return.file" }, journals: [],
+      taxReturn: { action: "file", taxReturn: { id: `00000000-0000-8000-8000-00000000000${authorities.length + entryIds.length}`, entityId, authorities, from: "2026-12-01", to: "2026-12-31",
+        status: "filed", entryIds, reportedEntryIds, amountDue: 0n, figures: {}, filedBy: MICHAEL, filedOn: "2026-12-31" } },
+    });
+    const codesOf = (r: { status: string; errors?: { code: string }[] }) => (r.status === "refused" ? r.errors!.map((e) => e.code) : [r.status]);
+    expect(codesOf(await raw(["State", "State"], []))).toEqual(["TAX_RETURN_INVALID"]);
+    // A reported entry of another entity can't be reported on this entity's return.
+    const zero = await sell(w, "invoice", "2026-12-03", "400.00", "ZERO");
+    const entry = w.store.allTaxEntries().find((e) => e.documentId === zero.documentId)!.id;
+    expect(codesOf(await raw(["Other"], [entry], UK))).toEqual(["TAX_RETURN_INVALID"]);
+    // Nor can a filed entry of another entity be locked into this entity's return.
+    const taxed = w.store.allTaxEntries().find((e) => e.documentId !== zero.documentId && e.tax !== 0n)!.id;
+    expect(codesOf(await raw(["Other"], [], UK, [taxed]))).toEqual(["TAX_RETURN_INVALID"]);
   });
 
   it("pays a return once, straight from the bank", async () => {
