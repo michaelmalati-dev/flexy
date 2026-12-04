@@ -5,7 +5,7 @@
 // and districts under it, unless the entity holds a registration of their own:
 // their tax is filed on the state's return.
 
-import type { Id, IsoDate, LedgerError, TaxEntryDraft, TaxRegistration } from "./model";
+import type { Id, IsoDate, LedgerError, TaxEntryDraft, TaxExemption, TaxRegistration } from "./model";
 import type { LedgerSetup } from "./store";
 
 /** How far up an authority's parents are followed. Commands refuse a loop; this only stops a bad row from hanging a read. */
@@ -90,6 +90,57 @@ export function unregisteredTaxEntries(s: Pick<LedgerSetup, "taxAuthority" | "ta
     errors.push({
       code: "TAX_NOT_REGISTERED", field: `taxEntries.${i}`, journal: e.journal, line: e.lineNo,
       message: `The entity isn't registered with ${s.taxAuthority(e.authority)?.name ?? e.authority}, so it can't charge or recover its tax`,
+    });
+  });
+  return errors;
+}
+
+/**
+ * The party's exemption from an authority's tax in force on a date (DOC-22).
+ * Only that authority's: a certificate for a state doesn't reach the cities
+ * under it, which take exemptions of their own. Undefined when there is none,
+ * and then the party is taxed like anyone else.
+ */
+export function exemptionFor(s: Pick<LedgerSetup, "taxExemptions">, partyId: Id, authority: string, date: IsoDate): TaxExemption | undefined {
+  return s.taxExemptions(partyId).find((x) => x.authority === authority && inForce(x, date));
+}
+
+/**
+ * The certificates about to lapse (DOC-22): exemptions whose last day falls
+ * within `days` days of `asOf`, counting both, with no exemption of the same
+ * party from the same authority in force the day after. Soonest first.
+ */
+export function expiringExemptions(s: Pick<LedgerSetup, "taxExemptions">, asOf: IsoDate, days: number): TaxExemption[] {
+  const until = addDays(asOf, days);
+  const all = s.taxExemptions();
+  return all
+    .filter((x) => x.validTo !== undefined && !withdrawn(x) && x.validTo >= asOf && x.validTo <= until
+      && !all.some((y) => y.partyId === x.partyId && y.authority === x.authority && inForce(y, addDays(x.validTo!, 1))))
+    .sort((a, b) => (a.validTo! < b.validTo! ? -1 : a.validTo! > b.validTo! ? 1 : a.partyId < b.partyId ? -1 : a.partyId > b.partyId ? 1 : 0));
+}
+
+function addDays(date: IsoDate, days: number): IsoDate {
+  const d = new Date(`${date}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
+}
+
+/**
+ * Exempt entries that don't hold (DOC-22): an entry exempt from an
+ * authority's tax names the party's exemption from that authority, in force
+ * on its tax date, for a sale, and charges no tax; and an entry that names an
+ * exemption is such an entry. One that undoes stored entries passes, as they
+ * did, whatever has become of the certificate since.
+ */
+export function exemptionMismatches(s: Pick<LedgerSetup, "taxExemption">, entries: readonly TaxEntryDraft[]): LedgerError[] {
+  const errors: LedgerError[] = [];
+  entries.forEach((e, i) => {
+    if (e.reverses?.length || (e.exemptionId === undefined && (e.kind !== "exempt" || e.authority === undefined))) return;
+    const x = e.exemptionId === undefined ? undefined : s.taxExemption(e.exemptionId);
+    if (x && x.authority === e.authority && e.kind === "exempt" && e.direction === "sales" && e.tax === 0n && inForce(x, e.taxDate)) return;
+    errors.push({
+      code: "TAX_ENTRY_MISMATCH", field: `taxEntries.${i}`,
+      message: "An entry exempt from an authority's tax names the party's exemption from that authority, in force on its tax date, and charges no tax",
     });
   });
   return errors;

@@ -1,5 +1,5 @@
 import type {
-  Account, AuditEntry, Book, DocumentState, ItemBalance, ItemDueDate, OpenItem, Settlement, TaxAuthority, TaxCode, TaxEntry, TaxRegistration, TaxReturn, BookLayer, Currency, Dimension, DimensionValue, Entity, FiscalCalendar, FiscalPeriod, Id, IsoDate,
+  Account, AuditEntry, Book, DocumentState, ItemBalance, ItemDueDate, OpenItem, Settlement, TaxAuthority, TaxCode, TaxEntry, TaxExemption, TaxRegistration, TaxReturn, BookLayer, Currency, Dimension, DimensionValue, Entity, FiscalCalendar, FiscalPeriod, Id, IsoDate,
   Item, MileageRate, Organization, Party, PeriodStatus, PostedJournal, PostingRecord, Principal, Proposal, Rate, ReopenRequest, RevaluationJob, RevaluationRun, RevaluationScope, SetupChange,
 } from "./model";
 
@@ -61,6 +61,10 @@ export interface LedgerSetup {
   taxRegistration(id: Id): TaxRegistration | undefined;
   /** An entity's tax registrations, or every entity's, by authority and start. */
   taxRegistrations(entityId?: Id): readonly TaxRegistration[];
+  /** A tax exemption by its ID (DOC-22). */
+  taxExemption(id: Id): TaxExemption | undefined;
+  /** A party's tax exemptions, or every party's, by authority and start. */
+  taxExemptions(partyId?: Id): readonly TaxExemption[];
   /** The account that holds or ever held this code (LED-13); codes are never reused. */
   codeOwner(code: string): Id | undefined;
   /** Every module status recorded for one entity, period and layer. */
