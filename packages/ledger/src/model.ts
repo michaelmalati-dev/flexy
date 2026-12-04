@@ -46,6 +46,12 @@ export interface Entity {
   calendarId: Id;
   /** Where the engine posts conversion rounding (LED-9). */
   roundingAccountId: Id;
+  /**
+   * Where a settlement's realized currency difference posts (LED-9): an
+   * income or expense account. Without one, the entity can't settle at a
+   * currency difference.
+   */
+  realizedFxAccountId?: Id | undefined;
 }
 
 export interface BookLayer {
@@ -656,7 +662,8 @@ export type ErrorCode =
   | "NOT_AUTHORIZED" | "APPROVER_NOT_PERSON" | "AI_PROPOSE_ONLY" | "SELF_APPROVAL" | "PROPOSAL_NOT_WAITING"
   | "SUBLEDGER_RECORD_MISSING" | "SUBLEDGER_RECORD_UNEXPECTED" | "SUBLEDGER_MISMATCH" | "DOCUMENT_STALE"
   | "SETTLEMENT_INVALID" | "SETTLEMENT_EXCEEDS_OPEN" | "SETTLEMENT_UNBALANCED" | "SETTLEMENT_RELEASE_INVALID" | "TAX_ENTRY_MISMATCH" | "SETTLEMENT_VALUE_MISMATCH" | "SETTLEMENT_DIFFERENCE_INVALID"
-  | "TAX_ENTRY_FILED" | "TAX_ENTRY_REPORTED" | "TAX_ENTRY_UNKNOWN" | "TAX_RETURN_INVALID" | "OPEN_ITEM_PAST_ZERO" | "DUPLICATE_RECORD";
+  | "TAX_ENTRY_FILED" | "TAX_ENTRY_REPORTED" | "TAX_ENTRY_UNKNOWN" | "TAX_RETURN_INVALID" | "OPEN_ITEM_PAST_ZERO" | "DUPLICATE_RECORD"
+  | "JOURNAL_OWNED_BY_SETTLEMENT" | "REALIZED_FX_ACCOUNT_MISSING";
 
 export interface LedgerError {
   code: ErrorCode;
@@ -711,6 +718,7 @@ export type SetupCommand =
   /** Week-based years default to starting the day after the last year ends, with 52 weeks. */
   | { type: "calendar.addYear"; calendarId: Id; fiscalYear: number; start?: IsoDate | undefined; weeks?: 52 | 53 | undefined }
   | { type: "entity.create"; entity: Entity }
+  | { type: "entity.update"; entityId: Id; changes: Partial<Pick<Entity, "name" | "roundingAccountId" | "realizedFxAccountId">> }
   | { type: "layer.create"; layer: BookLayer }
   | { type: "book.create"; book: Book }
   | { type: "principal.create"; principal: Principal }
@@ -746,6 +754,8 @@ export type SetupChange =
   | { kind: "calendar"; calendar: FiscalCalendar }
   | { kind: "period"; period: FiscalPeriod }
   | { kind: "entity"; entity: Entity }
+  /** entity.update: an existing entity's name and engine accounts, nothing else. */
+  | { kind: "entitySettings"; entityId: Id; name: string; roundingAccountId: Id; realizedFxAccountId?: Id | undefined }
   | { kind: "layer"; layer: BookLayer }
   | { kind: "book"; book: Book }
   | { kind: "principal"; principal: Principal }
@@ -774,7 +784,7 @@ export interface AuditEntry {
 
 export type CommandErrorCode =
   | "PRINCIPAL_UNKNOWN" | "IDEMPOTENCY_CONFLICT" | "NOT_AUTHORIZED" | "AI_PROPOSE_ONLY"
-  | "CODE_IN_USE" | "ACCOUNT_UNKNOWN" | "ACCOUNT_EXISTS" | "PARENT_UNKNOWN" | "PARENT_CYCLE"
+  | "CODE_IN_USE" | "ACCOUNT_UNKNOWN" | "ACCOUNT_EXISTS" | "ACCOUNT_INVALID" | "PARENT_UNKNOWN" | "PARENT_CYCLE"
   | "CURRENCY_UNKNOWN" | "DIMENSION_UNKNOWN" | "DIMENSION_EXISTS" | "DIMENSION_VALUE_UNKNOWN"
   | "DIMENSION_VALUE_EXISTS" | "BALANCING_ACCOUNTS_MISSING" | "ENTITY_UNKNOWN" | "LAYER_UNKNOWN"
   | "PERIOD_NOT_FOUND" | "GL_CLOSES_LAST" | "MODULE_UNDER_CLOSED_GL" | "RATE_EXISTS" | "RATE_INVALID" | "TAX_CODE_UNKNOWN" | "TAX_COMPONENT_UNKNOWN" | "TAX_RATE_DATE" | "TAX_RATE_INVALID" | "TAX_CODE_INVALID"
@@ -783,7 +793,7 @@ export type CommandErrorCode =
   | "LOCK_HOLDER_APPROVAL_REQUIRED" | "NOT_LOCK_HOLDER" | "REOPEN_REQUEST_STALE" | "PERIOD_NOT_CLOSED" | "REOPEN_REQUEST_EXISTS"
   | "REOPEN_REQUEST_UNKNOWN" | "REOPEN_NOT_WAITING" | "SELF_APPROVAL" | "CALENDAR_INVALID"
   | "PARTY_EXISTS" | "PARTY_UNKNOWN" | "PARTY_INVALID" | "ITEM_EXISTS" | "ITEM_UNKNOWN" | "ITEM_INVALID"
-  | "ID_IN_USE" | "VERSION_STALE" | "VERSION_REQUIRED" | PartyDetailErrorCode;
+  | "ID_IN_USE" | "VERSION_STALE" | "VERSION_REQUIRED" | "ENTITY_FIELD_FIXED" | "ENTITY_INVALID" | PartyDetailErrorCode;
 
 export interface CommandError {
   code: CommandErrorCode;

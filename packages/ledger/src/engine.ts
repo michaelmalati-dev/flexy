@@ -263,6 +263,7 @@ export class PostingEngine {
       ])].sort(),
       // Each settlement's own ID too: the commit checks it isn't already taken.
       settlementIds: [...new Set(settlements.flatMap((x) => (x.releasesSettlementId ? [x.id, x.releasesSettlementId] : [x.id])))],
+      depositItemIds: [...new Set(settlements.flatMap((x) => (x.type === "deposit" && x.differenceJournal !== undefined ? [x.debitItemId, x.creditItemId] : [])))].sort(),
       taxEntryIds: request.taxReturn?.action === "file" ? [...request.taxReturn.taxReturn.entryIds, ...(request.taxReturn.taxReturn.reportedEntryIds ?? [])] : [],
       taxReturnIds: request.taxReturn ? [request.taxReturn.action === "file" ? request.taxReturn.taxReturn.id : request.taxReturn.returnId] : [],
     };
@@ -307,8 +308,10 @@ export class PostingEngine {
             recheck.push({ code: "SUBLEDGER_MISMATCH", message: "The line's item belongs to another control account or entity", journal: ji, line: l.lineNo });
           }
         }));
+        recheck.push(...checkOwnedJournalReversals(tx, snapshot, settlements));
         recheck.push(...checkSettlements(tx, snapshot, settlements, opened));
         recheck.push(...checkSettlementValues(tx, snapshot, settlements, opened));
+        recheck.push(...checkDifferenceAccounts(tx, snapshot, settlements, opened, ev));
         recheck.push(...checkItemsPastZero(tx, snapshot, settlements, opened));
         recheck.push(...checkTaxEntries(snapshot, request.taxEntries ?? []));
         const tr = request.taxReturn;
@@ -979,11 +982,13 @@ function recheckUnderLock(tx: CommitTx, snapshot: Snapshot, principalId: Id): Le
  * this commit's own lines and earlier settlements in the same request.
  * An item that ends at zero in its own currency must end at zero in home
  * currency too: the currency difference has to post with the settlement.
+ * That last rule holds for every item the commit's lines name, settlements
+ * or not (CLS-11, #64): a line that closes an item at another rate than the
+ * item's own would leave value on the control account with nothing open.
  */
 function checkSettlements(
   tx: CommitTx, snapshot: Snapshot, settlements: readonly SettlementDraft[], opened: ReadonlyMap<Id, OpenItem>,
 ): LedgerError[] {
-  if (settlements.length === 0) return [];
   const errors: LedgerError[] = [];
   const balances = new Map<Id, ItemBalance>();
   const balance = (id: Id): ItemBalance => {
@@ -1023,6 +1028,13 @@ function checkSettlements(
         || st.amount !== -orig.amount || st.functionalAmount !== -orig.functionalAmount || st.entityId !== orig.entityId) {
         return bad("SETTLEMENT_RELEASE_INVALID", "A release must undo one settlement exactly, once");
       }
+      // The release reverses what the settlement posted, in the same commit: a bare release would
+      // reopen the item with the currency difference, or the tax made due, still booked (LED-2, CLS-11).
+      // A journal reversed before settlements owned their journals has nothing left to reverse.
+      const missing = ([["currency difference", orig.differenceJournalId], ["tax", orig.taxJournalId]] as const)
+        .filter(([, id]) => id !== undefined && !tx.isReversed(id) && !snapshot.journals.some((j) => j.reversesJournalId === id));
+      for (const [what] of missing) bad("SETTLEMENT_RELEASE_INVALID", `A release reverses the settlement's ${what} journal in the same request`);
+      if (missing.length > 0) return;
     } else {
       if (st.amount <= 0n) return bad("SETTLEMENT_INVALID", "A settlement moves a positive amount");
       if (d.entityId !== st.entityId || c.entityId !== st.entityId) return bad("SETTLEMENT_INVALID", "Both items must belong to the settlement's entity");
@@ -1038,11 +1050,45 @@ function checkSettlements(
     balances.set(d.id, { tx: bd.tx - st.amount, functional: bd.functional - st.functionalAmount });
     balances.set(c.id, { tx: bc.tx + st.amount, functional: bc.functional + st.functionalAmount });
   });
+  // A refused settlement didn't move its items, so their end balances would mislead.
+  if (errors.length > 0) return errors;
+  for (const j of snapshot.journals) for (const l of j.lines) if (l.subledgerRecordId && item(l.subledgerRecordId)) balance(l.subledgerRecordId);
   for (const [id, b] of balances) {
     if (b.tx === 0n && b.functional !== 0n) {
-      errors.push({ code: "SETTLEMENT_UNBALANCED", message: `Item ${id} would be settled with ${b.functional} of home-currency value left; post the currency difference`, field: "settlements" });
+      errors.push({ code: "SETTLEMENT_UNBALANCED", message: `Item ${id} would be at zero in its own currency with ${b.functional} of home-currency value left; post the currency difference`, field: "settlements" });
     }
   }
+  return errors;
+}
+
+/**
+ * Under the locks: a journal a settlement owns, as its currency difference
+ * or the tax it made due, is reversed only by the request that releases that
+ * settlement (LED-2, CLS-11). Reversed on its own, the item would stay
+ * settled while its home-currency value came back. Once released, those
+ * reversals stand: reversing one would post the difference or the tax again
+ * with no settlement behind it; settle again instead.
+ */
+function checkOwnedJournalReversals(tx: CommitTx, snapshot: Snapshot, settlements: readonly SettlementDraft[]): LedgerError[] {
+  const errors: LedgerError[] = [];
+  const releasing = new Set(settlements.flatMap((x) => (x.releasesSettlementId ? [x.releasesSettlementId] : [])));
+  snapshot.journals.forEach((j, ji) => {
+    if (!j.reversesJournalId) return;
+    const owners = tx.settlementsOwning(j.reversesJournalId);
+    if (owners.some((o) => !releasing.has(o.id))) {
+      errors.push({
+        code: "JOURNAL_OWNED_BY_SETTLEMENT", journal: ji, field: "reversesJournalId",
+        message: "That journal belongs to a settlement (its currency difference or its tax); release the settlement to reverse it",
+      });
+    }
+    const target = tx.journal(j.reversesJournalId);
+    if (target?.reversesJournalId && tx.settlementsOwning(target.reversesJournalId).length > 0) {
+      errors.push({
+        code: "JOURNAL_OWNED_BY_SETTLEMENT", journal: ji, field: "reversesJournalId",
+        message: "That journal reversed a released settlement's posting; settle the items again instead of reversing it",
+      });
+    }
+  });
   return errors;
 }
 
@@ -1275,6 +1321,89 @@ function checkSettlementValues(
     return move();
   });
   return errors;
+}
+
+/**
+ * Under the locks: where a settlement's currency difference posts is set up,
+ * not chosen by the caller (LED-9). It posts to the entity's realized
+ * currency gain and loss account; an entity without one can't settle at a
+ * difference. One exception, earned from the ledger and not from the
+ * settlement's type: a deposit or advance paid on or before the document
+ * keeps its own rate, and the gap adjusts one of the document's own income or
+ * expense accounts instead (decision 5). A deposit paid after the document is
+ * a currency difference like any payment's.
+ */
+function checkDifferenceAccounts(
+  tx: CommitTx, snapshot: Snapshot, settlements: readonly SettlementDraft[], opened: ReadonlyMap<Id, OpenItem>,
+  documentEvent: PostingRequest["documentEvent"],
+): LedgerError[] {
+  const errors: LedgerError[] = [];
+  settlements.forEach((st, i) => {
+    if (st.releasesSettlementId || st.differenceJournal === undefined) return;
+    const own = snapshot.journals[st.differenceJournal]?.lines.filter((l) => l.engineLine === undefined) ?? [];
+    const itemLine = own.find((l) => l.subledgerRecordId !== undefined);
+    const gain = own.find((l) => l.subledgerRecordId === undefined);
+    if (!itemLine || !gain) return; // not a settlement journal's shape: refused in validation
+    const bad = (code: ErrorCode, message: string) => errors.push({ code, message, field: `settlements.${i}` });
+    const targetId = itemLine.subledgerRecordId!;
+    const target = opened.get(targetId) ?? tx.openItem(targetId);
+    const deposit = st.type === "deposit" ? depositBehind(tx, snapshot, opened, targetId === st.debitItemId ? st.creditItemId : st.debitItemId) : undefined;
+    if (target && deposit && deposit.openedOn <= target.openedOn) {
+      // The document's accounts as this commit leaves them: a correction's replacement, or what is posted.
+      // A settlement journal is never the document's, so a gap can't qualify its own account.
+      const accounts = documentEvent && target.documentId === documentEvent.documentId
+        ? (documentEvent.documentJournals ?? snapshot.journals.map((_, k) => k))
+          .flatMap((k) => (snapshot.journals[k]?.type === "settlement" ? [] : snapshot.journals[k]?.lines.map((l) => l.accountId) ?? []))
+        : tx.documentAccounts(targetId);
+      // Validation already holds the gain line to an income or expense account.
+      if (!accounts.includes(gain.accountId)) {
+        bad("SETTLEMENT_DIFFERENCE_INVALID", "A deposit paid before the document keeps its own rate: the gap posts to one of the document's own income or expense accounts");
+      }
+      return;
+    }
+    const fx = tx.entity(st.entityId)?.realizedFxAccountId;
+    if (gain.accountId === fx) return;
+    if (fx === undefined) {
+      bad("REALIZED_FX_ACCOUNT_MISSING", "This settlement has a currency difference, and the entity has no realized currency gain and loss account; set one on the entity");
+    } else {
+      bad("SETTLEMENT_DIFFERENCE_INVALID", "A currency difference posts to the entity's realized currency gain and loss account");
+    }
+  });
+  return errors;
+}
+
+/**
+ * Control accounts that hold deposits and advances, by the subledger that
+ * owns them (DOC-14): customer deposits, refundable customer deposits and
+ * supplier advances. A deposit keeps the rate of the day it was paid
+ * (decision 5), so a settlement against one is told apart (depositBehind).
+ */
+export const DEPOSIT_SUBLEDGERS = ["customer_deposits", "customer_deposits_refundable", "supplier_advances"] as const;
+
+/**
+ * The deposit or advance behind a settlement's source item, if it is one. A
+ * deposit application opens the item with a journal that also draws on an
+ * earlier item of the same party, in the same currency, on a deposit or
+ * advance account (DEPOSIT_SUBLEDGERS): its line moves that item toward nil.
+ * Anything else, such as a receipt straight from the bank or in transit, a
+ * bill moved onto receivables, a netting that opens both its items, or a
+ * journal that adds to a deposit, has no deposit behind it.
+ */
+function depositBehind(tx: CommitTx, snapshot: Snapshot, opened: ReadonlyMap<Id, OpenItem>, sourceId: Id): OpenItem | undefined {
+  const source = opened.get(sourceId) ?? tx.openItem(sourceId);
+  if (!source) return undefined;
+  const lines: readonly { subledgerRecordId?: Id | undefined; txAmount: bigint }[] | undefined = opened.has(sourceId)
+    ? snapshot.journals.find((j) => j.lines.some((l) => l.subledgerRecordId === sourceId))?.lines
+    : tx.openingJournal(sourceId)?.lines;
+  for (const l of lines ?? []) {
+    const id = l.subledgerRecordId;
+    if (!id || id === sourceId || opened.has(id) || l.txAmount === 0n) continue;
+    const d = tx.openItem(id);
+    const side = tx.itemOpening(id);
+    if (d && DEPOSIT_SUBLEDGERS.includes(tx.account(d.controlAccountId)?.controlSubledger as never) && d.partyId === source.partyId
+      && d.entityId === source.entityId && d.currency === source.currency && side !== 0n && (l.txAmount > 0n) !== (side > 0n)) return d;
+  }
+  return undefined;
 }
 
 function factsOf(request: PostingRequest): RequestFacts {
