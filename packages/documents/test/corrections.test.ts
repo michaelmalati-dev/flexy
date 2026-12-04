@@ -175,6 +175,21 @@ describe("the four kinds of change", () => {
   });
 });
 
+describe("amounts in plain words use the currency's own decimals (L1)", () => {
+  it("shows yen with no decimals", async () => {
+    const w = await world();
+    const header = { entityId: US, partyId: ACME, documentDate: "2026-12-03", currency: "JPY" };
+    const d = saved(await w.draft("invoice", "sales", { header, lines: [{ accountId: A.software, description: "Fee", quantity: "1", unitPrice: "100000" }] }));
+    saved(await w.service.approve(d.documentId, 1, MICHAEL));
+    const preview = await w.service.previewCorrection({
+      documentId: d.documentId, expectedVersion: 1, kind: "invoice", direction: "sales", principalId: MICHAEL, header,
+      lines: [{ accountId: A.software, description: "Fee", quantity: "1", unitPrice: "90000" }],
+    });
+    if (preview.status !== "preview") throw new Error(show(preview));
+    expect(preview.sentences.at(-1)).toBe("90,000 JPY will be left open on INV-000001.");
+  });
+});
+
 describe("what an edit can't do", () => {
   it("refuses another entity, a stale version, a draft, a voided document, and a closed period", async () => {
     const w = await world();
