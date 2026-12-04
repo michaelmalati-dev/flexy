@@ -3,9 +3,9 @@ import { normalizeTaxComponents } from "./commands";
 import { BALANCE_MAX, BALANCE_MIN, withinAmountCap } from "./money";
 import type {
   Account, AuditEntry, Book, DocumentState, ItemBalance, ItemDueDate, OpenItem, Settlement, TaxCode, TaxEntry, TaxReturn, BookLayer, Currency, Dimension, DimensionValue, Entity, FiscalCalendar, FiscalPeriod, Id, IsoDate,
-  Item, Organization, Party, PeriodStatus, PostedJournal, PostingRecord, Principal, Proposal, Rate, ReopenRequest, SetupChange,
+  Item, Organization, Party, PeriodStatus, PostedJournal, PostingRecord, Principal, Proposal, Rate, ReopenRequest, RevaluationJob, RevaluationRun, RevaluationScope, SetupChange,
 } from "./model";
-import { inTaxEntryScope, taxEntryScopeKey as scopeKey, type AuditChainHead, type BalanceRow, type ChainHead, type CommitPlan, type CommitTx, type EntityChainHead, type LedgerSetup, type LedgerStore, type TaxEntryScope } from "./store";
+import { inTaxEntryScope, taxEntryScopeKey as scopeKey, type AuditChainHead, type BalanceRow, type ChainHead, type CommitPlan, type CommitTx, type EntityChainHead, type LedgerSetup, type LedgerStore, type RevaluationRead, type TaxEntryScope } from "./store";
 
 /**
  * An in-memory store for tests and for the engine's property tests. It
@@ -63,6 +63,8 @@ export class InMemoryLedgerStore implements LedgerStore {
   private readonly dueDates = new Map<Id, ItemDueDate[]>();
   private readonly audit: AuditEntry[] = [];
   private readonly auditHeads = new Map<string, ChainHead>();
+  /** Revaluation runs, in the order they started (LED-9). */
+  private readonly runs: RevaluationRun[] = [];
   private commitQueue: Promise<unknown> = Promise.resolve();
 
   /**
@@ -166,6 +168,7 @@ export class InMemoryLedgerStore implements LedgerStore {
   book(id: Id): Book | undefined { return this.bookMap.get(id); }
   books(): readonly Book[] { return [...this.bookMap.values()]; }
   account(id: Id): Account | undefined { return this.accounts.get(id); }
+  allAccounts(): readonly Account[] { return [...this.accounts.values()]; }
   accountHasChildren(id: Id): boolean {
     for (const a of this.accounts.values()) if (a.parentId === id) return true;
     return false;
@@ -198,7 +201,9 @@ export class InMemoryLedgerStore implements LedgerStore {
     }
     return best;
   }
+  ratesBetween(from: string, to: string): readonly Rate[] { return this.rates.filter((r) => r.from === from && r.to === to); }
   taxCodeExists(code: string): boolean { return this.taxCodes.has(code); }
+  allTaxCodes(): readonly TaxCode[] { return [...this.taxCodes.values()]; }
   taxCode(code: string): TaxCode | undefined { return this.taxCodes.get(code); }
   allTaxEntries(): readonly TaxEntry[] { return this.taxEntryList; }
   allTaxReturns(): readonly TaxReturn[] { return [...this.taxReturns.values()]; }
@@ -227,6 +232,24 @@ export class InMemoryLedgerStore implements LedgerStore {
   async loadJournal(id: Id) { return this.journal(id); }
   async loadIsReversed(journalId: Id) { return this.isReversed(journalId); }
   async loadCommand(keyScope: string, key: string) { return this.findCommand(keyScope, key); }
+  async loadRevaluationRuns(job: RevaluationJob, entityId: Id, periodId: Id) { return structuredClone(this.runsOf({ job, entityId, periodId })); }
+  async loadRevaluationRun(id: Id) { const r = this.runs.find((x) => x.id === id); return r && structuredClone(r); }
+  async loadRevaluationRead(scope: RevaluationScope) { return this.revaluationReadNow(scope); }
+  async loadForeignBalances(entityId: Id, accountIds: readonly Id[], asOf: IsoDate) {
+    const currency = this.entity(entityId)?.functionalCurrency;
+    const wanted = new Set(accountIds);
+    const sums = new Map<string, { accountId: Id; layerId: Id; currency: string; tx: bigint; functional: bigint }>();
+    for (const j of this.allJournals()) {
+      if (j.entityId !== entityId || j.effectiveDate > asOf) continue;
+      for (const l of j.lines) {
+        if (!wanted.has(l.accountId) || l.txCurrency === currency) continue;
+        const key = `${l.accountId}|${j.layerId}|${l.txCurrency}`;
+        const b = sums.get(key) ?? { accountId: l.accountId, layerId: j.layerId, currency: l.txCurrency, tx: 0n, functional: 0n };
+        sums.set(key, { ...b, tx: b.tx + l.txAmount, functional: b.functional + l.functionalAmount });
+      }
+    }
+    return [...sums.values()].filter((b) => b.tx !== 0n || b.functional !== 0n);
+  }
 
   // ---- synchronous reads, for tests and the checker ----
 
@@ -293,6 +316,77 @@ export class InMemoryLedgerStore implements LedgerStore {
     return [...new Set(journalIds.flatMap((id) => this.journal(id)?.lines.map((l) => l.accountId) ?? []))];
   }
   allSettlements(): readonly Settlement[] { return this.settlementOrder.map((id) => this.settlementMap.get(id)!); }
+  allRevaluationRuns(): readonly RevaluationRun[] { return this.runs; }
+
+  private runsOf(scope: Pick<RevaluationScope, "job" | "entityId" | "periodId">): RevaluationRun[] {
+    return this.runs.filter((r) => r.job === scope.job && r.entityId === scope.entityId && r.periodId === scope.periodId);
+  }
+
+  /**
+   * What a revaluation run reads as committed (RevaluationRead), as the
+   * Postgres store reads it: items with lines on or before the date, their
+   * settlements by then, and only those with something left open; or each
+   * account's foreign-currency lines by then.
+   */
+  private revaluationReadNow(scope: RevaluationScope): RevaluationRead {
+    const currency = this.entity(scope.entityId)?.functionalCurrency;
+    const accounts = new Set(scope.accountIds);
+    if (scope.job === "revaluation.balances") {
+      const own = new Set(this.runsOf(scope).map((r) => r.id));
+      const sums = new Map<string, RevaluationRead["balances"][number]>();
+      for (const j of this.allJournals()) {
+        // The base layer only, as for open items.
+        if (j.entityId !== scope.entityId || j.effectiveDate > scope.asOf || j.layerId !== this.baseLayerId()) continue;
+        if (j.source.type === scope.job && j.source.id !== undefined && own.has(j.source.id)) continue;
+        for (const l of j.lines) {
+          if (!accounts.has(l.accountId) || l.txCurrency === currency) continue;
+          const key = `${l.accountId}|${l.txCurrency}|${l.dimensionSetId}`;
+          const b = sums.get(key) ?? { accountId: l.accountId, currency: l.txCurrency, dimensions: l.dimensions, tx: 0n, functional: 0n, moves: false };
+          sums.set(key, { ...b, tx: b.tx + l.txAmount, functional: b.functional + l.functionalAmount, moves: b.moves || l.txAmount !== 0n });
+        }
+      }
+      return { readThrough: this.chainHead(scope.entityId).sequenceNo, items: [], lines: [], settlements: [], balances: [...sums.values()].filter((b) => b.tx !== 0n || b.functional !== 0n) };
+    }
+    const candidates = new Map(this.allOpenItems()
+      .filter((i) => i.entityId === scope.entityId && accounts.has(i.controlAccountId) && i.currency !== currency).map((i) => [i.id, i]));
+    // The job's own runs for the period, and their reversals, which carry the same source.
+    const own = new Set(this.runsOf(scope).map((r) => r.id));
+    const sums = new Map<string, { itemId: Id; dimensions: Readonly<Record<Id, Id>>; tx: bigint; functional: bigint; moves: boolean }>();
+    for (const j of this.allJournals()) {
+      // The base layer only: an adjustment layer's lines are reported, not revalued into the base.
+      if (j.entityId !== scope.entityId || j.effectiveDate > scope.asOf || j.layerId !== this.baseLayerId()) continue;
+      if (j.source.type === scope.job && j.source.id !== undefined && own.has(j.source.id)) continue;
+      for (const l of j.lines) {
+        if (!l.subledgerRecordId || !candidates.has(l.subledgerRecordId)) continue;
+        const key = `${l.subledgerRecordId}|${l.dimensionSetId}`;
+        const sum = sums.get(key) ?? { itemId: l.subledgerRecordId, dimensions: l.dimensions, tx: 0n, functional: 0n, moves: false };
+        sums.set(key, { ...sum, tx: sum.tx + l.txAmount, functional: sum.functional + l.functionalAmount, moves: sum.moves || l.txAmount !== 0n });
+      }
+    }
+    const settled = new Map<Id, { itemId: Id; tx: bigint; functional: bigint }>();
+    const move = (itemId: Id, tx: bigint, functional: bigint) => {
+      const b = settled.get(itemId) ?? { itemId, tx: 0n, functional: 0n };
+      settled.set(itemId, { itemId, tx: b.tx + tx, functional: b.functional + functional });
+    };
+    // Settlements of the items those lines name.
+    const named = new Set([...sums.values()].map((x) => x.itemId));
+    for (const st of this.allSettlements()) {
+      if (st.entityId !== scope.entityId || st.date > scope.asOf) continue;
+      if (named.has(st.debitItemId)) move(st.debitItemId, -st.amount, -st.functionalAmount);
+      if (named.has(st.creditItemId)) move(st.creditItemId, st.amount, st.functionalAmount);
+    }
+    // Only items with something open in their own currency on the date.
+    const open = new Map<Id, bigint>();
+    for (const x of [...sums.values(), ...settled.values()]) open.set(x.itemId, (open.get(x.itemId) ?? 0n) + x.tx);
+    const kept = (id: Id) => (open.get(id) ?? 0n) !== 0n;
+    return {
+      readThrough: this.chainHead(scope.entityId).sequenceNo,
+      items: [...candidates.values()].filter((i) => kept(i.id)),
+      lines: [...sums.values()].filter((x) => kept(x.itemId)),
+      settlements: [...settled.values()].filter((x) => kept(x.itemId)),
+      balances: [],
+    };
+  }
   allOpenItems(): readonly OpenItem[] { return [...this.openItemMap.values()].map((i) => this.withDueDate(i)); }
   text(digest: string): { salt: string; body: string } | undefined { return this.texts.get(digest); }
 
@@ -337,6 +431,7 @@ export class InMemoryLedgerStore implements LedgerStore {
       taxEntries: [] as TaxEntry[],
       returns: new Map<Id, TaxReturn>(),
       reported: [] as { entryId: Id; authority: string }[],
+      runs: [] as RevaluationRun[],
     };
     const bump = (id: Id, tx: bigint, functional: bigint) => {
       const t = staged.totals.get(id) ?? store.itemBalance(id);
@@ -361,6 +456,11 @@ export class InMemoryLedgerStore implements LedgerStore {
     };
     const need = (ok: boolean, what: string): void => {
       if (store.strict && !ok) throw new Error(`Not in the commit plan: ${what}`);
+    };
+    // A revaluation run's reads need its scope in the plan, in every mode: they read nothing else.
+    const revaluationScope = (): RevaluationScope => {
+      if (!plan.revaluation) throw new Error("Not in the commit plan: revaluation scope");
+      return plan.revaluation;
     };
     // The items named by the journals that opened the plan's deposit items, which the Postgres store loads with them.
     let named: Set<Id> | undefined;
@@ -509,6 +609,48 @@ export class InMemoryLedgerStore implements LedgerStore {
         staged.reported.push(...rows);
         staged.returns.set(r.id, structuredClone(r));
       },
+      revaluationRuns() {
+        const scope = revaluationScope();
+        return [...store.runsOf(scope), ...staged.runs.filter((r) => r.job === scope.job && r.entityId === scope.entityId && r.periodId === scope.periodId)]
+          .map((r) => ({ id: r.id, runNumber: r.runNumber }));
+      },
+      revaluationRun(id: Id) {
+        const own = staged.runs.find((r) => r.id === id);
+        // As the Postgres store loads it: the plan's run in full.
+        need(own !== undefined || revaluationScope().runId === id, `revaluation run ${id}`);
+        const r = own ?? store.runs.find((x) => x.id === id);
+        return r && structuredClone(r);
+      },
+      standingRevaluationJournals() {
+        const scope = revaluationScope();
+        const runs = new Set(store.runsOf(scope).map((r) => r.id));
+        return store.allJournals()
+          .filter((j) => j.type === "revaluation" && j.entityId === scope.entityId && j.source.type === scope.job && j.source.id !== undefined && runs.has(j.source.id) && !store.isReversed(j.id))
+          .map((j) => ({ journalId: j.id, runId: j.source.id! }));
+      },
+      revaluationRead() { return store.revaluationReadNow(revaluationScope()); },
+      revaluationRunsElsewhere() {
+        const scope = revaluationScope();
+        if (scope.job !== "revaluation.balances") return [];
+        const latest = new Map<Id, RevaluationRun>();
+        for (const r of store.runs) {
+          if (r.job !== scope.job || r.entityId !== scope.entityId || r.periodId === scope.periodId) continue;
+          if ((latest.get(r.periodId)?.runNumber ?? 0) < r.runNumber) latest.set(r.periodId, r);
+        }
+        return [...latest.values()].map((r) => ({
+          periodId: r.periodId, periodEnd: store.period(r.periodId)?.end ?? "", runNumber: r.runNumber, parts: r.parts,
+          postedParts: new Set(store.allJournals().filter((j) => j.type === "revaluation" && j.source.type === r.job && j.source.id === r.id).map((j) => j.postingId)).size,
+        }));
+      },
+      addRevaluationRun(run: RevaluationRun) {
+        // The table's unique keys, whatever the plan lists.
+        const all = [...store.runs, ...staged.runs];
+        if (all.some((r) => r.id === run.id || r.postingId === run.postingId
+          || (r.job === run.job && r.entityId === run.entityId && r.periodId === run.periodId && r.runNumber === run.runNumber))) {
+          throw new Error("Unique violation: revaluation run");
+        }
+        staged.runs.push(structuredClone(run));
+      },
       markTaxReturnPaid(id: Id, postingId: Id) {
         const r = this.taxReturn(id);
         if (!r || r.status !== "filed") throw new Error("Unique violation: return already paid");
@@ -642,6 +784,7 @@ export class InMemoryLedgerStore implements LedgerStore {
       for (const e of r.entryIds) this.filed.set(e, id);
     }
     for (const x of staged.reported) this.reported.set(x.entryId, (this.reported.get(x.entryId) ?? new Set<string>()).add(x.authority));
+    for (const r of staged.runs) this.runs.push(r);
     return result;
   }
 
@@ -662,7 +805,7 @@ export class InMemoryLedgerStore implements LedgerStore {
         // An update never creates an entity.
         const e = this.entityMap.get(c.entityId);
         if (!e) throw new Error(`Entity ${c.entityId} doesn't exist`);
-        this.addEntity({ ...e, name: c.name, roundingAccountId: c.roundingAccountId, realizedFxAccountId: c.realizedFxAccountId });
+        this.addEntity({ ...e, name: c.name, roundingAccountId: c.roundingAccountId, realizedFxAccountId: c.realizedFxAccountId, unrealizedFxAccountId: c.unrealizedFxAccountId });
         break;
       }
       case "layer": this.addLayer(c.layer); break;
