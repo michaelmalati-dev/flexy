@@ -348,6 +348,34 @@ if (!DATABASE_URL) {
       expect([cardPay.itemIds[1]!, ...cb.itemIds].map((id) => open.get(id))).toEqual([0n, 0n, -1500n]);
     });
 
+    it("releases a bounced payment with its early-payment discount on Postgres: the discount's journal reverses (#36 M2)", async () => {
+      const o = await newOrg(db.pool);
+      await withParties(o);
+      const docs = new PgDocumentStore(db.pool, o.orgId);
+      const service = new DocumentService(docs, o.engine);
+      const payments = new PaymentService(docs, o.engine);
+      const inv = await service.saveDraft({ kind: "invoice", direction: "sales", principalId: o.ids.michael!, header: { entityId: o.ids.us!, partyId: ids.acme, documentDate: "2026-12-01" }, lines: [{ accountId: o.ids.software!, description: "Order", quantity: "1", unitPrice: "375.00" }] });
+      if (inv.status !== "saved") throw new Error(JSON.stringify(inv));
+      await service.approve(inv.documentId, 1, o.ids.michael!);
+      const item = (await docs.openItemsFor(inv.documentId))[0]!.item.id;
+      // Office supplies stands in for the discounts account.
+      const paid = await payments.record({ key: "pay", principalId: o.ids.michael!, entityId: o.ids.us!, partyId: ids.acme, role: "customer", direction: "in", date: "2026-12-05", currency: "USD", amount: "367.50", via: { accountId: o.ids.cash! }, applications: [{ itemId: item, amount: "367.50", discount: "7.50" }], discountAccountId: o.ids.supplies! });
+      if (paid.status !== "posted") throw new Error(JSON.stringify(paid));
+      expect((await docs.journalsNaming(paid.itemIds[1]!)).map((j) => j.id)).toEqual([paid.journalIds[1]]);
+      const bounce = await payments.release({ key: "bounce", principalId: o.ids.michael!, settlementId: paid.settlementIds[0]!, date: "2026-12-09" });
+      if (bounce.status !== "posted") throw new Error(JSON.stringify(bounce));
+      expect(bounce.settlementIds).toHaveLength(2);
+      const open = new Map((await docs.openItems({ ids: [item, ...paid.itemIds] })).map((x) => [x.item.id, x.open]));
+      expect([item, ...paid.itemIds].map((id) => open.get(id))).toEqual([37500n, -36750n, 0n]);
+      const { rows } = await db.pool.query(
+        "select account_id, sum(functional_amount)::text as v from journal_line where org_id = $1 and account_id = any($2::uuid[]) group by account_id",
+        [o.orgId, [o.ids.supplies, o.ids.receivables]]);
+      expect(Object.fromEntries(rows.map((r) => [r.account_id, r.v]))).toEqual({ [o.ids.supplies!]: "0", [o.ids.receivables!]: "750" });
+      const reader = await o.store.reader();
+      const setup = await o.store.setup();
+      expect(checkInvariants(Object.assign(reader, { account: (id: string) => setup.account(id) }))).toEqual([]);
+    });
+
     it("applies a euro deposit dated before the invoice at the deposit's rate, on Postgres", async () => {
       const o = await newOrg(db.pool);
       await withParties(o);

@@ -22,6 +22,7 @@ import { formatMinor, laterOf, pair, type Working } from "./payments";
 import { asDraft, build, correctionIntent, postingPlan, type Plan } from "./service";
 import { derivedUuid } from "./ids";
 import { reversingEntries, untaxedReversals } from "./tax";
+import { POSTED_ITEM_KINDS, undoPostedItem } from "./release";
 import { moveTaxDue, undoSettlementPostings } from "./tax-due";
 import type { DocumentStore } from "./store";
 
@@ -139,8 +140,11 @@ export async function prepareCorrection(
   const reapply: { st: Settlement; amount: bigint }[] = [];
   if (kind === "party") {
     toRelease = active;
-  } else if (kind === "date" || ((kind === "amount" || kind === "coding") && priorEntries.some((e) => e.notYetDue))) {
+  } else if (kind === "date" || ((kind === "amount" || kind === "coding") && priorEntries.some((e) => e.notYetDue))
+    || (kind === "amount" && oldItem.currency !== entity.functionalCurrency)) {
     // A date change re-applies at the new rate; with tax due on payment, any change re-applies so the tax moves follow the new document.
+    // A foreign amount change re-applies too: each currency difference was a share of the old amount's value, and
+    // kept as it was it could leave rounding on an item the new amount closes (#64, CLS-11).
     toRelease = active;
     let room = newOwed;
     for (const st of active) {
@@ -190,11 +194,22 @@ export async function prepareCorrection(
     releasedBy.set(other.item.id, (releasedBy.get(other.item.id) ?? 0n) - amount);
   }
 
+  // A discount, write-off or deposit application that gives way and isn't applied again is
+  // reversed, not left as a credit on the control account (#36 M2).
+  const releasing = new Set(toRelease.map((x) => x.id));
+  for (const st of toRelease) {
+    if (reapply.some((r) => r.st.id === st.id)) continue;
+    const other = others.get(st.debitItemId === oldItem.id ? st.creditItemId : st.debitItemId)!;
+    if (!POSTED_ITEM_KINDS.includes(other.item.kind ?? "")) continue;
+    await undoPostedItem(store, st, date, journals, taxEntries, releasing);
+  }
+
   const party = s.party(oldItem.partyId)?.name ?? "the party";
   const releaseSentences = [...releasedBy].filter(([, a]) => a > 0n).map(([id, a]) => {
     const it = others.get(id)!.item;
     const what = it.kind === "discount" ? "the discount" : it.kind === "write_off" ? "the write-off" : `the ${it.openedOn} ${it.kind ?? "payment"}`;
-    const becomes = it.kind === "discount" || it.kind === "write_off" ? "is released" : `becomes a credit with ${party}`;
+    const becomes = it.kind === "discount" || it.kind === "write_off" ? "is released"
+      : it.kind === "deposit_applied" ? "goes back to the deposit" : `becomes a credit with ${party}`;
     return `${formatMinor(a, s.currency(it.currency)?.minorScale ?? 2)} ${it.currency} of ${what} ${becomes}.`;
   });
   if (kind !== "party") {

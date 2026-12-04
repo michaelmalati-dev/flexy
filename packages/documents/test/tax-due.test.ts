@@ -91,6 +91,20 @@ describe("tax due on payment", () => {
     tiesOut(w);
   });
 
+  it("releasing that write-off puts the tax back as not yet due, with the bad debt and the item (#36 M2)", async () => {
+    const w = await setup();
+    posted(await pay(w, "p1", "2026-12-10", "600.00"));
+    const wo = posted(await w.payments.adjust({ key: "wo", principalId: MICHAEL, itemId: w.item, amount: "600.00", accountId: BADDEBT, type: "write_off", date: "2026-12-15", reason: "Customer closed" }));
+    posted(await w.payments.release({ key: "undo-wo", principalId: MICHAEL, settlementId: wo.settlementIds[0]!, date: "2026-12-18" }));
+    expect([net(w, PENDING), net(w, VAT), net(w, BADDEBT), net(w, A.receivables)]).toEqual([-10000n, -10000n, 0n, 60000n]);
+    expect(w.store.itemBalance(w.item).tx).toBe(60000n);
+    expect(w.store.itemBalance(wo.itemIds[0]!)).toEqual({ tx: 0n, functional: 0n });
+    // The rest can still be paid, and its tax falls due then.
+    posted(await pay(w, "p2", "2026-12-20", "600.00"));
+    expect([net(w, PENDING), net(w, VAT), net(w, A.receivables)]).toEqual([0n, -20000n, 0n]);
+    tiesOut(w);
+  });
+
   it("a correction re-applies the payments, so the tax due follows the corrected document", async () => {
     const w = await setup();
     posted(await pay(w, "p1", "2026-12-10", "600.00"));

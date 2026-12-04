@@ -136,6 +136,12 @@ export interface CommitTx extends LedgerSetup {
   settlement(id: Id): Settlement | undefined;
   /** Whether a release already names this settlement. */
   isReleased(settlementId: Id): boolean;
+  /**
+   * The committed settlements that own a journal as their currency-difference
+   * or tax journal. Answered for every journal the commit reverses, and for
+   * the journal that one reverses in turn.
+   */
+  settlementsOwning(journalId: Id): readonly Settlement[];
   addSettlement(settlement: Settlement): void;
   addTaxEntry(entry: TaxEntry): void;
   /** The return an entry was filed in, if any. */

@@ -301,6 +301,7 @@ export class PostingEngine {
             recheck.push({ code: "SUBLEDGER_MISMATCH", message: "The line's item belongs to another control account or entity", journal: ji, line: l.lineNo });
           }
         }));
+        recheck.push(...checkOwnedJournalReversals(tx, snapshot, settlements));
         recheck.push(...checkSettlements(tx, snapshot, settlements, opened));
         recheck.push(...checkSettlementValues(tx, snapshot, settlements, opened));
         recheck.push(...checkItemsPastZero(tx, snapshot, settlements, opened));
@@ -831,6 +832,12 @@ function checkSettlements(
         || st.amount !== -orig.amount || st.functionalAmount !== -orig.functionalAmount || st.entityId !== orig.entityId) {
         return bad("SETTLEMENT_RELEASE_INVALID", "A release must undo one settlement exactly, once");
       }
+      // The release reverses what the settlement posted, in the same commit: a bare release would
+      // reopen the item with the currency difference, or the tax made due, still booked (LED-2, CLS-11).
+      const missing = ([["currency difference", orig.differenceJournalId], ["tax", orig.taxJournalId]] as const)
+        .filter(([, id]) => id !== undefined && !tx.isReversed(id) && !snapshot.journals.some((j) => j.reversesJournalId === id));
+      for (const [what] of missing) bad("SETTLEMENT_RELEASE_INVALID", `A release reverses the settlement's ${what} journal in the same request`);
+      if (missing.length > 0) return;
     } else {
       if (st.amount <= 0n) return bad("SETTLEMENT_INVALID", "A settlement moves a positive amount");
       if (d.entityId !== st.entityId || c.entityId !== st.entityId) return bad("SETTLEMENT_INVALID", "Both items must belong to the settlement's entity");
@@ -851,6 +858,37 @@ function checkSettlements(
       errors.push({ code: "SETTLEMENT_UNBALANCED", message: `Item ${id} would be settled with ${b.functional} of home-currency value left; post the currency difference`, field: "settlements" });
     }
   }
+  return errors;
+}
+
+/**
+ * Under the locks: a journal a settlement owns, as its currency difference
+ * or the tax it made due, is reversed only by the request that releases that
+ * settlement (LED-2, CLS-11). Reversed on its own, the item would stay
+ * settled while its home-currency value came back. Once released, those
+ * reversals stand: reversing one would post the difference or the tax again
+ * with no settlement behind it; settle again instead.
+ */
+function checkOwnedJournalReversals(tx: CommitTx, snapshot: Snapshot, settlements: readonly SettlementDraft[]): LedgerError[] {
+  const errors: LedgerError[] = [];
+  const releasing = new Set(settlements.flatMap((x) => (x.releasesSettlementId ? [x.releasesSettlementId] : [])));
+  snapshot.journals.forEach((j, ji) => {
+    if (!j.reversesJournalId) return;
+    const owners = tx.settlementsOwning(j.reversesJournalId);
+    if (owners.some((o) => !releasing.has(o.id))) {
+      errors.push({
+        code: "JOURNAL_OWNED_BY_SETTLEMENT", journal: ji, field: "reversesJournalId",
+        message: "That journal belongs to a settlement (its currency difference or its tax); release the settlement to reverse it",
+      });
+    }
+    const target = tx.journal(j.reversesJournalId);
+    if (target?.reversesJournalId && tx.settlementsOwning(target.reversesJournalId).length > 0) {
+      errors.push({
+        code: "JOURNAL_OWNED_BY_SETTLEMENT", journal: ji, field: "reversesJournalId",
+        message: "That journal reversed a released settlement's posting; settle the items again instead of reversing it",
+      });
+    }
+  });
   return errors;
 }
 
