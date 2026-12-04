@@ -11,6 +11,7 @@ import type {
   AuditEntry, DraftJournal, DraftLine, Id, ItemBalance, JournalType, LedgerError, ErrorCode, OpenItem, SettlementDraft, TaxEntryDraft, TaxReturn, PostedJournal, PostedLine, PostingRequest,
   PostingResult, Principal, Proposal, Rate, Snapshot, SnapshotJournal, SnapshotLine, TaxReturnEvent,
 } from "./model";
+import { EMPLOYEE_CLAIMS_SUBLEDGER } from "./model";
 import { AMOUNT_MAX, QUANTITY_MAX_SCALE, RATE_MAX_SCALE, abs, convert, isFraction, normalizeDecimal, parseDecimal, pow10, rateProblem, ratio, roundDiv, sum, withinAmountCap } from "./money";
 import { checkRevaluation, mayRevalue, revaluationJournalProblems, revaluationRequestProblems, revaluationScope, REVALUATION_JOBS, REVALUATION_ROLES } from "./revaluation";
 import { dimensionSetId, isActiveOn } from "./setup";
@@ -96,6 +97,9 @@ export class PostingEngine {
 
     // ---- 6. Authorize ----------------------------------------------------
     errors.push(...authorize(principal));
+    // Whoever posts directly approves what they post: never an entry on their own records (CTL-4, DOC-15). An AI
+    // agent's posting is a proposal, which someone else releases. The commit checks again, by each item's own party.
+    if (request.mode !== "propose" && principal.kind !== "ai_agent") errors.push(...ownRecordProblems(setup, request, [principal]));
     // A request that outranks a waiting proposal is told its own errors, not that the key is taken.
     if (errors.length > 0) return (await this.replayBeforeRefusal(request, keyScope, requestHash, outranked)) ?? { status: "refused", errors };
 
@@ -336,8 +340,9 @@ export class PostingEngine {
 
         // Repeat every state-dependent check under the locks.
         const recheck = recheckUnderLock(tx, snapshot, postedBy);
-        // Approvers as of now, by the same check as at approval time (AI-6, CTL-4).
-        if (proposal) for (const id of approvedBy) recheck.push(...approverProblems(tx, proposal, id));
+        // Approvers as of now, by the same check as at approval time (AI-6, CTL-4), with each item's own party.
+        const itemOf = (id: Id) => newItems.find((i) => i.id === id) ?? tx.openItem(id);
+        if (proposal) for (const id of approvedBy) recheck.push(...approverProblems(tx, proposal, id, itemOf));
         // The document must still be where the request found it (invariant 12).
         const doc = ev ? tx.documentState(ev.documentId) : undefined;
         if (ev && (!doc || doc.status !== ev.expect.status || doc.version !== ev.expect.version || doc.eventCount !== ev.expect.eventCount
@@ -359,8 +364,13 @@ export class PostingEngine {
             recheck.push({ code: "SUBLEDGER_RECORD_MISSING", message: "The line names an item that doesn't exist", journal: ji, line: l.lineNo });
           } else if (item.subledger !== l.subledgerKind || item.controlAccountId !== l.accountId || item.entityId !== j.entityId) {
             recheck.push({ code: "SUBLEDGER_MISMATCH", message: "The line's item belongs to another control account or entity", journal: ji, line: l.lineNo });
+          } else if (l.partyId !== item.partyId) {
+            // The line carries its item's party, so no item is paid or settled under another party's name (DOC-15).
+            recheck.push({ code: "SUBLEDGER_MISMATCH", message: "A line on a control account carries its item's party", journal: ji, line: l.lineNo, field: "partyId" });
           }
         }));
+        // A direct post is its poster's own approval: never of an entry on their own records, by each item's own party.
+        if (!proposal && poster) recheck.push(...ownRecordProblems(tx, request, [poster], itemOf));
         recheck.push(...checkOwnedJournalReversals(tx, snapshot, settlements));
         recheck.push(...checkSettlements(tx, snapshot, settlements, opened));
         recheck.push(...checkSettlementValues(tx, snapshot, settlements, opened));
@@ -1080,9 +1090,15 @@ function authorize(principal: Principal): LedgerError[] {
  * - APPROVER_NOT_PERSON: rules, jobs and apps don't release work either;
  * - NOT_AUTHORIZED: the person holds none of APPROVAL_ROLES;
  * - SELF_APPROVAL: they proposed it, or they own the agent that did. An
- *   agent's proposal counts as its owner's.
+ *   agent's proposal counts as its owner's. Nor does anyone release an entry
+ *   on their own records (ownRecordProblems), which the request says.
+ * - EMPLOYEE_SIGN_IN_UNKNOWN: the request moves an employee's claims, and
+ *   nobody has recorded whether that employee signs in.
+ * `itemOf` reads each item the request names; the commit passes it under the locks.
  */
-export function approverProblems(s: LedgerSetup, proposal: Pick<Proposal, "proposedBy">, approverId: Id): LedgerError[] {
+export function approverProblems(
+  s: LedgerSetup, proposal: Pick<Proposal, "proposedBy" | "request">, approverId: Id, itemOf?: ItemOf,
+): LedgerError[] {
   const approver = s.principal(approverId);
   if (!approver) return [{ code: "PRINCIPAL_UNKNOWN", message: "Unknown approver" }];
   if (approver.kind === "ai_agent") return [{ code: "AI_PROPOSE_ONLY", message: "An AI agent can never approve" }];
@@ -1094,7 +1110,94 @@ export function approverProblems(s: LedgerSetup, proposal: Pick<Proposal, "propo
   if (responsible.has(approver.id)) {
     return [{ code: "SELF_APPROVAL", message: "The proposer, or an agent's owner, can't approve their own proposal" }];
   }
-  return [];
+  return ownRecordProblems(s, proposal.request, [approver], itemOf);
+}
+
+/** An open item's party and subledger, where they can be read: under the commit's locks, every item a request names. */
+export type ItemOf = (itemId: Id) => Pick<OpenItem, "partyId" | "subledger"> | undefined;
+
+/** A party whose records a request moves, and whether it moves any of them on the employee claims subledger. */
+export interface PartyMoved {
+  partyId: Id;
+  claims: boolean;
+}
+
+const OWN_RECORDS = "Nobody posts or approves an entry on their own records as an employee, such as their own claim, its correction or payment, or the release of that payment; someone else must";
+
+/**
+ * Why these principals can't post or release a request (CTL-4, DOC-15): it
+ * moves records of a party they sign in as. See `ownPartyProblems`.
+ */
+export function ownRecordProblems(
+  s: Pick<LedgerSetup, "party" | "account">, request: Pick<PostingRequest, "journals" | "settlements" | "openItems" | "documentEvent">,
+  actors: readonly Principal[], itemOf?: ItemOf,
+): LedgerError[] {
+  return ownPartyProblems(s, partiesMoved(s, request, itemOf), actors);
+}
+
+/**
+ * Why these principals can't act on these parties' records (CTL-4, AI-6,
+ * DOC-15). A party's employee role says who signs in as that employee, and a
+ * login that person owns (an API client, an agent) counts as them: none of
+ * these may be the actor, on any control account. An employee role that
+ * doesn't say whether the employee signs in holds back only their claims: an
+ * entry that moves their records on the employee claims subledger fails
+ * closed until someone records it, and nothing else of theirs waits for it.
+ * Parties with no employee role have no sign-in.
+ */
+export function ownPartyProblems(s: Pick<LedgerSetup, "party">, moved: Iterable<PartyMoved>, actors: readonly Principal[]): LedgerError[] {
+  const onClaims = new Map<Id, boolean>();
+  for (const m of moved) onClaims.set(m.partyId, onClaims.get(m.partyId) === true || m.claims);
+  const errors: LedgerError[] = [];
+  const people = new Set<Id>();
+  for (const [id, claims] of onClaims) {
+    const party = s.party(id);
+    const role = party?.roles.find((r) => r.role === "employee");
+    if (!party || !role) continue;
+    if (role.principalId !== undefined) people.add(role.principalId);
+    else if (!role.noSignIn && claims) {
+      errors.push({
+        code: "EMPLOYEE_SIGN_IN_UNKNOWN",
+        message: `${party.name}'s employee role doesn't say whether they sign in; record their login, or that they have none, before any claim of theirs is approved, paid or changed`,
+      });
+    }
+  }
+  if (actors.some((a) => people.has(a.id) || (a.ownerPrincipalId !== undefined && people.has(a.ownerPrincipalId)))) {
+    errors.push({ code: "SELF_APPROVAL", message: OWN_RECORDS });
+  }
+  return errors;
+}
+
+/**
+ * The parties whose records a request moves: the party of every open item
+ * that a line with a transaction amount, or a settlement, moves, and whether
+ * that item is on the employee claims subledger. Each item's own party counts,
+ * as `itemOf` reads it under the locks; before them only the items the request
+ * opens are known, and a line's party stands in for the rest. A line's account
+ * is its item's control account (invariant 10). A line with no transaction
+ * amount, such as a currency difference or a revaluation, moves nothing owed,
+ * so it is nobody's own act.
+ */
+function partiesMoved(
+  s: Pick<LedgerSetup, "account">, request: Pick<PostingRequest, "journals" | "settlements" | "openItems" | "documentEvent">, itemOf?: ItemOf,
+): PartyMoved[] {
+  const opened = new Map([...(request.documentEvent?.openItems ?? []), ...(request.openItems ?? [])].map((i) => [i.id, i]));
+  const item = (id: Id) => itemOf?.(id) ?? opened.get(id);
+  const out: PartyMoved[] = [];
+  for (const j of request.journals) {
+    for (const l of j.lines) {
+      if (!l.subledgerRecordId || l.amount === 0n) continue;
+      const partyId = item(l.subledgerRecordId)?.partyId ?? l.partyId;
+      if (partyId) out.push({ partyId, claims: s.account(l.accountId)?.controlSubledger === EMPLOYEE_CLAIMS_SUBLEDGER });
+    }
+  }
+  for (const st of request.settlements ?? []) {
+    for (const id of [st.debitItemId, st.creditItemId]) {
+      const i = item(id);
+      if (i) out.push({ partyId: i.partyId, claims: i.subledger === EMPLOYEE_CLAIMS_SUBLEDGER });
+    }
+  }
+  return out;
 }
 
 /** Step 8's repeat of every check that depends on the state of the ledger. */
