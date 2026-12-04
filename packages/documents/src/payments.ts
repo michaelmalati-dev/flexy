@@ -255,7 +255,10 @@ export class PaymentService {
     const control = deposit ?? (role ? s.account(role.controlAccountId) : undefined);
     const via = s.account(req.via.accountId);
     const errors: DocumentError[] = [];
-    if (req.depositAccountId && !DEPOSIT_SUBLEDGERS.includes(deposit?.controlSubledger as never)) {
+    if (req.depositAccountId && req.role === "employee") {
+      // What an employee is advanced is set against their claims, so it stays on their claims account (DOC-15).
+      errors.push({ code: "ACCOUNT_NOT_ALLOWED", message: "An advance to an employee is a payment on their claims account, applied to a claim later; leave the deposit account out", field: "depositAccountId" });
+    } else if (req.depositAccountId && !DEPOSIT_SUBLEDGERS.includes(deposit?.controlSubledger as never)) {
       errors.push({ code: "ACCOUNT_REQUIRED", message: "Choose a deposit or advance account", field: "depositAccountId" });
     }
     if (!entity) errors.push({ code: "ENTITY_UNKNOWN", message: "No such entity", field: "entityId" });
