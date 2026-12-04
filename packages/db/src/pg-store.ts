@@ -9,8 +9,9 @@
 //   6. insert what it wrote, update chain heads and the balance cache, COMMIT
 //
 // Lock order, the same for every commit so none can deadlock another: the
-// organization, then each entity's chain by entity ID, then rows by ID
-// (documents, then dimension sets).
+// organization, then request keys, then each entity's chain by entity ID, then
+// the audit chain, then rows: documents by ID, number sequences by entity and
+// key, the one tax return, then dimension sets by ID.
 //
 // Unique constraints back up the locks: a duplicate request key or a second
 // reversal raises 23505, which this store reports as "Unique violation".
