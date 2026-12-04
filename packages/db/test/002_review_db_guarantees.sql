@@ -57,13 +57,15 @@ returns void language sql as $$
           acct, encode(sha256('org2'::bytea), 'hex'), cur, scale, amt, 2, amt, 2, amt, tax);
 $$;
 
--- Helper: a new journal header in the current transaction.
+-- Helper: a new journal header in the current transaction. It extends the
+-- entity's chain (0022 checks that), so the seq argument is no longer used.
 create function pg_temp.add_journal(j uuid, seq int, e uuid default '00000000-0000-0000-0000-0000000002e1') returns void language sql as $$
   insert into journal (id, org_id, posting_id, entity_id, book_layer_id, sequence_no, effective_date, period_id, recorded_at,
                        journal_type, module, source_type, posted_by, functional_currency, reporting_currency, prev_hash, hash)
-  values (j, '00000000-0000-0000-0000-000000000002', '00000000-0000-0000-0000-0000000002d1', e, '00000000-0000-0000-0000-0000000002b1',
-          seq, '2026-12-03', '00000000-0000-0000-0000-0000000002f1', now(), 'standard', 'gl', 'manual_journal',
-          '00000000-0000-0000-0000-0000000002a1', 'USD', 'USD', repeat('0', 64), md5(j::text) || md5(j::text));
+  select j, '00000000-0000-0000-0000-000000000002', '00000000-0000-0000-0000-0000000002d1', e, '00000000-0000-0000-0000-0000000002b1',
+         coalesce(c.last_sequence_no, 0) + 1, '2026-12-03', '00000000-0000-0000-0000-0000000002f1', now(), 'standard', 'gl', 'manual_journal',
+         '00000000-0000-0000-0000-0000000002a1', 'USD', 'USD', coalesce(c.last_hash, repeat('0', 64)), md5(j::text) || md5(j::text)
+    from (select 1) one left join entity_chain c on c.entity_id = e;
 $$;
 
 -- R1 (#20, critical). A line can't be added to a journal committed earlier.
