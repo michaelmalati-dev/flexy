@@ -1,4 +1,4 @@
-import type { Id, InMemoryLedgerStore, LedgerSetup, OpenItem, PostedJournal, Settlement, TaxEntry, TaxReturn } from "@flexy/ledger";
+import type { Id, InMemoryLedgerStore, IsoDate, LedgerSetup, OpenItem, PostedJournal, Settlement, TaxEntry, TaxReturn } from "@flexy/ledger";
 import type { DocumentRecord, DocumentStatus, DocumentVersion } from "./model";
 
 /** An open item with what was owed and what is still open, worked out from the ledger lines that name it. */
@@ -52,6 +52,12 @@ export interface DocumentStore {
   openItemsFor(documentId: Id): Promise<OpenItemBalance[]>;
   /** Open items with their balances, in the order they were opened. */
   openItems(filter: OpenItemFilter): Promise<OpenItemBalance[]>;
+  /**
+   * An item's due dates as dated history, oldest first: the date it was
+   * opened with, then each change with the document version and posting
+   * that made it. The item itself reads with the last one.
+   */
+  dueDatesFor(itemId: Id): Promise<DueDateEntry[]>;
   loadSettlement(id: Id): Promise<Settlement | undefined>;
   /** Every settlement and release naming an item, oldest first. */
   settlementsFor(itemId: Id): Promise<Settlement[]>;
@@ -71,6 +77,14 @@ export interface DocumentStore {
   taxReturnsForEntity(entityId: Id): Promise<TaxReturn[]>;
   /** An account's net balance in the entity's own currency, debit positive. */
   accountBalance(entityId: Id, accountId: Id): Promise<bigint>;
+}
+
+/** One entry of an open item's due-date history. The first has only the date the item was opened with. */
+export interface DueDateEntry {
+  dueDate?: IsoDate | undefined;
+  documentVersion?: number | undefined;
+  postingId?: Id | undefined;
+  recordedAt?: string | undefined;
 }
 
 /** The document state a save was built on, compared as a whole when it writes. */
@@ -144,6 +158,12 @@ export class InMemoryDocumentStore implements DocumentStore {
       (!f.ids || f.ids.includes(i.id)) && (!f.documentId || i.documentId === f.documentId)
       && (!f.entityId || i.entityId === f.entityId) && (!f.partyId || i.partyId === f.partyId));
     return openItemBalances(items, this.ledger.allJournals(), this.ledger.allSettlements());
+  }
+
+  async dueDatesFor(itemId: Id): Promise<DueDateEntry[]> {
+    const opened = this.ledger.openItemAsOpened(itemId);
+    if (!opened) return [];
+    return [{ dueDate: opened.dueDate }, ...this.ledger.dueDateChanges(itemId).map(({ itemId: _i, ...rest }) => rest)];
   }
 
   async loadSettlement(id: Id) { return this.ledger.settlement(id); }

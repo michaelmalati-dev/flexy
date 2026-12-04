@@ -9,12 +9,12 @@
 
 import {
   reversalDraft,
-  type DraftJournal, type Id, type IsoDate, type PostedJournal, type Settlement, type SettlementDraft, type TaxEntryDraft,
+  type DraftJournal, type Id, type IsoDate, type LedgerSetup, type PeriodStatus, type Principal, type PostedJournal, type Settlement, type SettlementDraft, type TaxEntryDraft,
 } from "@flexy/ledger";
 import { derivedUuid } from "./ids";
 import { asDraft } from "./service";
 import type { DocumentStore } from "./store";
-import { reversingEntries } from "./tax";
+import { reversingEntries, withFunctionalBases } from "./tax";
 import { undoSettlementPostings } from "./tax-due";
 
 /** Item kinds that exist only to be settled against one document: their journal is undone with their settlement. */
@@ -99,7 +99,9 @@ export async function undoPostedItem(
   if (st.type !== "write_off") return;
   const documentId = pairItems.find((b) => b.item.id !== posted.item.id)?.item.documentId;
   if (!documentId) return;
-  const entries = (await store.taxEntriesFor(documentId)).filter((e) => e.journalId !== undefined && e.journalId !== st.taxJournalId);
+  // With their functional bases, so a row from before 0024 comes off at what it stood at (#36 M5).
+  const entries = await withFunctionalBases(store, await store.setup(),
+    (await store.taxEntriesFor(documentId)).filter((e) => e.journalId !== undefined && e.journalId !== st.taxJournalId));
   const seen = new Map<Id, PostedJournal | undefined>();
   for (const e of entries) if (!seen.has(e.journalId!)) seen.set(e.journalId!, await store.loadJournal(e.journalId!));
   for (const j of seen.values()) {
@@ -116,14 +118,15 @@ export async function undoPostedItem(
  * discount, write-off or deposit application posted.
  */
 export async function releaseAll(
-  store: DocumentStore, settlements: readonly Settlement[], date: IsoDate, journals: DraftJournal[], taxEntries: TaxEntryDraft[],
+  store: DocumentStore, settlements: readonly Settlement[], date: IsoDate | ((st: Settlement) => IsoDate), journals: DraftJournal[], taxEntries: TaxEntryDraft[],
 ): Promise<SettlementDraft[]> {
   const releasing = new Set(settlements.map((x) => x.id));
   const out: SettlementDraft[] = [];
   for (const st of settlements) {
-    await undoSettlementPostings(store, st, date, journals, taxEntries);
-    await undoPostedItem(store, st, date, journals, taxEntries, releasing);
-    out.push(releaseDraft(st, date));
+    const on = typeof date === "function" ? date(st) : date;
+    await undoSettlementPostings(store, st, on, journals, taxEntries);
+    await undoPostedItem(store, st, on, journals, taxEntries, releasing);
+    out.push(releaseDraft(st, on));
   }
   return out;
 }
@@ -141,4 +144,28 @@ export async function withLinkedDiscounts(store: DocumentStore, settlements: rea
 
 function later(a: IsoDate, b: IsoDate): IsoDate {
   return a > b ? a : b;
+}
+
+/**
+ * The first day, on or after `date`, that `principal` can post to in the
+ * entity's base layer, with both the general ledger and `module` open:
+ * `date` itself when its period is open. "A date in a closed period moves to
+ * the first open day" (documents design, settlements). Soft-closed counts as
+ * open only for a person holding the soft-close role, as in the engine.
+ * Undefined when no period from `date` on is open.
+ */
+export function firstOpenDay(s: LedgerSetup, entityId: Id, date: IsoDate, module: string, principal: Principal): IsoDate | undefined {
+  const entity = s.entity(entityId);
+  if (!entity) return undefined;
+  const layerId = s.baseLayerId();
+  const status = (periodId: Id, m: string): PeriodStatus | undefined => (m === "gl"
+    ? s.periodStatus(entityId, periodId, "gl", layerId)
+    : s.periodStatuses(entityId, periodId, layerId).find((x) => x.module === m)?.status);
+  const blocked = (st: PeriodStatus | undefined) => st === "closed" || st === "not_yet_open"
+    || (st === "soft_closed" && (principal.kind === "ai_agent" || !principal.roles.includes("soft_close")));
+  const periods = s.periods(entity.calendarId).filter((p) => p.kind === "normal" && p.end >= date).sort((a, b) => (a.start < b.start ? -1 : 1));
+  for (const p of periods) {
+    if (![...new Set([module, "gl"])].some((m) => blocked(status(p.id, m)))) return p.start > date ? p.start : date;
+  }
+  return undefined;
 }
