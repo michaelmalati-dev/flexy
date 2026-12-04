@@ -47,7 +47,8 @@ describe("a settlement's journals are reversed only by its release (#64)", () =>
     const w = await settled();
     const count = w.store.allJournals().length;
     const alone = await w.engine.reverse({ journalId: w.difference, key: "alone", principalId: MICHAEL });
-    expect(codes(alone)).toEqual(["JOURNAL_OWNED_BY_SETTLEMENT"]);
+    // Both rules say no: the journal is the settlement's, and the item would keep 0.17 with nothing open.
+    expect(codes(alone)).toEqual(["JOURNAL_OWNED_BY_SETTLEMENT", "SETTLEMENT_UNBALANCED"]);
     expect(w.store.allJournals()).toHaveLength(count);
     expect(w.store.itemBalance("d")).toEqual({ tx: 0n, functional: 0n });
     expect(checkInvariants(w.store)).toEqual([]);
@@ -66,7 +67,7 @@ describe("a settlement's journals are reversed only by its release (#64)", () =>
     ], { principalId: CLERK, source: { type: "money.in" }, openItems: [eur("d2"), eur("c2")],
       settlements: [st({ id: "st2", debitItemId: "d2", creditItemId: "c2", amount: 100n, functionalAmount: 83n })] })));
     const r = await w.submit("ride", [w.reversal(w.difference)], [release({ id: "rel2", debitItemId: "d2", creditItemId: "c2", amount: -100n, functionalAmount: -83n, releasesSettlementId: "st2" })]);
-    expect(codes(r)).toEqual(["JOURNAL_OWNED_BY_SETTLEMENT"]);
+    expect(codes(r)).toEqual(["JOURNAL_OWNED_BY_SETTLEMENT", "SETTLEMENT_UNBALANCED"]);
   });
 
   it("refuses a release without the reversal of the original's difference journal, or of its tax journal", async () => {
@@ -77,6 +78,28 @@ describe("a settlement's journals are reversed only by its release (#64)", () =>
     expect(codes(await w.submit("no-diff", [w.reversal(w.tax)], [release()]))).toEqual(["SETTLEMENT_RELEASE_INVALID"]);
     expect(w.store.allJournals()).toHaveLength(count);
     expect(w.store.isReleased("st1")).toBe(false);
+  });
+
+  it("releases a settlement whose difference was reversed on its own before this rule, without reversing it twice", async () => {
+    const w = await settled();
+    // EUR 100.00 at 0.8350 part-settled by EUR 40.00 at 0.8333, with a 0.07 difference.
+    const part = posted(await w.engine.submit(post("part", [
+      journal([eurLine(10000n, { subledgerRecordId: "d3" }), line(A.sales, -10000n, { currency: "EUR" })], { entityId: UK }),
+      journal([line(A.eurBank, 4000n, { currency: "EUR", rate: "0.8333" }), eurLine(-4000n, { subledgerRecordId: "c3", rate: "0.8333" })], { entityId: UK }),
+      journal([line(FX, 0n, { functionalAmount: 7n, partyId: "party-1" }), eurLine(0n, { functionalAmount: -7n, subledgerRecordId: "d3" })], { type: "settlement", entityId: UK }),
+    ], { principalId: CLERK, source: { type: "money.in" }, openItems: [eur("d3"), eur("c3")],
+      settlements: [st({ id: "st3", debitItemId: "d3", creditItemId: "c3", amount: 4000n, functionalAmount: 3333n, differenceJournal: 2 })] })));
+    // Data from before #64: the difference reversed on its own, with the settlement still standing.
+    const owning = w.store.settlementsOwning;
+    w.store.settlementsOwning = () => [];
+    posted(await w.engine.reverse({ journalId: part.journalIds[2]!, key: "legacy", principalId: MICHAEL }));
+    w.store.settlementsOwning = owning;
+    // Reversing it again is refused, so the release goes without it: nothing is left to reverse.
+    const rel3 = release({ id: "rel3", debitItemId: "d3", creditItemId: "c3", amount: -4000n, functionalAmount: -3333n, releasesSettlementId: "st3" });
+    expect(codes(await w.submit("twice", [w.reversal(part.journalIds[2]!)], [rel3]))).toContain("JOURNAL_ALREADY_REVERSED");
+    posted(await w.submit("legacy-release", [], [rel3]));
+    expect([w.store.itemBalance("d3"), w.store.itemBalance("c3")]).toEqual([{ tx: 10000n, functional: 8350n }, { tx: -4000n, functional: -3333n }]);
+    expect(checkInvariants(w.store)).toEqual([]);
   });
 
   it("releases with both reversals, and then refuses to reverse those reversals", async () => {

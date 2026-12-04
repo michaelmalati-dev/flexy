@@ -788,11 +788,13 @@ function recheckUnderLock(tx: CommitTx, snapshot: Snapshot, principalId: Id): Le
  * this commit's own lines and earlier settlements in the same request.
  * An item that ends at zero in its own currency must end at zero in home
  * currency too: the currency difference has to post with the settlement.
+ * That last rule holds for every item the commit's lines name, settlements
+ * or not (CLS-11, #64): a line that closes an item at another rate than the
+ * item's own would leave value on the control account with nothing open.
  */
 function checkSettlements(
   tx: CommitTx, snapshot: Snapshot, settlements: readonly SettlementDraft[], opened: ReadonlyMap<Id, OpenItem>,
 ): LedgerError[] {
-  if (settlements.length === 0) return [];
   const errors: LedgerError[] = [];
   const balances = new Map<Id, ItemBalance>();
   const balance = (id: Id): ItemBalance => {
@@ -834,6 +836,7 @@ function checkSettlements(
       }
       // The release reverses what the settlement posted, in the same commit: a bare release would
       // reopen the item with the currency difference, or the tax made due, still booked (LED-2, CLS-11).
+      // A journal reversed before settlements owned their journals has nothing left to reverse.
       const missing = ([["currency difference", orig.differenceJournalId], ["tax", orig.taxJournalId]] as const)
         .filter(([, id]) => id !== undefined && !tx.isReversed(id) && !snapshot.journals.some((j) => j.reversesJournalId === id));
       for (const [what] of missing) bad("SETTLEMENT_RELEASE_INVALID", `A release reverses the settlement's ${what} journal in the same request`);
@@ -853,9 +856,12 @@ function checkSettlements(
     balances.set(d.id, { tx: bd.tx - st.amount, functional: bd.functional - st.functionalAmount });
     balances.set(c.id, { tx: bc.tx + st.amount, functional: bc.functional + st.functionalAmount });
   });
+  // A refused settlement didn't move its items, so their end balances would mislead.
+  if (errors.length > 0) return errors;
+  for (const j of snapshot.journals) for (const l of j.lines) if (l.subledgerRecordId && item(l.subledgerRecordId)) balance(l.subledgerRecordId);
   for (const [id, b] of balances) {
     if (b.tx === 0n && b.functional !== 0n) {
-      errors.push({ code: "SETTLEMENT_UNBALANCED", message: `Item ${id} would be settled with ${b.functional} of home-currency value left; post the currency difference`, field: "settlements" });
+      errors.push({ code: "SETTLEMENT_UNBALANCED", message: `Item ${id} would be at zero in its own currency with ${b.functional} of home-currency value left; post the currency difference`, field: "settlements" });
     }
   }
   return errors;
