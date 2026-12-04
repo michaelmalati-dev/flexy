@@ -317,6 +317,22 @@ export interface DocumentEvent {
    * correction changes only words and posts nothing. Wins over `documentJournals`.
    */
   keepJournals?: boolean | undefined;
+  /**
+   * New due dates for open items of this document, as when a correction
+   * changes the due date. Each is kept as dated history beside the item:
+   * the item's own row and every posted line stay as they are. Needs
+   * `version`, which the history names.
+   */
+  dueDates?: readonly { itemId: Id; dueDate: IsoDate | undefined }[] | undefined;
+}
+
+/** One change of an open item's due date: what it became, and the document version and posting that changed it. */
+export interface ItemDueDate {
+  itemId: Id;
+  dueDate?: IsoDate | undefined;
+  documentVersion: number;
+  postingId: Id;
+  recordedAt: string;
 }
 
 export type SettlementType = "cash" | "credit_note" | "deposit" | "discount" | "write_off" | "netting";

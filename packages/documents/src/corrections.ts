@@ -69,7 +69,12 @@ export async function prepareCorrection(
   };
   let kind = classify(old, next);
   const nothingPosts = kind === "words" || record.kind === "quote" || record.kind === "order";
+  // A new due date re-ages the item: it reaches the open item in the same commit as the version.
+  const dueDateOf = (item: OpenItem | undefined) =>
+    (item && old.header.dueDate !== next.header.dueDate ? [{ itemId: item.id, dueDate: next.header.dueDate }] : undefined);
   if (nothingPosts) {
+    const hasItem = record.kind !== "quote" && record.kind !== "order" && record.kind !== "cash" && record.kind !== "transfer";
+    const current = hasItem ? await currentItem(store, record) : undefined;
     // No journal, and still one keyed commit: the new version is saved under the document's own
     // request key, so a retry of the same edit replays and a different edit is told the document changed.
     return {
@@ -81,6 +86,7 @@ export async function prepareCorrection(
         documentEvent: {
           documentId: record.id, expect: { status: "approved", version: record.currentVersion, eventCount: record.eventCount },
           status: "approved", version: { number: next.version, payload: next }, keepJournals: true,
+          dueDates: dueDateOf(current?.item),
         },
       },
     };
@@ -114,7 +120,7 @@ export async function prepareCorrection(
   if (oldControl !== 0n && newControl !== 0n && (newControl > 0n) !== (oldControl > 0n)) return changesSide();
   if (kind === "coding" && newControl !== oldControl) kind = "amount";
   if (record.kind === "cash" || record.kind === "transfer") return cashCorrection(store, record, next, kind, plan, req.principalId, correctionIntent(req));
-  const [oldBalance] = await store.openItemsFor(record.id).then((items) => items.filter((i) => i.open !== 0n || i.original !== 0n).slice(-1));
+  const oldBalance = await currentItem(store, record);
   if (!oldBalance) return refused({ code: "DOCUMENT_UNKNOWN", message: "This document has no open item to correct" });
   const oldItem = oldBalance.item;
 
@@ -283,10 +289,26 @@ export async function prepareCorrection(
       documentId: record.id, expect: { status: "approved", version: record.currentVersion, eventCount: record.eventCount },
       status: "approved", number: { key: type.prefix, prefix: type.prefix }, openItems: newItem ? [newItem] : [],
       version: { number: next.version, payload: next }, documentJournals: [replacementIndex],
+      // A new item (party or currency change) is opened with the new due date already.
+      dueDates: newItem ? undefined : dueDateOf(oldItem),
     },
   };
   // Engine line numbers count within each journal; only the replacement's map to document lines.
   return { record, next, kind, request, lineMap: plan.lineMap, releaseSentences };
+}
+
+/**
+ * The item the document stands on now: the one its current journals name, as
+ * in `settlementState`. Not the last one listed: stores list a document's
+ * items in different orders, and an item that an unapprove or a change of
+ * party closed is still listed.
+ */
+async function currentItem(store: DocumentStore, record: DocumentRecord) {
+  const named = new Set<Id>();
+  for (const id of record.journalIds) {
+    for (const l of (await store.loadJournal(id))?.lines ?? []) if (l.subledgerRecordId) named.add(l.subledgerRecordId);
+  }
+  return (await store.openItemsFor(record.id)).find((i) => named.has(i.item.id));
 }
 
 function moduleOf(r: DocumentRecord): string {
