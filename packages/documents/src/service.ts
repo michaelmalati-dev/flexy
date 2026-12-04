@@ -202,6 +202,8 @@ export class DocumentService {
         documentId, expect: { status: r.status, version, eventCount: r.eventCount }, status: "approved",
         number: { key: type.prefix, prefix: type.prefix }, openItems: plan.openItems,
       },
+      // Spend money pays its party straight from the bank: refused while the party is on payment hold (CTL-7).
+      paysParties: r.kind === "cash" && r.direction === "purchase" && v.header.partyId ? [v.header.partyId] : undefined,
     });
     return this.afterPosting(documentId, result, plan.lineMap);
   }

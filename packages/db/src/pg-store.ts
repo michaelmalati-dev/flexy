@@ -26,6 +26,7 @@ import {
 } from "@flexy/ledger";
 import { beginAppTransaction } from "./app-role";
 import { fromJson, toJson } from "./json";
+import { loadBankDetails, saveBankDetailsChange } from "./bank-details";
 import { loadPartyDetails, savePartyDetails } from "./party-contacts";
 
 /** The part of node-postgres this store uses, so tests can swap the driver. */
@@ -793,6 +794,8 @@ export async function loadSetup(c: SqlClient, orgId: Id): Promise<InMemoryLedger
       parentId: opt(r.parent_id), archived: r.archived === true, version: Number(r.version),
     });
   }
+  // Payment details and their change requests (CTL-7): a payment's commit reads its party's hold from here.
+  await loadBankDetails(q, s);
   for (const r of await q(`select id, code, name, unit, sale_price::text, purchase_price::text, currency, income_account_id,
                                   expense_account_id, sales_tax_code, purchase_tax_code, tracked, archived, version
                              from item where org_id = $1`)) {
@@ -1331,6 +1334,10 @@ async function applySetup(c: SqlClient, orgId: Id, change: SetupChange): Promise
          i.expenseAccountId ?? null, i.salesTaxCode ?? null, i.purchaseTaxCode ?? null, i.tracked, i.archived, i.version]);
       return;
     }
+    case "bankDetailsRequest":
+    case "bankDetailsVersion":
+      await saveBankDetailsChange(c, orgId, change);
+      return;
     case "principal": {
       const p = change.principal;
       await own(c, "principal", `insert into principal (id, org_id, kind, name, owner_principal_id, roles) values ($1, $2, $3, $4, $5, $6::text[])
