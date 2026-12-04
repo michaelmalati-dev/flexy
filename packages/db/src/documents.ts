@@ -7,6 +7,7 @@ import type { Id, LedgerSetup, PostedJournal, Settlement, TaxEntry, TaxReturn } 
 import type {
   DocumentRecord, DocumentStatus, DocumentStore, DocumentVersion, OpenItemBalance, OpenItemFilter,
 } from "@flexy/documents";
+import { beginAppTransaction } from "./app-role";
 import { fromJson, toJson } from "./json";
 import {
   OPEN_ITEM_COLUMNS, loadItemBalances, loadJournals, loadSettlements, loadSetup, loadTaxEntries, loadTaxReturns, toOpenItem, type SqlClient, type SqlPool,
@@ -166,8 +167,7 @@ export class PgDocumentStore implements DocumentStore {
   private async tx<T>(work: (c: SqlClient) => Promise<T>, readOnly = false): Promise<T> {
     const c = await this.pool.connect();
     try {
-      await c.query(readOnly ? "begin read only" : "begin");
-      await c.query("select set_config('app.org_id', $1, true)", [this.orgId]);
+      await beginAppTransaction(c, this.orgId, readOnly);
       const result = await work(c);
       await c.query("commit");
       return result;

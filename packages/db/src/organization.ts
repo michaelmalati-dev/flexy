@@ -5,6 +5,7 @@
 
 import { randomUUID } from "node:crypto";
 import { CommandEngine, uuidv7, type Id } from "@flexy/ledger";
+import { beginAppTransaction } from "./app-role";
 import { PgLedgerStore, type SqlPool } from "./pg-store";
 
 export interface NewOrganization {
@@ -26,7 +27,9 @@ export async function createOrganization(pool: SqlPool, input: NewOrganization):
   const ownerId = uuidv7();
   const client = await pool.connect();
   try {
-    await client.query("begin");
+    // The new organization's ID scopes the transaction, so row-level
+    // security admits exactly its own first two rows.
+    await beginAppTransaction(client, orgId);
     await client.query("insert into organization (id, name, reporting_currency) values ($1, $2, $3)",
       [orgId, input.name, input.reportingCurrency]);
     await client.query(

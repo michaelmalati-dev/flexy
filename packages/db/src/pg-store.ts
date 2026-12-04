@@ -21,6 +21,7 @@ import {
 import { fromJson, toJson } from "./json";
 
 /** The part of node-postgres this store uses, so tests can swap the driver. */
+import { beginAppTransaction } from "./app-role";
 export interface SqlClient {
   query(text: string, values?: unknown[]): Promise<{ rows: Row[]; rowCount: number | null }>;
 }
@@ -105,8 +106,7 @@ export class PgLedgerStore implements LedgerStore {
     const client = await this.pool.connect();
     let broken = false;
     try {
-      await client.query("begin");
-      await client.query("select set_config('app.org_id', $1, true)", [this.orgId]);
+      await beginAppTransaction(client, this.orgId);
       // Chart, dimension and other organization changes take the lock exclusively,
       // so no posting can read setup halfway through a change.
       const lockFn = plan.orgLock === "exclusive" ? "pg_advisory_xact_lock" : "pg_advisory_xact_lock_shared";
@@ -409,8 +409,7 @@ export class PgLedgerStore implements LedgerStore {
   private async withClient<T>(fn: (c: SqlClient) => Promise<T>): Promise<T> {
     const c = await this.pool.connect();
     try {
-      await c.query("begin read only");
-      await c.query("select set_config('app.org_id', $1, true)", [this.orgId]);
+      await beginAppTransaction(c, this.orgId, true);
       const r = await fn(c);
       await c.query("commit");
       return r;
