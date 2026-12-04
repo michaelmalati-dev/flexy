@@ -26,6 +26,8 @@ const ROLE_FOR: Record<SetupCommand["type"], string | null> = {
   "period.requestReopen": "close_periods",
   // The lock holder decides, and must still hold the role when they do (CLS-2).
   "period.decideReopen": "close_periods",
+  // Taking a lock from its holder is for admins only, and only for people (CLS-2).
+  "period.reassignLock": "admin",
   "rate.add": "manage_rates",
   "taxCode.create": "manage_chart",
   "taxCode.addRate": "manage_chart",
@@ -163,7 +165,7 @@ function replayOf(prior: AuditEntry, requestHash: string): CommandResult {
 
 /** Period status sits on the entity's chain; everything else on the organization's. */
 function auditScope(c: SetupCommand, s: LedgerSetup): Id | undefined {
-  if (c.type === "period.setStatus" || c.type === "period.requestReopen") return c.entityId;
+  if (c.type === "period.setStatus" || c.type === "period.requestReopen" || c.type === "period.reassignLock") return c.entityId;
   // A decision changes the period's status, so it takes that entity's lock and chain.
   if (c.type === "period.decideReopen") return s.reopenRequest(c.requestId)?.entityId;
   return undefined;
@@ -178,6 +180,9 @@ function authorize(principal: Principal, c: SetupCommand): CommandError[] {
   const isAdmin = principal.roles.includes("admin");
   if (role !== null && !principal.roles.includes(role) && !isAdmin) {
     return [{ code: "NOT_AUTHORIZED", message: `Changing this needs the ${role} role` }];
+  }
+  if (c.type === "period.reassignLock" && principal.kind !== "person") {
+    return [{ code: "NOT_AUTHORIZED", message: "Only a person with the admin role can reassign a period's lock" }];
   }
   // Only an admin can make another admin.
   const grants = c.type === "principal.create" ? c.principal.roles : c.type === "principal.setRoles" ? c.roles : [];
@@ -356,6 +361,39 @@ function decide(s: LedgerSetup, c: SetupCommand, actorId: Id): Decision | { erro
         ],
         targetType: "periodStatus", targetId: statusTarget(r.entityId, r.periodId, r.module, r.layerId),
         oldValue: { status: "closed", lockHolderId: r.lockHolderId }, newValue: { status: r.status, reopenRequestId: r.id },
+      };
+    }
+
+    case "period.reassignLock": {
+      const entity = s.entity(c.entityId);
+      if (!entity) return { errors: [{ code: "ENTITY_UNKNOWN", message: "No such entity", field: "entityId" }] };
+      const layerId = c.layerId ?? s.baseLayerId();
+      if (!s.layer(layerId)) return { errors: [{ code: "LAYER_UNKNOWN", message: "No such book layer", field: "layerId" }] };
+      const period = s.period(c.periodId);
+      if (!period || period.calendarId !== entity.calendarId) {
+        return { errors: [{ code: "PERIOD_NOT_FOUND", message: "That period isn't on this entity's calendar", field: "periodId" }] };
+      }
+      if (typeof c.reason !== "string" || !c.reason.trim()) fail("REASON_REQUIRED", "Say why the lock is being reassigned; the reason is kept in the audit log", "reason");
+      // Only the holder changes. A period that isn't closed has no lock to move.
+      if (s.periodStatus(c.entityId, c.periodId, c.module, layerId) !== "closed") {
+        fail("PERIOD_NOT_CLOSED", "Only a closed period has a lock to reassign", "periodId");
+      }
+      const holder = s.periodLockHolder(c.entityId, c.periodId, c.module, layerId);
+      const named = s.principal(c.lockHolderId);
+      if (named?.kind !== "person") {
+        fail("PRINCIPAL_UNKNOWN", "The lock holder must be a person", "lockHolderId");
+      } else if (!CAN_HOLD_LOCK.some((role) => named.roles.includes(role))) {
+        fail("NOT_AUTHORIZED", "The lock holder needs the close_periods or admin role, to reopen the period or decide requests", "lockHolderId");
+      } else if (named.id === holder) {
+        fail("LOCK_HOLDER_UNCHANGED", "That person already holds this period's lock", "lockHolderId");
+      }
+      if (errors.length) return { errors };
+      // A new lock epoch: requests made against the old holder go stale.
+      const lockEpoch = s.periodLockEpoch(c.entityId, c.periodId, c.module, layerId) + 1;
+      return {
+        changes: [{ kind: "periodStatus", entityId: c.entityId, periodId: c.periodId, module: c.module, layerId, status: "closed", lockHolderId: c.lockHolderId, lockEpoch }],
+        targetType: "periodStatus", targetId: statusTarget(c.entityId, c.periodId, c.module, layerId),
+        oldValue: { status: "closed", lockHolderId: holder }, newValue: { status: "closed", lockHolderId: c.lockHolderId, reason: c.reason.trim() },
       };
     }
 
