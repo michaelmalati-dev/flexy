@@ -19,8 +19,11 @@
 --    before, so no hash changes.
 --
 -- Existing rows are backfilled from their parents. If a link row joins two
--- organizations today, the new foreign keys refuse it and this migration
--- stops: that row needs a person to look at it.
+-- organizations today, this migration stops and changes nothing: that row
+-- needs a person to look at it. For four tables the new foreign keys do the
+-- refusing. A dimension set's member is checked by hand below, because the
+-- backfill would otherwise file it under its dimension's organization and
+-- make that organization a set row to match.
 
 begin;
 
@@ -88,6 +91,24 @@ alter table account_dimension_rule
 -- ---------------------------------------------------------------------------
 -- dimension_set and dimension_set_member
 -- ---------------------------------------------------------------------------
+-- A member whose dimension belongs to another organization than its set
+-- stops the migration here, before anything about sets changes. The engine
+-- can't write one; only hand-written SQL could have.
+do $$
+declare
+  bad text;
+begin
+  select string_agg(distinct m.set_id::text, ', ') into bad
+    from dimension_set_member m
+    join dimension d on d.id = m.dimension_id
+    join dimension_set s on s.id = m.set_id
+   where s.org_id <> d.org_id;
+  if bad is not null then
+    raise exception 'dimension_set_member rows join two organizations (the set is in one, the dimension in another); sets: %', bad;
+  end if;
+end;
+$$;
+
 alter table journal_line drop constraint journal_line_dimension_set_id_fkey;
 alter table balance_cache drop constraint balance_cache_dimension_set_id_fkey;
 alter table dimension_set_member drop constraint dimension_set_member_set_id_fkey;

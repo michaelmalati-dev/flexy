@@ -109,66 +109,131 @@ if (!DATABASE_URL) {
 }
 
 // The backfill: a database from before 0020, with link rows in two
-// organizations and one empty dimension set shared between them, migrates
-// cleanly and each row lands in its own organization.
+// organizations and dimension sets shared between them, migrates cleanly and
+// each row lands in its own organization.
+
+/** A set both organizations use that only the first owns before 0020, like the empty set. */
+const SHARED_SET = "c".repeat(64);
+
+interface OldOrg { org: string; cal: string; ent: string; lay: string; book: string; acc: string; dim: string; val: string; par: string; per: string; who: string; set: string }
+
+/** A scratch database migrated to just before 0020, and a way to apply the rest. */
+async function oldDatabase() {
+  const name = `flexy_it_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+  const admin = new pg.Pool({ connectionString: DATABASE_URL });
+  await admin.query(`create database ${name}`);
+  const pool = new pg.Pool({ connectionString: DATABASE_URL!.replace(/\/[^/]*$/, `/${name}`), max: 2 });
+  const dir = join(dirname(fileURLToPath(import.meta.url)), "..", "migrations");
+  const files = readdirSync(dir).filter((f) => f.endsWith(".sql")).sort();
+  const apply = async (which: (f: string) => boolean) => {
+    // The migrations create a server-wide role: take turns with the other test files.
+    const lock = await admin.connect();
+    try {
+      await lock.query("select pg_advisory_lock(hashtextextended('flexy:test-migrations', 0))");
+      for (const f of files.filter(which)) await pool.query(readFileSync(join(dir, f), "utf8"));
+    } finally {
+      await lock.query("select pg_advisory_unlock(hashtextextended('flexy:test-migrations', 0))");
+      lock.release();
+    }
+  };
+  await apply((f) => f < "0020");
+  return {
+    pool,
+    /** Applies 0020 alone, as migrate.sh would next. */
+    migrate0020: () => apply((f) => f.startsWith("0020")),
+    migrateRest: () => apply((f) => f >= "0021"),
+    drop: async () => {
+      await pool.end();
+      // Wait for the pool's connections to finish closing: a forced drop
+      // would kill them mid-close and surface as an unhandled error.
+      for (let attempt = 0; attempt < 50; attempt++) {
+        const { rows: open } = await admin.query("select count(*)::int as n from pg_stat_activity where datname = $1", [name]);
+        if (open[0]!.n === 0) break;
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      await admin.query(`drop database if exists ${name}`);
+      await admin.end();
+    },
+  };
+}
+
+/** Two organizations as they looked before 0020: link rows without org_id, shared set rows owned by the first. */
+async function seedOldOrgs(pool: pg.Pool): Promise<OldOrg[]> {
+  const rows: OldOrg[] = [];
+  for (const o of [randomUUID(), randomUUID()]) {
+    const r: OldOrg = {
+      org: o, cal: randomUUID(), ent: randomUUID(), lay: randomUUID(), book: randomUUID(), acc: randomUUID(), dim: randomUUID(),
+      val: randomUUID(), par: randomUUID(), per: randomUUID(), who: randomUUID(), set: randomUUID().replaceAll("-", "").repeat(2),
+    };
+    rows.push(r);
+    await pool.query("insert into organization (id, name, reporting_currency) values ($1, 'Old Org', 'USD')", [o]);
+    await pool.query("insert into principal (id, org_id, kind, name) values ($1, $2, 'person', 'Poster')", [r.who, o]);
+    await pool.query("insert into fiscal_calendar (id, org_id, name, kind) values ($1, $2, 'Calendar', 'monthly')", [r.cal, o]);
+    await pool.query(
+      `insert into fiscal_period (id, org_id, calendar_id, fiscal_year, period_number, kind, start_date, end_date)
+       values ($1, $2, $3, 2026, 12, 'normal', '2026-12-01', '2026-12-31')`, [r.per, o, r.cal]);
+    await pool.query("insert into entity (id, org_id, code, name, functional_currency, fiscal_calendar_id) values ($1, $2, 'US', 'US Co', 'USD', $3)", [r.ent, o, r.cal]);
+    await pool.query("insert into book_layer (id, org_id, code, kind) values ($1, $2, 'BASE', 'base')", [r.lay, o]);
+    await pool.query("insert into book (id, org_id, code, name) values ($1, $2, 'GAAP', 'GAAP')", [r.book, o]);
+    await pool.query("insert into account (id, org_id, code, name, account_type) values ($1, $2, '6100', 'Rent', 'expense')", [r.acc, o]);
+    await pool.query("insert into dimension (id, org_id, code, name) values ($1, $2, 'DEPT', 'Department')", [r.dim, o]);
+    await pool.query("insert into dimension_value (id, org_id, dimension_id, code, name) values ($1, $2, $3, 'SALES', 'Sales'), ($4, $2, $3, 'ALL', 'All')", [r.val, o, r.dim, r.par]);
+    // The link rows as they were written before 0020: no org_id.
+    await pool.query("insert into book_layer_member (book_id, layer_id) values ($1, $2)", [r.book, r.lay]);
+    await pool.query("insert into account_entity (account_id, entity_id) values ($1, $2)", [r.acc, r.ent]);
+    await pool.query("insert into dimension_value_parent (value_id, parent_value_id, valid_from) values ($1, $2, '2026-01-01')", [r.val, r.par]);
+    await pool.query("insert into account_dimension_rule (account_id, dimension_id, rule) values ($1, $2, 'required')", [r.acc, r.dim]);
+    await pool.query("insert into account_dimension_rule (account_id, dimension_id, entity_id, rule) values ($1, $2, $3, 'optional')", [r.acc, r.dim, r.ent]);
+    // The first organization owns the one row for each shared set; the second only points at it.
+    await pool.query("insert into dimension_set (id, org_id) values ($1, $2), ($3, $2) on conflict (id) do nothing", [EMPTY_SET, o, SHARED_SET]);
+    await pool.query("insert into dimension_set (id, org_id) values ($1, $2)", [r.set, o]);
+    await pool.query("insert into dimension_set_member (set_id, dimension_id, value_id) values ($1, $2, $3)", [r.set, r.dim, r.val]);
+    // Only a balance row points at the shared set ...
+    await pool.query(
+      `insert into balance_cache (org_id, entity_id, book_layer_id, account_id, dimension_set_id, tx_currency, period_id)
+       values ($1, $2, $3, $4, $5, 'USD', $6)`, [o, r.ent, r.lay, r.acc, SHARED_SET, r.per]);
+    // ... and only a posted journal's lines point at the empty set.
+    const c = await pool.connect();
+    try {
+      const posting = randomUUID();
+      const journal = randomUUID();
+      await c.query("begin");
+      await c.query(
+        `insert into posting (id, org_id, key_scope, request_key, request_hash, principal_id, result)
+         values ($1, $2, 'natural', 'old-1', repeat('a', 64), $3, '{}')`, [posting, o, r.who]);
+      await c.query(
+        `insert into journal (id, org_id, posting_id, entity_id, book_layer_id, sequence_no, effective_date, period_id, recorded_at,
+                              journal_type, module, source_type, posted_by, functional_currency, reporting_currency, prev_hash, hash)
+         values ($1, $2, $3, $4, $5, 1, '2026-12-03', $6, now(), 'standard', 'gl', 'manual_journal', $7, 'USD', 'USD', repeat('0', 64), $8)`,
+        [journal, o, posting, r.ent, r.lay, r.per, r.who, randomUUID().replaceAll("-", "").repeat(2)]);
+      for (const [lineNo, amount] of [[1, 100], [2, -100]]) {
+        await c.query(
+          `insert into journal_line (id, journal_id, line_no, org_id, entity_id, book_layer_id, period_id, effective_date, account_id,
+                                     dimension_set_id, tx_currency, tx_scale, tx_amount, functional_scale, functional_amount,
+                                     reporting_scale, reporting_amount, tax_code)
+           values ($1, $2, $3, $4, $5, $6, $7, '2026-12-03', $8, $9, 'USD', 2, $10, 2, $10, 2, $10, 'OUT_OF_SCOPE')`,
+          [randomUUID(), journal, lineNo, o, r.ent, r.lay, r.per, r.acc, EMPTY_SET, amount]);
+      }
+      await c.query("commit");
+    } finally {
+      c.release();
+    }
+  }
+  return rows;
+}
+
 if (DATABASE_URL) {
   describe("Migration 0020 backfills existing rows", () => {
     it("gives every link row its organization and each organization its own dimension sets", async () => {
-      const name = `flexy_it_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
-      const admin = new pg.Pool({ connectionString: DATABASE_URL });
-      await admin.query(`create database ${name}`);
-      const pool = new pg.Pool({ connectionString: DATABASE_URL!.replace(/\/[^/]*$/, `/${name}`), max: 2 });
-      const dir = join(dirname(fileURLToPath(import.meta.url)), "..", "migrations");
-      const files = readdirSync(dir).filter((f) => f.endsWith(".sql")).sort();
-      const apply = async (which: (f: string) => boolean) => {
-        // The migrations create a server-wide role: take turns with the other test files.
-        const lock = await admin.connect();
-        try {
-          await lock.query("select pg_advisory_lock(hashtextextended('flexy:test-migrations', 0))");
-          for (const f of files.filter(which)) await pool.query(readFileSync(join(dir, f), "utf8"));
-        } finally {
-          await lock.query("select pg_advisory_unlock(hashtextextended('flexy:test-migrations', 0))");
-          lock.release();
-        }
-      };
+      const db = await oldDatabase();
       try {
-        await apply((f) => f < "0020");
-        const orgs = [randomUUID(), randomUUID()] as const;
-        const rows: Record<string, string>[] = [];
-        for (const o of orgs) {
-          const r = { org: o, cal: randomUUID(), ent: randomUUID(), lay: randomUUID(), book: randomUUID(), acc: randomUUID(),
-                      dim: randomUUID(), val: randomUUID(), par: randomUUID(), per: randomUUID(), set: randomUUID().replaceAll("-", "").repeat(2) };
-          rows.push(r);
-          await pool.query("insert into organization (id, name, reporting_currency) values ($1, 'Old Org', 'USD')", [o]);
-          await pool.query("insert into fiscal_calendar (id, org_id, name, kind) values ($1, $2, 'Calendar', 'monthly')", [r.cal, o]);
-          await pool.query(
-            `insert into fiscal_period (id, org_id, calendar_id, fiscal_year, period_number, kind, start_date, end_date)
-             values ($1, $2, $3, 2026, 12, 'normal', '2026-12-01', '2026-12-31')`, [r.per, o, r.cal]);
-          await pool.query("insert into entity (id, org_id, code, name, functional_currency, fiscal_calendar_id) values ($1, $2, 'US', 'US Co', 'USD', $3)", [r.ent, o, r.cal]);
-          await pool.query("insert into book_layer (id, org_id, code, kind) values ($1, $2, 'BASE', 'base')", [r.lay, o]);
-          await pool.query("insert into book (id, org_id, code, name) values ($1, $2, 'GAAP', 'GAAP')", [r.book, o]);
-          await pool.query("insert into account (id, org_id, code, name, account_type) values ($1, $2, '6100', 'Rent', 'expense')", [r.acc, o]);
-          await pool.query("insert into dimension (id, org_id, code, name) values ($1, $2, 'DEPT', 'Department')", [r.dim, o]);
-          await pool.query("insert into dimension_value (id, org_id, dimension_id, code, name) values ($1, $2, $3, 'SALES', 'Sales'), ($4, $2, $3, 'ALL', 'All')", [r.val, o, r.dim, r.par]);
-          // The link rows as they were written before 0020: no org_id.
-          await pool.query("insert into book_layer_member (book_id, layer_id) values ($1, $2)", [r.book, r.lay]);
-          await pool.query("insert into account_entity (account_id, entity_id) values ($1, $2)", [r.acc, r.ent]);
-          await pool.query("insert into dimension_value_parent (value_id, parent_value_id, valid_from) values ($1, $2, '2026-01-01')", [r.val, r.par]);
-          await pool.query("insert into account_dimension_rule (account_id, dimension_id, rule) values ($1, $2, 'required')", [r.acc, r.dim]);
-          await pool.query("insert into account_dimension_rule (account_id, dimension_id, entity_id, rule) values ($1, $2, $3, 'optional')", [r.acc, r.dim, r.ent]);
-          // The first organization owns the one shared row for the empty set; the second only points at it.
-          await pool.query("insert into dimension_set (id, org_id) values ($1, $2) on conflict (id) do nothing", [EMPTY_SET, o]);
-          await pool.query("insert into dimension_set (id, org_id) values ($1, $2)", [r.set, o]);
-          await pool.query("insert into dimension_set_member (set_id, dimension_id, value_id) values ($1, $2, $3)", [r.set, r.dim, r.val]);
-          for (const set of [EMPTY_SET, r.set]) {
-            await pool.query(
-              `insert into balance_cache (org_id, entity_id, book_layer_id, account_id, dimension_set_id, tx_currency, period_id)
-               values ($1, $2, $3, $4, $5, 'USD', $6)`, [o, r.ent, r.lay, r.acc, set, r.per]);
-          }
-        }
-        expect((await pool.query("select org_id from dimension_set where id = $1", [EMPTY_SET])).rows).toEqual([{ org_id: orgs[0] }]);
+        const rows = await seedOldOrgs(db.pool);
+        // Before: one row per shared set, owned by the first organization.
+        expect((await db.pool.query("select id, org_id from dimension_set where id = any($1) order by id", [[EMPTY_SET, SHARED_SET]])).rows)
+          .toEqual([SHARED_SET, EMPTY_SET].sort().map((id) => ({ id, org_id: rows[0]!.org })));
 
-        await apply((f) => f >= "0020");
+        await db.migrate0020();
+        await db.migrateRest();
 
         for (const r of rows) {
           for (const [table, key, id] of [
@@ -176,24 +241,47 @@ if (DATABASE_URL) {
             ["dimension_value_parent", "value_id", r.val], ["account_dimension_rule", "account_id", r.acc],
             ["dimension_set_member", "set_id", r.set],
           ] as const) {
-            const found = (await pool.query(`select distinct org_id from ${table} where ${key} = $1`, [id])).rows;
+            const found = (await db.pool.query(`select distinct org_id from ${table} where ${key} = $1`, [id])).rows;
             expect(found, table).toEqual([{ org_id: r.org }]);
           }
-          const sets = (await pool.query("select id from dimension_set where org_id = $1 order by id", [r.org])).rows.map((x) => String(x.id));
-          expect(sets).toEqual([EMPTY_SET, r.set].sort());
+          // Its own set, the one only its balance row uses, and the one only its journal lines use.
+          const sets = (await db.pool.query("select id from dimension_set where org_id = $1 order by id", [r.org])).rows.map((x) => String(x.id));
+          expect(sets).toEqual([EMPTY_SET, SHARED_SET, r.set].sort());
+          // Every line and balance row points at a set of its own organization.
+          const strays = (await db.pool.query(
+            `select (select count(*) from journal_line l where l.org_id = $1
+                       and not exists (select 1 from dimension_set s where s.org_id = l.org_id and s.id = l.dimension_set_id))::int as lines,
+                    (select count(*) from balance_cache b where b.org_id = $1
+                       and not exists (select 1 from dimension_set s where s.org_id = b.org_id and s.id = b.dimension_set_id))::int as balances,
+                    (select count(*) from journal_line l where l.org_id = $1)::int as line_count`, [r.org])).rows[0]!;
+          expect(strays).toEqual({ lines: 0, balances: 0, line_count: 2 });
         }
-        expect((await pool.query("select count(*)::int as n from account_dimension_rule")).rows[0]!.n).toBe(4);
+        expect((await db.pool.query("select count(*)::int as n from account_dimension_rule")).rows[0]!.n).toBe(4);
+        // The append-only trigger the backfill switched off is back on.
+        await expect(db.pool.query("update dimension_set_member set value_id = value_id")).rejects.toThrow(/APPEND_ONLY/);
+        await expect(db.pool.query("delete from dimension_set_member")).rejects.toThrow(/APPEND_ONLY/);
       } finally {
-        await pool.end();
-        // Wait for the pool's connections to finish closing: a forced drop
-        // would kill them mid-close and surface as an unhandled error.
-        for (let attempt = 0; attempt < 50; attempt++) {
-          const { rows: open } = await admin.query("select count(*)::int as n from pg_stat_activity where datname = $1", [name]);
-          if (open[0]!.n === 0) break;
-          await new Promise((resolve) => setTimeout(resolve, 100));
-        }
-        await admin.query(`drop database if exists ${name}`);
-        await admin.end();
+        await db.drop();
+      }
+    });
+
+    it("stops, changing nothing, when a set member joins two organizations", async () => {
+      const db = await oldDatabase();
+      try {
+        const [one, two] = await seedOldOrgs(db.pool);
+        // By hand, as the owner: organization one's set gains a member from organization two's dimension.
+        await db.pool.query("insert into dimension_set_member (set_id, dimension_id, value_id) values ($1, $2, $3)", [one!.set, two!.dim, two!.val]);
+
+        await expect(db.migrate0020()).rejects.toThrow(/dimension_set_member.*two organizations/);
+
+        // Still the old schema and the old rows: no org_id column, one owner per set.
+        const columns = (await db.pool.query(
+          "select count(*)::int as n from information_schema.columns where table_name = 'dimension_set_member' and column_name = 'org_id'")).rows[0]!.n;
+        expect(columns).toBe(0);
+        expect((await db.pool.query("select org_id from dimension_set where id = $1", [one!.set])).rows).toEqual([{ org_id: one!.org }]);
+        expect((await db.pool.query("select count(*)::int as n from dimension_set where id = $1", [EMPTY_SET])).rows[0]!.n).toBe(1);
+      } finally {
+        await db.drop();
       }
     });
   });
