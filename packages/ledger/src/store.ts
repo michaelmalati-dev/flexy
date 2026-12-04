@@ -106,6 +106,31 @@ export interface ChainHead {
 }
 
 /** What a commit will touch, so a database store can lock and prefetch it. */
+/**
+ * The tax entries a return being filed is built from (#63): its entity's
+ * entries dated on or before the return's end, for one of its authorities or
+ * for none (zero-rated, exempt), and not waiting for a payment. Entries are
+ * only ever added, so the same count means the same entries. No other entry
+ * can join the return or change its figures: a later one is in a later
+ * period, another authority's is on another return, and tax not yet due joins
+ * through the entry its payment writes.
+ */
+export interface TaxEntryScope {
+  entityId: Id;
+  to: IsoDate;
+  authorities: readonly string[];
+}
+
+/** A scope as a map key: the same entity, end and set of authorities give the same key. */
+export function taxEntryScopeKey(scope: TaxEntryScope): string {
+  return JSON.stringify([scope.entityId, scope.to, [...new Set(scope.authorities)].sort()]);
+}
+
+/** Whether a tax entry is in a return's scope (`TaxEntryScope`). */
+export function inTaxEntryScope(e: Pick<TaxEntry, "entityId" | "taxDate" | "authority" | "notYetDue">, scope: TaxEntryScope): boolean {
+  return e.entityId === scope.entityId && e.taxDate <= scope.to && !e.notYetDue && (e.authority === undefined || scope.authorities.includes(e.authority));
+}
+
 export interface CommitPlan {
   /** Entity chains to lock, taken in ID order. */
   entityIds: readonly Id[];
@@ -126,6 +151,8 @@ export interface CommitPlan {
   /** Tax entries and returns the commit files or pays, loaded under the locks. */
   taxEntryIds?: readonly Id[] | undefined;
   taxReturnIds?: readonly Id[] | undefined;
+  /** The tax entries the commit counts under the locks: those a return being filed is built from. */
+  taxEntryScopes?: readonly TaxEntryScope[] | undefined;
   /** Settlements the commit adds or releases, loaded under the locks. */
   settlementIds?: readonly Id[] | undefined;
   /**
@@ -211,10 +238,16 @@ export interface CommitTx extends LedgerSetup {
   /** The authorities an entry was reported to by filed returns without being filed (zero-rated, exempt). */
   reportedTo(entryId: Id): ReadonlySet<string>;
   taxEntryExists(entryId: Id): boolean;
+  /** A stored tax entry. Answers for entries named in the plan. */
+  taxEntry(entryId: Id): TaxEntry | undefined;
   /** The entity a tax entry belongs to, if it exists. */
   taxEntryEntity(entryId: Id): Id | undefined;
+  /** How many tax entries are in a return's scope, counting this commit's. Answers for scopes named in the plan. */
+  taxEntryCount(scope: TaxEntryScope): number;
   taxReturn(id: Id): TaxReturn | undefined;
-  /** Files a return. Its reported entries are recorded for each of its authorities that hasn't had them. */
+  /** The filed return that carried this return's credit, if any. Answers for returns named in the plan. */
+  carriedInto(returnId: Id): Id | undefined;
+  /** Files a return. Each reported entry is recorded for the authorities the return reports it to: all of its own unless it lists fewer. */
   addTaxReturn(r: TaxReturn): void;
   markTaxReturnPaid(id: Id, postingId: Id): void;
   /** The plan's revaluation scope: every run of its job, entity and period, oldest first, without positions. */

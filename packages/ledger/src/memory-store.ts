@@ -5,7 +5,7 @@ import type {
   Account, AuditEntry, Book, DocumentState, ItemBalance, ItemDueDate, OpenItem, Settlement, TaxCode, TaxEntry, TaxReturn, BookLayer, Currency, Dimension, DimensionValue, Entity, FiscalCalendar, FiscalPeriod, Id, IsoDate,
   Item, Organization, Party, PeriodStatus, PostedJournal, PostingRecord, Principal, Proposal, Rate, ReopenRequest, RevaluationJob, RevaluationRun, RevaluationScope, SetupChange,
 } from "./model";
-import type { BalanceRow, ChainHead, CommitPlan, CommitTx, LedgerSetup, LedgerStore, RevaluationRead } from "./store";
+import { inTaxEntryScope, taxEntryScopeKey as scopeKey, type BalanceRow, type ChainHead, type CommitPlan, type CommitTx, type LedgerSetup, type LedgerStore, type RevaluationRead, type TaxEntryScope } from "./store";
 
 /**
  * An in-memory store for tests and for the engine's property tests. It
@@ -429,6 +429,7 @@ export class InMemoryLedgerStore implements LedgerStore {
       taxEntries: new Set(plan.taxEntryIds ?? []),
       taxReturns: new Set(plan.taxReturnIds ?? []),
       depositItems: new Set(plan.depositItemIds ?? []),
+      taxEntryScopes: new Set((plan.taxEntryScopes ?? []).map(scopeKey)),
     };
     const need = (ok: boolean, what: string): void => {
       if (store.strict && !ok) throw new Error(`Not in the commit plan: ${what}`);
@@ -548,6 +549,12 @@ export class InMemoryLedgerStore implements LedgerStore {
         for (const x of staged.reported) if (x.entryId === entryId) out.add(x.authority);
         return out;
       },
+      taxEntry(entryId: Id) {
+        const own = staged.taxEntries.find((e) => e.id === entryId);
+        if (own) return own;
+        need(listed.taxEntries.has(entryId), `tax entry ${entryId}`);
+        return store.taxEntryList.find((e) => e.id === entryId);
+      },
       taxEntryExists(entryId: Id) {
         if (staged.taxEntries.some((e) => e.id === entryId)) return true;
         need(listed.taxEntries.has(entryId), `tax entry ${entryId}`);
@@ -557,16 +564,25 @@ export class InMemoryLedgerStore implements LedgerStore {
         need(listed.taxEntries.has(entryId) || staged.taxEntries.some((e) => e.id === entryId), `tax entry ${entryId}`);
         return (staged.taxEntries.find((e) => e.id === entryId) ?? store.taxEntryList.find((e) => e.id === entryId))?.entityId;
       },
+      taxEntryCount(scope: TaxEntryScope) {
+        need(listed.taxEntryScopes.has(scopeKey(scope)), `tax entries of entity ${scope.entityId} to ${scope.to}`);
+        return [...store.taxEntryList, ...staged.taxEntries].filter((e) => inTaxEntryScope(e, scope)).length;
+      },
       taxReturn(id: Id) {
         need(listed.taxReturns.has(id) || staged.returns.has(id), `tax return ${id}`);
         return staged.returns.get(id) ?? store.taxReturns.get(id);
       },
+      carriedInto(returnId: Id) {
+        need(listed.taxReturns.has(returnId) || staged.returns.has(returnId), `tax return ${returnId}`);
+        return [...staged.returns.values(), ...store.taxReturns.values()].find((r) => r.carriedReturnIds?.includes(returnId))?.id;
+      },
       addTaxReturn(r: TaxReturn) {
         if (this.taxReturn(r.id)) throw new Error(`Unique violation: tax return ${r.id}`);
+        for (const c of r.carriedReturnIds ?? []) if (this.carriedInto(c)) throw new Error(`Unique violation: the credit of return ${c} is already carried`);
         for (const e of r.entryIds) if (this.filedIn(e)) throw new Error(`Unique violation: tax entry already filed: ${e}`);
-        // One row per entry and authority, as the database's unique key: only the authorities that haven't had it.
-        const rows = (r.reportedEntryIds ?? []).flatMap((e) => r.authorities.filter((a) => !this.reportedTo(e).has(a)).map((authority) => ({ entryId: e, authority })));
-        if ((r.reportedEntryIds ?? []).some((e) => !rows.some((x) => x.entryId === e))) throw new Error("Unique violation: tax entry already reported to every authority");
+        // One row per entry and authority it is reported to, as the database's unique key.
+        const rows = (r.reportedEntryIds ?? []).flatMap((e) => (r.reportedAuthorities?.[e] ?? r.authorities).map((authority) => ({ entryId: e, authority })));
+        if (rows.some((x) => this.reportedTo(x.entryId).has(x.authority))) throw new Error("Unique violation: tax entry already reported to that authority");
         staged.reported.push(...rows);
         staged.returns.set(r.id, structuredClone(r));
       },

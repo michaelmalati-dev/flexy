@@ -21,7 +21,7 @@ import { DOCUMENT_TYPES } from "./model";
 import { DEPOSIT_SUBLEDGERS, formatMinor, laterOf, pair, type Working } from "./payments";
 import { asDraft, build, correctionIntent, postingPlan, type Plan } from "./service";
 import { derivedUuid } from "./ids";
-import { reversingEntries, untaxedReversals } from "./tax";
+import { reversingEntries, untaxedReversals, withFunctionalBases } from "./tax";
 import { POSTED_ITEM_KINDS, linkedDiscountSeed, linkedDiscounts, undoPostedItem } from "./release";
 import { moveTaxDue, undoSettlementPostings } from "./tax-due";
 import type { DocumentStore } from "./store";
@@ -130,7 +130,7 @@ export async function prepareCorrection(
   const date = next.header.documentDate;
   const journals: DraftJournal[] = [];
   const taxEntries: TaxEntryDraft[] = [];
-  const priorEntries = await store.taxEntriesFor(record.id);
+  const priorEntries = await withFunctionalBases(store, s, await store.taxEntriesFor(record.id));
   for (const id of record.journalIds) {
     const j = await store.loadJournal(id);
     if (!j) continue;
@@ -321,7 +321,7 @@ async function cashCorrection(
 ): Promise<PreparedCorrection> {
   const journals: DraftJournal[] = [];
   const taxEntries: TaxEntryDraft[] = [];
-  const prior = await store.taxEntriesFor(record.id);
+  const prior = await withFunctionalBases(store, await store.setup(), await store.taxEntriesFor(record.id));
   for (const id of record.journalIds) {
     const j = await store.loadJournal(id);
     if (!j) continue;

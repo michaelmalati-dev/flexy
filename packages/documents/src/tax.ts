@@ -12,8 +12,8 @@
 //   Out of scope         base lines, no entry
 
 import {
-  parseDecimal, pow10, roundDiv,
-  type DraftLine, type Id, type IsoDate, type LedgerSetup, type TaxCode, type TaxComponent, type TaxEntry, type TaxEntryDraft,
+  convert, parseDecimal, pow10, ratio, roundDiv,
+  type DraftLine, type Id, type IsoDate, type LedgerSetup, type PostedJournal, type TaxCode, type TaxComponent, type TaxEntry, type TaxEntryDraft,
 } from "@flexy/ledger";
 import type { DocumentError, DocumentVersion } from "./model";
 import { derivedUuid } from "./ids";
@@ -186,6 +186,10 @@ export function allocate(total: bigint, weights: readonly bigint[]): bigint[] {
 export function reversingEntries(entries: readonly TaxEntryDraft[], journal: number, seed: string, groupSeed = seed): TaxEntryDraft[] {
   return entries.map((e) => ({
     ...e, id: entryId(seed, e.taxCode, e.componentId ?? "", `${e.direction}:${e.id}`), base: -e.base, tax: -e.tax,
+    // The engine takes the negation of what the undone entries stored, whatever the rate is now
+    // (#36 M5). The base stated here matters only for entries stored before 0024 (`withFunctionalBases`).
+    functionalBase: e.functionalBase === undefined ? undefined : -e.functionalBase,
+    reverses: e.reverses ?? [e.id],
     baseGroup: e.baseGroup === undefined ? undefined : `${e.baseGroup.startsWith("due:") ? "due:" : ""}${groupSeed}>${e.taxCode}:${e.direction}`,
     nonRecoverable: e.nonRecoverable === undefined ? undefined : -e.nonRecoverable, journal: e.lineNo === undefined ? undefined : journal,
   }));
@@ -200,16 +204,23 @@ export function reversingEntries(entries: readonly TaxEntryDraft[], journal: num
  * base and unrecoverable tax, once per posting.
  */
 export function standingUntaxed(entries: readonly TaxEntry[]): TaxEntryDraft[] {
-  const groups = new Map<string, { first: TaxEntry; base: bigint; nonRecoverable: bigint }>();
+  // `functional` is left out once any entry of the group has none: callers fill old rows in first (`withFunctionalBases`).
+  const groups = new Map<string, { first: TaxEntry; ids: Id[]; base: bigint; functional: bigint | undefined; nonRecoverable: bigint }>();
   for (const e of entries) {
     if (e.journalId !== undefined || e.tax !== 0n) continue;
     const k = JSON.stringify([e.taxCode, e.componentId, e.authority, e.direction, e.kind, e.currency, e.taxDate, e.boxes]);
     const g = groups.get(k);
-    if (g) { g.base += e.base; g.nonRecoverable += e.nonRecoverable ?? 0n; } else groups.set(k, { first: e, base: e.base, nonRecoverable: e.nonRecoverable ?? 0n });
+    if (g) {
+      g.ids.push(e.id);
+      g.base += e.base;
+      g.functional = g.functional === undefined || e.functionalBase === undefined ? undefined : g.functional + e.functionalBase;
+      g.nonRecoverable += e.nonRecoverable ?? 0n;
+    } else groups.set(k, { first: e, ids: [e.id], base: e.base, functional: e.functionalBase, nonRecoverable: e.nonRecoverable ?? 0n });
   }
-  return [...groups.values()].filter((g) => g.base !== 0n || g.nonRecoverable !== 0n).map(({ first, base, nonRecoverable }) => {
+  return [...groups.values()].filter((g) => g.base !== 0n || g.nonRecoverable !== 0n).map(({ first, ids, base, functional, nonRecoverable }) => {
     const { postingId: _p, journalId: _j, ...rest } = first;
-    return { ...rest, base, nonRecoverable: nonRecoverable || undefined, lineNo: undefined };
+    // The reversal undoes everything still standing in the group, so it names every entry of it.
+    return { ...rest, base, functionalBase: functional, reverses: ids, nonRecoverable: nonRecoverable || undefined, lineNo: undefined };
   });
 }
 
@@ -241,4 +252,77 @@ function scaled(rate: string): bigint {
 
 function entryId(seed: string, code: string, component: string, what: string): string {
   return `${seed}:tax:${code}:${component}:${what}`;
+}
+
+/** What `functionalBaseOf` reads: journals by ID and by posting. */
+export interface BaseSource {
+  loadJournal(id: Id): Promise<PostedJournal | undefined>;
+  postingJournals(postingId: Id): Promise<PostedJournal[]>;
+}
+
+/**
+ * A stored entry's base in the entity's currency (LED-16, #36 M5): what the
+ * engine stored with it. An entry from before that was stored (migration
+ * 0024) is worked out from the rate its own posting used, never from today's
+ * rate table, so it can't move later:
+ *   - with a tax line, that line's rate. A reversal's lines state their
+ *     amounts and carry no rate, so the rate is on the same line of the
+ *     journal it reverses: a reversal then comes to exactly the negation of
+ *     its original. A line with stated amounts and nothing to follow gives
+ *     the rate its amounts imply;
+ *   - with no tax line (zero-rated, exempt, a 0% component), the first rate
+ *     in the entry's currency among its posting's journals: the reversal
+ *     journals' originals for an entry that undoes others, the other
+ *     journals for one that doesn't. A row from before base groups (0017)
+ *     doesn't say which it is; its base has the sign of its own journal's
+ *     lines in its code, so that journal is tried first.
+ * Undefined when no rate can be found.
+ */
+export async function functionalBaseOf(src: BaseSource, s: LedgerSetup, e: TaxEntry): Promise<bigint | undefined> {
+  if (e.functionalBase !== undefined) return e.functionalBase;
+  const home = s.entity(e.entityId)?.functionalCurrency;
+  if (!home || e.currency === home) return e.base;
+  const at = (rate: string) => convert(e.base, s.currency(e.currency)?.minorScale ?? 2, rate, s.currency(home)?.minorScale ?? 2);
+  /** The rate a line posted at: its own, or that of the line it mirrors in the journal its journal reverses. */
+  const rateOf = async (journal: PostedJournal | undefined, lineNo: number | undefined): Promise<string | undefined> => {
+    for (let j = journal, hops = 0; j && hops < 64; hops++) {
+      const line = j.lines.find((l) => l.lineNo === lineNo);
+      if (line?.functionalRate) return line.functionalRate.rate;
+      j = j.reversesJournalId ? await src.loadJournal(j.reversesJournalId) : undefined;
+    }
+    return undefined;
+  };
+  if (e.journalId) {
+    const journal = await src.loadJournal(e.journalId);
+    const rate = await rateOf(journal, e.lineNo);
+    if (rate) return at(rate);
+    const line = journal?.lines.find((l) => l.lineNo === e.lineNo);
+    return line && line.txAmount !== 0n ? ratio(e.base, line.functionalAmount, line.txAmount) : undefined;
+  }
+  const journals = (await src.postingJournals(e.postingId)).filter((j) => j.entityId === e.entityId);
+  // Reversal entries carry a group named "<event>><code>:<direction>" (`reversingEntries`).
+  // A row from before base groups (migration 0017) has none: its own journal
+  // is the one whose lines in its code and currency have its base's sign.
+  const own = e.baseGroup !== undefined
+    ? (j: PostedJournal) => (j.reversesJournalId !== undefined) === e.baseGroup!.includes(">")
+    : (j: PostedJournal) => j.lines.some((l) => l.txCurrency === e.currency && l.taxCode === e.taxCode && l.txAmount !== 0n && (l.txAmount > 0n) === (e.base > 0n));
+  for (const j of [...journals.filter(own), ...journals]) {
+    for (const l of j.lines) {
+      if (l.txCurrency !== e.currency) continue;
+      const rate = await rateOf(j, l.lineNo);
+      if (rate) return at(rate);
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Entries read back to be undone, each with its functional base: old rows
+ * get what they are worked out to stand at, so their reversal states exactly
+ * the negation of what a return shows for them.
+ */
+export async function withFunctionalBases(src: BaseSource, s: LedgerSetup, entries: readonly TaxEntry[]): Promise<TaxEntry[]> {
+  const out: TaxEntry[] = [];
+  for (const e of entries) out.push(e.functionalBase !== undefined ? e : { ...e, functionalBase: await functionalBaseOf(src, s, e) });
+  return out;
 }
