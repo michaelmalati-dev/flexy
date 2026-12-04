@@ -36,6 +36,28 @@ if (!DATABASE_URL) {
       expect(checkInvariants(await o.store.reader())).toEqual([]);
     });
 
+    it("refuses an inflated currency difference on a USD item (the re-review's Postgres probe)", async () => {
+      const o = await newOrg(db.pool);
+      const i = o.ids;
+      const party = crypto.randomUUID();
+      const pr = await o.commands.execute({ key: "party", principalId: i.michael!, command: { type: "party.create", party: { id: party, name: "Acme", roles: [{ role: "customer", controlAccountId: i.receivables!, termsDays: 30 }] } } });
+      expect(pr.status).toBe("done");
+      const item = (id: string) => ({ id, entityId: i.us!, partyId: party, controlAccountId: i.receivables!, subledger: "receivables", currency: "USD", openedOn: "2026-12-01" });
+      const d = crypto.randomUUID(), c = crypto.randomUUID();
+      const r = await o.engine.submit({
+        mode: "post", key: "p3", principalId: i.controller!, source: { type: "money.in" }, openItems: [item(d), item(c)],
+        settlements: [{ id: crypto.randomUUID(), entityId: i.us!, type: "cash", debitItemId: d, creditItemId: c, amount: 1n, functionalAmount: 1n, date: "2026-12-03", differenceJournal: 1 }],
+        journals: [
+          { entityId: i.us!, effectiveDate: "2026-12-03", lines: [{ accountId: i.receivables!, amount: 100n, subledgerRecordId: d, partyId: party }, { accountId: i.receivables!, amount: -100n, subledgerRecordId: c, partyId: party }] },
+          { entityId: i.us!, effectiveDate: "2026-12-03", type: "settlement", lines: [
+            { accountId: i.receivables!, amount: 0n, functionalAmount: 500000n, subledgerRecordId: d, partyId: party },
+            { accountId: i.software!, amount: 0n, functionalAmount: -500000n }] },
+        ],
+      });
+      expect(codes(r)).toContain("SETTLEMENT_DIFFERENCE_INVALID");
+      expect((await o.store.reader()).allJournals()).toHaveLength(0);
+    });
+
     it("refuses a caller-chosen reversal, opening or migration type", async () => {
       const o = await newOrg(db.pool);
       const stated = simple(o, 100000n, { type: "reversal" });

@@ -224,12 +224,129 @@ describe("review of #43: a settlement journal belongs to one settlement", () => 
   it("refuses a settlement journal named by two settlements", async () => {
     const { engine } = setup();
     const diff = journal([
-      line(A.software, 0n, { functionalAmount: 0n }), line(A.receivables, 0n, { functionalAmount: 0n, subledgerRecordId: "item-d", partyId: "party-1" }),
+      line(A.rounding, 0n, { functionalAmount: 0n }), line(A.receivables, 0n, { functionalAmount: 0n, subledgerRecordId: "item-d", partyId: "party-1" }),
     ], { type: "settlement" });
     const twice = [{ ...settle, amount: 50n, functionalAmount: 50n, differenceJournal: 1 }, { ...settle, id: "st-2", amount: 50n, functionalAmount: 50n, differenceJournal: 1 }];
     expect(codes(await engine.submit(request("twice", diff, twice)))).toContain("JOURNAL_TYPE_NOT_ALLOWED");
-    // Named once, the same journal posts.
-    const once = await engine.submit(request("once", diff, [{ ...settle, differenceJournal: 1 }]));
-    expect(codes(once)).toEqual([]);
+  });
+});
+
+describe("re-review of #43: a settlement journal posts exactly its settlement's currency difference", () => {
+  // The reviewer's probes (rev43b), as regression tests. Each ran as a clerk
+  // with source money.in and a real settlement naming the journal, and posted.
+  const usd = (id: string): OpenItem => ({ id, entityId: US, partyId: "party-1", controlAccountId: A.receivables, subledger: "receivables", currency: "USD", openedOn: "2026-12-01" });
+  const settle: SettlementDraft = { id: "st-1", entityId: US, type: "cash", debitItemId: "item-d", creditItemId: "item-c", amount: 100n, functionalAmount: 100n, date: "2026-12-03" };
+  const items = journal([line(A.receivables, 100n, { subledgerRecordId: "item-d", partyId: "party-1" }), line(A.receivables, -100n, { subledgerRecordId: "item-c", partyId: "party-1" })]);
+  const usdRequest = (key: string, extra: DraftJournal, st: SettlementDraft[], first: DraftJournal = items): PostingRequest =>
+    post(key, [first, extra], { principalId: CLERK, source: { type: "money.in" }, openItems: [usd("item-d"), usd("item-c")], settlements: st });
+  const onItem = (fn: bigint, id = "item-d") => line(A.receivables, 0n, { functionalAmount: fn, subledgerRecordId: id, partyId: "party-1" });
+  const refusedWithNothingPosted = async (s: ReturnType<typeof setup>, r: Promise<PostingResult>) => {
+    expect((await r).status).toBe("refused");
+    expect(s.store.allJournals()).toHaveLength(0);
+  };
+
+  it("P1: refuses an item line of 0 with cash and sales lines riding along", async () => {
+    const s = setup();
+    const j = journal([onItem(0n), line(A.cash, 0n, { functionalAmount: 500000n }), line(A.sales, 0n, { functionalAmount: -500000n })], { type: "settlement" });
+    await refusedWithNothingPosted(s, s.engine.submit(usdRequest("p1", j, [{ ...settle, differenceJournal: 1 }])));
+  });
+
+  it("P1b: refuses a currency difference on an item in the entity's own currency", async () => {
+    const s = setup();
+    const j = journal([onItem(0n), line(A.sales, 0n, { functionalAmount: 0n })], { type: "settlement" });
+    const r = await s.engine.submit(usdRequest("p1b", j, [{ ...settle, differenceJournal: 1 }]));
+    expect(codes(r)).toContain("SETTLEMENT_DIFFERENCE_INVALID");
+  });
+
+  it("P2: refuses two offsetting lines on the item plus cash and sales", async () => {
+    const s = setup();
+    const j = journal([onItem(500000n), onItem(-500000n), line(A.cash, 0n, { functionalAmount: 500000n }), line(A.sales, 0n, { functionalAmount: -500000n })], { type: "settlement" });
+    await refusedWithNothingPosted(s, s.engine.submit(usdRequest("p2", j, [{ ...settle, differenceJournal: 1 }])));
+  });
+
+  it("P3: refuses an inflated difference on a partial settlement", async () => {
+    const s = setup();
+    const j = journal([onItem(500000n), line(A.sales, 0n, { functionalAmount: -500000n })], { type: "settlement" });
+    await refusedWithNothingPosted(s, s.engine.submit(usdRequest("p3", j, [{ ...settle, amount: 1n, functionalAmount: 1n, differenceJournal: 1 }])));
+  });
+
+  it("P4: refuses a settlement whose functional amount isn't the source item's carrying value", async () => {
+    const s = setup();
+    const big = journal([line(A.receivables, 100n, { subledgerRecordId: "item-d", partyId: "party-1" }), line(A.receivables, -200n, { subledgerRecordId: "item-c", partyId: "party-1" }), line(A.cash, 100n)]);
+    const r = await s.engine.submit(usdRequest("p4", journal([line(A.cash, 1n), line(A.cash, -1n)]), [{ ...settle, functionalAmount: 500100n }], big));
+    expect(codes(r)).toContain("SETTLEMENT_VALUE_MISMATCH");
+    expect(s.store.allJournals()).toHaveLength(0);
+  });
+
+  it("P5/P6: refuses a settlement-type journal named as a tax journal", async () => {
+    const s = setup();
+    const j = journal([onItem(500000n), line(A.sales, 0n, { functionalAmount: -500000n })], { type: "settlement" });
+    expect(codes(await s.engine.submit(usdRequest("p5", j, [{ ...settle, taxJournal: 1 }])))).toContain("JOURNAL_TYPE_NOT_ALLOWED");
+    expect(codes(await s.engine.submit(usdRequest("p6", j, [{ ...settle, amount: 1n, functionalAmount: 1n, taxJournal: 1 }])))).toContain("JOURNAL_TYPE_NOT_ALLOWED");
+    expect(s.store.allJournals()).toHaveLength(0);
+  });
+
+  // A real currency difference: a EUR invoice at 0.8350 (GBP 83.50) paid by a EUR receipt at 0.8333 (GBP 83.33).
+  const FX = "acct-7900";
+  const eur = (id: string): OpenItem => ({ id, entityId: UK, partyId: "party-1", controlAccountId: A.receivables, subledger: "receivables", currency: "EUR", openedOn: "2026-12-01" });
+  const eurLine = (amount: bigint, extra: object = {}) => line(A.receivables, amount, { currency: "EUR", partyId: "party-1", ...extra });
+  const fxWorld = () => {
+    const s = setup();
+    s.store.addAccount({ id: FX, code: "7900", name: "Realized currency gains and losses", type: "expense", statistical: false, activeFrom: "1900-01-01", dimensionRules: {}, version: 1 });
+    return s;
+  };
+  const fxRequest = (key: string, diff: DraftJournal, st: Partial<SettlementDraft> = {}): PostingRequest => post(key, [
+    journal([eurLine(10000n, { subledgerRecordId: "eur-d" }), line(A.sales, -10000n, { currency: "EUR" })], { entityId: UK }),
+    journal([line(A.eurBank, 10000n, { currency: "EUR", rate: "0.8333" }), eurLine(-10000n, { subledgerRecordId: "eur-c", rate: "0.8333" })], { entityId: UK }),
+    diff,
+  ], {
+    principalId: CLERK, source: { type: "money.in" }, openItems: [eur("eur-d"), eur("eur-c")],
+    settlements: [{ id: "st-fx", entityId: UK, type: "cash", debitItemId: "eur-d", creditItemId: "eur-c", amount: 10000n, functionalAmount: 8333n, date: "2026-12-03", differenceJournal: 2, ...st }],
+  });
+  const fxDiff = (onItemFn: bigint, other = FX, otherFn = -onItemFn) => journal([
+    line(other, 0n, { functionalAmount: otherFn, partyId: "party-1" }), eurLine(0n, { functionalAmount: onItemFn, subledgerRecordId: "eur-d" }),
+  ], { type: "settlement", entityId: UK });
+
+  it("posts the true difference on the FX account, and the items end at zero", async () => {
+    const { store, engine } = fxWorld();
+    const r = await engine.submit(fxRequest("ok", fxDiff(-17n)));
+    expect(codes(r)).toEqual([]);
+    expect([store.itemBalance("eur-d"), store.itemBalance("eur-c")]).toEqual([{ tx: 0n, functional: 0n }, { tx: 0n, functional: 0n }]);
+    expect(checkInvariants(store)).toEqual([]);
+  });
+
+  it("refuses a difference other than the one the items' carrying values give", async () => {
+    const { store, engine } = fxWorld();
+    expect(codes(await engine.submit(fxRequest("big", fxDiff(-500017n))))).toContain("SETTLEMENT_DIFFERENCE_INVALID");
+    expect(codes(await engine.submit(fxRequest("moved", fxDiff(-17n), { functionalAmount: 8350n })))).toContain("SETTLEMENT_VALUE_MISMATCH");
+    expect(store.allJournals()).toHaveLength(0);
+  });
+
+  it("refuses a difference that goes to a balance-sheet account, or whose two lines don't offset", async () => {
+    const { engine } = fxWorld();
+    expect(codes(await engine.submit(fxRequest("cash", fxDiff(-17n, A.cash))))).toContain("JOURNAL_TYPE_NOT_ALLOWED");
+    expect(codes(await engine.submit(fxRequest("uneven", fxDiff(-17n, FX, 500017n))))).toContain("JOURNAL_TYPE_NOT_ALLOWED");
+  });
+});
+
+describe("re-review of #43: reversal chains", () => {
+  it("a reversal of a reversal of a migration is fund-exempt too", async () => {
+    const { store, engine } = setup({ withFunds: true });
+    const m = posted(await engine.submit(post("m", [journal([
+      line(A.supplies, 100n, { dimensions: { [FUND]: GRANT } }), line(A.cash, -100n, { dimensions: { [FUND]: OPERATING } }),
+    ], { type: "migration" })], { source: { type: "migration" } })));
+    const v = posted(await engine.reverse({ journalId: m.journalIds[0]!, key: "rv", principalId: MICHAEL }));
+    posted(await engine.reverse({ journalId: v.journalIds[0]!, key: "rvv", principalId: MICHAEL }));
+    expect(checkInvariants(store, [FUND])).toEqual([]);
+  });
+});
+
+describe("re-review of #43: the checker", () => {
+  it("reports a control-account line in the functional currency whose functional amount isn't its transaction amount", async () => {
+    const { store, engine } = setup();
+    const it0: OpenItem = { id: "item-x", entityId: US, partyId: "party-1", controlAccountId: A.receivables, subledger: "receivables", currency: "USD", openedOn: "2026-12-01" };
+    const r = posted(await engine.submit(post("inv", [journal([line(A.receivables, 0n, { subledgerRecordId: "item-x", partyId: "party-1" }), line(A.sales, 0n)])], { source: { type: "test" }, openItems: [it0] })));
+    store.tamperForTest(r.journalIds[0]!, (j) => ({ ...j, lines: j.lines.map((l) => ({ ...l, functionalAmount: l.subledgerRecordId ? 500000n : -500000n, reportingAmount: l.subledgerRecordId ? 500000n : -500000n })) }));
+    expect(checkInvariants(store).some((f) => f.includes("control-account line in its functional currency"))).toBe(true);
   });
 });

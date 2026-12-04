@@ -85,10 +85,17 @@ export function checkInvariants(reader: LedgerReader & Partial<Pick<LedgerSetup,
       if (control && (!l.subledgerRecordId || l.subledgerKind !== control)) {
         failures.push(`journal ${j.id} line ${l.lineNo} posts to a ${control} control account without naming its item`);
       }
+      // An item in the entity's own currency has no currency difference, so its
+      // control lines carry exactly their transaction amount (LED-9).
+      if (control && l.txCurrency === j.functionalCurrency && rescale(l.txAmount, l.txScale, l.functionalScale) !== l.functionalAmount) {
+        failures.push(`journal ${j.id} line ${l.lineNo} is a control-account line in its functional currency whose functional amount differs from its transaction amount`);
+      }
       if (reader.account && !control && l.subledgerRecordId) failures.push(`journal ${j.id} line ${l.lineNo} names an item on a non-control account`);
     }
     // A reversal of a migration journal mirrors its fund imbalance.
-    const fundExempt = j.type === "migration" || (j.type === "reversal" && j.reversesJournalId !== undefined && byId.get(j.reversesJournalId)?.type === "migration");
+    let root: PostedJournal | undefined = j;
+    for (let hops = 0; root?.type === "reversal" && root.reversesJournalId && hops < 64; hops++) root = byId.get(root.reversesJournalId);
+    const fundExempt = root?.type === "migration";
     if (!fundExempt) {
       for (const dimId of balancingDimensionIds) {
         const byValue = new Map<Id, bigint>();
