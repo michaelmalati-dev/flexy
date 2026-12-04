@@ -136,6 +136,21 @@ export class PgDocumentStore implements DocumentStore {
   filedTaxEntryIds(entityId: Id): Promise<Set<Id>> { return this.returnEntries(entityId, false); }
   paidTaxEntryIds(entityId: Id): Promise<Set<Id>> { return this.returnEntries(entityId, true); }
 
+  reportedTaxEntries(entityId: Id): Promise<Map<Id, Set<string>>> {
+    return this.tx(async (c) => {
+      const { rows } = await c.query(
+        `select e.entry_id, a.authority from tax_return_reported e join tax_return r on r.id = e.return_id
+           cross join lateral unnest(r.authorities) as a(authority)
+          where r.org_id = $1 and r.entity_id = $2`, [this.orgId, entityId]);
+      const out = new Map<Id, Set<string>>();
+      for (const r of rows) {
+        const id = String(r.entry_id);
+        out.set(id, (out.get(id) ?? new Set<string>()).add(String(r.authority)));
+      }
+      return out;
+    }, true);
+  }
+
   loadTaxReturn(id: Id): Promise<TaxReturn | undefined> {
     return this.tx(async (c) => (await loadTaxReturns(c, this.orgId, "and id = $2", [id]))[0], true);
   }

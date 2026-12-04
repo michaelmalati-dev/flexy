@@ -14,7 +14,7 @@ import {
 } from "@flexy/ledger";
 import type { DocumentError } from "./model";
 import { formatMinor, toMinor } from "./payments";
-import { derivedUuid } from "./service";
+import { derivedUuid } from "./ids";
 import type { DocumentStore } from "./store";
 
 export interface PrepareRequest {
@@ -82,14 +82,17 @@ export class TaxReturnService {
     const s = await this.store.setup();
     const entries = await this.store.taxEntriesForEntity(req.entityId);
     const filed = await this.store.filedTaxEntryIds(req.entityId);
+    const alreadyReported = await this.store.reportedTaxEntries(req.entityId);
     const lines: ReturnLine[] = [];
     const reported: ReturnLine[] = [];
     for (const e of entries) {
       if (!e.authority) {
-        // Zero-rated and exempt sales and purchases name no authority and carry no tax:
-        // every return of the entity reports those dated in its period, and none locks them,
-        // so returns filed separately for each authority all show them.
-        if (e.taxDate >= req.from && e.taxDate <= req.to) reported.push({ entry: e, functional: 0n });
+        // Zero-rated and exempt sales and purchases name no authority and carry no tax, so no
+        // return locks them: each return reports those its authorities haven't reported yet,
+        // earlier ones as adjustments, so returns filed separately per authority all show them.
+        const by = alreadyReported.get(e.id);
+        if (e.taxDate > req.to || req.authorities.every((a) => by?.has(a))) continue;
+        reported.push({ entry: e, functional: 0n, adjustmentFor: e.taxDate < req.from ? e.taxDate : undefined });
         continue;
       }
       // Tax not yet due waits for its payment; the settlement's own entry joins the return.
@@ -109,12 +112,18 @@ export class TaxReturnService {
    * elsewhere since it was prepared.
    */
   async file(req: FileRequest): Promise<TaxResultOf<{ status: "filed"; taxReturn: TaxReturn }>> {
-    const p = req.prepared;
+    // What is filed is what the ledger gives now, never the caller's copy (#36 M4): prepare
+    // again and refuse if anything the person saw has changed, or if check 1 fails now.
+    const p = await this.prepare(req.prepared.request);
+    if (p.status !== "prepared") return p;
+    if (signature(p) !== signature(req.prepared)) {
+      return refused("TAX_RETURN_STALE", "The return has changed since it was prepared; prepare it again and check the figures", "prepared");
+    }
     if (p.problems.length) return { status: "refused", errors: p.problems.map((message) => ({ code: "TAX_TIE_OUT", message })) };
     const taxReturn: TaxReturn = {
       id: p.id, entityId: p.request.entityId, authorities: p.request.authorities, from: p.request.from, to: p.request.to, status: "filed",
-      entryIds: p.lines.map((l) => l.entry.id), amountDue: p.amountDue, figures: p.figures, filedBy: req.principalId, filedOn: req.filedOn,
-      reference: req.reference,
+      entryIds: p.lines.map((l) => l.entry.id), reportedEntryIds: p.reported.length ? p.reported.map((l) => l.entry.id).sort() : undefined,
+      amountDue: p.amountDue, figures: p.figures, filedBy: req.principalId, filedOn: req.filedOn, reference: req.reference,
     };
     const r = await this.engine.submit({
       mode: "post", key: `tax-return:${p.id}:file`, keyScope: "natural", principalId: req.principalId,
@@ -214,31 +223,40 @@ function figuresOf(lines: readonly ReturnLine[]): Record<string, string> {
   const f = new Map<string, bigint>();
   const add = (k: string, v: bigint) => f.set(k, (f.get(k) ?? 0n) + v);
   // Every component of a tax code carries the same base (State and City both
-  // tax the same 1,000.00 of sales), so a base counts once per group: one
-  // posting, document, tax code, direction, date and base, and once per box,
-  // however many components share it. Not every component has a tax line (a
-  // 0% rate, tax nobody recovers), so the journal can't tell groups apart; a
-  // reversal and its replacement in one correction differ in their bases.
-  // An entry with no component (zero-rated, exempt) is the only one of its kind.
+  // tax the same 1,000.00 of sales). The entries that share a base are given one
+  // group when they are written, and each group's base counts once. Tax that
+  // fell due on payment is a group per payment, unless the return also holds
+  // the document's own entries for that code (a component due on the invoice),
+  // which already report it. A box belongs to its component, so each entry with
+  // a base box adds to it. Entries written before groups existed count singly.
+  const docCode = (e: TaxEntry) => `${e.documentId ?? ""}|${e.taxCode}|${e.direction}`;
+  const onInvoice = new Set(lines.filter((l) => l.entry.componentId && !l.entry.baseGroup?.startsWith("due:")).map((l) => docCode(l.entry)));
   const counted = new Set<string>();
-  const once = (k: string, e: TaxEntry) => {
-    if (!e.componentId) return true;
-    const id = `${k}|${e.postingId}|${e.documentId ?? ""}|${e.taxCode}|${e.direction}|${e.taxDate}|${e.base}`;
-    if (counted.has(id)) return false;
-    counted.add(id);
+  const reportsBase = (e: TaxEntry) => {
+    if (e.direction === "self_assessed_input") return false;
+    if (e.baseGroup === undefined) return true;
+    if (e.baseGroup.startsWith("due:") && onInvoice.has(docCode(e))) return false;
+    if (counted.has(e.baseGroup)) return false;
+    counted.add(e.baseGroup);
     return true;
   };
   for (const { entry: e, functional, adjustmentFor } of lines) {
     const side = e.direction === "sales" ? "sales" : "purchases";
     // Sales bases are credits; show them as positive sales.
     const base = e.direction === "sales" ? -e.base : e.base;
-    if (e.direction !== "self_assessed_input" && once(`${side}.base.${e.kind}`, e)) add(`${side}.base.${e.kind}`, base);
+    if (reportsBase(e)) add(`${side}.base.${e.kind}`, base);
     if (e.componentId) add(`${side}.tax.${e.authority}.${e.componentId}`, -functional);
     if (adjustmentFor) add("adjustments", -functional);
-    if (e.boxes?.base && e.direction !== "self_assessed_input" && once(`box.${e.boxes.base}`, e)) add(`box.${e.boxes.base}`, base);
+    if (e.boxes?.base && e.direction !== "self_assessed_input") add(`box.${e.boxes.base}`, base);
     if (e.boxes?.tax) add(`box.${e.boxes.tax}`, -functional);
   }
   return Object.fromEntries([...f].sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => [k, String(v)]));
+}
+
+/** What a person checks on a prepared return: its entries, what it reports, the amount due and the figures. */
+function signature(p: PreparedReturn): string {
+  const line = (l: ReturnLine) => [l.entry.id, String(l.functional), l.adjustmentFor ?? ""];
+  return JSON.stringify([p.id, p.lines.map(line), (p.reported ?? []).map(line), String(p.amountDue), p.figures]);
 }
 
 function roundHalfAway(n: bigint, d: bigint): bigint {

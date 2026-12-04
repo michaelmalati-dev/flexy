@@ -11,7 +11,7 @@ import {
   type PostingEngine, type PostingRequest, type PostingResult, type SettlementDraft, type SettlementType, type TaxEntryDraft,
 } from "@flexy/ledger";
 import type { DocumentError } from "./model";
-import { derivedUuid } from "./service";
+import { derivedUuid } from "./ids";
 import { cancelTaxDue, moveTaxDue, undoSettlementPostings } from "./tax-due";
 import type { DocumentStore, OpenItemBalance } from "./store";
 

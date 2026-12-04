@@ -394,6 +394,44 @@ if (!DATABASE_URL) {
       expect(rows[0]!.n).toBe(2);
     });
 
+    it("keeps base groups and reported zero-rated sales on Postgres: State and City file separately, each counting a base once", async () => {
+      const o = await newOrg(db.pool);
+      await withParties(o);
+      const tax = randomUUID();
+      const run = async (key: string, command: SetupCommand) => {
+        const r = await o.commands.execute({ key, principalId: o.ids.michael!, command });
+        if (r.status !== "done") throw new Error(JSON.stringify(r));
+      };
+      await run("acct-tax", { type: "account.create", account: { id: tax, code: "2200", name: "Sales tax payable", type: "liability", statistical: false, activeFrom: "2020-01-01", dimensionRules: {} } });
+      await run("tc", { type: "taxCode.create", code: "SALES", name: "State and city", kind: "taxable", components: [
+        { id: "state", name: "State", authority: "State", accountId: tax, rates: [{ from: "2026-01-01", rate: "0.0625" }] },
+        { id: "city", name: "City", authority: "City", accountId: tax, rates: [{ from: "2026-01-01", rate: "0.02" }] }] });
+      await run("zero", { type: "taxCode.create", code: "ZERO", name: "Zero-rated", kind: "zero_rated" });
+      const docs = new PgDocumentStore(db.pool, o.orgId);
+      const service = new DocumentService(docs, o.engine);
+      const returns = new TaxReturnService(docs, o.engine);
+      for (const [amount, taxCode] of [["1000.00", "SALES"], ["400.00", "ZERO"]] as const) {
+        const d = await service.saveDraft({ kind: "invoice", direction: "sales", principalId: o.ids.michael!, header: { entityId: o.ids.us!, partyId: ids.acme, documentDate: "2026-12-03" }, lines: [{ accountId: o.ids.software!, description: "Work", quantity: "1", unitPrice: amount, taxCode }] });
+        if (d.status !== "saved") throw new Error(JSON.stringify(d));
+        expect((await service.approve(d.documentId, 1, o.ids.michael!)).status).toBe("saved");
+      }
+      const prep = async (authorities: string[], from: string, to: string) => {
+        const p = await returns.prepare({ entityId: o.ids.us!, authorities, from, to });
+        if (p.status !== "prepared") throw new Error(JSON.stringify(p));
+        return p;
+      };
+      expect((await prep(["State", "City"], "2026-12-01", "2026-12-10")).figures["sales.base.taxable"]).toBe("100000");
+      const state = await prep(["State"], "2026-12-01", "2026-12-10");
+      const city = await prep(["City"], "2026-12-01", "2026-12-10");
+      expect([state.figures["sales.base.zero_rated"], city.figures["sales.base.zero_rated"], city.figures["sales.base.taxable"]]).toEqual(["40000", "40000", "100000"]);
+      for (const p of [state, city]) expect((await returns.file({ prepared: p, principalId: o.ids.michael!, filedOn: "2026-12-12" })).status).toBe("filed");
+      expect((await docs.loadTaxReturn(state.id))!.reportedEntryIds).toEqual(state.reported.map((l) => l.entry.id));
+      expect((await prep(["State"], "2026-12-01", "2026-12-31")).figures["sales.base.zero_rated"]).toBeUndefined();
+      let error = "";
+      try { await db.pool.query("delete from tax_return_reported where org_id = $1", [o.orgId]); } catch (e) { error = (e as Error).message; }
+      expect(error).toMatch(/APPEND_ONLY/);
+    });
+
     it("makes tax due on payment on Postgres, and moves it back when the payment is released", async () => {
       const o = await newOrg(db.pool);
       await withParties(o);

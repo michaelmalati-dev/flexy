@@ -77,7 +77,7 @@ export function taxLines(
       if (tc.kind !== "out_of_scope") {
         pending.push({
           id: entryId(seed, code, "", "base"), entityId: v.header.entityId, documentId, taxCode: code, direction: direction === "sales" ? "sales" : "purchase",
-          kind: tc.kind, currency, base: -sign * gross, tax: 0n, taxDate: date,
+          kind: tc.kind, currency, base: -sign * gross, tax: 0n, taxDate: date, baseGroup: `${seed}:${code}`,
         });
       }
       continue;
@@ -122,14 +122,15 @@ export function taxLines(
         pending.push({
           ...common, id: entryId(seed, code, c.id, direction), direction: direction === "sales" ? "sales" : "purchase",
           base: -sign * base, tax: -sign * recoverable, nonRecoverable: nonRecoverable || undefined, taxLine: at, notYetDue: onPayment || undefined,
+          baseGroup: `${seed}:${code}`,
         });
       } else {
         // Self-assessed: the output is owed to the authority; the input is recovered or joins cost.
         const out = taxLines.push({ accountId: c.accountId, amount: sign * tax, currency, taxCode: code, description: `${c.name} (owed)` }) - 1;
-        pending.push({ ...common, id: entryId(seed, code, c.id, "output"), direction: "self_assessed_output", base: -sign * base, tax: sign * tax, taxLine: out });
+        pending.push({ ...common, id: entryId(seed, code, c.id, "output"), direction: "self_assessed_output", base: -sign * base, tax: sign * tax, taxLine: out, baseGroup: `${seed}:${code}` });
         const input = recoverable !== 0n ? taxLines.push({ accountId: c.accountId, amount: -sign * recoverable, currency, taxCode: code, description: `${c.name} (recovered)` }) - 1 : undefined;
         pending.push({
-          ...common, id: entryId(seed, code, c.id, "input"), direction: "self_assessed_input", base: -sign * base, tax: -sign * recoverable,
+          ...common, id: entryId(seed, code, c.id, "input"), baseGroup: `${seed}:${code}`, direction: "self_assessed_input", base: -sign * base, tax: -sign * recoverable,
           nonRecoverable: nonRecoverable || undefined, taxLine: input,
         });
       }
@@ -167,10 +168,16 @@ export function allocate(total: bigint, weights: readonly bigint[]): bigint[] {
   return parts;
 }
 
-/** Tax entries that undo earlier ones, for a reversal journal at `journal` (same line numbers). */
-export function reversingEntries(entries: readonly TaxEntryDraft[], journal: number, seed: string): TaxEntryDraft[] {
+/**
+ * Tax entries that undo earlier ones, for a reversal journal at `journal` (same
+ * line numbers). One event's reversals share a base group per tax code and
+ * direction, named from `groupSeed`, so they count the base once, whether
+ * they follow a journal or undo entries that have none.
+ */
+export function reversingEntries(entries: readonly TaxEntryDraft[], journal: number, seed: string, groupSeed = seed): TaxEntryDraft[] {
   return entries.map((e) => ({
     ...e, id: entryId(seed, e.taxCode, e.componentId ?? "", `${e.direction}:${e.id}`), base: -e.base, tax: -e.tax,
+    baseGroup: e.baseGroup === undefined ? undefined : `${e.baseGroup.startsWith("due:") ? "due:" : ""}${groupSeed}>${e.taxCode}:${e.direction}`,
     nonRecoverable: e.nonRecoverable === undefined ? undefined : -e.nonRecoverable, journal: e.lineNo === undefined ? undefined : journal,
   }));
 }
@@ -199,7 +206,7 @@ export function standingUntaxed(entries: readonly TaxEntry[]): TaxEntryDraft[] {
 
 /** Entries undoing a document's standing zero-rated and exempt entries, with IDs derived from `seed`. */
 export function untaxedReversals(entries: readonly TaxEntry[], seed: string): TaxEntryDraft[] {
-  return reversingEntries(standingUntaxed(entries), 0, `${seed}:untaxed`).map((e) => ({ ...e, id: derivedUuid(e.id), journal: undefined }));
+  return reversingEntries(standingUntaxed(entries), 0, `${seed}:untaxed`, seed).map((e) => ({ ...e, id: derivedUuid(e.id), journal: undefined }));
 }
 
 /** Tax setup a document line can use, for the screen. */

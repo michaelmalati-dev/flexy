@@ -19,7 +19,8 @@ import {
 import type { DocumentError, DocumentRecord, DocumentResult, DocumentVersion, SaveDraftRequest } from "./model";
 import { DOCUMENT_TYPES } from "./model";
 import { formatMinor, laterOf, pair, type Working } from "./payments";
-import { asDraft, build, derivedUuid, postingPlan, type Plan } from "./service";
+import { asDraft, build, postingPlan, type Plan } from "./service";
+import { derivedUuid } from "./ids";
 import { reversingEntries, untaxedReversals } from "./tax";
 import { moveTaxDue, undoSettlementPostings } from "./tax-due";
 import type { DocumentStore } from "./store";
