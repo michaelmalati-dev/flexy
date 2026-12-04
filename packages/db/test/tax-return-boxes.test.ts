@@ -54,7 +54,25 @@ if (!DATABASE_URL) {
       if (p.status !== "prepared") throw new Error(JSON.stringify(p));
       return p;
     };
-    return { run, tax, pending, docs, service, sell, pay, prep };
+    const file = async (p: Awaited<ReturnType<typeof prep>>) => {
+      const r = await returns.file({ prepared: p, principalId: o.ids.michael!, filedOn: "2026-12-31" });
+      if (r.status !== "filed") throw new Error(JSON.stringify(r));
+      return r.taxReturn;
+    };
+    return { run, tax, pending, docs, service, sell, pay, prep, file };
+  }
+
+  /** The split code and the shared-box code of the tests below. */
+  async function boxCodes(w: Awaited<ReturnType<typeof world>>) {
+    await w.run({ type: "taxCode.create", code: "SPLITBOX", name: "State in two parts, City on payment", kind: "taxable", components: [
+      { id: "state", name: "State", authority: "State", accountId: w.tax, rates: [{ from: "2026-01-01", rate: "0.05" }], boxes: { base: "1" } },
+      { id: "state2", name: "State, on payment", authority: "State", accountId: w.tax, dueOn: "payment", notYetDueAccountId: w.pending, rates: [{ from: "2026-01-01", rate: "0.05" }], boxes: { base: "1" } },
+      { id: "city", name: "City", authority: "City", accountId: w.tax, dueOn: "payment", notYetDueAccountId: w.pending, rates: [{ from: "2026-01-01", rate: "0.1" }], boxes: { base: "2" } },
+    ] });
+    await w.run({ type: "taxCode.create", code: "SHAREDBOX", name: "State on invoice, City on payment, one base box", kind: "taxable", components: [
+      { id: "state", name: "State", authority: "State", accountId: w.tax, rates: [{ from: "2026-01-01", rate: "0.1" }], boxes: { base: "3" } },
+      { id: "city", name: "City", authority: "City", accountId: w.tax, dueOn: "payment", notYetDueAccountId: w.pending, rates: [{ from: "2026-01-01", rate: "0.1" }], boxes: { base: "3" } },
+    ] });
   }
 
   describe("Tax return boxes and old rows on Postgres (#102)", () => {
@@ -81,6 +99,37 @@ if (!DATABASE_URL) {
       await w.pay("p3", shared, "2026-12-15", "1200.00");
       expect((await w.prep(o.ids.us!, ["State", "City"], "2026-12-11", "2026-12-20")).figures["box.3"]).toBe("100000");
       expect((await w.prep(o.ids.us!, ["City"], "2026-12-11", "2026-12-20")).figures["box.3"]).toBe("100000");
+    });
+
+    it("across filed returns: State's box doesn't take the base again, a combined return's filed box isn't filled twice, and City's shared box gets its base", async () => {
+      // State's invoice filed on State's own return; the payment lands on a combined return.
+      let o = await newOrg(db.pool);
+      let w = await world(o);
+      await boxCodes(w);
+      const split = await w.sell(o.ids.us!, "2026-12-02", "USD", [{ unitPrice: "1000.00", taxCode: "SPLITBOX" }]);
+      const state = await w.file(await w.prep(o.ids.us!, ["State"], "2026-12-01", "2026-12-10"));
+      await w.pay("p1", split, "2026-12-15", "1200.00");
+      const both = await w.prep(o.ids.us!, ["State", "City"], "2026-12-11", "2026-12-20");
+      expect([state.figures["box.1"], both.figures["box.1"], both.figures["box.2"]]).toEqual(["100000", undefined, "100000"]);
+      expect((await w.docs.loadTaxReturn(state.id))!.figures).toEqual(state.figures);
+      // The invoice filed on a combined return; the payment lands on the next one.
+      o = await newOrg(db.pool);
+      w = await world(o);
+      await boxCodes(w);
+      const again = await w.sell(o.ids.us!, "2026-12-02", "USD", [{ unitPrice: "1000.00", taxCode: "SPLITBOX" }]);
+      const first = await w.file(await w.prep(o.ids.us!, ["State", "City"], "2026-12-01", "2026-12-10"));
+      await w.pay("p1", again, "2026-12-15", "1200.00");
+      const next = await w.prep(o.ids.us!, ["State", "City"], "2026-12-11", "2026-12-20");
+      expect([first.figures["box.1"], next.figures["box.1"], next.figures["box.2"]]).toEqual(["100000", undefined, "100000"]);
+      expect((await w.docs.loadTaxReturn(first.id))!.figures).toEqual(first.figures);
+      // State's invoice filed on State's own return, with a box City shares: City's payment gives City the base, once.
+      o = await newOrg(db.pool);
+      w = await world(o);
+      await boxCodes(w);
+      const shared = await w.sell(o.ids.us!, "2026-12-02", "USD", [{ unitPrice: "1000.00", taxCode: "SHAREDBOX" }]);
+      const own = await w.file(await w.prep(o.ids.us!, ["State"], "2026-12-01", "2026-12-10"));
+      await w.pay("p1", shared, "2026-12-15", "1200.00");
+      expect([own.figures["box.3"], (await w.prep(o.ids.us!, ["State", "City"], "2026-12-11", "2026-12-20")).figures["box.3"]]).toEqual(["100000", "100000"]);
     });
 
     it("works out a row from before base groups at its own journal's rate when the corrected document has a negative line", async () => {

@@ -134,8 +134,14 @@ export class TaxReturnService {
       && !e.notYetDue && !groupOf(e)?.startsWith("due:") && (!filedIn.has(e.id) || covers(filedIn.get(e.id)!)));
     const onInvoice = new Set(invoiced.map(docCodeOf));
     // The same for each base box (#102): those entries put the base in their boxes, so tax that
-    // falls due on payment doesn't put it in the same box again.
+    // falls due on payment doesn't put it in the same box again. Nor does it go in a box that its own
+    // authority filled on the invoice, in an entry that authority has had or will have, whoever else saw
+    // it (review of #111): a State-only return gave State the base in its box, though City never saw it.
     const boxedOnInvoice = new Set(invoiced.flatMap((e) => (e.boxes?.base ? [boxKeyOf(e, e.boxes.base)] : [])));
+    for (const e of entries) {
+      if (!e.componentId || !e.authority || !req.authorities.includes(e.authority) || !e.boxes?.base || e.notYetDue || groupOf(e)?.startsWith("due:")) continue;
+      if (!filedIn.has(e.id) || filedIn.get(e.id)!.authorities.includes(e.authority)) boxedOnInvoice.add(`${e.authority}#${boxKeyOf(e, e.boxes.base)}`);
+    }
     // The same for each authority on its own (#63): an authority's tax due on payment reports the base to
     // it unless that authority itself taxes the document's code on the invoice, in an entry it has had or
     // will have (not filed yet, or filed in a return it was on).
@@ -450,7 +456,8 @@ function figuresOf(
   // invoice (`onInvoice`: an entry not yet filed, or filed in a return that
   // covered all of this one's authorities): that entry reports the base. A base
   // box follows the same rule box by box (`boxedOnInvoice`, #102): a payment's
-  // share stays out of a box those entries fill, and goes in one they don't.
+  // share stays out of a box those entries fill, and out of one its own
+  // authority filled on the invoice, and goes in any other.
   // Entries written before groups were stored get the group they would have had (`baseGroups`).
   const counted = new Set<string>();
   const boxed = new Set<string>();
@@ -494,7 +501,8 @@ function figuresOf(
     if (e.boxes?.base && e.direction !== "self_assessed_input") {
       const group = groupOf(e);
       const k = `${e.boxes.base}|${group ?? e.id}`;
-      const already = group?.startsWith("due:") === true && boxedOnInvoice.has(boxKeyOf(e, e.boxes.base));
+      const already = group?.startsWith("due:") === true
+        && (boxedOnInvoice.has(boxKeyOf(e, e.boxes.base)) || boxedOnInvoice.has(`${e.authority}#${boxKeyOf(e, e.boxes.base)}`));
       if (!already && !boxed.has(k)) { boxed.add(k); add(`box.${e.boxes.base}`, base); }
     }
     if (e.boxes?.tax) add(`box.${e.boxes.tax}`, -functional);

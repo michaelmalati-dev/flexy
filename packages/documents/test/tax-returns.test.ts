@@ -1259,6 +1259,61 @@ describe("review follow-ups for returns (#102)", () => {
     expect([city.figures["sales.base.taxable"], city.figures["box.3"]]).toEqual(["100000", "100000"]);
   });
 
+  // ---- Review of #111: the box rule across returns already filed ----
+  const splitBox = (w: W) => code(w, { type: "taxCode.create", code: "SPLITBOX", name: "State in two parts, City on payment", kind: "taxable", components: [
+    { id: "state", name: "State", authority: "State", accountId: TAX, rates: [{ from: "2026-01-01", rate: "0.05" }], boxes: { base: "1" } },
+    { id: "state2", name: "State, on payment", authority: "State", accountId: TAX, dueOn: "payment", notYetDueAccountId: PENDING, rates: [{ from: "2026-01-01", rate: "0.05" }], boxes: { base: "1" } },
+    { id: "city", name: "City", authority: "City", accountId: TAX, dueOn: "payment", notYetDueAccountId: PENDING, rates: [{ from: "2026-01-01", rate: "0.1" }], boxes: { base: "2" } },
+  ] });
+  const sharedBox = (w: W) => code(w, { type: "taxCode.create", code: "SHAREDBOX", name: "State on invoice, City on payment, one base box", kind: "taxable", components: [
+    { id: "state", name: "State", authority: "State", accountId: TAX, rates: [{ from: "2026-01-01", rate: "0.1" }], boxes: { base: "3" } },
+    { id: "city", name: "City", authority: "City", accountId: TAX, dueOn: "payment", notYetDueAccountId: PENDING, rates: [{ from: "2026-01-01", rate: "0.1" }], boxes: { base: "3" } },
+  ] });
+  const file = async (w: W, p: PreparedReturn) => {
+    const r = await w.returns.file({ prepared: p, principalId: MICHAEL, filedOn: "2026-12-31" });
+    if (r.status !== "filed") throw new Error(show(r));
+    return r.taxReturn;
+  };
+
+  it("doesn't give State the base in its own box again when its invoice was filed on its own return and the payment lands on a combined one", async () => {
+    const w = await setup();
+    await splitBox(w);
+    const inv = await sell(w, "invoice", "2026-12-02", "1000.00", "SPLITBOX");
+    const state = await file(w, await prep(w, ["State"], "2026-12-01", "2026-12-10"));
+    expect(state.figures["box.1"]).toBe("100000");
+    await pay(w, "p1", inv.documentId, "2026-12-15", "1200.00");
+    const both = await prep(w, ["State", "City"], "2026-12-11", "2026-12-20");
+    // State has had the base in box 1; City's base comes with its payment, in its own box.
+    expect([both.figures["box.1"], both.figures["box.2"], both.figures["sales.base.taxable.State"], both.figures["sales.base.taxable.City"]])
+      .toEqual([undefined, "100000", undefined, "100000"]);
+    expect(w.store.taxReturn(state.id)!.figures).toEqual(state.figures);
+  });
+
+  it("keeps a payment's base out of a box that a combined return filed with the invoice, and leaves that return's figures as filed", async () => {
+    const w = await setup();
+    await splitBox(w);
+    const inv = await sell(w, "invoice", "2026-12-02", "1000.00", "SPLITBOX");
+    const first = await file(w, await prep(w, ["State", "City"], "2026-12-01", "2026-12-10"));
+    expect([first.figures["box.1"], first.figures["box.2"]]).toEqual(["100000", undefined]);
+    await pay(w, "p1", inv.documentId, "2026-12-15", "1200.00");
+    const next = await prep(w, ["State", "City"], "2026-12-11", "2026-12-20");
+    expect([next.figures["box.1"], next.figures["box.2"]]).toEqual([undefined, "100000"]);
+    expect(w.store.taxReturn(first.id)!.figures).toEqual(first.figures);
+  });
+
+  it("puts City's payment base in a box it shares with State when State's invoice was filed on State's own return", async () => {
+    const w = await setup();
+    await sharedBox(w);
+    const inv = await sell(w, "invoice", "2026-12-02", "1000.00", "SHAREDBOX");
+    const state = await file(w, await prep(w, ["State"], "2026-12-01", "2026-12-10"));
+    expect(state.figures["box.3"]).toBe("100000");
+    await pay(w, "p1", inv.documentId, "2026-12-15", "1200.00");
+    // City never saw that base, so the combined return in the payment's period gives it, once.
+    const both = await prep(w, ["State", "City"], "2026-12-11", "2026-12-20");
+    expect([both.figures["box.3"], both.figures["sales.base.taxable.City"]]).toEqual(["100000", "100000"]);
+    expect(w.store.taxReturn(state.id)!.figures).toEqual(state.figures);
+  });
+
   it("returns an agent's filing that reports an entry that doesn't exist (AI-4)", async () => {
     const w = await setup();
     w.store.addPrincipal({ id: CONTROLLER, kind: "person", name: "Controller", roles: ["approve_journals"] });
