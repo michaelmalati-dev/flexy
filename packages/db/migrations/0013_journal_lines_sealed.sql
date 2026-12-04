@@ -23,7 +23,9 @@ alter table journal add column created_xact xid8, add column created_server time
 comment on column journal.created_xact is
   'Transaction that created the journal; with created_server, seals it at commit. Meaningless once restored elsewhere.';
 
-create function journal_stamp_txid() returns trigger language plpgsql as $$
+create function journal_stamp_txid() returns trigger language plpgsql
+  -- A fixed search path, temp schema last: a temp table can't stand in for a real one.
+  set search_path = pg_catalog, public, pg_temp as $$
 begin
   -- Ignore any value the caller supplies.
   new.created_xact := pg_current_xact_id();
@@ -41,7 +43,8 @@ $$;
 create trigger journal_stamp_txid before insert on journal
   for each row execute function journal_stamp_txid();
 
-create function journal_line_sealed() returns trigger language plpgsql as $$
+create function journal_line_sealed() returns trigger language plpgsql
+  set search_path = pg_catalog, public, pg_temp as $$
 declare
   j record;
 begin
