@@ -57,7 +57,7 @@ Rules that protect the ledger:
 
 | # | Milestone | Main requirements | Done when |
 | --- | --- | --- | --- |
-| M0 | Repo setup | — | Monorepo, CI green, Netlify preview deploys on each pull request, database migrations run on deploy |
+| M0 | Repo setup | — | Monorepo, CI green, Netlify preview deploys on each pull request, database migrations applied by one command (`pnpm db:migrate`). Not yet done: migrations run on deploy. That waits for the Netlify Database; until then they are applied by hand (see `netlify.toml`) |
 | M1 | Ledger core | LED-1 to LED-5, LED-9 to LED-14, ENT-1, ENT-2, ENT-4, DIM-1, DIM-2, DIM-7, CLS-1, CLS-8, CTL-6, AI-4 | Entities, chart with codes, dimensions, fiscal calendar with adjustment periods, books; the posting engine as specified; manual journals; balance cache; trial balance by entity and dimension; property tests prove every posting balances and nothing posted can change |
 | M2 | Parties, items and documents | DOC-1, DOC-3, DOC-4, DOC-13, DOC-14, DOC-19, DOC-25, LED-15, LED-16 | Customers and vendors with contacts and addresses; invoices, bills, credit notes, spend and receive money; tax codes; payments and settlement; receivables and payables tie to control accounts |
 | M3 | Approvals, roles and audit | CTL-1 to CTL-5, CTL-7 | Permissions scoped by entity and dimension; approval rules; history on every record |

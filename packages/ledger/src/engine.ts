@@ -13,7 +13,7 @@ import type {
 } from "./model";
 import { AMOUNT_MAX, QUANTITY_MAX_SCALE, RATE_MAX_SCALE, abs, convert, isFraction, normalizeDecimal, parseDecimal, pow10, rateProblem, ratio, roundDiv, sum, withinAmountCap } from "./money";
 import { dimensionSetId, isActiveOn } from "./setup";
-import type { CommitPlan, CommitTx, LedgerSetup, LedgerStore } from "./store";
+import type { CommitPlan, CommitTx, LedgerSetup, LedgerStore, TaxEntryScope } from "./store";
 
 export const OUT_OF_SCOPE = "OUT_OF_SCOPE";
 const STATED_AMOUNT_TYPES: readonly JournalType[] = ["opening", "migration", "reversal"];
@@ -296,7 +296,11 @@ export class PostingEngine {
     };
     // A return locks its entity's tax, so it takes the entity's chain lock even when nothing posts.
     const returnEntity = request.taxReturn?.action === "file" ? request.taxReturn.taxReturn.entityId : request.taxReturn?.entityId;
-    if (returnEntity && !plan.entityIds.includes(returnEntity)) plan.entityIds = [...plan.entityIds, returnEntity].sort();
+    // So does any posting that writes tax entries: a return being filed counts them under that lock.
+    for (const id of [returnEntity, ...(request.taxEntries ?? []).map((e) => e.entityId)]) {
+      if (id && !plan.entityIds.includes(id)) plan.entityIds = [...plan.entityIds, id].sort();
+    }
+    if (request.taxReturn?.action === "file" && request.taxReturn.taxEntryCount !== undefined) plan.taxEntryScopes = [entryScopeOf(request.taxReturn.taxReturn)];
     try {
       return await this.store.commit(plan, (tx) => {
         // The request key goes in first, under a unique constraint.
@@ -370,9 +374,23 @@ export class PostingEngine {
           for (const id of tr.taxReturn.reportedEntryIds ?? []) {
             if (!tx.taxEntryExists(id)) recheck.push({ code: "TAX_ENTRY_UNKNOWN", message: `Tax entry ${id} doesn't exist` });
             else if (tx.taxEntryEntity(id) !== tr.taxReturn.entityId) recheck.push({ code: "TAX_RETURN_INVALID", message: `Tax entry ${id} belongs to another entity` });
-            else if (tr.taxReturn.authorities.every((a) => tx.reportedTo(id).has(a))) {
-              recheck.push({ code: "TAX_ENTRY_REPORTED", message: "An entry this return reports was reported to its authorities by another return while it was prepared; prepare it again" });
+            else {
+              // Never twice to one authority: the return reports an entry to the authorities it names for it
+              // (all of its own, unless it says fewer), and none of those may have had it.
+              const to = tr.taxReturn.reportedAuthorities?.[id] ?? tr.taxReturn.authorities;
+              if (!to.length || new Set(to).size !== to.length || to.some((a) => !tr.taxReturn.authorities.includes(a))) {
+                recheck.push({ code: "TAX_RETURN_INVALID", message: "A return reports an entry to one or more of its own authorities, each once" });
+              } else if (to.some((a) => tx.reportedTo(id).has(a))) {
+                recheck.push({ code: "TAX_ENTRY_REPORTED", message: "An entry this return reports was reported to one of the same authorities by another return while it was prepared; prepare it again" });
+              }
             }
+          }
+          if (Object.keys(tr.taxReturn.reportedAuthorities ?? {}).some((id) => !(tr.taxReturn.reportedEntryIds ?? []).includes(id))) {
+            recheck.push({ code: "TAX_RETURN_INVALID", message: "A return names authorities only for entries it reports" });
+          }
+          // Prepared from the tax entries that can join it as they stand now (an approval reaches here later than its proposal).
+          if (tr.taxEntryCount !== undefined && tr.taxEntryCount !== tx.taxEntryCount(entryScopeOf(tr.taxReturn))) {
+            recheck.push({ code: "TAX_RETURN_STALE", message: "Tax entries that join this return have been added since it was prepared; prepare it again and check the figures" });
           }
           // A credit carried from an earlier return: owed back, unsettled, for the same registration, carried once.
           const carried = tr.taxReturn.carriedReturnIds ?? [];
@@ -403,7 +421,12 @@ export class PostingEngine {
             }
           }
         }
-        if (recheck.length > 0) return { status: "refused", errors: recheck } as const;
+        if (recheck.length > 0) {
+          // A proposed filing that no longer matches the ledger can never be approved as it is: it
+          // returns to its proposer, which frees its request key so the return can be prepared and filed again.
+          if (proposal && tr?.action === "file" && recheck.some((e) => RETURNS_A_FILING.includes(e.code))) tx.saveProposal({ ...proposal, status: "returned" });
+          return { status: "refused", errors: recheck } as const;
+        }
 
         const postingId = uuidv7();
         const recordedAt = this.now();
@@ -439,7 +462,7 @@ export class PostingEngine {
         // Open items go in before the settlements that pair them.
         for (const item of newItems) tx.addOpenItem(item);
         // The journals are appended above, so item balances already include their lines.
-        if (request.taxReturn?.action === "file") tx.addTaxReturn(request.taxReturn.taxReturn);
+        if (request.taxReturn?.action === "file") tx.addTaxReturn(withReportedAuthorities(request.taxReturn.taxReturn));
         if (request.taxReturn?.action === "remit") {
           for (const id of [request.taxReturn.returnId, ...(request.taxReturn.carriedReturnIds ?? [])]) tx.markTaxReturnPaid(id, postingId);
         }
@@ -1237,6 +1260,30 @@ function checkTaxEntries(snapshot: Snapshot, entries: readonly TaxEntryDraft[]):
     }
   });
   return errors;
+}
+
+/**
+ * The return as stored: authorities are listed only for a reported entry
+ * that goes to fewer than all of the return's, in a fixed order, so both
+ * stores hold and give back the same thing.
+ */
+function withReportedAuthorities(r: TaxReturn): TaxReturn {
+  const some = Object.entries(r.reportedAuthorities ?? {}).filter(([, to]) => to.length < r.authorities.length)
+    .map(([id, to]) => [id, [...to].sort()] as const).sort(([a], [b]) => (a < b ? -1 : 1));
+  return { ...r, reportedAuthorities: some.length ? Object.fromEntries(some) : undefined };
+}
+
+/**
+ * Refusals that mean a proposed tax-return filing can never be approved as it stands, not that
+ * something can be fixed and approved: it is out of date, or it names what can't come back (a
+ * carried credit refunded or carried by another return since, a return filed since, a malformed
+ * return). Each frees the key, so the return can be prepared and filed again.
+ */
+const RETURNS_A_FILING: readonly ErrorCode[] = ["TAX_RETURN_STALE", "TAX_ENTRY_FILED", "TAX_ENTRY_REPORTED", "TAX_RETURN_INVALID"];
+
+/** The entries a return is built from (`TaxEntryScope`). */
+function entryScopeOf(r: TaxReturn): TaxEntryScope {
+  return { entityId: r.entityId, to: r.to, authorities: r.authorities };
 }
 
 function sameAuthorities(a: readonly string[], b: readonly string[]): boolean {

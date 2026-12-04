@@ -18,10 +18,10 @@
 // Plain Postgres only, so Netlify Database and Supabase both work.
 
 import {
-  InMemoryLedgerStore, normalizeDecimal, withinAmountCap,
+  InMemoryLedgerStore, inTaxEntryScope, normalizeDecimal, taxEntryScopeKey, withinAmountCap,
   type AuditEntry, type BalanceRow, type ChainHead, type CommitPlan, type CommitTx, type DocumentState, type Id, type ItemBalance, type ItemDueDate, type LedgerReader, type OpenItem, type Settlement, type TaxCode, type TaxEntry, type TaxReturn,
   type LedgerSetup, type LedgerStore, type PostedJournal, type PostedLine, type PostingRecord,
-  type PartyRole, type Proposal, type Rate, type SetupChange,
+  type PartyRole, type Proposal, type Rate, type SetupChange, type TaxEntryScope,
 } from "@flexy/ledger";
 import { beginAppTransaction } from "./app-role";
 import { fromJson, toJson } from "./json";
@@ -256,6 +256,14 @@ export class PgLedgerStore implements LedgerStore {
           "select entry_id, authority from tax_return_reported where org_id = $1 and entry_id = any($2::uuid[])", [this.orgId, plan.taxEntryIds]);
         for (const r of reported) reportedTo.set(str(r.entry_id), (reportedTo.get(str(r.entry_id)) ?? new Set<string>()).add(str(r.authority)));
       }
+      // The entries a return being filed is built from (inTaxEntryScope), counted under the entity's chain lock.
+      const entryCounts = new Map<string, number>();
+      for (const scope of plan.taxEntryScopes ?? []) {
+        const { rows } = await client.query(
+          `select count(*)::int as n from tax_entry where org_id = $1 and entity_id = $2 and tax_date <= $3 and not not_yet_due
+             and (authority is null or authority = any($4::text[]))`, [this.orgId, scope.entityId, scope.to, [...scope.authorities]]);
+        entryCounts.set(taxEntryScopeKey(scope), Number(rows[0]!.n));
+      }
       const returns = new Map((await loadTaxReturns(client, this.orgId, "and id = any($2::uuid[]) for update", [plan.taxReturnIds ?? []])).map((r) => [r.id, r]));
       // Which return carried each of those returns' credit, read after their rows are locked.
       const carriedInto = new Map<Id, Id>();
@@ -376,12 +384,23 @@ export class PgLedgerStore implements LedgerStore {
         documentAccounts: (itemId: Id) => documentAccounts.get(itemId) ?? [],
         openingJournal: (itemId: Id) => openingJournals.get(itemId),
         settlementsOwning: (journalId: Id) => owners.filter((x) => x.differenceJournalId === journalId || x.taxJournalId === journalId),
-        addTaxEntry: (e: TaxEntry) => { writes.taxEntries.push(e); existingEntries.add(e.id); entryEntity.set(e.id, e.entityId); },
+        addTaxEntry: (e: TaxEntry) => {
+          writes.taxEntries.push(e); existingEntries.add(e.id); entryEntity.set(e.id, e.entityId);
+          for (const scope of plan.taxEntryScopes ?? []) {
+            const k = taxEntryScopeKey(scope);
+            if (inTaxEntryScope(e, scope)) entryCounts.set(k, entryCounts.get(k)! + 1);
+          }
+        },
         filedIn: (entryId: Id) => filedEntries.get(entryId),
         reportedTo: (entryId: Id) => reportedTo.get(entryId) ?? new Set<string>(),
         taxEntryExists: (entryId: Id) => existingEntries.has(entryId),
         taxEntry: (entryId: Id) => storedEntries.get(entryId) ?? writes.taxEntries.find((e) => e.id === entryId),
         taxEntryEntity: (entryId: Id) => entryEntity.get(entryId),
+        taxEntryCount: (scope: TaxEntryScope) => {
+          const n = entryCounts.get(taxEntryScopeKey(scope));
+          if (n === undefined) throw new Error(`Tax entries of entity ${scope.entityId} to ${scope.to} were not counted for this commit`);
+          return n;
+        },
         taxReturn: (id: Id) => returns.get(id),
         carriedInto: (returnId: Id) => carriedInto.get(returnId),
         addTaxReturn: (r: TaxReturn) => {
@@ -394,13 +413,13 @@ export class PgLedgerStore implements LedgerStore {
             if (filedEntries.has(e)) throw new Error("Unique violation: tax entry already filed");
             filedEntries.set(e, r.id);
           }
-          // One row per entry and authority that hasn't had it; the table's unique key backs this up.
+          // One row per entry and authority it is reported to; the table's unique key backs this up.
           for (const e of r.reportedEntryIds ?? []) {
             const had = reportedTo.get(e) ?? new Set<string>();
-            const fresh = r.authorities.filter((a) => !had.has(a));
-            if (!fresh.length) throw new Error("Unique violation: tax entry already reported to every authority");
-            for (const a of fresh) writes.reported.push({ returnId: r.id, entryId: e, authority: a });
-            reportedTo.set(e, new Set([...had, ...fresh]));
+            const to = r.reportedAuthorities?.[e] ?? r.authorities;
+            if (to.some((a) => had.has(a))) throw new Error("Unique violation: tax entry already reported to that authority");
+            for (const a of to) writes.reported.push({ returnId: r.id, entryId: e, authority: a });
+            reportedTo.set(e, new Set([...had, ...to]));
           }
           returns.set(r.id, r);
           writes.returns.push(r);
@@ -912,6 +931,10 @@ export async function loadTaxReturns(c: SqlClient, orgId: Id, where: string, par
             filed_by, filed_on::text, reference, remittance_posting_id,
             (select to_json(coalesce(array_agg(entry_id order by entry_id), '{}')) from tax_return_entry e where e.return_id = tax_return.id) as entry_ids,
             (select to_json(coalesce(array_agg(distinct entry_id order by entry_id), '{}')) from tax_return_reported e where e.return_id = tax_return.id) as reported_ids,
+            (select coalesce(json_object_agg(x.entry_id, x.authorities), '{}'::json)
+               from (select e.entry_id, array_agg(e.authority order by e.authority) as authorities from tax_return_reported e
+                      where e.return_id = tax_return.id group by e.entry_id) x
+              where cardinality(x.authorities) < cardinality(tax_return.authorities)) as reported_authorities,
             (select to_json(coalesce(array_agg(carried_return_id order by carried_return_id), '{}')) from tax_return_carried e where e.return_id = tax_return.id) as carried_ids
        from tax_return where org_id = $1 ${where}`, [orgId, ...params]);
   return rows.map((r): TaxReturn => ({
@@ -920,6 +943,7 @@ export async function loadTaxReturns(c: SqlClient, orgId: Id, where: string, par
     reportedEntryIds: (r.reported_ids as string[]).length ? (r.reported_ids as string[]) : undefined, amountDue: big(r.amount_due), figures: fromJson(str(r.figures)),
     filedBy: str(r.filed_by), filedOn: str(r.filed_on), reference: opt(r.reference), remittancePostingId: opt(r.remittance_posting_id),
     carriedReturnIds: (r.carried_ids as string[]).length ? (r.carried_ids as string[]) : undefined,
+    reportedAuthorities: Object.keys(r.reported_authorities as object).length ? (r.reported_authorities as Record<string, string[]>) : undefined,
   }));
 }
 

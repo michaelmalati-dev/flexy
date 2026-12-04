@@ -109,7 +109,7 @@ if (!DATABASE_URL) {
       const submit = (key: string, journals: DraftJournal[]) => o.engine.submit({ mode: "post", key, principalId: i.controller!, source: { type: "settlement.release" }, journals, settlements: [release] });
       expect(codes(await submit("twice", [reversalDraft((await o.store.loadJournal(part.journalIds[2]!))!)]))).toContain("JOURNAL_ALREADY_REVERSED");
       expect(codes(await submit("legacy-release", []))).toEqual([]);
-      const { rows } = await db.pool.query(
+      const { rows } = await db.owner.query(
         "select subledger_record_id as id, sum(tx_amount)::text as tx, sum(functional_amount)::text as f from journal_line where org_id = $1 and subledger_record_id = any($2::uuid[]) group by 1",
         [o.orgId, [d, c]]);
       // Lines only: the invoice's item carries its own 83.50 again once the settlement (33.33) is gone.

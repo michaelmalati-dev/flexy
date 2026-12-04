@@ -63,7 +63,7 @@ if (!DATABASE_URL) {
       // Seen under the locks, because the new settlement's ID is in the commit plan: the check names the settlement.
       const again = await post("apply", [], { settlements: [settle(1000n)] });
       expect(again.status === "refused" && again.errors).toEqual([{ code: "SETTLEMENT_INVALID", message: "That settlement already exists", field: "settlements.0" }]);
-      expect((await db.pool.query("select count(*)::int as n from settlement where org_id = $1", [o.orgId])).rows[0]!.n).toBe(1);
+      expect((await db.owner.query("select count(*)::int as n from settlement where org_id = $1", [o.orgId])).rows[0]!.n).toBe(1);
     });
 
     it("refuses a settlement ID another organization holds through the constraint, with the same code", async () => {
@@ -117,7 +117,7 @@ if (!DATABASE_URL) {
     });
 
     it("every constraint the store names exists in the database", async () => {
-      const { rows } = await db.pool.query("select indexrelid::regclass::text as name from pg_index where indisunique");
+      const { rows } = await db.owner.query("select indexrelid::regclass::text as name from pg_index where indisunique");
       const names = new Set(rows.map((r) => String(r.name)));
       expect(Object.keys(UNIQUE_SUBJECTS).filter((n) => !names.has(n))).toEqual([]);
     });
@@ -129,7 +129,7 @@ if (!DATABASE_URL) {
       if (first.status !== "posted") throw new Error("setup");
       const j = (await o.store.loadJournal(first.journalIds[0]!))!;
       // Someone moves the chain head back by one behind the store's back.
-      await db.pool.query("update entity_chain set last_sequence_no = $2, last_hash = $3 where entity_id = $1", [o.ids.us, j.sequenceNo, j.hash]);
+      await db.owner.query("update entity_chain set last_sequence_no = $2, last_hash = $3 where entity_id = $1", [o.ids.us, j.sequenceNo, j.hash]);
       await expect(o.engine.submit(req(o, "c", [simple(o)]))).rejects.toThrow(/journal_entity_id_sequence_no_key/);
       expect((await o.store.reader()).allJournals()).toHaveLength(2);
     });
@@ -137,7 +137,7 @@ if (!DATABASE_URL) {
 
   describe("Postgres: one key, one outcome across proposals and postings (#23 L5)", () => {
     const here = "database = (select oid from pg_database where datname = current_database())";
-    const count = async (sql: string) => Number((await db.pool.query(sql)).rows[0]!.n);
+    const count = async (sql: string) => Number((await db.owner.query(sql)).rows[0]!.n);
     async function until(what: () => Promise<boolean>) {
       for (let i = 0; i < 600; i++) {
         if (await what()) return;
@@ -153,7 +153,7 @@ if (!DATABASE_URL) {
      * Then lets `first` go.
      */
     async function race(table: "journal" | "proposal", first: () => Promise<PostingResult>, second: () => Promise<PostingResult>) {
-      const gate = await db.pool.connect();
+      const gate = await db.owner.connect();
       let a: Promise<PostingResult>;
       let b: Promise<PostingResult>;
       try {
