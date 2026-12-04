@@ -13,10 +13,10 @@
 // Plain Postgres only, so Netlify Database and Supabase both work.
 
 import {
-  InMemoryLedgerStore, normalizeDecimal,
+  InMemoryLedgerStore, inTaxEntryScope, normalizeDecimal, taxEntryScopeKey,
   type AuditEntry, type BalanceRow, type ChainHead, type CommitPlan, type CommitTx, type DocumentState, type Id, type ItemBalance, type LedgerReader, type OpenItem, type Settlement, type TaxCode, type TaxEntry, type TaxReturn,
   type LedgerSetup, type LedgerStore, type PostedJournal, type PostedLine, type PostingRecord,
-  type PartyRole, type Proposal, type Rate, type SetupChange,
+  type PartyRole, type Proposal, type Rate, type SetupChange, type TaxEntryScope,
 } from "@flexy/ledger";
 import { beginAppTransaction } from "./app-role";
 import { fromJson, toJson } from "./json";
@@ -210,10 +210,13 @@ export class PgLedgerStore implements LedgerStore {
           "select entry_id, authority from tax_return_reported where org_id = $1 and entry_id = any($2::uuid[])", [this.orgId, plan.taxEntryIds]);
         for (const r of reported) reportedTo.set(str(r.entry_id), (reportedTo.get(str(r.entry_id)) ?? new Set<string>()).add(str(r.authority)));
       }
-      const entryCounts = new Map<Id, number>();
-      for (const entityId of plan.taxEntryCountEntityIds ?? []) {
-        const { rows } = await client.query("select count(*)::int as n from tax_entry where org_id = $1 and entity_id = $2", [this.orgId, entityId]);
-        entryCounts.set(entityId, Number(rows[0]!.n));
+      // The entries a return being filed is built from (inTaxEntryScope), counted under the entity's chain lock.
+      const entryCounts = new Map<string, number>();
+      for (const scope of plan.taxEntryScopes ?? []) {
+        const { rows } = await client.query(
+          `select count(*)::int as n from tax_entry where org_id = $1 and entity_id = $2 and tax_date <= $3 and not not_yet_due
+             and (authority is null or authority = any($4::text[]))`, [this.orgId, scope.entityId, scope.to, [...scope.authorities]]);
+        entryCounts.set(taxEntryScopeKey(scope), Number(rows[0]!.n));
       }
       const returns = new Map((await loadTaxReturns(client, this.orgId, "and id = any($2::uuid[]) for update", [plan.taxReturnIds ?? []])).map((r) => [r.id, r]));
       // Which return carried each of those returns' credit, read after their rows are locked.
@@ -325,16 +328,19 @@ export class PgLedgerStore implements LedgerStore {
         isReleased: (id: Id) => released.has(id),
         addTaxEntry: (e: TaxEntry) => {
           writes.taxEntries.push(e); existingEntries.add(e.id); entryEntity.set(e.id, e.entityId);
-          if (entryCounts.has(e.entityId)) entryCounts.set(e.entityId, entryCounts.get(e.entityId)! + 1);
+          for (const scope of plan.taxEntryScopes ?? []) {
+            const k = taxEntryScopeKey(scope);
+            if (inTaxEntryScope(e, scope)) entryCounts.set(k, entryCounts.get(k)! + 1);
+          }
         },
         filedIn: (entryId: Id) => filedEntries.get(entryId),
         reportedTo: (entryId: Id) => reportedTo.get(entryId) ?? new Set<string>(),
         taxEntryExists: (entryId: Id) => existingEntries.has(entryId),
         taxEntry: (entryId: Id) => storedEntries.get(entryId) ?? writes.taxEntries.find((e) => e.id === entryId),
         taxEntryEntity: (entryId: Id) => entryEntity.get(entryId),
-        taxEntryCount: (entityId: Id) => {
-          const n = entryCounts.get(entityId);
-          if (n === undefined) throw new Error(`Tax entries of entity ${entityId} were not counted for this commit`);
+        taxEntryCount: (scope: TaxEntryScope) => {
+          const n = entryCounts.get(taxEntryScopeKey(scope));
+          if (n === undefined) throw new Error(`Tax entries of entity ${scope.entityId} to ${scope.to} were not counted for this commit`);
           return n;
         },
         taxReturn: (id: Id) => returns.get(id),

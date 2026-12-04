@@ -4,7 +4,7 @@ import type {
   Account, AuditEntry, Book, DocumentState, ItemBalance, OpenItem, Settlement, TaxCode, TaxEntry, TaxReturn, BookLayer, Currency, Dimension, DimensionValue, Entity, FiscalCalendar, FiscalPeriod, Id, IsoDate,
   Item, Organization, Party, PeriodStatus, PostedJournal, PostingRecord, Principal, Proposal, Rate, ReopenRequest, SetupChange,
 } from "./model";
-import type { BalanceRow, ChainHead, CommitPlan, CommitTx, LedgerSetup, LedgerStore } from "./store";
+import { inTaxEntryScope, taxEntryScopeKey as scopeKey, type BalanceRow, type ChainHead, type CommitPlan, type CommitTx, type LedgerSetup, type LedgerStore, type TaxEntryScope } from "./store";
 
 /**
  * An in-memory store for tests and for the engine's property tests. It
@@ -327,7 +327,7 @@ export class InMemoryLedgerStore implements LedgerStore {
       settlements: new Set(plan.settlementIds ?? []),
       taxEntries: new Set(plan.taxEntryIds ?? []),
       taxReturns: new Set(plan.taxReturnIds ?? []),
-      taxEntryCounts: new Set(plan.taxEntryCountEntityIds ?? []),
+      taxEntryScopes: new Set((plan.taxEntryScopes ?? []).map(scopeKey)),
     };
     const need = (ok: boolean, what: string): void => {
       if (store.strict && !ok) throw new Error(`Not in the commit plan: ${what}`);
@@ -443,9 +443,9 @@ export class InMemoryLedgerStore implements LedgerStore {
         need(listed.taxEntries.has(entryId) || staged.taxEntries.some((e) => e.id === entryId), `tax entry ${entryId}`);
         return (staged.taxEntries.find((e) => e.id === entryId) ?? store.taxEntryList.find((e) => e.id === entryId))?.entityId;
       },
-      taxEntryCount(entityId: Id) {
-        need(listed.taxEntryCounts.has(entityId), `tax entry count of entity ${entityId}`);
-        return [...store.taxEntryList, ...staged.taxEntries].filter((e) => e.entityId === entityId).length;
+      taxEntryCount(scope: TaxEntryScope) {
+        need(listed.taxEntryScopes.has(scopeKey(scope)), `tax entries of entity ${scope.entityId} to ${scope.to}`);
+        return [...store.taxEntryList, ...staged.taxEntries].filter((e) => inTaxEntryScope(e, scope)).length;
       },
       taxReturn(id: Id) {
         need(listed.taxReturns.has(id) || staged.returns.has(id), `tax return ${id}`);

@@ -15,7 +15,7 @@
 // amount due is less by it, and settling that return settles both.
 
 import {
-  hashOf, type DraftLine, type Id, type IsoDate, type LedgerSetup, type OpenItem, type PostingEngine, type PostingResult, type TaxEntry, type TaxReturn,
+  hashOf, inTaxEntryScope, type DraftLine, type Id, type IsoDate, type LedgerSetup, type OpenItem, type PostingEngine, type PostingResult, type TaxEntry, type TaxReturn,
 } from "@flexy/ledger";
 import type { DocumentError } from "./model";
 import { formatMinor, toMinor } from "./payments";
@@ -132,9 +132,19 @@ export class TaxReturnService {
     const covers = (r: TaxReturn) => req.authorities.every((a) => r.authorities.includes(a));
     const onInvoice = new Set(entries.filter((e) => e.componentId && e.authority && req.authorities.includes(e.authority)
       && !e.notYetDue && !groupOf(e)?.startsWith("due:") && (!filedIn.has(e.id) || covers(filedIn.get(e.id)!))).map(docCodeOf));
-    // Zero-rated and exempt entries from before an authority's first return aren't adjustments:
-    // they predate the registration. With no registrations yet, the first return's start is the bound (#63).
-    const firstFrom = new Map(req.authorities.map((a) => [a, returns.filter((r) => r.authorities.includes(a)).reduce((d, r) => (r.from < d ? r.from : d), req.from)]));
+    // The same for each authority on its own (#63): an authority's tax due on payment reports the base to
+    // it unless that authority itself taxes the document's code on the invoice, in an entry it has had or
+    // will have (not filed yet, or filed in a return it was on).
+    const onInvoiceBy = new Map(req.authorities.map((a) => [a, new Set(entries.filter((e) => e.componentId && e.authority === a
+      && !e.notYetDue && !groupOf(e)?.startsWith("due:") && (!filedIn.has(e.id) || filedIn.get(e.id)!.authorities.includes(a))).map(docCodeOf))] as const));
+    // Zero-rated and exempt entries from before an authority's registration aren't adjustments (#63).
+    // With no registrations yet, it is taken to start at the authority's first return, or at its first
+    // entry if that is earlier: tax charged then shows it was registered, so a zero-rated sale of the
+    // same day is reported like the taxed one, which always joins.
+    const firstFrom = new Map(req.authorities.map((a) => [a, [
+      ...returns.filter((r) => r.authorities.includes(a)).map((r) => r.from),
+      ...entries.filter((e) => e.authority === a && !e.notYetDue).map((e) => e.taxDate),
+    ].reduce((d, x) => (x < d ? x : d), req.from)]));
     const lines: ReturnLine[] = [];
     const reported: ReturnLine[] = [];
     const issues: DocumentError[] = [];
@@ -166,12 +176,12 @@ export class TaxReturnService {
       .map((r) => ({ returnId: r.id, credit: -r.amountDue }));
     const credit = carried.reduce((t, c) => t + c.credit, 0n);
     const amountDue = -lines.reduce((t, l) => t + l.functional, 0n) - credit;
-    const figures = figuresOf([...lines, ...reported], onInvoice, groupOf, req.authorities.length > 1);
+    const figures = figuresOf([...lines, ...reported], onInvoice, groupOf, req.authorities.length > 1 ? onInvoiceBy : undefined);
     if (carried.length) figures["credit.carried"] = String(credit);
     issues.unshift(...(await this.tieOut(s, req.entityId)).map((message) => ({ code: "TAX_TIE_OUT", message })), ...baseProblems.map((message) => ({ code: "TAX_RATE_MISSING", message })));
     return {
       prepared: { status: "prepared", id, request: req, lines, reported, carried, amountDue, figures, problems: issues.map((i) => i.message) },
-      entryCount: entries.length, issues,
+      entryCount: entries.filter((e) => inTaxEntryScope(e, { entityId: req.entityId, to: req.to, authorities: req.authorities })).length, issues,
     };
   }
 
@@ -201,18 +211,17 @@ export class TaxReturnService {
       }
       return notPosted(prior); // the proposal's replay, or a conflict
     }
-    if (filed) {
-      // Filed already. A twin of this very request that committed since the first look replays;
-      // anyone else is told it is filed, not that their copy is stale.
-      const again = prior ? undefined : await this.engine.replayOf("natural", key, intent);
-      if (again?.status === "posted") return { status: "filed", taxReturn: (await this.store.loadTaxReturn(req.prepared.id))! };
-      return refused("TAX_RETURN_FILED", "That return is already filed", "prepared");
-    }
+    if (filed) return prior ? refused("TAX_RETURN_FILED", "That return is already filed", "prepared") : this.filedAlready(req.prepared.id, key, intent);
     // What is filed is what the ledger gives now, never the caller's copy (#36 M4): prepare
     // again and refuse if anything the person saw has changed, or if check 1 fails now.
     const built = await this.build(req.prepared.request);
     if (!("prepared" in built)) return built;
     const p = built.prepared;
+    // A twin of this very request may have filed it since the first look, and then this copy
+    // no longer matches (#92). Look again after preparing, so a filing it saw is found, before
+    // calling the copy stale. A twin that files after this is replayed by the engine, under its
+    // lock, from the request key.
+    if (await this.store.loadTaxReturn(p.id)) return this.filedAlready(p.id, key, intent);
     if (signature(p) !== signature(req.prepared)) {
       return refused("TAX_RETURN_STALE", "The return has changed since it was prepared; prepare it again and check the figures", "prepared");
     }
@@ -235,6 +244,13 @@ export class TaxReturnService {
     });
     if (r.status === "posted") return { status: "filed", taxReturn };
     return notPosted(r);
+  }
+
+  /** A filed return: a twin of this very request replays it; anyone else is told it is filed, not that their copy is stale. */
+  private async filedAlready(id: Id, key: string, intent: string): Promise<TaxResultOf<{ status: "filed"; taxReturn: TaxReturn }>> {
+    const again = await this.engine.replayOf("natural", key, intent);
+    if (again?.status === "posted") return { status: "filed", taxReturn: (await this.store.loadTaxReturn(id))! };
+    return refused("TAX_RETURN_FILED", "That return is already filed", "prepared");
   }
 
   /**
@@ -387,7 +403,7 @@ export class TaxReturnService {
 
 interface Built {
   prepared: PreparedReturn;
-  /** How many tax entries the entity had when this was built. */
+  /** How many tax entries in its scope (`TaxEntryScope`) there were when this was built. */
   entryCount: number;
   /** What stops it being filed, with a code each; `prepared.problems` holds the messages. */
   issues: DocumentError[];
@@ -412,8 +428,14 @@ function baseGroups(entries: readonly TaxEntry[]): (e: TaxEntry) => string | und
   };
 }
 
-/** Bases and tax by direction and kind, by component, and by the authority's own boxes. */
-function figuresOf(lines: readonly ReturnLine[], onInvoice: ReadonlySet<string>, groupOf: (e: TaxEntry) => string | undefined, combined: boolean): Record<string, string> {
+/**
+ * Bases and tax by direction and kind, by component, and by the authority's own boxes. On a
+ * combined return (`onInvoiceBy` given) also each authority's own bases.
+ */
+function figuresOf(
+  lines: readonly ReturnLine[], onInvoice: ReadonlySet<string>, groupOf: (e: TaxEntry) => string | undefined,
+  onInvoiceBy: ReadonlyMap<string, ReadonlySet<string>> | undefined,
+): Record<string, string> {
   const f = new Map<string, bigint>();
   const add = (k: string, v: bigint) => f.set(k, (f.get(k) ?? 0n) + v);
   // Every component of a tax code carries the same base (State and City both
@@ -435,6 +457,21 @@ function figuresOf(lines: readonly ReturnLine[], onInvoice: ReadonlySet<string>,
     counted.add(group);
     return true;
   };
+  // Per authority on a combined return (#63): each authority is shown the base its own tax is charged
+  // on, each group once, and its tax due on payment only where it doesn't take the base from the invoice.
+  // So a base reaches an authority with its tax: State's with the invoice, City's with the payment.
+  const countedFor = new Map<string, Set<string>>();
+  const reportsBaseTo = (a: string, e: TaxEntry) => {
+    if (e.direction === "self_assessed_input") return false;
+    const group = groupOf(e);
+    if (group === undefined) return true;
+    if (group.startsWith("due:") && onInvoiceBy?.get(a)?.has(docCodeOf(e))) return false;
+    const seen = countedFor.get(a) ?? new Set<string>();
+    countedFor.set(a, seen);
+    if (seen.has(group)) return false;
+    seen.add(group);
+    return true;
+  };
   for (const { entry: e, functional, functionalBase, adjustmentFor, authorities } of lines) {
     const side = e.direction === "sales" ? "sales" : "purchases";
     // In the entity's currency, like the tax (#36 M5). Sales bases are credits; show them as positive sales.
@@ -443,8 +480,9 @@ function figuresOf(lines: readonly ReturnLine[], onInvoice: ReadonlySet<string>,
       add(`${side}.base.${e.kind}`, base);
       // A zero-rated or exempt base, per authority it is reported to: on a combined return each
       // authority's own line carries exactly the bases it hasn't had. The line above counts the entry once.
-      if (authorities && combined) for (const a of authorities) add(`${side}.base.${e.kind}.${a}`, base);
+      if (authorities && onInvoiceBy) for (const a of authorities) add(`${side}.base.${e.kind}.${a}`, base);
     }
+    if (onInvoiceBy && e.authority && reportsBaseTo(e.authority, e)) add(`${side}.base.${e.kind}.${e.authority}`, base);
     if (e.componentId) add(`${side}.tax.${e.authority}.${e.componentId}`, -functional);
     if (adjustmentFor) add("adjustments", -functional);
     if (e.boxes?.base && e.direction !== "self_assessed_input") {

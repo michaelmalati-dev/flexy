@@ -517,10 +517,12 @@ export type TaxReturnEvent =
   | {
     action: "file"; taxReturn: TaxReturn;
     /**
-     * How many tax entries the entity had when the return was prepared. Tax
-     * entries are only ever added, so the same count means the same entries.
-     * The engine checks it under the lock and refuses a return prepared from
-     * fewer (TAX_RETURN_STALE): what is filed, or approved later, is what the
+     * How many tax entries in the return's scope (`TaxEntryScope`: dated on
+     * or before its end, for its authorities or for none, not waiting for a
+     * payment) there were when it was prepared. Tax entries are only ever
+     * added, so the same count means the same entries. The engine checks it
+     * under the lock and refuses a return prepared from fewer
+     * (TAX_RETURN_STALE): what is filed, or approved later, is what the
      * ledger gives at that moment (LED-16, AI-4).
      */
     taxEntryCount?: number | undefined;

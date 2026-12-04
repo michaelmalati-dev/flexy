@@ -12,7 +12,7 @@ import type {
 } from "./model";
 import { abs, convert, normalizeDecimal, parseDecimal, pow10, rateProblem, ratio, roundDiv, sum } from "./money";
 import { dimensionSetId, isActiveOn } from "./setup";
-import type { CommitPlan, CommitTx, LedgerSetup, LedgerStore } from "./store";
+import type { CommitPlan, CommitTx, LedgerSetup, LedgerStore, TaxEntryScope } from "./store";
 
 export const OUT_OF_SCOPE = "OUT_OF_SCOPE";
 const STATED_AMOUNT_TYPES: readonly JournalType[] = ["opening", "migration", "reversal"];
@@ -275,7 +275,7 @@ export class PostingEngine {
     for (const id of [returnEntity, ...(request.taxEntries ?? []).map((e) => e.entityId)]) {
       if (id && !plan.entityIds.includes(id)) plan.entityIds = [...plan.entityIds, id].sort();
     }
-    if (request.taxReturn?.action === "file" && request.taxReturn.taxEntryCount !== undefined) plan.taxEntryCountEntityIds = [request.taxReturn.taxReturn.entityId];
+    if (request.taxReturn?.action === "file" && request.taxReturn.taxEntryCount !== undefined) plan.taxEntryScopes = [entryScopeOf(request.taxReturn.taxReturn)];
     try {
       return await this.store.commit(plan, (tx) => {
         // The request key goes in first, under a unique constraint.
@@ -347,9 +347,9 @@ export class PostingEngine {
           if (Object.keys(tr.taxReturn.reportedAuthorities ?? {}).some((id) => !(tr.taxReturn.reportedEntryIds ?? []).includes(id))) {
             recheck.push({ code: "TAX_RETURN_INVALID", message: "A return names authorities only for entries it reports" });
           }
-          // Prepared from the entity's tax entries as they stand now (an approval reaches here later than its proposal).
-          if (tr.taxEntryCount !== undefined && tr.taxEntryCount !== tx.taxEntryCount(tr.taxReturn.entityId)) {
-            recheck.push({ code: "TAX_RETURN_STALE", message: "The entity's tax entries have changed since this return was prepared; prepare it again and check the figures" });
+          // Prepared from the tax entries that can join it as they stand now (an approval reaches here later than its proposal).
+          if (tr.taxEntryCount !== undefined && tr.taxEntryCount !== tx.taxEntryCount(entryScopeOf(tr.taxReturn))) {
+            recheck.push({ code: "TAX_RETURN_STALE", message: "Tax entries that join this return have been added since it was prepared; prepare it again and check the figures" });
           }
           // A credit carried from an earlier return: owed back, unsettled, for the same registration, carried once.
           const carried = tr.taxReturn.carriedReturnIds ?? [];
@@ -1140,8 +1140,18 @@ function withReportedAuthorities(r: TaxReturn): TaxReturn {
   return { ...r, reportedAuthorities: some.length ? Object.fromEntries(some) : undefined };
 }
 
-/** Refusals that mean a proposed tax-return filing is out of date, not that something can be fixed and approved. */
-const RETURNS_A_FILING: readonly ErrorCode[] = ["TAX_RETURN_STALE", "TAX_ENTRY_FILED", "TAX_ENTRY_REPORTED"];
+/**
+ * Refusals that mean a proposed tax-return filing can never be approved as it stands, not that
+ * something can be fixed and approved: it is out of date, or it names what can't come back (a
+ * carried credit refunded or carried by another return since, a return filed since, a malformed
+ * return). Each frees the key, so the return can be prepared and filed again.
+ */
+const RETURNS_A_FILING: readonly ErrorCode[] = ["TAX_RETURN_STALE", "TAX_ENTRY_FILED", "TAX_ENTRY_REPORTED", "TAX_RETURN_INVALID"];
+
+/** The entries a return is built from (`TaxEntryScope`). */
+function entryScopeOf(r: TaxReturn): TaxEntryScope {
+  return { entityId: r.entityId, to: r.to, authorities: r.authorities };
+}
 
 function sameAuthorities(a: readonly string[], b: readonly string[]): boolean {
   return a.length === b.length && a.every((x) => b.includes(x));
