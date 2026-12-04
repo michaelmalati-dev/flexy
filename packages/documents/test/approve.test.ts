@@ -6,7 +6,7 @@ import { describe, expect, it } from "vitest";
 import { checkInvariants, trialBalance, type PostingResult } from "@flexy/ledger";
 import { DocumentService, InMemoryDocumentStore, openItemBalances, type DocumentResult, type DocumentRecord, type DocumentVersion } from "../src";
 import { A, BOT, CLERK, CONTROLLER, MICHAEL, UK, US, journal, line, post } from "../../ledger/test/fixtures";
-import { ACME, ANN, AP, CONSULT, FX, PAPERCO, WIDGET, world } from "./world";
+import { ACME, ANN, AP, CONSULT, PAPERCO, WIDGET, world } from "./world";
 
 function codes(r: DocumentResult | PostingResult): string[] {
   return r.status === "refused" ? r.errors.map((e) => e.code) : [];
@@ -257,7 +257,7 @@ describe("a save racing an approval or a void keeps the document's state (DOC-3,
   async function racy() {
     const w = await world();
     const docs = new RacyStore(w.store);
-    const service = new DocumentService(docs, w.engine, { now: () => "2026-12-03T20:00:00.000Z", realizedFxAccountId: FX });
+    const service = new DocumentService(docs, w.engine, { now: () => "2026-12-03T20:00:00.000Z" });
     return { ...w, docs, service };
   }
   const header = { entityId: US, partyId: ACME, documentDate: "2026-12-03" };

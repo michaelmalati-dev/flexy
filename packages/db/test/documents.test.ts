@@ -231,14 +231,14 @@ if (!DATABASE_URL) {
     it("posts worked example 3 on Postgres: a euro bill paid from sterling, the loss on the bill's item, the bank's rate", async () => {
       const o = await newOrg(db.pool);
       await withParties(o);
-      const fx = randomUUID(), transit = randomUUID();
-      for (const [id, code, name, extra] of [[fx, "7900", "Realized currency gains and losses", {}], [transit, "1050", "Payments in transit", { controlSubledger: "payments_in_transit" }]] as const) {
-        const r = await o.commands.execute({ key: `acct-${code}`, principalId: o.ids.michael!, command: { type: "account.create", account: { id, code, name, type: id === fx ? "expense" : "asset", statistical: false, activeFrom: "2020-01-01", dimensionRules: {}, ...extra } } });
+      const fx = o.ids.fx!, transit = randomUUID();
+      for (const [id, code, name, extra] of [[transit, "1050", "Payments in transit", { controlSubledger: "payments_in_transit" }]] as const) {
+        const r = await o.commands.execute({ key: `acct-${code}`, principalId: o.ids.michael!, command: { type: "account.create", account: { id, code, name, type: "asset", statistical: false, activeFrom: "2020-01-01", dimensionRules: {}, ...extra } } });
         if (r.status !== "done") throw new Error(JSON.stringify(r));
       }
       const docs = new PgDocumentStore(db.pool, o.orgId);
       const service = new DocumentService(docs, o.engine);
-      const payments = new PaymentService(docs, o.engine, { realizedFxAccountId: fx });
+      const payments = new PaymentService(docs, o.engine);
       const bill = await service.saveDraft({ kind: "invoice", direction: "purchase", principalId: o.ids.michael!, header: { entityId: o.ids.uk!, partyId: ids.paperco, documentDate: "2026-12-03", currency: "EUR" }, lines: [{ accountId: o.ids.supplies!, description: "Paper", quantity: "1", unitPrice: "1200.00" }] });
       if (bill.status !== "saved") throw new Error(JSON.stringify(bill));
       expect((await service.approve(bill.documentId, 1, o.ids.michael!)).status).toBe("saved");
@@ -354,6 +354,34 @@ if (!DATABASE_URL) {
       expect([cardPay.itemIds[1]!, ...cb.itemIds].map((id) => open.get(id))).toEqual([0n, 0n, -1500n]);
     });
 
+    it("releases a bounced payment with its early-payment discount on Postgres: the discount's journal reverses (#36 M2)", async () => {
+      const o = await newOrg(db.pool);
+      await withParties(o);
+      const docs = new PgDocumentStore(db.pool, o.orgId);
+      const service = new DocumentService(docs, o.engine);
+      const payments = new PaymentService(docs, o.engine);
+      const inv = await service.saveDraft({ kind: "invoice", direction: "sales", principalId: o.ids.michael!, header: { entityId: o.ids.us!, partyId: ids.acme, documentDate: "2026-12-01" }, lines: [{ accountId: o.ids.software!, description: "Order", quantity: "1", unitPrice: "375.00" }] });
+      if (inv.status !== "saved") throw new Error(JSON.stringify(inv));
+      await service.approve(inv.documentId, 1, o.ids.michael!);
+      const item = (await docs.openItemsFor(inv.documentId))[0]!.item.id;
+      // Office supplies stands in for the discounts account.
+      const paid = await payments.record({ key: "pay", principalId: o.ids.michael!, entityId: o.ids.us!, partyId: ids.acme, role: "customer", direction: "in", date: "2026-12-05", currency: "USD", amount: "367.50", via: { accountId: o.ids.cash! }, applications: [{ itemId: item, amount: "367.50", discount: "7.50" }], discountAccountId: o.ids.supplies! });
+      if (paid.status !== "posted") throw new Error(JSON.stringify(paid));
+      expect((await docs.journalsNaming(paid.itemIds[1]!)).map((j) => j.id)).toEqual([paid.journalIds[1]]);
+      const bounce = await payments.release({ key: "bounce", principalId: o.ids.michael!, settlementId: paid.settlementIds[0]!, date: "2026-12-09" });
+      if (bounce.status !== "posted") throw new Error(JSON.stringify(bounce));
+      expect(bounce.settlementIds).toHaveLength(2);
+      const open = new Map((await docs.openItems({ ids: [item, ...paid.itemIds] })).map((x) => [x.item.id, x.open]));
+      expect([item, ...paid.itemIds].map((id) => open.get(id))).toEqual([37500n, -36750n, 0n]);
+      const { rows } = await db.pool.query(
+        "select account_id, sum(functional_amount)::text as v from journal_line where org_id = $1 and account_id = any($2::uuid[]) group by account_id",
+        [o.orgId, [o.ids.supplies, o.ids.receivables]]);
+      expect(Object.fromEntries(rows.map((r) => [r.account_id, r.v]))).toEqual({ [o.ids.supplies!]: "0", [o.ids.receivables!]: "750" });
+      const reader = await o.store.reader();
+      const setup = await o.store.setup();
+      expect(checkInvariants(Object.assign(reader, { account: (id: string) => setup.account(id) }))).toEqual([]);
+    });
+
     it("applies a euro deposit dated before the invoice at the deposit's rate, on Postgres", async () => {
       const o = await newOrg(db.pool);
       await withParties(o);
@@ -375,6 +403,11 @@ if (!DATABASE_URL) {
         "select account_id, sum(functional_amount)::text as v from journal_line where org_id = $1 and account_id = any($2::uuid[]) group by account_id",
         [o.orgId, [o.ids.software, deposits]]);
       expect(Object.fromEntries(rows.map((r) => [r.account_id, r.v]))).toEqual({ [o.ids.software!]: "-83381", [deposits]: "0" });
+      // Released on Postgres (#36 M2): the money is back in customer deposits at its own rate, and the income adjustment is gone.
+      if (applied.status !== "posted") throw new Error(JSON.stringify(applied));
+      const back = await payments.release({ key: "unapply", principalId: o.ids.michael!, settlementId: applied.settlementIds[0]!, date: "2026-12-17" });
+      expect(back.status).toBe("posted");
+      expect([await docs.accountBalance(o.ids.uk!, o.ids.software!), await docs.accountBalance(o.ids.uk!, deposits)]).toEqual([-83330n, -25050n]);
       const reader = await o.store.reader();
       const setup = await o.store.setup();
       expect(checkInvariants(Object.assign(reader, { account: (id: string) => setup.account(id) }))).toEqual([]);
@@ -535,6 +568,52 @@ if (!DATABASE_URL) {
       expect(r.status).toBe("posted");
       expect([await docs.accountBalance(o.ids.us!, pending), await docs.accountBalance(o.ids.us!, vat)]).toEqual([-20000n, 0n]);
       expect((await docs.taxEntriesFor(d.documentId)).filter((e) => e.notYetDue).length).toBe(3);
+
+      // A write-off that a correction applied again, then released (review of #72): only the write-off comes back.
+      const badDebt = randomUUID(), sales = randomUUID();
+      await run("acct-6900", { type: "account.create", account: { id: badDebt, code: "6900", name: "Bad debts", type: "expense", statistical: false, activeFrom: "2020-01-01", dimensionRules: {} } });
+      await run("acct-4000", { type: "account.create", account: { id: sales, code: "4000", name: "Sales", type: "revenue", statistical: false, activeFrom: "2020-01-01", dimensionRules: {} } });
+      const wo = await payments.adjust({ key: "wo", principalId: o.ids.michael!, itemId: item, amount: "1200.00", accountId: badDebt, type: "write_off", date: "2026-12-15", reason: "Customer closed" });
+      if (wo.status !== "posted") throw new Error(JSON.stringify(wo));
+      expect([await docs.accountBalance(o.ids.us!, pending), await docs.accountBalance(o.ids.us!, badDebt)]).toEqual([0n, 100000n]);
+      const recoded = await service.correct({ documentId: d.documentId, expectedVersion: 1, kind: "invoice", direction: "sales", principalId: o.ids.michael!, header: { entityId: o.ids.us!, partyId: ids.acme, documentDate: "2026-12-02" }, lines: [{ accountId: sales, description: "Work", quantity: "1", unitPrice: "1000.00", taxCode: "VAT_CASH" }] });
+      expect(recoded.status).toBe("saved");
+      const all = await docs.settlementsFor(item);
+      const gone = new Set(all.flatMap((x) => (x.releasesSettlementId ? [x.releasesSettlementId] : [])));
+      const again = all.find((x) => x.type === "write_off" && !x.releasesSettlementId && !gone.has(x.id))!;
+      expect(again.id).not.toBe(wo.settlementIds[0]);
+      const undone = await payments.release({ key: "undo-wo", principalId: o.ids.michael!, settlementId: again.id, date: "2026-12-18" });
+      expect(undone.status).toBe("posted");
+      // 1,200.00 is owed again; receivables also holds the 400.00 receipt released above, as a credit.
+      expect([await docs.accountBalance(o.ids.us!, sales), await docs.accountBalance(o.ids.us!, pending), await docs.accountBalance(o.ids.us!, vat), await docs.accountBalance(o.ids.us!, badDebt), await docs.accountBalance(o.ids.us!, o.ids.receivables!)])
+        .toEqual([-100000n, -20000n, 0n, 0n, 80000n]);
+      expect((await docs.openItemsFor(d.documentId)).map((b) => [b.open, b.openFunctional])).toEqual([[120000n, 120000n]]);
+      const reader = await o.store.reader();
+      const setup = await o.store.setup();
+      expect(checkInvariants(Object.assign(reader, { account: (id: string) => setup.account(id) }))).toEqual([]);
+    });
+
+    it("corrects an applied EUR credit note on Postgres: the difference on the invoice comes back before it is applied again (round 2 of #72)", async () => {
+      const o = await newOrg(db.pool);
+      await withParties(o);
+      const docs = new PgDocumentStore(db.pool, o.orgId);
+      const service = new DocumentService(docs, o.engine);
+      const payments = new PaymentService(docs, o.engine);
+      const lines = (unitPrice: string) => [{ accountId: o.ids.software!, description: "Work", quantity: "1", unitPrice }];
+      const doc = async (kind: "invoice" | "credit_note", date: string, price: string) => {
+        const d = await service.saveDraft({ kind, direction: "sales", principalId: o.ids.michael!, header: { entityId: o.ids.uk!, partyId: ids.acme, documentDate: date, currency: "EUR" }, lines: lines(price) });
+        if (d.status !== "saved") throw new Error(JSON.stringify(d));
+        expect((await service.approve(d.documentId, 1, o.ids.michael!)).status).toBe("saved");
+        return { id: d.documentId, item: (await docs.openItemsFor(d.documentId))[0]!.item.id };
+      };
+      // The invoice at 0.8350, the credit note at 0.8333: applied, the 0.17 difference sits on the invoice.
+      const inv = await doc("invoice", "2026-12-03", "1000.00");
+      const cn = await doc("credit_note", "2026-12-16", "100.00");
+      expect((await payments.apply({ key: "a", principalId: o.ids.michael!, targetItemId: inv.item, sourceItemId: cn.item, amount: "100.00", date: "2026-12-16", type: "credit_note" })).status).toBe("posted");
+      const r = await service.correct({ documentId: cn.id, expectedVersion: 1, kind: "credit_note", direction: "sales", principalId: o.ids.michael!, header: { entityId: o.ids.uk!, partyId: ids.acme, documentDate: "2026-12-16", currency: "EUR" }, lines: lines("110.00") });
+      expect(r.status).toBe("saved");
+      const balance = async (id: string) => (await docs.openItems({ ids: [id] })).map((b) => [b.open, b.openFunctional])[0];
+      expect([await balance(inv.item), await balance(cn.item)]).toEqual([[90000n, 75150n], [-1000n, -833n]]);
       const reader = await o.store.reader();
       const setup = await o.store.setup();
       expect(checkInvariants(Object.assign(reader, { account: (id: string) => setup.account(id) }))).toEqual([]);
