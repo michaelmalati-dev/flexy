@@ -53,7 +53,8 @@ function account(id: string, code: string, name: string, type: Account["type"], 
 }
 
 export function setup(options: { withFunds?: boolean } = {}) {
-  const store = new InMemoryLedgerStore({ id: ORG, name: "Test Org", reportingCurrency: "USD" });
+  // Strict: a commit reads only what its plan lists, as on Postgres (#28 M6).
+  const store = new InMemoryLedgerStore({ id: ORG, name: "Test Org", reportingCurrency: "USD" }, { strict: true });
   store
     .addCurrency({ code: "USD", minorScale: 2 })
     .addCurrency({ code: "GBP", minorScale: 2 })
