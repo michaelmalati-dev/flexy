@@ -214,6 +214,8 @@ function decide(s: LedgerSetup, c: SetupCommand, actorId: Id, today: IsoDate): D
       if (s.codeOwner(a.code)) fail("CODE_IN_USE", `Code ${a.code} belongs, or once belonged, to another account`, "code");
       checkAccountRefs(s, a.id, a, fail);
       if (errors.length) return { errors };
+      // The monetary flag stays unset unless given: unset, the account's kind decides (isMonetary), so a
+      // later change of the defaults never overrides a choice someone made on purpose (LED-9).
       const account: Account = { ...a, version: 1 };
       return {
         changes: [
@@ -525,6 +527,7 @@ function decide(s: LedgerSetup, c: SetupCommand, actorId: Id, today: IsoDate): D
       if (!s.calendar(e.calendarId)) fail("CALENDAR_UNKNOWN", "No such calendar", "calendarId");
       checkEngineAccount(s, e, e.roundingAccountId, "roundingAccountId", fail);
       checkEngineAccount(s, e, e.realizedFxAccountId, "realizedFxAccountId", fail);
+      checkEngineAccount(s, e, e.unrealizedFxAccountId, "unrealizedFxAccountId", fail);
       if (errors.length) return { errors };
       return { changes: [{ kind: "entity", entity: e }], targetType: "entity", targetId: e.id, newValue: e };
     }
@@ -535,24 +538,29 @@ function decide(s: LedgerSetup, c: SetupCommand, actorId: Id, today: IsoDate): D
       // Only these change; code, kind, home currency and calendar are fixed when the entity is created.
       const keys = Object.keys(c.changes);
       const fixed = keys.filter((k) => !ENTITY_CHANGES.includes(k as never));
-      if (fixed.length) fail("ENTITY_FIELD_FIXED", `An entity's ${fixed.join(", ")} can't be changed; only its name, rounding account and realized currency account can`, fixed[0]);
+      if (fixed.length) fail("ENTITY_FIELD_FIXED", `An entity's ${fixed.join(", ")} can't be changed; only its name, rounding account and realized and unrealized currency accounts can`, fixed[0]);
       if (!keys.length) fail("ENTITY_INVALID", "Name what to change", "changes");
-      const { name, roundingAccountId, realizedFxAccountId } = c.changes;
+      const { name, roundingAccountId, realizedFxAccountId, unrealizedFxAccountId } = c.changes;
       if ("name" in c.changes && (typeof name !== "string" || !name.trim())) fail("ENTITY_INVALID", "An entity needs a name", "name");
       if ("roundingAccountId" in c.changes) {
         if (roundingAccountId === undefined) fail("ACCOUNT_UNKNOWN", "An entity needs a rounding account", "roundingAccountId");
         else checkEngineAccount(s, old, roundingAccountId, "roundingAccountId", fail);
       }
       if ("realizedFxAccountId" in c.changes) checkEngineAccount(s, old, realizedFxAccountId, "realizedFxAccountId", fail);
+      if ("unrealizedFxAccountId" in c.changes) checkEngineAccount(s, old, unrealizedFxAccountId, "unrealizedFxAccountId", fail);
       if (errors.length) return { errors };
       const entity: Entity = {
         ...old,
         ...("name" in c.changes ? { name: name! } : {}),
         ...("roundingAccountId" in c.changes ? { roundingAccountId: roundingAccountId! } : {}),
         ...("realizedFxAccountId" in c.changes ? { realizedFxAccountId } : {}),
+        ...("unrealizedFxAccountId" in c.changes ? { unrealizedFxAccountId } : {}),
       };
       return {
-        changes: [{ kind: "entitySettings", entityId: old.id, name: entity.name, roundingAccountId: entity.roundingAccountId, realizedFxAccountId: entity.realizedFxAccountId }],
+        changes: [{
+          kind: "entitySettings", entityId: old.id, name: entity.name, roundingAccountId: entity.roundingAccountId,
+          realizedFxAccountId: entity.realizedFxAccountId, unrealizedFxAccountId: entity.unrealizedFxAccountId,
+        }],
         targetType: "entity", targetId: old.id, oldValue: pick(old, keys), newValue: pick(entity, keys),
       };
     }
@@ -967,11 +975,11 @@ function checkComponents(s: LedgerSetup, kind: TaxCode["kind"], components: read
 }
 
 /** What entity.update may change. */
-const ENTITY_CHANGES = ["name", "roundingAccountId", "realizedFxAccountId"] as const;
+const ENTITY_CHANGES = ["name", "roundingAccountId", "realizedFxAccountId", "unrealizedFxAccountId"] as const;
 
 /**
  * An account the engine posts an entity's own lines to: its conversion
- * rounding, or its realized currency differences (LED-9). Those lines carry
+ * rounding, or its realized or unrealized currency differences (LED-9). Those lines carry
  * the entity's currency and no dimensions, so the account must take exactly
  * that, or every posting that needs it is refused for a reason that names
  * something else: an income or expense account that holds money, open to the
@@ -992,11 +1000,12 @@ export function engineAccountProblem(s: LedgerSetup, entity: Pick<Entity, "id" |
 }
 
 function checkEngineAccount(
-  s: LedgerSetup, entity: Pick<Entity, "id" | "functionalCurrency">, accountId: Id | undefined, field: "roundingAccountId" | "realizedFxAccountId",
+  s: LedgerSetup, entity: Pick<Entity, "id" | "functionalCurrency">, accountId: Id | undefined,
+  field: "roundingAccountId" | "realizedFxAccountId" | "unrealizedFxAccountId",
   fail: (code: CommandError["code"], message: string, field?: string) => void,
 ): void {
   if (accountId === undefined) return;
-  const what = field === "roundingAccountId" ? "rounding" : "realized currency gain and loss";
+  const what = field === "roundingAccountId" ? "rounding" : field === "realizedFxAccountId" ? "realized currency gain and loss" : "unrealized currency gain and loss";
   const a = s.account(accountId);
   if (!a) return fail("ACCOUNT_UNKNOWN", `The ${what} account doesn't exist`, field);
   const problem = engineAccountProblem(s, entity, a);
