@@ -10,13 +10,21 @@ import type {
   DraftJournal, DraftLine, Id, ItemBalance, JournalType, LedgerError, ErrorCode, OpenItem, SettlementDraft, TaxEntryDraft, PostedJournal, PostedLine, PostingRequest,
   PostingResult, Principal, Proposal, Rate, Snapshot, SnapshotJournal, SnapshotLine,
 } from "./model";
-import { abs, convert, normalizeDecimal, rateProblem, sum } from "./money";
+import { abs, convert, normalizeDecimal, rateProblem, roundDiv, sum } from "./money";
 import { dimensionSetId, isActiveOn } from "./setup";
 import type { CommitPlan, CommitTx, LedgerSetup, LedgerStore } from "./store";
 
 export const OUT_OF_SCOPE = "OUT_OF_SCOPE";
 const STATED_AMOUNT_TYPES: readonly JournalType[] = ["opening", "migration", "reversal"];
 const MANUAL_SOURCES = ["manual_journal"];
+/**
+ * Opening and migration journals may state converted amounts, and migration
+ * skips fund balancing, so they come only from their own flows (the
+ * opening-balance flow and the importer, MIG-4) and only from a principal
+ * allowed to load balances (LED-9).
+ */
+export const BALANCE_LOAD_SOURCES: Readonly<Partial<Record<JournalType, string>>> = { opening: "opening_balances", migration: "migration" };
+export const BALANCE_LOAD_ROLES: readonly string[] = ["admin", "import_balances"];
 
 export interface EngineOptions {
   /** Injectable clock for tests. Returns an ISO timestamp in UTC. */
@@ -25,7 +33,13 @@ export interface EngineOptions {
 
 /** What validation needs beyond setup: the journals a request reverses. */
 interface ReversalFacts {
-  get(journalId: Id): { exists: boolean; reversed: boolean } | undefined;
+  get(journalId: Id): { exists: boolean; reversed: boolean; original?: PostedJournal | undefined; migrationRoot?: boolean | undefined } | undefined;
+}
+
+/** What validation needs to know about the request beyond its journals. */
+interface RequestFacts {
+  /** The request's settlements: each settlement journal belongs to exactly one. */
+  settlements: readonly SettlementDraft[];
 }
 
 export class PostingEngine {
@@ -57,7 +71,7 @@ export class PostingEngine {
 
     // ---- 5. Validate ------------------------------------------------------
     const reversals = await this.reversalFacts(snapshot);
-    const errors = [...built.errors, ...validate(setup, snapshot, principal, reversals)];
+    const errors = [...built.errors, ...validate(setup, snapshot, principal, reversals, factsOf(request))];
 
     // ---- 6. Authorize ----------------------------------------------------
     errors.push(...authorize(principal));
@@ -136,7 +150,7 @@ export class PostingEngine {
     const built = buildSnapshot(setup, proposal.request);
     const token = hashOf(built.snapshot);
     const reversals = await this.reversalFacts(built.snapshot);
-    const errors = [...built.errors, ...validate(setup, built.snapshot, proposer ?? approver, reversals)];
+    const errors = [...built.errors, ...validate(setup, built.snapshot, proposer ?? approver, reversals, factsOf(proposal.request))];
     if (errors.length > 0) return { status: "refused", errors };
     if (token !== proposal.snapshotHash) {
       return refused({ code: "SNAPSHOT_STALE", message: "The proposal no longer posts what was proposed; it returns to its proposer" });
@@ -210,13 +224,18 @@ export class PostingEngine {
   }
 
   private async reversalFacts(snapshot: Snapshot): Promise<ReversalFacts> {
-    const facts = new Map<Id, { exists: boolean; reversed: boolean }>();
+    const facts = new Map<Id, { exists: boolean; reversed: boolean; original?: PostedJournal | undefined; migrationRoot?: boolean | undefined }>();
     for (const j of snapshot.journals) {
       if (!j.reversesJournalId || facts.has(j.reversesJournalId)) continue;
       const target = await this.store.loadJournal(j.reversesJournalId);
+      // Walk a chain of reversals up to the journal it started from.
+      let root = target;
+      for (let hops = 0; root?.type === "reversal" && root.reversesJournalId && hops < 64; hops++) root = await this.store.loadJournal(root.reversesJournalId);
       facts.set(j.reversesJournalId, {
         exists: target !== undefined,
         reversed: target ? await this.store.loadIsReversed(target.id) : false,
+        original: target,
+        migrationRoot: root?.type === "migration",
       });
     }
     return facts;
@@ -283,6 +302,7 @@ export class PostingEngine {
           }
         }));
         recheck.push(...checkSettlements(tx, snapshot, settlements, opened));
+        recheck.push(...checkSettlementValues(tx, snapshot, settlements, opened));
         recheck.push(...checkItemsPastZero(tx, snapshot, settlements, opened));
         recheck.push(...checkTaxEntries(snapshot, request.taxEntries ?? []));
         const tr = request.taxReturn;
@@ -467,6 +487,22 @@ function buildSnapshot(s: LedgerSetup, request: PostingRequest): { snapshot: Sna
         reportingAmount = reportingRate ? convert(line.amount, txScale, reportingRate.rate, reportingScale) : 0n;
       }
 
+      // A stated amount in a currency the line already has is that amount:
+      // no type unlocks a different one (LED-9). A reversal is checked
+      // against its original instead (validate), and a settlement's currency
+      // difference has no transaction amount by design.
+      if (STATED_AMOUNT_TYPES.includes(type) && type !== "reversal") {
+        if (line.functionalAmount !== undefined && txCurrency === functionalCurrency
+          && functionalAmount !== rescale(line.amount, txScale, functionalScale)) {
+          lat({ code: "STATED_AMOUNT_MISMATCH", message: `In ${txCurrency}, the functional amount is the transaction amount`, field: "functionalAmount" });
+        }
+        if (line.reportingAmount !== undefined && (
+          (txCurrency === reportingCurrency && reportingAmount !== rescale(line.amount, txScale, reportingScale))
+          || (functionalCurrency === reportingCurrency && reportingAmount !== rescale(functionalAmount, functionalScale, reportingScale)))) {
+          lat({ code: "STATED_AMOUNT_MISMATCH", message: `In ${reportingCurrency}, the reporting amount is the ${txCurrency === reportingCurrency ? "transaction" : "functional"} amount`, field: "reportingAmount" });
+        }
+      }
+
       const dimensions = { ...(line.dimensions ?? {}) };
       for (const valueId of Object.values(dimensions)) {
         const v = s.dimensionValue(valueId);
@@ -502,7 +538,9 @@ function buildSnapshot(s: LedgerSetup, request: PostingRequest): { snapshot: Sna
       functionalCurrency, reportingCurrency, reversesJournalId: draft.reversesJournalId,
       description: draft.description, lines,
     };
-    if (entity && errors.length === 0) {
+    // A reversal adds no engine lines: it mirrors its original, engine lines
+    // included, so it balances exactly as the original did (or is refused).
+    if (entity && errors.length === 0 && type !== "reversal") {
       addBalancingLines(s, journal, (e) => at(e));
       addRoundingLine(s, journal, entity.roundingAccountId, (e) => at(e));
     }
@@ -579,7 +617,7 @@ function addRoundingLine(s: LedgerSetup, j: SnapshotJournal, roundingAccountId: 
 // ---------------------------------------------------------------------------
 
 /** Every check, all errors returned together, each tied to a line and field. */
-function validate(s: LedgerSetup, snapshot: Snapshot, principal: Principal, reversals: ReversalFacts): LedgerError[] {
+function validate(s: LedgerSetup, snapshot: Snapshot, principal: Principal, reversals: ReversalFacts, request: RequestFacts): LedgerError[] {
   const errors: LedgerError[] = [];
   const balancingDims = s.dimensions().filter((d) => d.balancing && d.balancingFrom);
 
@@ -602,10 +640,34 @@ function validate(s: LedgerSetup, snapshot: Snapshot, principal: Principal, reve
       }
     }
 
+    // The journal type is earned, not chosen: each type that unlocks
+    // something comes only from its own flow (LED-2, LED-9, ENT-4).
+    const typeRefused = (message: string) => at({ code: "JOURNAL_TYPE_NOT_ALLOWED", message, field: "type" });
+    if (j.type === "reversal" && !j.reversesJournalId) typeRefused("A reversal names the journal it reverses");
+    if (j.reversesJournalId && j.type !== "reversal") typeRefused("A journal that reverses another is a reversal");
+    const loadSource = BALANCE_LOAD_SOURCES[j.type];
+    if (loadSource !== undefined) {
+      if (snapshot.source.type !== loadSource) typeRefused(`${j.type} journals come only from the ${loadSource} flow`);
+      if (principal.kind === "ai_agent" || !principal.roles.some((r) => BALANCE_LOAD_ROLES.includes(r))) {
+        typeRefused(`Only ${BALANCE_LOAD_ROLES.join(" or ")} can post ${j.type} journals`);
+      }
+    }
+    if (j.type === "settlement") {
+      for (const m of settlementJournalProblems(s, j, ji, request.settlements)) typeRefused(m);
+    }
+
+    // A reversal of a migration journal undoes it exactly, fund imbalance included.
+    const fundExempt = j.type === "migration" || (j.type === "reversal" && j.reversesJournalId !== undefined && reversals.get(j.reversesJournalId)?.migrationRoot === true);
+
     if (j.reversesJournalId) {
       const fact = reversals.get(j.reversesJournalId);
       if (!fact?.exists) at({ code: "JOURNAL_UNKNOWN", message: "The journal to reverse doesn't exist" });
       else if (fact.reversed) at({ code: "JOURNAL_ALREADY_REVERSED", message: "That journal has already been reversed" });
+      if (fact?.original) {
+        for (const m of reversalMismatches(fact.original, j)) {
+          at({ code: "REVERSAL_MISMATCH", message: `A reversal mirrors its original exactly: ${m.problem}`, line: m.lineNo, field: m.field });
+        }
+      }
     }
 
     j.lines.forEach((l) => {
@@ -650,7 +712,7 @@ function validate(s: LedgerSetup, snapshot: Snapshot, principal: Principal, reve
           lat({ code: "DIMENSION_REQUIRED", message: `${code} is required on account ${a.code}`, field: `dimensions.${code}` });
         }
       }
-      if (j.type !== "migration") {
+      if (!fundExempt) {
         for (const d of balancingDims) {
           if (j.effectiveDate >= d.balancingFrom! && !(d.id in l.dimensions)) {
             lat({ code: "DIMENSION_REQUIRED", message: `${d.code} balances, so every line needs a value`, field: `dimensions.${d.code}` });
@@ -666,7 +728,7 @@ function validate(s: LedgerSetup, snapshot: Snapshot, principal: Principal, reve
     if (currencies.size === 1 && sum(j.lines.map((l) => l.txAmount)) !== 0n) {
       at({ code: "UNBALANCED_TRANSACTION", message: "Transaction amounts don't sum to zero" });
     }
-    if (j.type !== "migration") {
+    if (!fundExempt) {
       for (const d of balancingDims) {
         const byValue = new Map<Id, bigint>();
         for (const l of j.lines) {
@@ -750,6 +812,10 @@ function checkSettlements(
       return bad("SETTLEMENT_RELEASE_INVALID", "That settlement is already released");
     }
     if (seen.has(st.id) || tx.settlement(st.id)) return bad("SETTLEMENT_INVALID", "That settlement already exists");
+    // A release undoes a settlement exactly; its currency difference and tax are reversed by reversal journals.
+    if (st.releasesSettlementId && (st.differenceJournal !== undefined || st.taxJournal !== undefined)) {
+      return bad("SETTLEMENT_RELEASE_INVALID", "A release names no difference or tax journal of its own; it reverses the original's");
+    }
     if (st.differenceJournal !== undefined && snapshot.journals[st.differenceJournal]?.type !== "settlement") {
       return bad("SETTLEMENT_INVALID", "A settlement's currency difference must be a settlement journal in the same request");
     }
@@ -864,6 +930,163 @@ function moduleStatus(s: LedgerSetup, entityId: Id, periodId: Id, module: string
 }
 
 // ---------------------------------------------------------------------------
+
+type MirrorLine = Pick<SnapshotLine,
+  | "lineNo" | "accountId" | "dimensionSetId" | "partyId" | "txCurrency" | "txScale" | "txAmount" | "functionalScale" | "functionalAmount"
+  | "reportingScale" | "reportingAmount" | "taxCode" | "quantity" | "quantityScale" | "unit" | "subledgerRecordId">;
+
+/** A line field a reversal copies, and the amount fields it negates, in the order they are checked. */
+const MIRROR_SAME = ["accountId", "dimensionSetId", "partyId", "txCurrency", "txScale", "functionalScale", "reportingScale", "taxCode", "subledgerRecordId", "unit", "quantityScale"] as const;
+const MIRROR_NEGATED = ["txAmount", "functionalAmount", "reportingAmount", "quantity"] as const;
+
+/**
+ * How a reversal differs from the journal it reverses (LED-2, invariant 4).
+ * A reversal is the original line for line, in the same order: same entity,
+ * layer, accounts, dimensions, currencies, parties, tax codes, items and
+ * units, with every amount and quantity negated. Only its date may differ.
+ * A hand-built reversal must therefore keep the original's line order,
+ * engine lines included, as reversalDraft() does. Each mismatch names the
+ * first field that differs on its line. Shared by the engine and the checker.
+ */
+export function reversalMismatches(
+  original: { entityId: Id; layerId: Id; lines: readonly MirrorLine[] },
+  reversal: { entityId: Id; layerId: Id; lines: readonly MirrorLine[] },
+): { lineNo?: number | undefined; field?: string | undefined; problem: string }[] {
+  const out: { lineNo?: number | undefined; field?: string | undefined; problem: string }[] = [];
+  if (reversal.entityId !== original.entityId) out.push({ field: "entityId", problem: "another entity" });
+  if (reversal.layerId !== original.layerId) out.push({ field: "layerId", problem: "another book layer" });
+  if (reversal.lines.length !== original.lines.length) {
+    out.push({ field: "lines", problem: `${reversal.lines.length} lines for the original's ${original.lines.length}` });
+    return out;
+  }
+  reversal.lines.forEach((r, i) => {
+    const o = original.lines[i]!;
+    const same = MIRROR_SAME.find((f) => r[f] !== o[f]);
+    const negated = MIRROR_NEGATED.find((f) => r[f] !== (o[f] === undefined ? undefined : -o[f]!));
+    if (same) out.push({ lineNo: r.lineNo, field: same, problem: `line ${r.lineNo} has another ${same} than the original's line ${o.lineNo}` });
+    else if (negated) out.push({ lineNo: r.lineNo, field: negated, problem: `line ${r.lineNo}'s ${negated} doesn't negate the original's` });
+  });
+  return out;
+}
+
+/**
+ * A settlement journal posts one settlement's realized currency difference
+ * (LED-9, CLS-11), and nothing else:
+ * - one settlement in the request names it as its differenceJournal, and none
+ *   as a taxJournal (tax journals are standard journals);
+ * - it has exactly two lines of its own, both with no transaction amount: one
+ *   on that settlement's debit or credit item, one on an income or expense
+ *   account (the gain or loss) that names no item;
+ * - the two are equal and opposite.
+ * The amount itself is recomputed under the locks (checkSettlementValues).
+ */
+function settlementJournalProblems(s: LedgerSetup, j: SnapshotJournal, ji: number, settlements: readonly SettlementDraft[]): string[] {
+  if (settlements.some((st) => st.taxJournal === ji)) return ["A tax journal is a standard journal, not a settlement journal"];
+  const owners = settlements.filter((st) => st.differenceJournal === ji);
+  if (owners.length !== 1) {
+    return [owners.length === 0
+      ? "A settlement journal posts with the settlement that names it"
+      : "A settlement journal belongs to one settlement only"];
+  }
+  const st = owners[0]!;
+  if (st.releasesSettlementId) return ["A release posts no currency difference of its own; it reverses the original's"];
+  const own = j.lines.filter((l) => l.engineLine === undefined);
+  const item = own.filter((l) => l.subledgerRecordId !== undefined);
+  const other = own.filter((l) => l.subledgerRecordId === undefined);
+  if (own.length !== 2 || item.length !== 1 || other.length !== 1) {
+    return ["A settlement journal has two lines: one on its settlement's item and one for the gain or loss"];
+  }
+  const problems: string[] = [];
+  const [i, g] = [item[0]!, other[0]!];
+  if (i.subledgerRecordId !== st.debitItemId && i.subledgerRecordId !== st.creditItemId) problems.push("A settlement journal moves an item of its own settlement");
+  if (i.txAmount !== 0n || g.txAmount !== 0n) problems.push("A settlement journal carries only a currency difference, with no transaction amount");
+  if (i.functionalAmount !== -g.functionalAmount) problems.push("A settlement journal's two lines are equal and opposite");
+  const a = s.account(g.accountId);
+  if (!a || a.controlSubledger || (a.type !== "revenue" && a.type !== "expense")) {
+    problems.push("A currency difference posts to an income or expense account, such as realized currency gains and losses");
+  }
+  return problems;
+}
+
+/** The home-currency value that `a` of an item's own currency carries: proportional, signed like the item (as share() in payments). */
+export function carryingShare(balance: ItemBalance, a: bigint): bigint {
+  const t = abs(balance.tx);
+  return a === t ? balance.functional : roundDiv(balance.functional * a, t);
+}
+
+/**
+ * Under the locks: each settlement moves exactly its source item's carrying
+ * value, and its currency difference is exactly the gap to the target's
+ * (LED-9, CLS-11). Recomputed from what is committed plus this commit's own
+ * lines, settlement by settlement in request order, the way pair() in
+ * payments computes them, so nothing a caller states is trusted:
+ * - with no difference journal, the settlement's functional amount is the
+ *   carrying value of `amount` on both items;
+ * - with one, the item it names is the target: the functional amount is the
+ *   other (source) item's carrying value, and the difference is that less
+ *   the target's;
+ * - an item in the entity's own currency has no currency difference.
+ * Releases undo a settlement exactly (checkSettlements) and only move the
+ * working balances here.
+ */
+function checkSettlementValues(
+  tx: CommitTx, snapshot: Snapshot, settlements: readonly SettlementDraft[], opened: ReadonlyMap<Id, OpenItem>,
+): LedgerError[] {
+  if (settlements.length === 0) return [];
+  const errors: LedgerError[] = [];
+  const working = new Map<Id, ItemBalance>();
+  const w = (id: Id): ItemBalance => {
+    let b = working.get(id);
+    if (!b) {
+      b = opened.has(id) ? { tx: 0n, functional: 0n } : tx.itemBalance(id);
+      for (const j of snapshot.journals) {
+        if (j.type === "settlement") continue;
+        for (const l of j.lines) if (l.subledgerRecordId === id) b = { tx: b.tx + l.txAmount, functional: b.functional + l.functionalAmount };
+      }
+      working.set(id, b);
+    }
+    return b;
+  };
+  settlements.forEach((st, i) => {
+    const bad = (code: ErrorCode, message: string) => errors.push({ code, message, field: `settlements.${i}` });
+    const d = w(st.debitItemId);
+    const c = w(st.creditItemId);
+    const move = () => {
+      const dd = w(st.debitItemId);
+      working.set(st.debitItemId, { tx: dd.tx - st.amount, functional: dd.functional - st.functionalAmount });
+      const cc = w(st.creditItemId);
+      working.set(st.creditItemId, { tx: cc.tx + st.amount, functional: cc.functional + st.functionalAmount });
+    };
+    if (st.releasesSettlementId) return move();
+    if (d.tx === 0n || c.tx === 0n) return move(); // nothing open: SETTLEMENT_EXCEEDS_OPEN reports it
+    const dj = st.differenceJournal === undefined ? undefined : snapshot.journals[st.differenceJournal];
+    const itemLine = dj?.lines.find((l) => l.engineLine === undefined && l.subledgerRecordId !== undefined);
+    if (!dj || !itemLine) {
+      if (st.functionalAmount !== carryingShare(d, st.amount) || st.functionalAmount !== -carryingShare(c, st.amount)) {
+        bad("SETTLEMENT_VALUE_MISMATCH", "A settlement moves the items' carrying value; this one needs a currency difference, or states another value");
+      }
+      return move();
+    }
+    const targetIsDebit = itemLine.subledgerRecordId === st.debitItemId;
+    const [target, source] = targetIsDebit ? [d, c] : [c, d];
+    const item = opened.get(itemLine.subledgerRecordId!) ?? tx.openItem(itemLine.subledgerRecordId!);
+    if (item && item.currency === dj.functionalCurrency) {
+      bad("SETTLEMENT_DIFFERENCE_INVALID", "An item in the entity's own currency has no currency difference");
+      return move();
+    }
+    const moved = targetIsDebit ? -carryingShare(source, st.amount) : carryingShare(source, st.amount);
+    const diff = targetIsDebit ? moved - carryingShare(target, st.amount) : -carryingShare(target, st.amount) - moved;
+    if (st.functionalAmount !== moved) bad("SETTLEMENT_VALUE_MISMATCH", "A settlement moves its source item's carrying value");
+    if (itemLine.functionalAmount !== diff) bad("SETTLEMENT_DIFFERENCE_INVALID", `The currency difference on this settlement is ${diff}, not ${itemLine.functionalAmount}`);
+    working.set(itemLine.subledgerRecordId!, { tx: target.tx, functional: target.functional + itemLine.functionalAmount });
+    return move();
+  });
+  return errors;
+}
+
+function factsOf(request: PostingRequest): RequestFacts {
+  return { settlements: request.settlements ?? [] };
+}
 
 function refused(error: LedgerError): PostingResult {
   return { status: "refused", errors: [error] };
