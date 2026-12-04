@@ -813,6 +813,13 @@ export type SetupCommand =
   /** Anyone else asks the lock holder to reopen (CLS-2). */
   | { type: "period.requestReopen"; requestId: Id; entityId: Id; periodId: Id; module: string; layerId?: Id | undefined; status: "open" | "soft_closed"; reason: string }
   | { type: "period.decideReopen"; requestId: Id; decision: "approve" | "reject" }
+  /**
+   * An admin gives a closed period's lock to someone else, for when its
+   * holder has left or can't act (CLS-2). It changes the holder only: the
+   * period stays closed. It starts a new lock epoch, so reopen requests made
+   * against the old holder go stale. The reason is kept in the audit entry.
+   */
+  | { type: "period.reassignLock"; entityId: Id; periodId: Id; module: string; layerId?: Id | undefined; lockHolderId: Id; reason: string }
   | { type: "rate.add"; rate: Rate }
   | {
     type: "taxCode.create"; code: string; name: string;
@@ -903,6 +910,7 @@ export type CommandErrorCode =
   | "LAYER_EXISTS" | "LAYER_KIND_UNSUPPORTED" | "BOOK_EXISTS" | "PRINCIPAL_EXISTS" | "PRINCIPAL_UNKNOWN_OWNER" | "LAST_ADMIN"
   | "LOCK_HOLDER_APPROVAL_REQUIRED" | "NOT_LOCK_HOLDER" | "REOPEN_REQUEST_STALE" | "PERIOD_NOT_CLOSED" | "REOPEN_REQUEST_EXISTS"
   | "REOPEN_REQUEST_UNKNOWN" | "REOPEN_NOT_WAITING" | "SELF_APPROVAL" | "CALENDAR_INVALID"
+  | "REASON_REQUIRED" | "LOCK_HOLDER_UNCHANGED"
   | "PARTY_EXISTS" | "PARTY_UNKNOWN" | "PARTY_INVALID" | "ITEM_EXISTS" | "ITEM_UNKNOWN" | "ITEM_INVALID"
   | "ID_IN_USE" | "VERSION_STALE" | "VERSION_REQUIRED" | "ENTITY_FIELD_FIXED" | "ENTITY_INVALID" | PartyDetailErrorCode;
 
