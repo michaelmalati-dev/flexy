@@ -14,7 +14,7 @@ import { standingMileageRates } from "./mileage";
 import { isFraction, normalizeDecimal, parseDecimal, RATE_MAX_SCALE, rateProblem } from "./money";
 import { checkPartyDetails } from "./party-contacts";
 import { buildMonthlyCalendar, buildWeekCalendar } from "./setup";
-import { isStorableText, textErrors } from "./text";
+import { isStorableText, storableTextErrors, textErrors } from "./text";
 import type { CommitPlan, CommitTx, LedgerSetup, LedgerStore } from "./store";
 
 /** Who may change setup in M1. Full permission keys arrive with M3 (CTL-1). */
@@ -84,8 +84,8 @@ export class CommandEngine {
     const keyScope = request.keyScope === "natural" ? "natural" : principal.id;
     const requestHash = hashOf({ keyScope, command: request.command });
     // A key with a character no store can keep was never used, and looking it up would fail on
-    // Postgres (#99). Its length is checked with the rest, after the replay.
-    const badKey = textErrors(request.key, "key").filter((e) => e.code === "TEXT_INVALID");
+    // Postgres (#99). The rest of the rule for keys, and their length, is checked after the replay.
+    const badKey = storableTextErrors({ key: request.key });
     if (badKey.length > 0) return { status: "refused", errors: badKey };
     const prior = await this.store.loadCommand(keyScope, request.key);
     if (prior) return replayOf(prior, requestHash);

@@ -5,9 +5,9 @@
 
 import { randomUUID } from "node:crypto";
 import { beforeAll, describe, expect, it } from "vitest";
-import { CommandEngine, sha256Hex, verifyChains } from "@flexy/ledger";
+import { CommandEngine, sha256Hex, verifyChains, type PostingRequest } from "@flexy/ledger";
 import { TaxReturnService, type DocumentResult } from "../src";
-import { A, CAL, DEPT, MICHAEL, NOV, SALES_DEPT, US } from "../../ledger/test/fixtures";
+import { A, BOT, CAL, DEPT, MICHAEL, NOV, SALES_DEPT, US } from "../../ledger/test/fixtures";
 import { ACME, ANN, BADDEBT, WIDGET, world } from "./world";
 import { FREE_TEXT_CASES, mismatchesOf, type TextWorld } from "./free-text-cases";
 
@@ -62,5 +62,15 @@ describe("free text on the memory store (#99)", () => {
     const v = (await w.docs.loadVersion(d.documentId, 1))!;
     expect([v.header.memo, v.header.reference, v.lines[0]!.description]).toEqual([AS_TYPED, "Cafe\u0301", AS_TYPED]);
     expect(verifyChains(w.store.allJournals(), w.store.chainHeads()).ok).toBe(true);
+  });
+
+  it("refuses a request nested deeper than its text can be checked, which Postgres would fail to keep (review of #115)", async () => {
+    const w = await textWorld();
+    const deep = (n: number, leaf: unknown): unknown => (n === 0 ? leaf : { a: deep(n - 1, leaf) });
+    // An AI agent's posting becomes a proposal, which keeps the whole request.
+    const request = { mode: "post", key: "deep", principalId: BOT, source: { type: "manual_journal" }, journals: [{ entityId: US, effectiveDate: "2026-12-03", lines: [
+      { accountId: A.cash, amount: 100n, currency: "USD" }, { accountId: A.software, amount: -100n, currency: "USD" }] }], extra: deep(40, "a\u0000") } as unknown as PostingRequest;
+    const r = await w.engine.submit(request);
+    expect(r.status === "refused" && r.errors.map((e) => e.code)).toEqual(["TEXT_INVALID"]);
   });
 });

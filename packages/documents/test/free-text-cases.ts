@@ -44,6 +44,12 @@ export interface FreeTextCase {
   path: string;
   /** The code a field with a text rule of its own refuses with. Otherwise TEXT_INVALID. */
   code?: string;
+  /**
+   * "storable": the field reaches the engine, or names what setup already holds, so only what no store can
+   * keep is refused (NUL, unpaired surrogates); other control characters and noncharacters are taken, and
+   * there is no cap. Otherwise the rule for new text applies.
+   */
+  rule?: "storable";
   /** The field's length cap (TEXT_CAPS). None where the field has its own rules (contacts and addresses). */
   cap?: number;
   /** Clean text the field takes; it is padded to the cap. */
@@ -56,18 +62,23 @@ export const UNSTORABLE: Readonly<Record<string, string>> = {
   "NUL": "a\u0000b",
   "an unpaired high surrogate": "a\ud800b",
   "an unpaired low surrogate": "a\udc00b",
+};
+
+/** Text Postgres keeps, but new text may not hold: refused where new text arrives, by choice. */
+export const NOT_ALLOWED: Readonly<Record<string, string>> = {
   "a noncharacter": "a\uffffb",
   "a control character": "a\u0007b",
+  "a C1 control": "a\u0085b",
 };
 
 const DATE = "2026-12-03";
 const cmd = (w: TextWorld, command: SetupCommand, key = w.fresh(), principalId = w.ids.michael) => w.commands.execute({ key, principalId, command });
 
-function manual(w: TextWorld, over: { key?: string; description?: string; line?: string } = {}): PostingRequest {
+function manual(w: TextWorld, over: { key?: string; description?: string; line?: string; source?: PostingRequest["source"]; unit?: string } = {}): PostingRequest {
   return {
-    mode: "post", key: over.key ?? w.fresh(), principalId: w.ids.michael, source: { type: "manual_journal" },
+    mode: "post", key: over.key ?? w.fresh(), principalId: w.ids.michael, source: over.source ?? { type: "manual_journal" },
     journals: [{ entityId: w.ids.us, effectiveDate: DATE, description: over.description, lines: [
-      { accountId: w.ids.cash, amount: 1000n, currency: "USD", description: over.line },
+      { accountId: w.ids.cash, amount: 1000n, currency: "USD", description: over.line, quantity: over.unit === undefined ? undefined : { value: 1n, scale: 0, unit: over.unit } },
       { accountId: w.ids.software, amount: -1000n, currency: "USD" },
     ] }],
   };
@@ -135,12 +146,17 @@ function filedReturn(w: TextWorld, authority: string): Promise<string> {
 }
 
 export const FREE_TEXT_CASES: readonly FreeTextCase[] = [
-  // ---- A posting, as any caller sends it to the engine ----
+  // ---- A posting, as any caller sends it to the engine: its key is new text; the rest may carry text
+  // copied from stored records, so it is only held to what a store can keep (review of #115) ----
   { field: "posting key", path: "key", cap: 200, run: (w, t) => w.engine.submit(manual(w, { key: t })) },
-  { field: "journal description", path: "journals.0.description", cap: 4000, run: (w, t) => w.engine.submit(manual(w, { description: t })) },
-  { field: "journal line description", path: "journals.0.lines.0.description", cap: 4000, run: (w, t) => w.engine.submit(manual(w, { line: t })) },
+  { field: "journal description", path: "journals.0.description", rule: "storable", run: (w, t) => w.engine.submit(manual(w, { description: t })) },
+  { field: "journal line description", path: "journals.0.lines.0.description", rule: "storable", run: (w, t) => w.engine.submit(manual(w, { line: t })) },
+  // A journal's source and a line's unit keep #108's own rules and codes.
+  { field: "journal source type", path: "source.type", code: "SOURCE_INVALID", run: (w, t) => w.engine.submit(manual(w, { source: { type: t } })) },
+  { field: "journal source ID", path: "source.id", code: "SOURCE_INVALID", run: (w, t) => w.engine.submit(manual(w, { source: { type: "manual_journal", id: t } })) },
+  { field: "journal line unit", path: "quantity.unit", code: "QUANTITY_INVALID", run: (w, t) => w.engine.submit(manual(w, { unit: t })) },
   {
-    field: "open item reference", path: "openItems.0.reference", cap: 200,
+    field: "open item reference", path: "openItems.0.reference", rule: "storable",
     run: (w, t) => {
       const item = w.fresh();
       return w.engine.submit({
@@ -154,7 +170,7 @@ export const FREE_TEXT_CASES: readonly FreeTextCase[] = [
     },
   },
   {
-    field: "filed return reference (a raw filing)", path: "taxReturn.taxReturn.reference", cap: 200,
+    field: "filed return reference (a raw filing)", path: "taxReturn.taxReturn.reference", rule: "storable",
     run: (w, t) => w.engine.submit({
       mode: "post", key: w.fresh(), principalId: w.ids.michael, source: { type: "tax.return.file" }, journals: [],
       taxReturn: { action: "file", taxReturn: { id: w.fresh(), entityId: w.ids.us, authorities: ["Raw"], from: "2026-12-01", to: "2026-12-31",
@@ -287,7 +303,8 @@ export const FREE_TEXT_CASES: readonly FreeTextCase[] = [
   },
 
   // ---- Tax returns ----
-  { field: "return authority", path: "authorities.0", cap: 100, run: (w, t) => w.returns.prepare({ entityId: w.ids.us, authorities: [t], from: "2026-12-01", to: "2026-12-31" }) },
+  // A return's authorities name what tax codes already hold.
+  { field: "return authority", path: "authorities.0", rule: "storable", run: (w, t) => w.returns.prepare({ entityId: w.ids.us, authorities: [t], from: "2026-12-01", to: "2026-12-31" }) },
   {
     field: "filing reference", path: "reference", cap: 200,
     run: async (w, t) => {
@@ -316,14 +333,21 @@ async function attempt(c: FreeTextCase, w: TextWorld, text: string): Promise<str
 
 /**
  * Runs one case, and lists what didn't come out as it should: each kind of
- * unstorable text refused as TEXT_INVALID at the field, a character past the
- * cap refused as TEXT_TOO_LONG, and clean text at the cap accepted.
+ * unstorable text refused as TEXT_INVALID (or the field's own code) at the
+ * field; text Postgres keeps but new text may not hold refused the same way,
+ * or taken where only the storable rule applies; a character past the cap
+ * refused as TEXT_TOO_LONG; and clean text at the cap accepted.
  */
 export async function mismatchesOf(w: TextWorld, c: FreeTextCase): Promise<string[]> {
   const out: string[] = [];
+  const refused = `${c.code ?? "TEXT_INVALID"} at ${c.path}`;
   for (const [what, text] of Object.entries(UNSTORABLE)) {
     const got = await attempt(c, w, text);
-    if (got !== `${c.code ?? "TEXT_INVALID"} at ${c.path}`) out.push(`with ${what}: ${got}`);
+    if (got !== refused) out.push(`with ${what}: ${got}`);
+  }
+  for (const [what, text] of Object.entries(NOT_ALLOWED)) {
+    const got = await attempt(c, w, text);
+    if (got !== (c.rule === "storable" ? "ok" : refused)) out.push(`with ${what}: ${got}`);
   }
   if (c.cap !== undefined) {
     const got = await attempt(c, w, "x".repeat(c.cap + 1));

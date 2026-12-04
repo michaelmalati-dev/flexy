@@ -4,7 +4,7 @@ export * from "./setup";
 export * from "./store";
 export * from "./party-contacts";
 export { canonicalJson, hashOf, sha256Hex, uuidv7, ZERO_HASH } from "./canonical";
-export { TEXT_CAPS, TEXT_MAX, textError, textErrors, unstorableCharacter } from "./text";
+export { TEXT_CAPS, TEXT_MAX, disallowedCharacter, storableTextErrors, textError, textErrors, unstorableCharacter } from "./text";
 export type { TextError, TextErrorCode } from "./text";
 export { PostingEngine, OUT_OF_SCOPE, APPROVAL_ROLES, DEPOSIT_SUBLEDGERS, approverProblems, BALANCE_LOAD_ROLES, BALANCE_LOAD_SOURCES, journalHash, journalHashContent, ownPartyProblems, ownRecordProblems, requestHashOf, reversalDraft, reversalMismatches } from "./engine";
 export type { EngineOptions, ItemOf, PartyMoved } from "./engine";

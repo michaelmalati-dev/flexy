@@ -7,7 +7,7 @@
 
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { sha256Hex, verifyChains, type SetupCommand } from "@flexy/ledger";
+import { sha256Hex, verifyChains, type PostingRequest, type SetupCommand } from "@flexy/ledger";
 import { DocumentService, PaymentService, TaxReturnService } from "@flexy/documents";
 import { createOrganization, PgDocumentStore, type SqlPool } from "../src";
 import { DATABASE_URL, newOrg, scratchDatabase, type Org } from "./support";
@@ -83,6 +83,17 @@ if (!DATABASE_URL) {
       expect([v.header.memo, v.header.reference, v.lines[0]!.description]).toEqual([AS_TYPED, "Cafe\u0301", AS_TYPED]);
       const reader = await o.store.reader();
       expect(verifyChains(reader.allJournals(), reader.chainHeads()).ok).toBe(true);
+    });
+
+    it("refuses a request nested deeper than its text can be checked, instead of failing to keep it (review of #115)", async () => {
+      const o = await newOrg(db.pool);
+      const deep = (n: number, leaf: unknown): unknown => (n === 0 ? leaf : { a: deep(n - 1, leaf) });
+      // An AI agent's posting becomes a proposal, which keeps the whole request as jsonb.
+      const request = { mode: "post", key: "deep", principalId: o.ids.bot!, source: { type: "manual_journal" }, journals: [{ entityId: o.ids.us!, effectiveDate: "2026-12-03", lines: [
+        { accountId: o.ids.cash!, amount: 100n, currency: "USD" }, { accountId: o.ids.software!, amount: -100n, currency: "USD" }] }], extra: deep(40, "a\u0000") } as unknown as PostingRequest;
+      const r = await o.engine.submit(request);
+      expect(r.status === "refused" && r.errors.map((e) => e.code)).toEqual(["TEXT_INVALID"]);
+      expect((await db.owner.query("select count(*)::int as n from proposal where org_id = $1", [o.orgId])).rows[0]!.n).toBe(0);
     });
 
     it("refuses an organization whose name can't be stored, before writing anything", async () => {

@@ -15,7 +15,7 @@
 // amount due is less by it, and settling that return settles both.
 
 import {
-  hashOf, inTaxEntryScope, textErrors, type DraftLine, type Id, type IsoDate, type LedgerSetup, type OpenItem, type PostingEngine, type PostingResult, type TaxEntry, type TaxReturn,
+  hashOf, inTaxEntryScope, storableTextErrors, textErrors, type DraftLine, type Id, type IsoDate, type LedgerSetup, type OpenItem, type PostingEngine, type PostingResult, type TaxEntry, type TaxReturn,
 } from "@flexy/ledger";
 import type { DocumentError } from "./model";
 import { formatMinor, toMinor } from "./payments";
@@ -110,7 +110,7 @@ export class TaxReturnService {
   /** Builds a return from the tax entries. Read-only: nothing is locked until it is filed. */
   async prepare(req: PrepareRequest): Promise<PreparedReturn | { status: "refused"; errors: DocumentError[] }> {
     // Every string the request carries, before anything is read with it (#99).
-    const text = textErrors(req);
+    const text = requestTextErrors(req, req.authorities);
     if (text.length) return { status: "refused", errors: text };
     const b = await this.build(req);
     return "prepared" in b ? b.prepared : b;
@@ -205,8 +205,10 @@ export class TaxReturnService {
     // A retry is answered from the key first (LED-12).
     const prior = await this.engine.replayOf("natural", key, intent);
     if (prior?.status === "posted") return { status: "filed", taxReturn: (await this.store.loadTaxReturn(req.prepared.id))! };
-    // Every string the request carries, the copy of the return included, before anything is read or filed with it (#99).
-    const text = textErrors(req);
+    // The filer's own text, before anything is read or filed with it (#99). Not the copy's entries and
+    // figures: they come from stored records, and are filed only as the ledger gives them now.
+    const text = requestTextErrors({ prepared: { id: req.prepared.id, request: req.prepared.request }, principalId: req.principalId, filedOn: req.filedOn, reference: req.reference },
+      req.prepared.request?.authorities);
     if (text.length) return { status: "refused", errors: text };
     const filed = await this.store.loadTaxReturn(req.prepared.id);
     if (prior && !filed) {
@@ -501,6 +503,15 @@ function figuresOf(
   }
   return Object.fromEntries([...f].sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => [k, String(v)]));
 }
+
+/**
+ * A return request's own text (#99): held to the rule for new text, but for its authorities, which name
+ * what tax codes already hold and so are held only to what a store can keep (review of #115).
+ */
+function requestTextErrors(value: object, authorities: readonly string[] | undefined): DocumentError[] {
+  return [...textErrors(value, "", AUTHORITIES), ...storableTextErrors({ authorities })];
+}
+const AUTHORITIES: ReadonlySet<string> = new Set(["authorities"]);
 
 /** A document's tax code and direction, the scope in which a component due on the invoice reports the base. */
 function docCodeOf(e: TaxEntry): string {
