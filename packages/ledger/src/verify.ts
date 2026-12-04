@@ -201,21 +201,24 @@ export function checkInvariants(
   const chain = verifyChains(journals, reader.chainHeads());
   for (const p of chain.problems) failures.push(`chain ${p.entityId} #${p.sequenceNo}: ${p.problem}`);
 
-  // Cache equals the sum of lines.
+  // Cache equals the sum of lines: every total a row holds, debits and
+  // credits apart, and the quantity at the row's own scale (LED-14).
   const expected = new Map<string, bigint[]>();
+  const split = (v: bigint) => (v >= 0n ? [v, 0n] : [0n, -v]);
   for (const j of journals) {
     for (const l of j.lines) {
-      const key = [j.entityId, j.layerId, l.accountId, l.dimensionSetId, l.txCurrency, l.unit ?? "", j.periodId].join("|");
-      const e = expected.get(key) ?? [0n, 0n, 0n, 0n, 0n];
-      expected.set(key, [e[0]! + l.txAmount, e[1]! + l.functionalAmount, e[2]! + l.reportingAmount, e[3]! + (l.quantity ?? 0n), e[4]! + 1n]);
+      const key = [j.entityId, j.layerId, l.accountId, l.dimensionSetId, l.txCurrency, l.unit ?? "", l.quantityScale ?? 0, j.periodId].join("|");
+      const e = expected.get(key) ?? [0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n];
+      const add = [...split(l.txAmount), ...split(l.functionalAmount), ...split(l.reportingAmount), l.quantity ?? 0n, 1n];
+      expected.set(key, e.map((v, i) => v + add[i]!));
     }
   }
   const rows = reader.balanceRows();
   if (rows.length !== expected.size) failures.push(`cache has ${rows.length} rows, lines imply ${expected.size}`);
   for (const r of rows) {
-    const key = [r.entityId, r.layerId, r.accountId, r.dimensionSetId, r.txCurrency, r.unit, r.periodId].join("|");
+    const key = [r.entityId, r.layerId, r.accountId, r.dimensionSetId, r.txCurrency, r.unit, r.quantityScale, r.periodId].join("|");
     const e = expected.get(key);
-    const got = [r.txDebit - r.txCredit, r.functionalDebit - r.functionalCredit, r.reportingDebit - r.reportingCredit, r.quantity, BigInt(r.lineCount)];
+    const got = [r.txDebit, r.txCredit, r.functionalDebit, r.functionalCredit, r.reportingDebit, r.reportingCredit, r.quantity, BigInt(r.lineCount)];
     if (!e || e.some((v, i) => v !== got[i])) failures.push(`cache row ${key} disagrees with the lines`);
   }
   return failures;
