@@ -914,7 +914,10 @@ export async function loadJournals(c: SqlClient, orgId: Id, ids: readonly Id[]):
       engineLine: opt(r.engine_line) as PostedLine["engineLine"],
       subledgerKind: opt(r.subledger_kind), subledgerRecordId: opt(r.subledger_record_id),
     };
-    byJournal.set(str(r.journal_id), [...(byJournal.get(str(r.journal_id)) ?? []), line]);
+    // Appended in place: copying the journal's list for each line made one large journal quadratic.
+    const lines = byJournal.get(str(r.journal_id));
+    if (lines) lines.push(line);
+    else byJournal.set(str(r.journal_id), [line]);
   }
   const byId = new Map(heads.map((h): [Id, PostedJournal] => [str(h.id), {
     id: str(h.id), postingId: str(h.posting_id), entityId: str(h.entity_id), layerId: str(h.book_layer_id),
