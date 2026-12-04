@@ -7,7 +7,7 @@
 import { canonicalJson, hashOf, sha256Hex, uuidv7 } from "./canonical";
 import type {
   Account, AuditEntry, Entity, Party, PartyRole, FiscalCalendar, FiscalPeriod, ReopenRequest, CommandError, CommandRequest, CommandResult, FilingFrequency, Id, IsoDate, MileageRate, MileageUnit, PeriodStatus, Principal,
-  SetupChange, SetupCommand, TaxAuthority, TaxAuthorityLevel, TaxCode, TaxComponent, TaxRegistration,
+  SetupChange, SetupCommand, TaxAuthority, TaxAuthorityLevel, TaxCode, TaxComponent, TaxExemption, TaxRegistration,
 } from "./model";
 import { EMPLOYEE_CLAIMS_SUBLEDGER } from "./model";
 import { standingMileageRates } from "./mileage";
@@ -42,6 +42,9 @@ const ROLE_FOR: Record<SetupCommand["type"], string | null> = {
   "taxAuthority.update": "manage_chart",
   "taxRegistration.create": "manage_chart",
   "taxRegistration.update": "manage_chart",
+  // An exemption takes a party's sales out of an authority's tax: tax setup, not party setup (DOC-22).
+  "taxExemption.create": "manage_chart",
+  "taxExemption.update": "manage_chart",
   "calendar.create": "manage_organization",
   "calendar.addYear": "manage_organization",
   "entity.create": "manage_organization",
@@ -874,7 +877,73 @@ function decide(s: LedgerSetup, c: SetupCommand, actorId: Id, today: IsoDate): D
         oldValue: recorded(old, keys), newValue: recorded(registration, keys),
       };
     }
+
+    case "taxExemption.create": {
+      const x = (c.exemption ?? {}) as Partial<TaxExemption>;
+      if (typeof x.id !== "string" || !x.id) return { errors: [{ code: "TAX_EXEMPTION_INVALID", message: "An exemption needs an ID", field: "id" }] };
+      if (s.taxExemption(x.id)) return { errors: [{ code: "TAX_EXEMPTION_EXISTS", message: "An exemption with this ID exists", field: "id" }] };
+      if (!s.party(x.partyId ?? "")) fail("PARTY_UNKNOWN", "No such party", "partyId");
+      if (!s.taxAuthority(x.authority ?? "")) fail("TAX_AUTHORITY_UNKNOWN", `No authority ${String(x.authority)}; add it first`, "authority");
+      if (errors.length) return { errors };
+      const exemption = compact<TaxExemption>({
+        id: x.id, partyId: x.partyId!, authority: x.authority!, certificateNumber: x.certificateNumber!, validFrom: x.validFrom!, validTo: x.validTo ?? undefined, version: 1,
+      });
+      const problems = exemptionProblems(s, exemption);
+      if (problems.length) return { errors: problems };
+      return { changes: [{ kind: "taxExemption", exemption }], targetType: "taxExemption", targetId: exemption.id, newValue: exemption };
+    }
+
+    case "taxExemption.update": {
+      const old = s.taxExemption(c.exemptionId);
+      if (!old) return { errors: [{ code: "TAX_EXEMPTION_UNKNOWN", message: "No such exemption", field: "exemptionId" }] };
+      const changes = (c.changes ?? {}) as Record<string, unknown>;
+      const keys = Object.keys(changes);
+      for (const k of keys) {
+        if (!EXEMPTION_CHANGEABLE.includes(k)) fail("TAX_EXEMPTION_INVALID", `An exemption's ${k} is fixed; only its certificate number and dates change`, k);
+      }
+      if (!keys.length) fail("TAX_EXEMPTION_INVALID", "Name what to change", "changes");
+      if (errors.length) return { errors };
+      const next: Record<string, unknown> = { ...old, version: old.version + 1 };
+      // Left undefined or null, the end is removed: it lasts.
+      for (const k of keys) next[k] = changes[k] ?? undefined;
+      const exemption = compact(next as unknown as TaxExemption);
+      const problems = exemptionProblems(s, exemption);
+      if (problems.length) return { errors: problems };
+      return {
+        changes: [{ kind: "taxExemption", exemption }], targetType: "taxExemption", targetId: old.id,
+        oldValue: recorded(old, keys), newValue: recorded(exemption, keys),
+      };
+    }
   }
+}
+
+/** What taxExemption.update may change. */
+const EXEMPTION_CHANGEABLE = ["certificateNumber", "validFrom", "validTo"];
+
+/**
+ * What an exemption must be, made or changed (DOC-22): a certificate number,
+ * whole dates, an end no earlier than the day before it starts (that day
+ * withdraws it), and no other exemption of its party from its authority in
+ * force on any of its days.
+ */
+function exemptionProblems(s: LedgerSetup, x: TaxExemption): CommandError[] {
+  const errors: CommandError[] = [];
+  const bad = (message: string, field: string) => errors.push({ code: "TAX_EXEMPTION_INVALID", message, field });
+  if (!isStorableText(x.certificateNumber, TAX_NAME_MAX)) bad(`An exemption names its certificate: plain text on one line, up to ${TAX_NAME_MAX} characters`, "certificateNumber");
+  if (!isIsoDate(x.validFrom)) bad("An exemption starts on a calendar date, such as 2027-01-01", "validFrom");
+  else if (x.validTo !== undefined && (!isIsoDate(x.validTo) || x.validTo < dayBefore(x.validFrom))) {
+    bad(`An exemption lapses on a calendar date from ${dayBefore(x.validFrom)}, the day before it starts, which withdraws it`, "validTo");
+  }
+  if (errors.length) return errors;
+  const clash = s.taxExemptions(x.partyId).find((y) => y.id !== x.id && y.authority === x.authority && !withdrawn(y) && !withdrawn(x)
+    && y.validFrom <= (x.validTo ?? "9999-12-31") && x.validFrom <= (y.validTo ?? "9999-12-31"));
+  if (clash) {
+    errors.push({
+      code: "TAX_EXEMPTION_OVERLAP", field: "validFrom",
+      message: `The party is already exempt from ${x.authority} from ${clash.validFrom}${clash.validTo ? ` to ${clash.validTo}` : ""}; one exemption is in force on any day`,
+    });
+  }
+  return errors;
 }
 
 /** The longest authority code and name kept. */
@@ -993,6 +1062,8 @@ function checkAccountRefs(
     }
   }
   if (a.fixedCurrency !== undefined && !s.currency(a.fixedCurrency)) fail("CURRENCY_UNKNOWN", `Unknown currency ${a.fixedCurrency}`, "fixedCurrency");
+  // New lines on the account start from this code, when neither the item nor the party gives one (LED-16).
+  if (a.defaultTaxCode !== undefined && !s.taxCodeExists(a.defaultTaxCode)) fail("TAX_CODE_UNKNOWN", `Unknown tax code ${a.defaultTaxCode}`, "defaultTaxCode");
   for (const dimId of Object.keys(a.dimensionRules ?? {})) {
     if (!s.dimension(dimId)) fail("DIMENSION_UNKNOWN", "A dimension rule names an unknown dimension", "dimensionRules");
   }

@@ -3,7 +3,7 @@
 // its value came from. Approval, posting and open items arrive in slice 2.
 
 import {
-  AMOUNT_MAX, EMPLOYEE_CLAIMS_SUBLEDGER, hashOf, parseDecimal, pow10, reversalDraft, roundDiv, uuidv7, withinAmountCap,
+  AMOUNT_MAX, EMPLOYEE_CLAIMS_SUBLEDGER, exemptionFor, hashOf, parseDecimal, pow10, reversalDraft, roundDiv, uuidv7, withinAmountCap,
   type DraftLine, type Id, type LedgerError, type LedgerSetup, type OpenItem, type Party, type PartyRole,
   type PostingEngine, type PostingRequest, type PostingResult, type Settlement, type SettlementDraft, type TaxEntry, type TaxEntryDraft,
 } from "@flexy/ledger";
@@ -697,7 +697,15 @@ export function build(
       ["item", sales ? item?.incomeAccountId : item?.expenseAccountId], ["party", role?.defaultAccountId]);
     const description = pick("description", input.description, ["item", item?.name]) ?? "";
     const unitPrice = priced?.rate ?? pick("unitPrice", input.unitPrice, ["item", sales ? item?.salePrice : item?.purchasePrice]) ?? "0";
-    const taxCode = pick("taxCode", input.taxCode, ["item", sales ? item?.salesTaxCode : item?.purchaseTaxCode], ["party", role?.defaultTaxCode]);
+    // The item's tax code, then the party's, then the account's (LED-16). A party exempt on the document's date from
+    // an authority the item's code charges puts its own code first: its exemption overrides the item (DOC-22).
+    const itemCode = sales ? item?.salesTaxCode : item?.purchaseTaxCode;
+    const exemptFromItem = sales && party !== undefined && itemCode !== undefined && isDate(h.documentDate)
+      && (s.taxCode(itemCode)?.components ?? []).some((c) => exemptionFor(s, party!.id, c.authority, h.documentDate) !== undefined);
+    const byItem: [FieldSource, string | undefined] = ["item", itemCode];
+    const byParty: [FieldSource, string | undefined] = ["party", role?.defaultTaxCode];
+    const taxCode = pick("taxCode", input.taxCode, ...(exemptFromItem ? [byParty, byItem] : [byItem, byParty]),
+      ["account", accountId ? s.account(accountId)?.defaultTaxCode : undefined]);
     const quantity = input.quantity && input.quantity !== "" ? input.quantity : "1";
     const dimensions: Record<Id, Id> = { ...(input.dimensions ?? {}) };
     for (const d of Object.keys(dimensions)) sources[`dimensions.${d}`] = "entered";

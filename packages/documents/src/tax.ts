@@ -10,10 +10,13 @@
 //                        recovered or added to cost; control = base only
 //   Zero-rated, exempt   base lines, and an entry with no tax that still reports
 //   Out of scope         base lines, no entry
+//   To an exempt party   a component whose authority the party is exempt from on the
+//                        tax date charges nothing; its entry names the exemption and
+//                        reports the base to that authority as exempt (DOC-22)
 
 import {
-  convert, parseDecimal, pow10, ratio, registrationFor, roundDiv,
-  type DraftLine, type Id, type IsoDate, type LedgerSetup, type PostedJournal, type TaxCode, type TaxComponent, type TaxEntry, type TaxEntryDraft,
+  convert, exemptionFor, parseDecimal, pow10, ratio, registrationFor, roundDiv,
+  type DraftLine, type Id, type IsoDate, type LedgerSetup, type PostedJournal, type TaxCode, type TaxComponent, type TaxEntry, type TaxEntryDraft, type TaxExemption,
 } from "@flexy/ledger";
 import type { DocumentError, DocumentVersion } from "./model";
 import { derivedUuid } from "./ids";
@@ -121,12 +124,24 @@ export function taxLines(
       if (!registered) continue;
     }
 
+    // A sale to a party exempt from a component's authority on the tax date charges that component
+    // nothing; its base is reported to the authority as exempt (DOC-22).
+    const exempt = new Map<Id, TaxExemption>();
+    if (tc.kind === "taxable" && direction === "sales" && v.header.partyId) {
+      for (const c of tc.components) {
+        const x = exemptionFor(s, v.header.partyId, c.authority, date);
+        if (x) exempt.set(c.id, x);
+      }
+    }
+
     // Inclusive prices hold the tax already: split the total so base + tax = what was typed.
     const inclusive = mode === "inclusive" && tc.kind === "taxable";
-    const sumR = rates.reduce((t, x) => t + x.r, 0n);
+    const sumR = rates.reduce((t, x) => t + (exempt.has(x.c.id) ? 0n : x.r), 0n);
     const base = inclusive ? roundDiv(gross * ONE, ONE + sumR) : gross;
-    const taxes = rates.map((x) => roundDiv(base * x.r, ONE));
-    if (inclusive && taxes.length) taxes[taxes.length - 1]! += gross - base - taxes.reduce((t, x) => t + x, 0n);
+    const taxes = rates.map((x) => (exempt.has(x.c.id) ? 0n : roundDiv(base * x.r, ONE)));
+    // The rounding goes on the last component that charges anything.
+    const last = rates.map((x) => !exempt.has(x.c.id)).lastIndexOf(true);
+    if (inclusive && last >= 0) taxes[last]! += gross - base - taxes.reduce((t, x) => t + x, 0n);
     const lineBases = inclusive ? allocate(base, idx.map((i) => v.lines[i]!.amount)) : idx.map((i) => v.lines[i]!.amount);
     idx.forEach((i, k) => { lines[i]!.amount = -sign * lineBases[k]!; });
 
@@ -139,7 +154,16 @@ export function taxLines(
         allocate(nonRecoverable, lineBases).forEach((share, n) => { lines[idx[n]!]!.amount += -sign * share; });
       }
       const common = { entityId: v.header.entityId, documentId, taxCode: code, componentId: c.id, authority: c.authority, kind: tc.kind, rate, currency, taxDate: date, boxes: c.boxes };
-      if (tc.kind === "taxable") {
+      const x = exempt.get(c.id);
+      if (x) {
+        // Exempt: no tax line. The entry names the certificate, and its base is a base of its own, reported to
+        // this authority as exempt while the code's charged components report theirs as taxable.
+        const { rate: _none, ...rest } = common;
+        pending.push({
+          ...rest, id: entryId(seed, code, c.id, "exempt"), direction: "sales", kind: "exempt", base: -sign * base, tax: 0n, exemptionId: x.id,
+          baseGroup: `${seed}:${code}:exempt`,
+        });
+      } else if (tc.kind === "taxable") {
         taxTotal += tax;
         // Due on payment: the tax waits in not-yet-due until a settlement moves it (LED-15).
         const onPayment = waitsIn.has(c.id);

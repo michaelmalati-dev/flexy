@@ -15,7 +15,7 @@ import { EMPLOYEE_CLAIMS_SUBLEDGER } from "./model";
 import { AMOUNT_MAX, QUANTITY_MAX_SCALE, RATE_MAX_SCALE, abs, convert, isFraction, normalizeDecimal, parseDecimal, pow10, rateProblem, ratio, roundDiv, sum, withinAmountCap } from "./money";
 import { checkRevaluation, mayRevalue, revaluationJournalProblems, revaluationRequestProblems, revaluationScope, REVALUATION_JOBS, REVALUATION_ROLES } from "./revaluation";
 import { dimensionSetId, isActiveOn } from "./setup";
-import { authoritiesFiledBy, unregisteredTaxEntries } from "./tax-setup";
+import { authoritiesFiledBy, exemptionMismatches, unregisteredTaxEntries } from "./tax-setup";
 import type { CommitPlan, CommitTx, LedgerSetup, LedgerStore, TaxEntryScope } from "./store";
 
 export const OUT_OF_SCOPE = "OUT_OF_SCOPE";
@@ -1067,8 +1067,9 @@ function validate(s: LedgerSetup, snapshot: Snapshot, principal: Principal, reve
       errors.push({ code: "RATE_INVALID", message: `A tax entry's rate is a decimal fraction with at most ${RATE_MAX_SCALE} decimals, such as 0.0625`, field: `taxEntries.${i}` });
     }
   });
-  // A code charges only an authority the entity is registered with, unless it is self-assessed (LED-15).
-  errors.push(...unregisteredTaxEntries(s, request.taxEntries));
+  // A code charges only an authority the entity is registered with, unless it is self-assessed (LED-15);
+  // and tax kept off a sale names the exemption that keeps it off (DOC-22).
+  errors.push(...unregisteredTaxEntries(s, request.taxEntries), ...exemptionMismatches(s, request.taxEntries));
   // The other numbers a posting stores, checked here so that no store meets
   // one its column can't hold, and every store refuses it alike (LED-9).
   const version = snapshot.source.version;

@@ -24,8 +24,11 @@ export const DOCUMENT_TYPES: Readonly<Record<DocumentKind, Partial<Record<Direct
   transfer: { purchase: { label: "Transfer", prefix: "TRF" } },
 };
 
-/** Where a filled-in field's value came from, shown beside the field. A mileage line's unit price is its mileage rate. */
-export type FieldSource = "entered" | "item" | "party" | "mileage_rate";
+/**
+ * Where a filled-in field's value came from, shown beside the field. A mileage line's unit price is its mileage rate;
+ * a line's tax code may come from its account (LED-16).
+ */
+export type FieldSource = "entered" | "item" | "party" | "account" | "mileage_rate";
 
 export interface DocumentHeader {
   entityId: Id;
