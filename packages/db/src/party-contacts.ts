@@ -42,11 +42,14 @@ export async function loadPartyDetails(q: (sql: string) => Promise<Row[]>): Prom
   return { contacts, addresses, defaultRecipients };
 }
 
-/** Replaces a party's contacts, addresses and default recipients with the ones given. */
+/**
+ * Replaces a party's contacts, addresses and default recipients with the ones given.
+ * Every statement names the organization itself, so it holds without row-level security.
+ */
 export async function savePartyDetails(c: SqlClient, orgId: string, p: Party): Promise<void> {
-  await c.query("delete from party_default_recipient where party_id = $1", [p.id]);
-  await c.query("delete from party_contact where party_id = $1", [p.id]);
-  await c.query("delete from party_address where party_id = $1", [p.id]);
+  await c.query("delete from party_default_recipient where party_id = $1 and org_id = $2", [p.id, orgId]);
+  await c.query("delete from party_contact where party_id = $1 and org_id = $2", [p.id, orgId]);
+  await c.query("delete from party_address where party_id = $1 and org_id = $2", [p.id, orgId]);
   for (const [i, x] of (p.contacts ?? []).entries()) {
     await c.query(
       "insert into party_contact (party_id, id, org_id, position, name, email, phone, roles) values ($1, $2, $3, $4, $5, $6, $7, $8::text[])",
