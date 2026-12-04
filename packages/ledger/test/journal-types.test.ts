@@ -4,7 +4,7 @@
 
 import { describe, expect, it } from "vitest";
 import { checkInvariants, reversalDraft, type DraftJournal, type PostingResult } from "../src";
-import { A, CLERK, FUND, GRANT, MICHAEL, OPERATING, TAXADJ, UK, US, journal, line, post, setup, simple } from "./fixtures";
+import { A, CLERK, FUND, GRANT, MICHAEL, OPERATING, TAXADJ, UK, journal, line, post, setup, simple } from "./fixtures";
 
 function codes(r: PostingResult): string[] {
   return r.status === "refused" ? r.errors.map((e) => e.code) : [];
