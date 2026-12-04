@@ -3,7 +3,7 @@
 
 import { ZERO_HASH } from "./canonical";
 import { auditHash } from "./commands";
-import { journalHash, reversalMismatches } from "./engine";
+import { chainedHalves, journalHash, reversalMismatches } from "./engine";
 import type { AuditEntry, Id, PostedJournal } from "./model";
 import { convert, sum } from "./money";
 import type { BalanceRow, LedgerSetup } from "./store";
@@ -12,6 +12,15 @@ export interface LedgerReader {
   allJournals(): readonly PostedJournal[];
   balanceRows(): readonly BalanceRow[];
   dimensionSet(id: string): Readonly<Record<Id, Id>> | undefined;
+}
+
+/**
+ * A balancing dimension for the checker. With balancingFrom, journals dated
+ * before it aren't checked (ENT-4); a bare ID is checked on every journal.
+ */
+export interface BalancingDimension {
+  id: Id;
+  balancingFrom?: string | undefined;
 }
 
 export interface ChainVerification {
@@ -49,8 +58,12 @@ export function verifyChains(journals: readonly PostedJournal[]): ChainVerificat
  * layer, date and period per journal), 3 (balancing dimensions), 4 and 5
  * (append-only, gapless, chained), 6 (integers only) and 11 (cache agrees).
  */
-export function checkInvariants(reader: LedgerReader & Partial<Pick<LedgerSetup, "account">>, balancingDimensionIds: readonly Id[] = []): string[] {
+export function checkInvariants(
+  reader: LedgerReader & Partial<Pick<LedgerSetup, "account">>,
+  balancingDimensions: readonly (Id | BalancingDimension)[] = [],
+): string[] {
   const failures: string[] = [];
+  const balancing = balancingDimensions.map((d): BalancingDimension => (typeof d === "string" ? { id: d } : d));
   const journals = reader.allJournals();
   const byId = new Map(journals.map((j) => [j.id, j]));
   const rescale = (v: bigint, from: number, to: number) => (from === to ? v : convert(v, from, "1", to));
@@ -92,12 +105,30 @@ export function checkInvariants(reader: LedgerReader & Partial<Pick<LedgerSetup,
       }
       if (reader.account && !control && l.subledgerRecordId) failures.push(`journal ${j.id} line ${l.lineNo} names an item on a non-control account`);
     }
+    // The engine's rounding line holds rounding only (LED-9): at most half a
+    // minor unit for each line converted from another currency, and a little
+    // more where a reporting amount was converted from a converted amount.
+    for (const l of j.lines) {
+      if (l.engineLine !== "rounding") continue;
+      const own = j.lines.filter((x) => x.engineLine === undefined && (x.txAmount !== 0n || x.functionalAmount !== 0n));
+      const functionalHalves = BigInt(own.filter((x) => x.txCurrency !== j.functionalCurrency).length);
+      const reportingHalves = j.reportingCurrency === j.functionalCurrency ? functionalHalves : sum(own
+        .filter((x) => x.txCurrency !== j.reportingCurrency)
+        .map((x) => (x.reportingRate ? chainedHalves(x.reportingRate.rate, x.functionalScale, x.reportingScale) : 1n)));
+      const twice = (v: bigint) => (v < 0n ? -v : v) * 2n;
+      if (twice(l.functionalAmount) > functionalHalves || twice(l.reportingAmount) > reportingHalves) {
+        failures.push(`journal ${j.id} line ${l.lineNo} is a rounding line larger than rounding can produce`);
+      }
+    }
     // A reversal of a migration journal mirrors its fund imbalance.
     let root: PostedJournal | undefined = j;
     for (let hops = 0; root?.type === "reversal" && root.reversesJournalId && hops < 64; hops++) root = byId.get(root.reversesJournalId);
     const fundExempt = root?.type === "migration";
+    // A reversal follows the rule in force on its original's date, as in the engine.
+    const fundRuleDate = root?.effectiveDate ?? j.effectiveDate;
     if (!fundExempt) {
-      for (const dimId of balancingDimensionIds) {
+      for (const { id: dimId, balancingFrom } of balancing) {
+        if (balancingFrom !== undefined && fundRuleDate < balancingFrom) continue;
         const byValue = new Map<Id, bigint>();
         for (const l of j.lines) {
           const v = l.dimensions[dimId];
