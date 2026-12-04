@@ -266,7 +266,9 @@ export interface BaseSource {
  *   - with no tax line (zero-rated, exempt, a 0% component), the first rate
  *     in the entry's currency among its posting's journals: the reversal
  *     journals' originals for an entry that undoes others, the other
- *     journals for one that doesn't.
+ *     journals for one that doesn't. A row from before base groups (0017)
+ *     doesn't say which it is; its base has the sign of its own journal's
+ *     lines in its code, so that journal is tried first.
  * Undefined when no rate can be found.
  */
 export async function functionalBaseOf(src: BaseSource, s: LedgerSetup, e: TaxEntry): Promise<bigint | undefined> {
@@ -292,8 +294,12 @@ export async function functionalBaseOf(src: BaseSource, s: LedgerSetup, e: TaxEn
   }
   const journals = (await src.postingJournals(e.postingId)).filter((j) => j.entityId === e.entityId);
   // Reversal entries carry a group named "<event>><code>:<direction>" (`reversingEntries`).
-  const undoes = e.baseGroup?.includes(">") === true;
-  for (const j of [...journals.filter((x) => (x.reversesJournalId !== undefined) === undoes), ...journals]) {
+  // A row from before base groups (migration 0017) has none: its own journal
+  // is the one whose lines in its code and currency have its base's sign.
+  const own = e.baseGroup !== undefined
+    ? (j: PostedJournal) => (j.reversesJournalId !== undefined) === e.baseGroup!.includes(">")
+    : (j: PostedJournal) => j.lines.some((l) => l.txCurrency === e.currency && l.taxCode === e.taxCode && l.txAmount !== 0n && (l.txAmount > 0n) === (e.base > 0n));
+  for (const j of [...journals.filter(own), ...journals]) {
     for (const l of j.lines) {
       if (l.txCurrency !== e.currency) continue;
       const rate = await rateOf(j, l.lineNo);
