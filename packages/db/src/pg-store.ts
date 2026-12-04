@@ -898,6 +898,23 @@ async function upsertBalances(c: SqlClient, orgId: Id, journals: readonly Posted
 // Setup changes and the audit log
 // ---------------------------------------------------------------------------
 
+/**
+ * Replaces a party's roles with the given list. Both statements name the
+ * organization, so the SQL is right on its own and doesn't lean on row-level
+ * security: called for another organization's party, it removes nothing.
+ */
+export async function savePartyRoles(c: SqlClient, orgId: Id, p: { id: Id; roles: readonly PartyRole[] }): Promise<void> {
+  await c.query("delete from party_role where org_id = $1 and party_id = $2", [orgId, p.id]);
+  for (const r of p.roles) {
+    await c.query(
+      `insert into party_role (party_id, org_id, role, control_account_id, terms_days, currency, default_account_id,
+                               default_tax_code, default_dimensions)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb)`,
+      [p.id, orgId, r.role, r.controlAccountId, r.termsDays, r.currency ?? null, r.defaultAccountId ?? null,
+       r.defaultTaxCode ?? null, JSON.stringify(r.defaultDimensions ?? {})]);
+  }
+}
+
 async function applySetup(c: SqlClient, orgId: Id, change: SetupChange): Promise<void> {
   switch (change.kind) {
     case "account": {
@@ -1017,15 +1034,7 @@ async function applySetup(c: SqlClient, orgId: Id, change: SetupChange): Promise
            parent_id = excluded.parent_id, archived = excluded.archived, version = excluded.version
          where party.org_id = excluded.org_id`,
         [p.id, orgId, p.name, p.taxId ?? null, p.email ?? null, p.parentId ?? null, p.archived, p.version]);
-      await c.query("delete from party_role where org_id = $1 and party_id = $2", [orgId, p.id]);
-      for (const r of p.roles) {
-        await c.query(
-          `insert into party_role (party_id, org_id, role, control_account_id, terms_days, currency, default_account_id,
-                                   default_tax_code, default_dimensions)
-           values ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb)`,
-          [p.id, orgId, r.role, r.controlAccountId, r.termsDays, r.currency ?? null, r.defaultAccountId ?? null,
-           r.defaultTaxCode ?? null, JSON.stringify(r.defaultDimensions ?? {})]);
-      }
+      await savePartyRoles(c, orgId, p);
       await savePartyDetails(c, orgId, p);
       return;
     }
