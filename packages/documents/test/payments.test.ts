@@ -106,6 +106,10 @@ describe("worked example 2: an overpayment, then a refund", () => {
     const bank = posted(await w.payments.clear({ key: "bank-refund", principalId: MICHAEL, itemId: transit, bankAccountId: A.cash, bankAmount: "50.00", date: "2026-12-11" }));
     expect(entries(w, bank.journalIds)).toEqual([[[TRANSIT, 5000n], [A.cash, -5000n]]]);
     expect([net(w, A.receivables), net(w, TRANSIT), net(w, A.cash), net(w, A.software)]).toEqual([0n, 0n, 75000n, -75000n]);
+    // The same bank line matched again, under another key: nothing is left in transit to clear (BNK-8).
+    const again = await w.payments.clear({ key: "bank-refund-again", principalId: MICHAEL, itemId: transit, bankAccountId: A.cash, bankAmount: "50.00", date: "2026-12-11" });
+    expect(again.status === "refused" ? again.errors.map((e) => e.code) : again).toEqual(["ITEM_SETTLED"]);
+    expect([net(w, TRANSIT), net(w, A.cash)]).toEqual([0n, 75000n]);
     tiesOut(w);
   });
 });

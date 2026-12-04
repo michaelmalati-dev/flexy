@@ -49,10 +49,12 @@ export interface DocumentStore {
   listDocuments(filter?: { entityId?: Id; status?: DocumentStatus }): Promise<DocumentRecord[]>;
   /**
    * Writes the record and its new version in one transaction. `expected` is
-   * the current version the save was built on, or null for a new document.
-   * Throws an Error starting "Stale version" if the document has moved on.
+   * the state the save was built on (version, status and event count), or
+   * null for a new document. Throws an Error starting "Stale version" if the
+   * document has moved on in any of them: approve, unapprove and void change
+   * the status and event count without a new version.
    */
-  saveVersion(record: DocumentRecord, version: DocumentVersion, expected: number | null): Promise<void>;
+  saveVersion(record: DocumentRecord, version: DocumentVersion, expected: ExpectedState | null): Promise<void>;
   /** Moves a document's status if it is still at `from` and `version`. Throws "Stale version" otherwise. */
   setStatus(id: Id, from: DocumentStatus, to: DocumentStatus, version: number): Promise<void>;
   /** The next number in a gapless sequence per entity and key, outside a posting. */
@@ -77,6 +79,18 @@ export interface DocumentStore {
   accountBalance(entityId: Id, accountId: Id): Promise<bigint>;
   /** The posting committed under a request key, if any. */
   postingByKey(keyScope: string, key: string): Promise<KeyedPosting | undefined>;
+}
+
+/** The document state a save was built on, compared as a whole when it writes. */
+export interface ExpectedState {
+  version: number;
+  status: DocumentStatus;
+  eventCount: number;
+}
+
+/** The state a loaded record shows, to save against. */
+export function expectedStateOf(r: DocumentRecord): ExpectedState {
+  return { version: r.currentVersion, status: r.status, eventCount: r.eventCount };
 }
 
 type StaticPart = Omit<DocumentRecord, "status" | "currentVersion" | "number" | "journalIds" | "eventCount">;
@@ -107,9 +121,12 @@ export class InMemoryDocumentStore implements DocumentStore {
       .filter((r) => (!filter.entityId || r.entityId === filter.entityId) && (!filter.status || r.status === filter.status));
   }
 
-  async saveVersion(record: DocumentRecord, version: DocumentVersion, expected: number | null) {
+  async saveVersion(record: DocumentRecord, version: DocumentVersion, expected: ExpectedState | null) {
     const state = this.ledger.documentStateOf(record.id);
-    if ((state?.version ?? null) !== expected) throw new Error("Stale version: the document was saved by someone else");
+    const same = expected === null
+      ? state === undefined
+      : state !== undefined && state.version === expected.version && state.status === expected.status && state.eventCount === expected.eventCount;
+    if (!same) throw new Error("Stale version: the document was saved by someone else");
     this.versions.set(`${record.id}#${version.version}`, Object.freeze(structuredClone(version)));
     const { status, currentVersion, number, journalIds, eventCount, ...rest } = record;
     this.records.set(record.id, structuredClone(rest));
