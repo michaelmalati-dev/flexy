@@ -6,7 +6,7 @@
 // path into a posting.
 
 import { describe, expect, it } from "vitest";
-import { isIsoDate, type DocumentEvent, type OpenItem, type PostingRequest, type PostingResult, type SettlementDraft, type TaxEntryDraft, type TaxReturn } from "../src";
+import { isIsoDate, journalHash, type DocumentEvent, type OpenItem, type PostedJournal, type PostingRequest, type PostingResult, type SettlementDraft, type TaxEntryDraft, type TaxReturn } from "../src";
 import { A, CLERK, MICHAEL, US, journal, line, post, setup, simple } from "./fixtures";
 
 function errorsOf(r: PostingResult) {
@@ -14,6 +14,7 @@ function errorsOf(r: PostingResult) {
 }
 
 const BAD_DATES = ["2026-12-3", "2026-12-03T10:00:00Z", "2026-02-30", "2026-13-01", "26-12-03", " 2026-12-03", "", "0000-01-01"];
+const NOT_TEXT: unknown[] = [null, 20261203];
 
 describe("isIsoDate", () => {
   it("takes a real calendar date written YYYY-MM-DD, as Postgres writes it back, and nothing else", () => {
@@ -33,6 +34,13 @@ describe("a posting's source (#108 review, LED-2)", () => {
     ["no source at all", undefined, "source.type"],
     ["a version in words", { type: "manual_journal", version: "1" }, "source.version"],
     ["a version of null", { type: "manual_journal", version: null }, "source.version"],
+    // Text Postgres can't keep: it stores a lone surrogate as U+FFFD, and a NUL makes it throw.
+    ["a lone high surrogate in the ID", { type: "manual_journal", id: "x\ud800y" }, "source.id"],
+    ["a lone low surrogate in the type", { type: "manual\udc00journal" }, "source.type"],
+    ["a NUL in the ID", { type: "manual_journal", id: "x\u0000y" }, "source.id"],
+    ["a NUL in the type", { type: "manual\u0000journal" }, "source.type"],
+    ["a line break in the ID", { type: "manual_journal", id: "batch\n7" }, "source.id"],
+    ["an ID of spaces", { type: "manual_journal", id: "   " }, "source.id"],
   ];
   for (const [name, source, field] of bad) {
     it(`refuses ${name}, and posts nothing`, async () => {
@@ -45,7 +53,7 @@ describe("a posting's source (#108 review, LED-2)", () => {
 
   it("posts a source with a type alone, or with a text ID and a version, and keeps it as sent", async () => {
     const { store, engine } = setup();
-    for (const [key, source] of [["k1", { type: "manual_journal" }], ["k2", { type: "invoice", id: "doc-1", version: 3 }]] as const) {
+    for (const [key, source] of [["k1", { type: "manual_journal" }], ["k2", { type: "invoice", id: "doc-1", version: 3 }], ["k3", { type: "import", id: "café-😀-1" }]] as const) {
       const r = await engine.submit(post(key, [simple()], { source }));
       if (r.status !== "posted") throw new Error(JSON.stringify(errorsOf(r)));
       expect(store.journal(r.journalIds[0]!)!.source).toEqual(source);
@@ -54,15 +62,23 @@ describe("a posting's source (#108 review, LED-2)", () => {
 });
 
 describe("dates on every path into a posting (#108 review, LED-11)", () => {
-  for (const date of BAD_DATES) {
-    it(`refuses an effective date of "${date}", and posts nothing`, async () => {
+  for (const date of [...BAD_DATES, ...NOT_TEXT]) {
+    it(`refuses an effective date of ${JSON.stringify(date)} with that error alone, and posts nothing`, async () => {
       const { store, engine } = setup();
-      const r = await engine.submit(post("k1", [simple(100n, { effectiveDate: date })]));
-      // Checks that compare the date (is the account active yet?) may add their own errors.
-      expect(errorsOf(r)).toContainEqual(expect.objectContaining({ code: "DATE_INVALID", field: "effectiveDate", journal: 0 }));
+      // A dimension value and a balancing fund on the line: their date checks are skipped too.
+      const r = await engine.submit(post("k1", [simple(100n, { effectiveDate: date as string })]));
+      expect(errorsOf(r)).toEqual([expect.objectContaining({ code: "DATE_INVALID", field: "effectiveDate", journal: 0 })]);
       expect(store.allJournals()).toHaveLength(0);
     });
   }
+
+  it("checks nothing else against a date that isn't one: no inactive value, no fund it balances from", async () => {
+    const { engine } = setup({ withFunds: true });
+    const r = await engine.submit(post("k1", [journal([
+      line(A.rent, 100n, { dimensions: { "dim-dept": "dept-old" } }), line(A.cash, -100n),
+    ], { effectiveDate: " 2026-12-03" })]));
+    expect(errorsOf(r).map((e) => e.code)).toEqual(["DATE_INVALID"]);
+  });
 
   it("refuses it when validating, proposing and reversing too", async () => {
     const { store, engine } = setup();
@@ -116,5 +132,59 @@ describe("dates on every path into a posting (#108 review, LED-11)", () => {
     const { engine } = setup();
     const r = await engine.submit(invoice({ documentEvent: event({ version: { number: 2, payload: {} }, keepJournals: true, dueDates: [{ itemId: "item-1", dueDate: undefined }] }) }));
     expect(errorsOf(r).filter((e) => e.code === "DATE_INVALID")).toEqual([]);
+  });
+});
+
+describe("a line's unit (review of #108, LED-2)", () => {
+  const barrels = (unit: string) => journal([line(A.barrels, 0n, { quantity: { value: 5n, scale: 0, unit } })]);
+  for (const [name, unit] of [["a lone surrogate", "b\ud800l"], ["a NUL", "b\u0000l"], ["a line break", "b\nl"], ["nothing", ""], ["spaces", "  "]] as const) {
+    it(`refuses a unit with ${name}, and posts nothing`, async () => {
+      const { store, engine } = setup();
+      expect(errorsOf(await engine.submit(post("k1", [barrels(unit)])))).toEqual([
+        expect.objectContaining({ code: "QUANTITY_INVALID", field: "quantity.unit", journal: 0, line: 1 }),
+      ]);
+      expect(store.allJournals()).toHaveLength(0);
+    });
+  }
+
+  it("posts a unit of plain text, such as m³, and keeps it as sent", async () => {
+    const { store, engine } = setup();
+    const r = await engine.submit(post("k1", [barrels("m³")]));
+    if (r.status !== "posted") throw new Error(JSON.stringify(errorsOf(r)));
+    expect(store.journal(r.journalIds[0]!)!.lines[0]!.unit).toBe("m³");
+  });
+});
+
+describe("journals posted before these checks can still be reversed and corrected (review of #108)", () => {
+  /** A journal whose stored source has an empty ID, as one posted before the source check: rehashed, so it reads as stored. */
+  async function oldJournal() {
+    const w = setup();
+    const r = await w.engine.submit(post("k1", [simple()]));
+    if (r.status !== "posted") throw new Error(r.status);
+    const id = r.journalIds[0]!;
+    w.store.tamperForTest(id, (j) => {
+      const { hash: _h, ...rest }: PostedJournal = { ...j, source: { type: "manual_journal", id: "" } };
+      return { ...rest, hash: journalHash(rest) };
+    });
+    return { ...w, id };
+  }
+
+  it("reverses one whose source has an empty ID: the reversal keeps the stored source", async () => {
+    const { store, engine, id } = await oldJournal();
+    const r = await engine.reverse({ journalId: id, key: "rev", principalId: MICHAEL });
+    if (r.status !== "posted") throw new Error(JSON.stringify(errorsOf(r)));
+    expect(store.journal(r.journalIds[0]!)!.source).toEqual({ type: "manual_journal", id: "" });
+  });
+
+  it("corrects one too", async () => {
+    const { engine, id } = await oldJournal();
+    const r = await engine.correct({ journalId: id, key: "fix", principalId: MICHAEL, replacement: simple(250n) });
+    expect(r.status).toBe("posted");
+  });
+
+  it("still refuses that source on anything but the journal it came from", async () => {
+    const { engine } = await oldJournal();
+    expect(errorsOf(await engine.submit(post("k2", [simple()], { source: { type: "manual_journal", id: "" } })))).toContainEqual(
+      expect.objectContaining({ code: "SOURCE_INVALID", field: "source.id" }));
   });
 });

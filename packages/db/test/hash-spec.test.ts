@@ -6,6 +6,7 @@
 // (review of #108).
 
 import { afterAll, describe, expect, it } from "vitest";
+import { randomUUID } from "node:crypto";
 import { checkInvariants, type PostingRequest, type PostingResult } from "@flexy/ledger";
 import { DATABASE_URL, newOrg, scratchDatabase, type Org } from "./support";
 
@@ -55,6 +56,63 @@ if (!DATABASE_URL) {
       expect(reader.allJournals().map((j) => j.source)).toEqual(sources);
       expect(reader.allJournals().map((j) => j.effectiveDate)).toEqual(["2026-12-03", "2026-12-03"]);
       expect(checkInvariants(reader)).toEqual([]);
+    });
+
+    /** A statistical account for quantities, made by an audited command. */
+    async function withBarrels(o: Org): Promise<string> {
+      const id = randomUUID();
+      const r = await o.commands.execute({ key: `barrels-${id}`, principalId: o.ids.michael!, command: {
+        type: "account.create", account: { id, code: "9000", name: "Barrels", type: "asset", statistical: true, activeFrom: "2020-01-01", dimensionRules: {} },
+      } });
+      if (r.status !== "done") throw new Error(JSON.stringify(r));
+      return id;
+    }
+    const barrels = (o: Org, key: string, account: string, unit: string): Promise<PostingResult> => o.engine.submit({
+      mode: "post", key, principalId: o.ids.michael!, source: { type: "manual_journal" },
+      journals: [{ entityId: o.ids.us!, effectiveDate: "2026-12-03", lines: [{ accountId: account, amount: 0n, quantity: { value: 5n, scale: 0, unit } }] }],
+    });
+
+    it("refuses source and unit text Postgres can't keep as sent, without throwing, and stores nothing (review of #108)", async () => {
+      const o = await newOrg(db.pool);
+      const account = await withBarrels(o);
+      // Before: a lone surrogate posted and read back as U+FFFD, failing verification for good; a NUL made Postgres throw.
+      expect(codesOf(await submit(o, "surrogate-id", { type: "manual_journal", id: "x\ud800y" }))).toEqual(["SOURCE_INVALID source.id"]);
+      expect(codesOf(await submit(o, "nul-type", { type: "manual\u0000journal" }))).toEqual(["SOURCE_INVALID source.type"]);
+      expect(codesOf(await submit(o, "nul-id", { type: "manual_journal", id: "x\u0000y" }))).toEqual(["SOURCE_INVALID source.id"]);
+      expect(codesOf(await barrels(o, "surrogate-unit", account, "b\ud800l"))).toEqual(["QUANTITY_INVALID quantity.unit"]);
+      expect(codesOf(await barrels(o, "nul-unit", account, "b\u0000l"))).toEqual(["QUANTITY_INVALID quantity.unit"]);
+      expect((await o.store.reader()).allJournals()).toHaveLength(0);
+    });
+
+    it("keeps source and unit text outside ASCII exactly as sent, and it verifies", async () => {
+      const o = await newOrg(db.pool);
+      const account = await withBarrels(o);
+      expect(codesOf(await submit(o, "emoji", { type: "import", id: "café-😀-1" }))).toEqual(["posted"]);
+      expect(codesOf(await barrels(o, "cubic", account, "m³"))).toEqual(["posted"]);
+      const reader = await o.store.reader();
+      expect(reader.allJournals().map((j) => j.source)).toContainEqual({ type: "import", id: "café-😀-1" });
+      expect(reader.allJournals().flatMap((j) => j.lines.map((l) => l.unit)).filter((u) => u !== undefined)).toEqual(["m³"]);
+      expect(checkInvariants(reader)).toEqual([]);
+    });
+
+    it("reverses a journal whose stored source has an empty ID, as one posted before these checks (review of #108)", async () => {
+      const o = await newOrg(db.pool);
+      const posted = await submit(o, "old", { type: "manual_journal", id: "batch-7" });
+      if (posted.status !== "posted") throw new Error(posted.status);
+      const id = posted.journalIds[0]!;
+      const c = await db.owner.connect();
+      try {
+        await c.query("begin");
+        await c.query("set local session_replication_role = replica");
+        await c.query("update journal set source_id = '' where id = $1", [id]);
+        await c.query("commit");
+      } finally {
+        c.release();
+      }
+      const r = await o.engine.reverse({ journalId: id, key: "rev", principalId: o.ids.michael! });
+      expect(codesOf(r)).toEqual(["posted"]);
+      if (r.status !== "posted") return;
+      expect((await o.store.loadJournal(r.journalIds[0]!))!.source).toEqual({ type: "manual_journal", id: "" });
     });
   });
 }

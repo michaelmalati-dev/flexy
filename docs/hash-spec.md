@@ -31,7 +31,7 @@ The content is one JSON object. A member whose value is undefined is left out.
 | `effectiveDate`, `periodId` | The accounting date, a real calendar date written `YYYY-MM-DD`, and its period |
 | `recordedAt` | When it posted, in UTC to the millisecond: `YYYY-MM-DDTHH:MM:SS.sssZ` (LED-11) |
 | `type`, `module` | Journal type and close module |
-| `source` | Its source as an object with `type` (text), `id` (text) and `version` (a whole number from 1); neither text is empty. A member the source doesn't have is left out, and nothing else is hashed |
+| `source` | Its source as an object with `type` (text), `id` (text) and `version` (a whole number from 1). A member the source doesn't have is left out, and nothing else is hashed |
 | `postingGroupId` | The posting's ID when one posting wrote two or more journals; left out otherwise |
 | `reversesJournalId`, `correctionId` | Links between journals |
 | `postedBy`, `approvedBy` | Principals (CTL-6). Approvers in the order they approved; `[]` for none |
@@ -57,7 +57,14 @@ Not hashed in version 1: the journal's `postingId` and each line's `id`.
 
 A dimension set's ID is the SHA-256, in lowercase hex, of its `dimensionId=valueId` pairs sorted by dimension ID and joined with `;` (`dimensionSetId()` in `packages/ledger/src/setup.ts`). The set with no pairs is the hash of the empty string. The journal hash covers the set's ID, not the pairs stored under it: nothing yet checks that a set's stored pairs still give its ID.
 
-The engine refuses a posting whose source or dates aren't in these forms: a type or an ID that is empty or isn't text, a version that isn't a whole number from 1 to 2,147,483,647, or a date that isn't a real calendar date written `YYYY-MM-DD` (`SOURCE_INVALID`, `DATE_INVALID`). The database keeps them in exactly these forms, so a journal always reads back as it was hashed.
+The engine refuses a posting whose source, dates or units aren't in forms the database keeps exactly, so a journal always reads back as it was hashed:
+
+- a source type or ID that isn't plain text on one line, up to 200 characters: blank, or holding a control character such as NUL, or an unpaired surrogate, which Postgres stores as U+FFFD (`SOURCE_INVALID`);
+- a source version that isn't a whole number from 1 to 2,147,483,647 (`SOURCE_INVALID`);
+- a date that isn't a real calendar date written `YYYY-MM-DD` (`DATE_INVALID`);
+- a quantity's unit that isn't plain text on one line, up to 100 characters (`QUANTITY_INVALID`).
+
+A reversal or a correction keeps its original's stored source and units, which already read back as they were hashed, so a journal posted before these checks can still be reversed. The store reads dates in ISO form whatever the server's `DateStyle`.
 
 Rates are the exact decimals used, in shortest form, so a rate read back from a `numeric` column hashes the same: no trailing fractional zeros (`"0.835"` for a rate entered as `0.8350`), no point when nothing follows it (`"1"` for `1.000`), and no leading zeros (`"1.5"` for `01.5`, though `"0.5"` keeps its one zero).
 
