@@ -1,6 +1,6 @@
 import type {
   Account, AuditEntry, Book, DocumentState, ItemBalance, ItemDueDate, OpenItem, Settlement, TaxCode, TaxEntry, TaxReturn, BookLayer, Currency, Dimension, DimensionValue, Entity, FiscalCalendar, FiscalPeriod, Id, IsoDate,
-  Item, Organization, Party, PeriodStatus, PostedJournal, PostingRecord, Principal, Proposal, Rate, ReopenRequest, RevaluationJob, RevaluationRun, RevaluationScope, SetupChange,
+  Item, MileageRate, Organization, Party, PeriodStatus, PostedJournal, PostingRecord, Principal, Proposal, Rate, ReopenRequest, RevaluationJob, RevaluationRun, RevaluationScope, SetupChange,
 } from "./model";
 
 /**
@@ -44,6 +44,8 @@ export interface LedgerSetup {
   items(): readonly Item[];
   /** The latest rate on or before the date. */
   rate(from: string, to: string, date: IsoDate): Rate | undefined;
+  /** Every mileage rate revision recorded for an entity, oldest first (DOC-15); `standingMileageRates` picks those that stand. */
+  mileageRates(entityId: Id): readonly MileageRate[];
   /** Every rate from one currency to another, of every type and date. */
   ratesBetween(from: string, to: string): readonly Rate[];
   taxCodeExists(code: string): boolean;
