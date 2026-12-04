@@ -211,6 +211,8 @@ export class DocumentService {
         documentId, expect: { status: r.status, version, eventCount: r.eventCount }, status: "approved",
         number: { key: type.prefix, prefix: type.prefix }, openItems: plan.openItems,
       },
+      // Spend money pays its party straight from the bank: refused while the party is on payment hold (CTL-7).
+      paysParties: r.kind === "cash" && r.direction === "purchase" && v.header.partyId ? [v.header.partyId] : undefined,
     };
     // Each suggestion on this version is judged now, kept or changed, under the approval's key and hash. It
     // counts once a posting with that key and hash exists, so a refused or returned approval counts nothing (AI-1).

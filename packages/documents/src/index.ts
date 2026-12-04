@@ -21,4 +21,6 @@ export { CodingService } from "./coding";
 export type { AlwaysLineChange, AlwaysPreview, AlwaysRequest, AlwaysResult, DefaultField } from "./coding";
 export { HISTORY_DEPTH, accuracyOf, countedOutcomes, fieldLabel, isLineField, lineValue, outcomesAt } from "./field-sources";
 export type { AccuracyKey, AccuracyRow, AiSuggestion, FieldSuggestion, LineOrigin, SuggestionOutcome, SuggestionSource } from "./field-sources";
+export { BankDetailsService } from "./bank-details";
+export type { ApproveBankDetails, BankDetailsResult, BankDetailsView, PaymentFileDetails, ProposeBankDetails, RejectBankDetails } from "./bank-details";
 export type { AddressField, AddressInputs, PriorVersion } from "./addresses";

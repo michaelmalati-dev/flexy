@@ -1,3 +1,4 @@
+import { bankDetailsChangeProblem, type BankDetailsRequest, type BankDetailsVersion, type PartyBankDetails } from "./bank-details";
 import { ZERO_HASH } from "./canonical";
 import type { DimensionDefaults } from "./dimension-defaults";
 import { normalizeTaxComponents } from "./commands";
@@ -32,6 +33,9 @@ export class InMemoryLedgerStore implements LedgerStore {
   private readonly partyMap = new Map<Id, Party>();
   /** Dimension defaults, one set per account (and entity) or person (DIM-3, DIM-5). */
   private readonly dimDefaults = new Map<string, DimensionDefaults>();
+  /** Bank-detail change requests, in the order they were made, and each party's versions, oldest first (CTL-7). */
+  private readonly bankRequests = new Map<Id, BankDetailsRequest>();
+  private readonly bankVersions = new Map<Id, BankDetailsVersion[]>();
   private readonly itemMap = new Map<Id, Item>();
   private readonly rates: Rate[] = [];
   private readonly mileage: MileageRate[] = [];
@@ -150,6 +154,11 @@ export class InMemoryLedgerStore implements LedgerStore {
     else this.dimDefaults.set(key, d);
     return this;
   }
+  addBankDetailsRequest(r: BankDetailsRequest): this { this.bankRequests.set(r.id, r); return this; }
+  addBankDetailsVersion(v: BankDetailsVersion): this {
+    this.bankVersions.set(v.partyId, [...(this.bankVersions.get(v.partyId) ?? []), v]);
+    return this;
+  }
   addItem(i: Item): this { this.itemMap.set(i.id, i); return this; }
   addRate(r: Rate): this { this.rates.push(r); return this; }
   addMileageRate(r: MileageRate): this { this.mileage.push(r); return this; }
@@ -206,6 +215,13 @@ export class InMemoryLedgerStore implements LedgerStore {
   party(id: Id): Party | undefined { return this.partyMap.get(id); }
   parties(): readonly Party[] { return [...this.partyMap.values()]; }
   dimensionDefaults(): readonly DimensionDefaults[] { return [...this.dimDefaults.values()]; }
+  bankDetails(partyId: Id): PartyBankDetails {
+    return {
+      versions: [...(this.bankVersions.get(partyId) ?? [])],
+      requests: [...this.bankRequests.values()].filter((r) => r.partyId === partyId),
+    };
+  }
+  bankDetailsRequest(id: Id): BankDetailsRequest | undefined { return this.bankRequests.get(id); }
   item(id: Id): Item | undefined { return this.itemMap.get(id); }
   items(): readonly Item[] { return [...this.itemMap.values()]; }
   rate(from: string, to: string, date: IsoDate): Rate | undefined {
@@ -566,6 +582,11 @@ export class InMemoryLedgerStore implements LedgerStore {
           const problem = store.lockEpochProblem(change.entityId, change.periodId, change.status, change.module, change.layerId, change.lockHolderId, change.lockEpoch);
           if (problem) throw new Error(problem);
         }
+        // Refused as the database refuses the row (0047): decided once, and versions in order.
+        if (change.kind === "bankDetailsRequest" || change.kind === "bankDetailsVersion") {
+          const problem = bankDetailsChangeProblem(store, change, staged.setup);
+          if (problem) throw new Error(problem);
+        }
         staged.setup.push(structuredClone(change));
       },
       documentState(id: Id) {
@@ -833,6 +854,8 @@ export class InMemoryLedgerStore implements LedgerStore {
       case "party": this.addParty(c.party); break;
       case "item": this.addItem(c.item); break;
       case "dimensionDefaults": this.setDimensionDefaults(c.defaults); break;
+      case "bankDetailsRequest": this.addBankDetailsRequest(c.request); break;
+      case "bankDetailsVersion": this.addBankDetailsVersion(c.version); break;
     }
   }
 }
