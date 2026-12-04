@@ -7,7 +7,7 @@ import { describe, expect, it } from "vitest";
 import { checkInvariants } from "@flexy/ledger";
 import type { DocumentResult, MoneyResult } from "../src";
 import { A, MICHAEL, US } from "../../ledger/test/fixtures";
-import { ACME, PAPERCO, RECEIPTS_TRANSIT, TRANSIT, world } from "./world";
+import { ACME, DEPOSITS, PAPERCO, RECEIPTS_TRANSIT, TRANSIT, world } from "./world";
 
 type World = Awaited<ReturnType<typeof world>>;
 
@@ -89,8 +89,48 @@ describe("racing money movements on one item (#53, memory store)", () => {
     expect((await w.service.approve(d.documentId, 1, MICHAEL)).status).toBe("saved");
     const inv = (await w.docs.openItemsFor(d.documentId))[0]!.item.id;
     interleave(w, () => w.service.unapprove(d.documentId, 1, MICHAEL));
-    expect(codes(await money(w, "pay", "in", A.cash, "375.00", [{ itemId: inv, amount: "375.00" }]))).not.toEqual([]);
+    // This order was already refused before #53, by the settlement check under the lock;
+    // the past-zero rule now reports the same over-settlement too.
+    expect(codes(await money(w, "pay", "in", A.cash, "375.00", [{ itemId: inv, amount: "375.00" }]))).toEqual(["SETTLEMENT_EXCEEDS_OPEN", "OPEN_ITEM_PAST_ZERO"]);
     expect(w.store.itemBalance(inv).tx).toBe(0n);
     expect(w.store.allSettlements()).toHaveLength(0);
+  });
+
+  it("two deposit applications that together exceed the deposit: the second is refused", async () => {
+    const w = await world();
+    const dep = posted(await w.payments.record({
+      key: "dep", principalId: MICHAEL, entityId: US, partyId: ACME, role: "customer", direction: "in", date: "2026-12-02", currency: "USD", amount: "500.00",
+      via: { accountId: A.cash }, depositAccountId: DEPOSITS,
+    })).itemIds[0]!;
+    const invoices: string[] = [];
+    for (const k of ["a", "b"]) {
+      const d = await w.draft("invoice", "sales", { header: { entityId: US, partyId: ACME, documentDate: "2026-12-03" }, lines: [{ accountId: A.software, description: "Work", quantity: "1", unitPrice: "375.00" }] });
+      if (d.status !== "saved") throw new Error(k);
+      expect((await w.service.approve(d.documentId, 1, MICHAEL)).status).toBe("saved");
+      invoices.push((await w.docs.openItemsFor(d.documentId))[0]!.item.id);
+    }
+    const apply = (key: string, target: string) => w.payments.applyDeposit({ key, principalId: MICHAEL, depositItemId: dep, targetItemId: target, amount: "375.00", date: "2026-12-05" });
+    interleave(w, () => apply("apply-a", invoices[0]!));
+    expect(codes(await apply("apply-b", invoices[1]!))).toEqual(["OPEN_ITEM_PAST_ZERO"]);
+    expect(w.store.itemBalance(dep).tx).toBe(-12500n);
+    expect(checkInvariants(w.store)).toEqual([]);
+  });
+
+  it("a correction down to 200.00 racing a payment of 375.00, payment first: the correction is refused", async () => {
+    const w = await world();
+    const header = { entityId: US, partyId: ACME, documentDate: "2026-12-03" };
+    const lines = [{ accountId: A.software, description: "Work", quantity: "1", unitPrice: "375.00" }];
+    const d = await w.draft("invoice", "sales", { header, lines });
+    if (d.status !== "saved") throw new Error("draft");
+    expect((await w.service.approve(d.documentId, 1, MICHAEL)).status).toBe("saved");
+    const inv = (await w.docs.openItemsFor(d.documentId))[0]!.item.id;
+    interleave(w, () => money(w, "pay", "in", A.cash, "375.00", [{ itemId: inv, amount: "375.00" }]));
+    const r = await w.service.correct({
+      documentId: d.documentId, expectedVersion: 1, kind: "invoice", direction: "sales", principalId: MICHAEL, header,
+      lines: [{ ...lines[0]!, unitPrice: "200.00" }],
+    });
+    expect(codes(r)).toEqual(["OPEN_ITEM_PAST_ZERO"]);
+    expect(w.store.itemBalance(inv).tx).toBe(0n);
+    expect(checkInvariants(w.store)).toEqual([]);
   });
 });

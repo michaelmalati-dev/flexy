@@ -128,8 +128,9 @@ export interface CommitTx extends LedgerSetup {
   itemBalance(id: Id): ItemBalance;
   /**
    * The transaction amount of the first line with an amount that named the
-   * item, as committed: its opening, whose sign is the item's side. 0n if no
-   * such line exists yet.
+   * item, as committed: its opening, whose sign is the item's side. Lines
+   * with no transaction amount are skipped, so an item opened at zero takes
+   * its side from the first line that moves it. 0n if no such line exists yet.
    */
   itemOpening(id: Id): bigint;
   settlement(id: Id): Settlement | undefined;

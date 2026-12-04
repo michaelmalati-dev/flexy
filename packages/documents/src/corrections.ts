@@ -72,14 +72,16 @@ export async function prepareCorrection(
   if ("errors" in plan) return { result: { status: "refused", errors: plan.errors } };
   // The total is what the control account takes, tax included: a change of tax code or tax mode can
   // move it with the subtotal unchanged, and then settlements must give way as for any amount change.
-  if (kind === "coding") {
-    const newControl = plan.lines.filter((l) => l.subledgerRecordId).reduce((t, l) => t + l.amount, 0n);
-    let oldControl = 0n;
-    for (const id of record.journalIds) {
-      for (const l of (await store.loadJournal(id))?.lines ?? []) if (l.subledgerRecordId) oldControl += l.txAmount;
-    }
-    if (newControl !== oldControl) kind = "amount";
+  const newControl = plan.lines.filter((l) => l.subledgerRecordId).reduce((t, l) => t + l.amount, 0n);
+  let oldControl = 0n;
+  for (const id of record.journalIds) {
+    for (const l of (await store.loadJournal(id))?.lines ?? []) if (l.subledgerRecordId) oldControl += l.txAmount;
   }
+  // A correction keeps the document on its side: an invoice corrected below zero is a credit note.
+  if (oldControl !== 0n && newControl !== 0n && (newControl > 0n) !== (oldControl > 0n)) {
+    return refused({ code: "TOTAL_CHANGES_SIDE", message: "A correction can't take the total below zero; issue a credit note for the difference instead", field: "lines" });
+  }
+  if (kind === "coding" && newControl !== oldControl) kind = "amount";
   if (record.kind === "cash" || record.kind === "transfer") return cashCorrection(store, record, next, kind, plan, req.principalId);
   const [oldBalance] = await store.openItemsFor(record.id).then((items) => items.filter((i) => i.open !== 0n || i.original !== 0n).slice(-1));
   if (!oldBalance) return refused({ code: "DOCUMENT_UNKNOWN", message: "This document has no open item to correct" });

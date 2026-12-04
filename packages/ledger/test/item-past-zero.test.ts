@@ -80,10 +80,18 @@ describe("open items never pass zero (#53)", () => {
     expect(store.itemBalance("item-eur")).toEqual({ tx: 0n, functional: 17n });
   });
 
-  it("exempts deposit and advance items, which may change sides", async () => {
+  it("holds deposit items to their side too: a deposit can't be used past what it holds", async () => {
     const { engine } = await world();
     const dep = item("item-dep", { controlAccountId: DEPOSITS, subledger: "customer_deposits" });
     expect((await engine.submit(req("dep", [on("item-dep", -5000n, DEPOSITS), line(A.cash, 5000n)], { openItems: [dep] }))).status).toBe("posted");
-    expect((await engine.submit(req("dep-2", [on("item-dep", 8000n, DEPOSITS), line(A.cash, -8000n)]))).status).toBe("posted");
+    expect(codes(await engine.submit(req("dep-2", [on("item-dep", 8000n, DEPOSITS), line(A.cash, -8000n)])))).toEqual(["OPEN_ITEM_PAST_ZERO"]);
+  });
+
+  it("takes an item's side from its first line with an amount: a zero opening line sets no side", async () => {
+    const { store, engine } = await world();
+    expect((await engine.submit(req("zero", [on("item-z", 0n), line(A.sales, 0n)], { openItems: [item("item-z")] }))).status).toBe("posted");
+    expect((await engine.submit(req("credit", [on("item-z", -300n), line(A.sales, 300n)]))).status).toBe("posted");
+    expect(store.itemOpening("item-z")).toBe(-300n); // the Postgres store reads the same (db races.test.ts)
+    expect(codes(await engine.submit(req("flip", [on("item-z", 500n), line(A.sales, -500n)])))).toEqual(["OPEN_ITEM_PAST_ZERO"]);
   });
 });

@@ -10,10 +10,10 @@ import type { SqlPool } from "../src";
 import { PgDocumentStore } from "../src";
 import { DATABASE_URL, newOrg, scratchDatabase, type Org } from "./support";
 
-type Ids = Record<"ap" | "acme" | "paperco" | "transit" | "cardTransit" | "fx", string>;
+type Ids = Record<"ap" | "acme" | "paperco" | "transit" | "cardTransit" | "fx" | "deposits", string>;
 
 async function world(o: Org, pool: SqlPool) {
-  const ids: Ids = { ap: randomUUID(), acme: randomUUID(), paperco: randomUUID(), transit: randomUUID(), cardTransit: randomUUID(), fx: randomUUID() };
+  const ids: Ids = { ap: randomUUID(), acme: randomUUID(), paperco: randomUUID(), transit: randomUUID(), cardTransit: randomUUID(), fx: randomUUID(), deposits: randomUUID() };
   let n = 0;
   const run = async (command: SetupCommand) => {
     const r = await o.commands.execute({ key: `races-${n++}`, principalId: o.ids.michael!, command });
@@ -25,6 +25,7 @@ async function world(o: Org, pool: SqlPool) {
   await acct(ids.transit, "1050", "asset", { controlSubledger: "payments_in_transit" });
   await acct(ids.cardTransit, "1060", "asset", { controlSubledger: "receipts_in_transit" });
   await acct(ids.fx, "7900", "expense");
+  await acct(ids.deposits, "2300", "liability", { controlSubledger: "customer_deposits" });
   await run({ type: "party.create", party: { id: ids.acme, name: "Acme Corp", roles: [{ role: "customer", controlAccountId: o.ids.receivables!, termsDays: 30 }] } });
   await run({ type: "party.create", party: { id: ids.paperco, name: "PaperCo", roles: [{ role: "supplier", controlAccountId: ids.ap, termsDays: 15 }] } });
   const docs = new PgDocumentStore(pool, o.orgId);
@@ -48,7 +49,15 @@ async function world(o: Org, pool: SqlPool) {
     };
   };
   const balance = async (itemId: string) => (await docs.openItems({ ids: [itemId] }))[0]!.open;
-  return { ids, docs, service, payments, money, interleave, balance };
+  const invoice = async (amount: string) => {
+    const header = { entityId: o.ids.us!, partyId: ids.acme, documentDate: "2026-12-03" };
+    const lines = [{ accountId: o.ids.software!, description: "Fee", quantity: "1", unitPrice: amount }];
+    const d = await service.saveDraft({ kind: "invoice", direction: "sales", principalId: o.ids.michael!, header, lines });
+    if (d.status !== "saved") throw new Error(JSON.stringify(d));
+    expect((await service.approve(d.documentId, 1, o.ids.michael!)).status).toBe("saved");
+    return { id: d.documentId, item: (await docs.openItemsFor(d.documentId))[0]!.item.id, header, lines };
+  };
+  return { ids, docs, service, payments, money, interleave, balance, invoice };
 }
 
 function codes(r: { status: string; errors?: readonly { code: string }[] }): string[] {
@@ -115,12 +124,60 @@ if (!DATABASE_URL) {
           expect((await w.service.settlementState(d.documentId))!.state).toBe("paid");
         } else {
           w.interleave(unapprove);
-          expect(codes(await pay())).not.toEqual([]);
+          // This order was already refused before #53, by the settlement check under the lock.
+          expect(codes(await pay())).toEqual(["SETTLEMENT_EXCEEDS_OPEN", "OPEN_ITEM_PAST_ZERO"]);
           expect((await w.docs.settlementsFor(inv))).toHaveLength(0);
         }
         expect(await w.balance(inv)).toBe(0n);
         expect(checkInvariants(await o.store.reader())).toEqual([]);
       }
+    });
+
+    it("two deposit applications that together exceed the deposit: the second is refused", async () => {
+      const o = await newOrg(db.pool);
+      const w = await world(o, db.pool);
+      const dep = itemsOf(await w.payments.record({
+        key: "dep", principalId: o.ids.michael!, entityId: o.ids.us!, partyId: w.ids.acme, role: "customer", direction: "in", date: "2026-12-02",
+        currency: "USD", amount: "500.00", via: { accountId: o.ids.cash! }, depositAccountId: w.ids.deposits,
+      }))[0]!;
+      const [a, b] = [await w.invoice("375.00"), await w.invoice("375.00")];
+      const apply = (key: string, target: string) => w.payments.applyDeposit({ key, principalId: o.ids.michael!, depositItemId: dep, targetItemId: target, amount: "375.00", date: "2026-12-05" });
+      w.interleave(() => apply("apply-a", a.item));
+      expect(codes(await apply("apply-b", b.item))).toEqual(["OPEN_ITEM_PAST_ZERO"]);
+      expect(await w.balance(dep)).toBe(-12500n);
+      expect(checkInvariants(await o.store.reader())).toEqual([]);
+    });
+
+    it("a correction down to 200.00 racing a payment of 375.00, payment first: the correction is refused", async () => {
+      const o = await newOrg(db.pool);
+      const w = await world(o, db.pool);
+      const inv = await w.invoice("375.00");
+      w.interleave(() => w.money("pay", "in", o.ids.cash!, "375.00", [{ itemId: inv.item, amount: "375.00" }]));
+      const r = await w.service.correct({
+        documentId: inv.id, expectedVersion: 1, kind: "invoice", direction: "sales", principalId: o.ids.michael!, header: inv.header,
+        lines: [{ ...inv.lines[0]!, unitPrice: "200.00" }],
+      });
+      expect(codes(r)).toEqual(["OPEN_ITEM_PAST_ZERO"]);
+      expect(await w.balance(inv.item)).toBe(0n);
+      expect(checkInvariants(await o.store.reader())).toEqual([]);
+    });
+
+    it("reads an item's opening as the memory store does: the first line with an amount, across journals", async () => {
+      const o = await newOrg(db.pool);
+      const w = await world(o, db.pool);
+      const id = randomUUID();
+      const item = { id, entityId: o.ids.us!, partyId: w.ids.acme, controlAccountId: o.ids.receivables!, subledger: "receivables", currency: "USD", openedOn: "2026-12-01" };
+      const post = (key: string, amount: bigint, extra: object = {}) => o.engine.submit({
+        mode: "post", key, principalId: o.ids.michael!, source: { type: "test" }, ...extra,
+        journals: [{ entityId: o.ids.us!, effectiveDate: "2026-12-03", lines: [
+          { accountId: o.ids.receivables!, amount, subledgerRecordId: id, partyId: w.ids.acme }, { accountId: o.ids.software!, amount: -amount }] }],
+      });
+      expect((await post("zero", 0n, { openItems: [item] })).status).toBe("posted");
+      expect((await post("credit", -300n)).status).toBe("posted");
+      expect((await post("debit", 100n)).status).toBe("posted");
+      const opening = await o.store.commit({ entityIds: [], keys: [], journalIds: [], openItemIds: [id] }, (tx) => tx.itemOpening(id));
+      expect(opening).toBe(-300n);
+      expect(codes(await post("flip", 500n))).toEqual(["OPEN_ITEM_PAST_ZERO"]);
     });
   });
 }

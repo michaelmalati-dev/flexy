@@ -1,0 +1,23 @@
+// A correction can't turn a document's total to the other side (review of
+// #56, S1): a negative invoice is a credit note, refused before it posts.
+
+import { describe, expect, it } from "vitest";
+import { A, MICHAEL, US } from "../../ledger/test/fixtures";
+import { ACME, world } from "./world";
+
+describe("corrections keep the document's side", () => {
+  it("refuses correcting a 375.00 invoice to -50.00, with a message about credit notes", async () => {
+    const w = await world();
+    const header = { entityId: US, partyId: ACME, documentDate: "2026-12-03" };
+    const lines = [{ accountId: A.software, description: "Work", quantity: "3", unitPrice: "125.00" }];
+    const d = await w.draft("invoice", "sales", { header, lines });
+    if (d.status !== "saved") throw new Error("draft");
+    expect((await w.service.approve(d.documentId, 1, MICHAEL)).status).toBe("saved");
+    const r = await w.service.correct({
+      documentId: d.documentId, expectedVersion: 1, kind: "invoice", direction: "sales", principalId: MICHAEL, header,
+      lines: [{ ...lines[0]!, quantity: "-1", unitPrice: "50.00" }],
+    });
+    expect(r.status === "refused" ? r.errors.map((e) => e.code) : r.status).toEqual(["TOTAL_CHANGES_SIDE"]);
+    expect(r.status === "refused" ? r.errors[0]!.message : "").toContain("credit note");
+  });
+});

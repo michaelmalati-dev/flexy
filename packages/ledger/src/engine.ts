@@ -767,17 +767,19 @@ function checkSettlements(
   return errors;
 }
 
-/** Deposits and advances may change sides: a refund larger than what is held, an advance used past its amount. */
-export const SIDE_CHANGING_SUBLEDGERS: readonly string[] = ["customer_deposits", "customer_deposits_refundable", "supplier_advances"];
-
 /**
  * Under the locks: no posting takes an open item past zero in its own
  * currency (CLS-11, DOC-3, BNK-8). An item's side is the sign of its opening
  * line; after this commit's lines and settlements it may reach zero but not
  * the other side. Two clears, payouts or chargebacks of one item, or an
  * unapprove racing a payment, each passed their own pre-checks; this refuses
- * whichever commits second. Home-currency value alone (a currency difference)
- * never moves an item's side. Deposit and advance items are exempt.
+ * whichever commits second, and the same holds for deposits and advances
+ * (two applications of one deposit). Home-currency value alone (a currency
+ * difference) never moves an item's side.
+ *
+ * The side comes from the item's first line with a transaction amount, not
+ * from its kind: an item opened by a zero line has no side until a line with
+ * an amount names it, and that line sets it.
  */
 function checkItemsPastZero(
   tx: CommitTx, snapshot: Snapshot, settlements: readonly SettlementDraft[], opened: ReadonlyMap<Id, OpenItem>,
@@ -806,8 +808,6 @@ function checkItemsPastZero(
   for (const [id, balance] of after) {
     const side = opening.get(id);
     if (side === undefined || balance === 0n || (balance > 0n) === (side > 0n)) continue;
-    const item = opened.get(id) ?? tx.openItem(id);
-    if (item && SIDE_CHANGING_SUBLEDGERS.includes(item.subledger)) continue;
     errors.push({
       code: "OPEN_ITEM_PAST_ZERO", field: "subledgerRecordId",
       message: `This would take item ${id} past zero (to ${balance}); it may already have been cleared, paid or reversed. Reload and try again`,
