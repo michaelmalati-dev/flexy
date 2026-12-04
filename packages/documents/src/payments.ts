@@ -837,6 +837,8 @@ const MONEY_FIELDS: ReadonlySet<string> = new Set(["amount", "discount", "bankAm
 const INTENT_DEFAULTS: Readonly<Record<string, Readonly<Record<string, unknown>>>> = {
   record: { applications: [] },
   apply: { type: "cash" },
+  payout: { fees: "0" },
+  chargeback: { fee: "0" },
 };
 
 /** An exact decimal in its shortest form; anything else as sent, so a malformed amount never matches a good one. */

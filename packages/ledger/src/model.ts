@@ -1,5 +1,7 @@
 // Domain types for the ledger kernel. Mirrors packages/db/migrations/0001.
 
+import type { DefaultRecipients, PartyAddress, PartyContact, PartyDetailErrorCode } from "./party-contacts";
+
 export type Id = string;
 /** YYYY-MM-DD, compared as strings. */
 export type IsoDate = string;
@@ -170,6 +172,10 @@ export interface Party {
   taxId?: string | undefined;
   email?: string | undefined;
   parentId?: Id | undefined;
+  /** Contact people, addresses and who receives each document type (DOC-25). A party saved by a command always has all three. */
+  contacts?: readonly PartyContact[] | undefined;
+  addresses?: readonly PartyAddress[] | undefined;
+  defaultRecipients?: DefaultRecipients | undefined;
   archived: boolean;
   version: number;
 }
@@ -537,6 +543,15 @@ export interface PostingRequest {
    * exactly the same. Service-only: see `intentHash`.
    */
   response?: PostingResponse | undefined;
+  /**
+   * A person's posting under a key that an AI agent's proposal is waiting on
+   * for something else returns that proposal to the agent, in the same
+   * commit, and goes ahead: the person wins, and the agent proposes again on
+   * what the person left. Without it the key is taken (IDEMPOTENCY_CONFLICT).
+   * Never applies to a person's proposal or to a posting by an agent.
+   * Service-only: see `intentHash`.
+   */
+  returnAgentProposal?: boolean | undefined;
 }
 
 /** A service's answer to a posting, stored with it for replays. */
@@ -736,7 +751,13 @@ export type SetupCommand =
   | { type: "principal.create"; principal: Principal }
   | { type: "principal.setRoles"; principalId: Id; roles: readonly string[] }
   | { type: "party.create"; party: Omit<Party, "version" | "archived"> }
-  | { type: "party.update"; partyId: Id; changes: Partial<Pick<Party, "name" | "roles" | "taxId" | "email" | "parentId" | "archived">> }
+  /**
+   * `expectedVersion` is the party version the editor started from. It is
+   * required when contacts, addresses or default recipients change, because
+   * each is replaced as a whole list: a stale change is refused
+   * (VERSION_STALE) instead of dropping someone else's edit.
+   */
+  | { type: "party.update"; partyId: Id; expectedVersion?: number | undefined; changes: Partial<Pick<Party, "name" | "roles" | "taxId" | "email" | "parentId" | "archived" | "contacts" | "addresses" | "defaultRecipients">> }
   | { type: "item.create"; item: Omit<Item, "version" | "archived"> }
   | { type: "item.update"; itemId: Id; changes: Partial<Omit<Item, "id" | "version">> };
 
@@ -797,7 +818,7 @@ export type CommandErrorCode =
   | "LOCK_HOLDER_APPROVAL_REQUIRED" | "NOT_LOCK_HOLDER" | "REOPEN_REQUEST_STALE" | "PERIOD_NOT_CLOSED" | "REOPEN_REQUEST_EXISTS"
   | "REOPEN_REQUEST_UNKNOWN" | "REOPEN_NOT_WAITING" | "SELF_APPROVAL" | "CALENDAR_INVALID"
   | "PARTY_EXISTS" | "PARTY_UNKNOWN" | "PARTY_INVALID" | "ITEM_EXISTS" | "ITEM_UNKNOWN" | "ITEM_INVALID"
-  | "ID_IN_USE";
+  | "ID_IN_USE" | "VERSION_STALE" | "VERSION_REQUIRED" | PartyDetailErrorCode;
 
 export interface CommandError {
   code: CommandErrorCode;
