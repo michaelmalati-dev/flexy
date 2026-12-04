@@ -1,6 +1,6 @@
 import { ZERO_HASH } from "./canonical";
 import type {
-  Account, AuditEntry, Book, DocumentState, ItemBalance, OpenItem, Settlement, TaxCode, TaxEntry, TaxReturn, BookLayer, Currency, Dimension, DimensionValue, Entity, FiscalCalendar, FiscalPeriod, Id, IsoDate,
+  Account, AuditEntry, Book, DocumentState, ItemBalance, ItemDueDate, OpenItem, Settlement, TaxCode, TaxEntry, TaxReturn, BookLayer, Currency, Dimension, DimensionValue, Entity, FiscalCalendar, FiscalPeriod, Id, IsoDate,
   Item, Organization, Party, PeriodStatus, PostedJournal, PostingRecord, Principal, Proposal, Rate, ReopenRequest, SetupChange,
 } from "./model";
 import type { BalanceRow, ChainHead, CommitPlan, CommitTx, LedgerSetup, LedgerStore } from "./store";
@@ -56,6 +56,8 @@ export class InMemoryLedgerStore implements LedgerStore {
   private readonly itemOpenings = new Map<Id, bigint>();
   private readonly sequences = new Map<string, number>();
   private readonly openItemMap = new Map<Id, OpenItem>();
+  /** Due-date changes per item, oldest first. The item itself keeps the date it was opened with. */
+  private readonly dueDates = new Map<Id, ItemDueDate[]>();
   private readonly audit: AuditEntry[] = [];
   private readonly auditHeads = new Map<string, ChainHead>();
   private commitQueue: Promise<unknown> = Promise.resolve();
@@ -221,13 +223,21 @@ export class InMemoryLedgerStore implements LedgerStore {
     this.sequences.set(k, n);
     return n;
   }
-  openItemById(id: Id): OpenItem | undefined { return this.openItemMap.get(id); }
+  openItemById(id: Id): OpenItem | undefined { const i = this.openItemMap.get(id); return i && this.withDueDate(i); }
+  /** The item as opened, before any change of due date. */
+  openItemAsOpened(id: Id): OpenItem | undefined { return this.openItemMap.get(id); }
+  /** An item's due-date changes, oldest first. */
+  dueDateChanges(itemId: Id): readonly ItemDueDate[] { return this.dueDates.get(itemId) ?? []; }
+  private withDueDate(item: OpenItem): OpenItem {
+    const last = this.dueDates.get(item.id)?.at(-1);
+    return last ? { ...item, dueDate: last.dueDate } : item;
+  }
   itemBalance(id: Id): ItemBalance { return { ...(this.itemTotals.get(id) ?? { tx: 0n, functional: 0n }) }; }
   itemOpening(id: Id): bigint { return this.itemOpenings.get(id) ?? 0n; }
   settlement(id: Id): Settlement | undefined { return this.settlementMap.get(id); }
   isReleased(id: Id): boolean { return this.releasedSet.has(id); }
   allSettlements(): readonly Settlement[] { return this.settlementOrder.map((id) => this.settlementMap.get(id)!); }
-  allOpenItems(): readonly OpenItem[] { return [...this.openItemMap.values()]; }
+  allOpenItems(): readonly OpenItem[] { return [...this.openItemMap.values()].map((i) => this.withDueDate(i)); }
   text(digest: string): { salt: string; body: string } | undefined { return this.texts.get(digest); }
 
   balanceRows(): readonly BalanceRow[] { return [...this.cache.values()]; }
@@ -263,6 +273,7 @@ export class InMemoryLedgerStore implements LedgerStore {
       docStates: new Map<Id, DocumentState>(),
       sequences: new Map<string, number>(),
       openItems: new Map<Id, OpenItem>(),
+      dueDates: [] as ItemDueDate[],
       settlements: [] as Settlement[],
       totals: new Map<Id, ItemBalance>(),
       openings: new Map<Id, bigint>(),
@@ -370,7 +381,12 @@ export class InMemoryLedgerStore implements LedgerStore {
         staged.sequences.set(k, n);
         return n;
       },
-      openItem(id: Id) { return staged.openItems.get(id) ?? store.openItemMap.get(id); },
+      openItem(id: Id) { return staged.openItems.get(id) ?? store.openItemById(id); },
+      setItemDueDate(change: ItemDueDate) {
+        const taken = (c: ItemDueDate) => c.itemId === change.itemId && c.documentVersion === change.documentVersion;
+        if (staged.dueDates.some(taken) || store.dueDateChanges(change.itemId).some(taken)) throw new Error(`Unique violation: due date of ${change.itemId} at version ${change.documentVersion}`);
+        staged.dueDates.push({ ...change });
+      },
       addOpenItem(item: OpenItem) {
         if (this.openItem(item.id)) throw new Error(`Unique violation: open item ${item.id}`);
         staged.openItems.set(item.id, structuredClone(item));
@@ -410,6 +426,7 @@ export class InMemoryLedgerStore implements LedgerStore {
     for (const [k, v] of staged.docStates) this.docStates.set(k, v);
     for (const [k, v] of staged.sequences) this.sequences.set(k, v);
     for (const [k, v] of staged.openItems) this.openItemMap.set(k, v);
+    for (const d of staged.dueDates) this.dueDates.set(d.itemId, [...(this.dueDates.get(d.itemId) ?? []), d]);
     for (const st of staged.settlements) {
       this.settlementMap.set(st.id, st);
       this.settlementOrder.push(st.id);

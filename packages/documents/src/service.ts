@@ -5,7 +5,7 @@
 import {
   hashOf, parseDecimal, pow10, reversalDraft, roundDiv, uuidv7,
   type DraftLine, type Id, type LedgerError, type LedgerSetup, type OpenItem, type Party, type PartyRole,
-  type PostingEngine, type PostingRequest, type PostingResult, type TaxEntry, type TaxEntryDraft,
+  type PostingEngine, type PostingRequest, type PostingResult, type Settlement, type SettlementDraft, type TaxEntry, type TaxEntryDraft,
 } from "@flexy/ledger";
 import {
   DOCUMENT_TYPES,
@@ -15,6 +15,7 @@ import {
 import { expectedStateOf, type DocumentStore, type OpenItemBalance } from "./store";
 import { prepareCorrection, type CorrectionKind } from "./corrections";
 import { reversingEntries, taxLines, untaxedReversals } from "./tax";
+import { undoSettlementPostings } from "./tax-due";
 import { canonicalDecimal, formatMinor, toMinor } from "./payments";
 import { derivedUuid } from "./ids";
 
@@ -202,7 +203,7 @@ export class DocumentService {
     return this.reverse(documentId, version, principalId, "draft", "unapprove");
   }
 
-  /** Approved → voided, for good. Reverses the journal and keeps the number. */
+  /** Approved → voided, for good. Reverses the journal, releases any settlements and keeps the number. */
   async void(documentId: Id, version: number, principalId: Id): Promise<DocumentResult> {
     return this.reverse(documentId, version, principalId, "voided", "void");
   }
@@ -272,12 +273,28 @@ export class DocumentService {
       journals.push(reversalDraft(j));
     }
     taxEntries.push(...untaxedReversals(await this.store.taxEntriesFor(r.id), `${r.id}:${r.eventCount}:${event}`));
+    // Void is final, so it releases every settlement still applied, in this commit (DOC-3). The money
+    // goes back to its own item as a credit with the party, and what each settlement posted (a
+    // currency difference, tax made due) is reversed. Each release is dated as its settlement was.
+    const settlements: SettlementDraft[] = [];
+    if (event === "void") {
+      for (const { item } of await this.store.openItemsFor(documentId)) {
+        for (const st of await this.activeSettlements(item.id)) {
+          settlements.push({
+            id: derivedUuid(`release:${st.id}`), entityId: st.entityId, type: st.type, debitItemId: st.debitItemId, creditItemId: st.creditItemId,
+            amount: -st.amount, functionalAmount: -st.functionalAmount, date: st.date, releasesSettlementId: st.id,
+          });
+          await undoSettlementPostings(this.store, st, st.date, journals, taxEntries, item.id);
+        }
+      }
+    }
     const result = await this.submitEvent(r, {
       mode: "post", key: `doc:${documentId}:${r.eventCount}:${event}`, keyScope: "natural", principalId,
       intentHash: eventIntent(event, documentId, version, principalId),
       source: { type: `document.${r.kind}.${r.direction}`, id: documentId, version },
       module: r.kind === "cash" || r.kind === "transfer" ? "bank" : r.direction === "sales" ? "receivables" : "payables",
-      journals, taxEntries,
+      journals, settlements, taxEntries,
+      // The document's own journals come first; the rest undo what its settlements posted.
       documentEvent: { documentId, expect: { status: "approved", version, eventCount: r.eventCount }, status: to },
     });
     return this.afterPosting(documentId, result, (n) => n);
@@ -306,11 +323,16 @@ export class DocumentService {
   /** Whether any item the document opened still has a settlement that hasn't been released. */
   private async hasActiveSettlement(documentId: Id): Promise<boolean> {
     for (const { item } of await this.store.openItemsFor(documentId)) {
-      const all = await this.store.settlementsFor(item.id);
-      const released = new Set(all.flatMap((x) => (x.releasesSettlementId ? [x.releasesSettlementId] : [])));
-      if (all.some((x) => !x.releasesSettlementId && !released.has(x.id))) return true;
+      if ((await this.activeSettlements(item.id)).length) return true;
     }
     return false;
+  }
+
+  /** The settlements on an item that haven't been released, oldest first. */
+  private async activeSettlements(itemId: Id): Promise<Settlement[]> {
+    const all = await this.store.settlementsFor(itemId);
+    const released = new Set(all.flatMap((x) => (x.releasesSettlementId ? [x.releasesSettlementId] : [])));
+    return all.filter((x) => !x.releasesSettlementId && !released.has(x.id));
   }
 
   /** @internal */
