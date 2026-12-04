@@ -257,3 +257,62 @@ describe("a correction never leaves home-currency value on a closed item (review
     tiesOut(w);
   });
 });
+
+describe("a currency difference on the other item, and a backdated document (round 2 of #72)", () => {
+  /** A EUR document in the UK entity, approved; `fix` corrects it. */
+  async function eurDoc(w: World, kind: "invoice" | "credit_note", date: string, price: string) {
+    const req = (unitPrice: string, extra: { documentDate?: string; accountId?: string } = {}) => ({
+      header: { entityId: UK, partyId: ACME, documentDate: extra.documentDate ?? date, currency: "EUR" },
+      lines: [{ accountId: extra.accountId ?? A.software, description: "Work", quantity: "1", unitPrice }],
+    });
+    const d = saved(await w.draft(kind, "sales", req(price)));
+    saved(await w.service.approve(d.documentId, 1, MICHAEL));
+    let version = 1;
+    const fix = (unitPrice: string, extra: { documentDate?: string; accountId?: string } = {}) =>
+      w.service.correct({ documentId: d.documentId, expectedVersion: version++, kind, direction: "sales", principalId: MICHAEL, ...req(unitPrice, extra) });
+    return { item: (await w.docs.openItemsFor(d.documentId))[0]!.item.id, fix };
+  }
+
+  // A credit note of Dec 16 (0.8333) applied to an invoice of Dec 3 (0.8350): the 0.17 difference sits on the invoice.
+  for (const [change, price, extra, invoice, credit] of [
+    ["up", "110.00", {}, { tx: 90000n, functional: 75150n }, { tx: -1000n, functional: -833n }],
+    ["down", "90.00", {}, { tx: 91000n, functional: 75985n }, { tx: 0n, functional: 0n }],
+    ["date", "100.00", { documentDate: "2026-12-17" }, { tx: 90000n, functional: 75150n }, { tx: 0n, functional: 0n }],
+    ["coding", "100.00", { accountId: A.sales }, { tx: 90000n, functional: 75150n }, { tx: 0n, functional: 0n }],
+  ] as const) {
+    it(`an applied EUR credit note corrected (${change}): both items end at their own rates`, async () => {
+      const w = await world();
+      const inv = await eurDoc(w, "invoice", "2026-12-03", "1000.00");
+      const cn = await eurDoc(w, "credit_note", "2026-12-16", "100.00");
+      posted(await w.payments.apply({ key: "a", principalId: MICHAEL, targetItemId: inv.item, sourceItemId: cn.item, amount: "100.00", date: "2026-12-16", type: "credit_note" }));
+      // The coding change follows a rate added for the credit note's day, so its replacement converts to another value.
+      if (change === "coding") expect((await w.cmd({ type: "rate.add", rate: { from: "EUR", to: "GBP", date: "2026-12-16", type: "daily", rate: "0.8380", source: "test" } })).status).toBe("done");
+      saved(await cn.fix(price, extra));
+      expect([w.store.itemBalance(inv.item), w.store.itemBalance(cn.item)]).toEqual([invoice, credit]);
+      tiesOut(w);
+    });
+  }
+
+  it("a receipt applied as the target, then the invoice's amount corrected", async () => {
+    const w = await world();
+    const inv = await eurDoc(w, "invoice", "2026-12-03", "1000.00");
+    const r = posted(await w.payments.record({ key: "r", principalId: MICHAEL, entityId: UK, partyId: ACME, role: "customer", direction: "in", date: "2026-12-16", currency: "EUR", amount: "1000.00", via: { accountId: A.eurBank } }));
+    posted(await w.payments.apply({ key: "a", principalId: MICHAEL, targetItemId: r.itemIds[0]!, sourceItemId: inv.item, amount: "1000.00", date: "2026-12-16" }));
+    saved(await inv.fix("1100.00"));
+    expect([w.store.itemBalance(inv.item), w.store.itemBalance(r.itemIds[0]!)]).toEqual([{ tx: 10000n, functional: 8350n }, { tx: 0n, functional: 0n }]);
+    tiesOut(w);
+  });
+
+  for (const second of ["amount", "date"] as const) {
+    it(`a backdated invoice paid in between, then its ${second} corrected: the settlement isn't dated before the invoice's item`, async () => {
+      const w = await world();
+      const inv = await eurDoc(w, "invoice", "2026-12-10", "1000.00");
+      saved(await inv.fix("1000.00", { documentDate: "2026-12-03" })); // the item keeps Dec 10
+      const r = posted(await w.payments.record({ key: "r", principalId: MICHAEL, entityId: UK, partyId: ACME, role: "customer", direction: "in", date: "2026-12-05", currency: "EUR", amount: "400.00", via: { accountId: A.eurBank } }));
+      posted(await w.payments.apply({ key: "a", principalId: MICHAEL, targetItemId: inv.item, sourceItemId: r.itemIds[0]!, amount: "400.00", date: "2026-12-05" }));
+      saved(await (second === "amount" ? inv.fix("1100.00", { documentDate: "2026-12-03" }) : inv.fix("1000.00", { documentDate: "2026-12-04" })));
+      expect(w.store.itemBalance(inv.item).tx).toBe(second === "amount" ? 70000n : 60000n);
+      tiesOut(w);
+    });
+  }
+});
