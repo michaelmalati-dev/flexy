@@ -8,7 +8,7 @@ import { describe, expect, it } from "vitest";
 import { checkInvariants, type SetupCommand } from "@flexy/ledger";
 import { DocumentService, PaymentService, TaxReturnService, type DocumentResult, type MoneyResult } from "../src";
 import { A, MICHAEL, US } from "../../ledger/test/fixtures";
-import { ACME, FEES, FX, PAPERCO, RECEIPTS_TRANSIT, TRANSIT, world } from "./world";
+import { ACME, FEES, PAPERCO, RECEIPTS_TRANSIT, TRANSIT, world } from "./world";
 import { RacyStore } from "./racy";
 
 const show = (x: unknown) => JSON.stringify(x, (_, v) => (typeof v === "bigint" ? String(v) : v));
@@ -18,8 +18,8 @@ function posted(r: MoneyResult): Extract<MoneyResult, { status: "posted" }> { if
 async function racy() {
   const w = await world();
   const docs = new RacyStore(w.store);
-  const service = new DocumentService(docs, w.engine, { now: () => "2026-12-03T20:00:00.000Z", realizedFxAccountId: FX });
-  const payments = new PaymentService(docs, w.engine, { realizedFxAccountId: FX });
+  const service = new DocumentService(docs, w.engine, { now: () => "2026-12-03T20:00:00.000Z" });
+  const payments = new PaymentService(docs, w.engine);
   /** Runs `call` twice; the first run commits just before the second one's next `read`. */
   async function twins<T>(read: "openItems" | "loadDocument" | "loadTaxReturn", call: () => Promise<T>): Promise<[T, T]> {
     let first: T | undefined;

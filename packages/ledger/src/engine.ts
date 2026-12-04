@@ -6,11 +6,12 @@
 // document event rules of step 2 arrive with M2, routing rules with M3.
 
 import { canonicalJson, hashOf, randomSalt, sha256Hex, uuidv7 } from "./canonical";
+import { auditHash } from "./commands";
 import type {
-  DraftJournal, DraftLine, Id, ItemBalance, JournalType, LedgerError, ErrorCode, OpenItem, SettlementDraft, TaxEntryDraft, PostedJournal, PostedLine, PostingRequest,
-  PostingResult, Principal, Proposal, Rate, Snapshot, SnapshotJournal, SnapshotLine,
+  AuditEntry, DraftJournal, DraftLine, Id, ItemBalance, JournalType, LedgerError, ErrorCode, OpenItem, SettlementDraft, TaxEntryDraft, PostedJournal, PostedLine, PostingRequest,
+  PostingResult, Principal, Proposal, Rate, Snapshot, SnapshotJournal, SnapshotLine, TaxReturnEvent,
 } from "./model";
-import { abs, convert, normalizeDecimal, rateProblem, roundDiv, sum } from "./money";
+import { AMOUNT_MAX, QUANTITY_MAX_SCALE, RATE_MAX_SCALE, abs, convert, isFraction, normalizeDecimal, parseDecimal, pow10, rateProblem, roundDiv, sum, withinAmountCap } from "./money";
 import { dimensionSetId, isActiveOn } from "./setup";
 import type { CommitPlan, CommitTx, LedgerSetup, LedgerStore } from "./store";
 
@@ -27,6 +28,8 @@ export const BALANCE_LOAD_SOURCES: Readonly<Partial<Record<JournalType, string>>
 export const BALANCE_LOAD_ROLES: readonly string[] = ["admin", "import_balances"];
 /** Who may release a proposal. Permission keys replace role strings in M3 (CTL-1). */
 export const APPROVAL_ROLES: readonly string[] = ["approve_journals", "admin"];
+/** A source version is kept in an integer column (LED-9). */
+const SOURCE_VERSION_MAX = 2 ** 31 - 1;
 
 export interface EngineOptions {
   /** Injectable clock for tests. Returns an ISO timestamp in UTC. */
@@ -35,13 +38,21 @@ export interface EngineOptions {
 
 /** What validation needs beyond setup: the journals a request reverses. */
 interface ReversalFacts {
-  get(journalId: Id): { exists: boolean; reversed: boolean; original?: PostedJournal | undefined; migrationRoot?: boolean | undefined } | undefined;
+  get(journalId: Id): ReversalFact | undefined;
+}
+
+interface ReversalFact {
+  exists: boolean;
+  reversed: boolean;
+  original?: PostedJournal | undefined;
 }
 
 /** What validation needs to know about the request beyond its journals. */
 interface RequestFacts {
   /** The request's settlements: each settlement journal belongs to exactly one. */
   settlements: readonly SettlementDraft[];
+  taxEntries: readonly TaxEntryDraft[];
+  taxReturn?: TaxReturnEvent | undefined;
 }
 
 export class PostingEngine {
@@ -58,10 +69,14 @@ export class PostingEngine {
     const principal = setup.principal(request.principalId);
     if (!principal) return refused({ code: "PRINCIPAL_UNKNOWN", message: "Unknown principal" });
     const keyScope = scopeOf(request);
-    const requestHash = requestHashOf(request);
+    const requestHash = requestHashOf(request, setup);
 
+    // A person's request may outrank an AI agent's waiting proposal under the same key (see
+    // `returnAgentProposal`). Each replay check judges the proposal it reads itself, so a proposal
+    // that lands between two reads is judged too.
+    const outranked = (p: Proposal) => request.mode === "post" && outranks(request, requestHash, principal, p, (id) => setup.principal(id));
     if (request.mode !== "validate") {
-      const replay = await this.replay(keyScope, request.key, requestHash);
+      const replay = await this.replay(keyScope, request.key, requestHash, outranked);
       if (replay) return replay;
     }
 
@@ -77,10 +92,11 @@ export class PostingEngine {
 
     // ---- 6. Authorize ----------------------------------------------------
     errors.push(...authorize(principal));
-    if (errors.length > 0) return (await this.replayBeforeRefusal(request, keyScope, requestHash)) ?? { status: "refused", errors };
+    // A request that outranks a waiting proposal is told its own errors, not that the key is taken.
+    if (errors.length > 0) return (await this.replayBeforeRefusal(request, keyScope, requestHash, outranked)) ?? { status: "refused", errors };
 
     if (request.token !== undefined && request.token !== token) {
-      return (await this.replayBeforeRefusal(request, keyScope, requestHash))
+      return (await this.replayBeforeRefusal(request, keyScope, requestHash, outranked))
         ?? refused({ code: "SNAPSHOT_STALE", message: "The ledger or setup changed since this was validated; validate again" });
     }
     if (request.mode === "validate") return { status: "valid", snapshot, token };
@@ -100,10 +116,8 @@ export class PostingEngine {
           tx.saveProposal(proposal);
         });
       } catch (e) {
-        if (isUniqueViolation(e)) {
-          const replay = await this.replay(keyScope, request.key, requestHash);
-          if (replay) return replay;
-        }
+        const answer = await this.afterUniqueViolation(e, keyScope, request.key, requestHash);
+        if (answer) return answer;
         throw e;
       }
       return { status: "proposed", proposalId: proposal.id, token, replay: false };
@@ -184,7 +198,8 @@ export class PostingEngine {
 
   // =========================================================================
 
-  private async replay(keyScope: string, key: string, requestHash: string): Promise<PostingResult | undefined> {
+  /** `outranked`: a waiting proposal this request may return instead (see `returnAgentProposal`), so it doesn't answer. */
+  private async replay(keyScope: string, key: string, requestHash: string, outranked?: (p: Proposal) => boolean): Promise<PostingResult | undefined> {
     const posted = await this.store.loadPosting(keyScope, key);
     if (posted) {
       if (posted.requestHash !== requestHash) {
@@ -193,7 +208,7 @@ export class PostingEngine {
       return { status: "posted", postingId: posted.id, journalIds: posted.journalIds, token: "", replay: true, response: posted.response };
     }
     const proposal = await this.store.loadProposalByKey(keyScope, key);
-    if (proposal) {
+    if (proposal && !outranked?.(proposal)) {
       if (proposal.requestHash !== requestHash) {
         return refused({ code: "IDEMPOTENCY_CONFLICT", message: "This request key was used for different content" });
       }
@@ -216,34 +231,41 @@ export class PostingEngine {
    * 1, so validation saw its effects (an original already reversed, an item
    * already settled). The retry gets the twin's result, not a refusal (LED-12).
    */
-  private async replayBeforeRefusal(request: PostingRequest, keyScope: string, requestHash: string): Promise<PostingResult | undefined> {
+  private async replayBeforeRefusal(
+    request: PostingRequest, keyScope: string, requestHash: string, outranked?: (p: Proposal) => boolean,
+  ): Promise<PostingResult | undefined> {
     if (request.mode === "validate") return undefined;
-    return this.replay(keyScope, request.key, requestHash);
+    return this.replay(keyScope, request.key, requestHash, outranked);
   }
 
   private async reversalFacts(snapshot: Snapshot): Promise<ReversalFacts> {
-    const facts = new Map<Id, { exists: boolean; reversed: boolean; original?: PostedJournal | undefined; migrationRoot?: boolean | undefined }>();
+    const facts = new Map<Id, ReversalFact>();
     for (const j of snapshot.journals) {
       if (!j.reversesJournalId || facts.has(j.reversesJournalId)) continue;
       const target = await this.store.loadJournal(j.reversesJournalId);
-      // Walk a chain of reversals up to the journal it started from.
-      let root = target;
-      for (let hops = 0; root?.type === "reversal" && root.reversesJournalId && hops < 64; hops++) root = await this.store.loadJournal(root.reversesJournalId);
       facts.set(j.reversesJournalId, {
         exists: target !== undefined,
         reversed: target ? await this.store.loadIsReversed(target.id) : false,
         original: target,
-        migrationRoot: root?.type === "migration",
       });
     }
     return facts;
   }
 
-  /** Step 8: the only code that writes journals. One transaction. */
+  /**
+   * Step 8: the only code that writes journals. One transaction.
+   *
+   * A posting that may return an AI agent's proposal (`returnAgentProposal`)
+   * logs the return in the organization's audit chain. It locks that chain
+   * only when a proposal holds its key as the commit starts; if one lands
+   * after that, the commit runs once more with the chain locked (`logReturn`).
+   */
   private async commit(
     request: PostingRequest, snapshot: Snapshot, token: string, keyScope: string, requestHash: string,
-    postedBy: Id, approvedBy: Id[], proposal?: Proposal,
+    postedBy: Id, approvedBy: Id[], proposal?: Proposal, logReturn?: boolean,
   ): Promise<PostingResult> {
+    const mayReturn = !proposal && request.returnAgentProposal === true;
+    const lockAudit = mayReturn && (logReturn ?? (await this.store.loadProposalByKey(keyScope, request.key)) !== undefined);
     const ev = request.documentEvent;
     const settlements = request.settlements ?? [];
     const newItems = [...(ev?.openItems ?? []), ...(request.openItems ?? [])];
@@ -256,10 +278,14 @@ export class PostingEngine {
       openItemIds: [...new Set([
         ...snapshot.journals.flatMap((j) => j.lines.flatMap((l) => (l.subledgerRecordId ? [l.subledgerRecordId] : []))),
         ...settlements.flatMap((x) => [x.debitItemId, x.creditItemId]),
+        ...(ev?.dueDates ?? []).map((d) => d.itemId),
       ])].sort(),
-      settlementIds: settlements.flatMap((x) => (x.releasesSettlementId ? [x.releasesSettlementId] : [])),
+      // Each settlement's own ID too: the commit checks it isn't already taken.
+      settlementIds: [...new Set(settlements.flatMap((x) => (x.releasesSettlementId ? [x.id, x.releasesSettlementId] : [x.id])))],
+      depositItemIds: [...new Set(settlements.flatMap((x) => (x.type === "deposit" && x.differenceJournal !== undefined ? [x.debitItemId, x.creditItemId] : [])))].sort(),
       taxEntryIds: request.taxReturn?.action === "file" ? [...request.taxReturn.taxReturn.entryIds, ...(request.taxReturn.taxReturn.reportedEntryIds ?? [])] : [],
       taxReturnIds: request.taxReturn ? [request.taxReturn.action === "file" ? request.taxReturn.taxReturn.id : request.taxReturn.returnId] : [],
+      ...(lockAudit ? { auditScopes: [null], commandKey: returnKeyOf(keyScope, request.key) } : {}),
     };
     // A return locks its entity's tax, so it takes the entity's chain lock even when nothing posts.
     if (request.taxReturn?.action === "file" && !plan.entityIds.includes(request.taxReturn.taxReturn.entityId)) {
@@ -271,10 +297,23 @@ export class PostingEngine {
         const existing = tx.findPosting(keyScope, request.key);
         if (existing) {
           if (existing.requestHash !== requestHash) {
-            return refused({ code: "IDEMPOTENCY_CONFLICT", message: "This request key was used for different content" });
+            // Under a released proposal's key, only the posting that returned it can differ.
+            return refused(proposal
+              ? { code: "PROPOSAL_NOT_WAITING", message: "This proposal is no longer waiting: a person posted in its place, and it went back to its proposer" }
+              : { code: "IDEMPOTENCY_CONFLICT", message: "This request key was used for different content" });
           }
           return { status: "posted", postingId: existing.id, journalIds: existing.journalIds, token, replay: true, response: existing.response } as const;
         }
+        // One key names one outcome (LED-12): a live proposal under this key,
+        // other than the one being released, holds it. The catch below
+        // answers with that proposal, or a conflict if its content differs.
+        // The one exception: an AI agent's proposal waiting under this key for
+        // something else goes back to the agent, because the person wins.
+        const held = tx.findProposalByKey(keyScope, request.key);
+        const poster = tx.principal(postedBy);
+        const returned = !proposal && held && poster && outranks(request, requestHash, poster, held, (id) => tx.principal(id)) ? held : undefined;
+        if (held && held.id !== proposal?.id && !returned) throw new Error("Unique violation: request key");
+        if (returned && !lockAudit) throw new ReturnNotLogged();
 
         // Repeat every state-dependent check under the locks.
         const recheck = recheckUnderLock(tx, snapshot, postedBy);
@@ -285,6 +324,12 @@ export class PostingEngine {
         if (ev && (!doc || doc.status !== ev.expect.status || doc.version !== ev.expect.version || doc.eventCount !== ev.expect.eventCount
           || (ev.version && ev.version.number !== doc.version + 1))) {
           recheck.push({ code: "DOCUMENT_STALE", message: "The document changed while this was being posted; open it again" });
+        }
+        // A due date changes only on an item of this document, together with the version that says so.
+        for (const d of ev?.dueDates ?? []) {
+          if (!ev?.version || tx.openItem(d.itemId)?.documentId !== ev.documentId) {
+            recheck.push({ code: "SUBLEDGER_RECORD_MISSING", message: "A due date changes only on an item of this document, with a new version" });
+          }
         }
         // Every control line names a record of the subledger that owns the account (invariant 10).
         const opened = new Map(newItems.map((i) => [i.id, i]));
@@ -297,8 +342,10 @@ export class PostingEngine {
             recheck.push({ code: "SUBLEDGER_MISMATCH", message: "The line's item belongs to another control account or entity", journal: ji, line: l.lineNo });
           }
         }));
+        recheck.push(...checkOwnedJournalReversals(tx, snapshot, settlements));
         recheck.push(...checkSettlements(tx, snapshot, settlements, opened));
         recheck.push(...checkSettlementValues(tx, snapshot, settlements, opened));
+        recheck.push(...checkDifferenceAccounts(tx, snapshot, settlements, opened, ev));
         recheck.push(...checkItemsPastZero(tx, snapshot, settlements, opened));
         recheck.push(...checkTaxEntries(snapshot, request.taxEntries ?? []));
         const tr = request.taxReturn;
@@ -352,6 +399,11 @@ export class PostingEngine {
         if (proposal) {
           tx.saveProposal({ ...proposal, status: "posted", approvedBy: [...proposal.approvedBy, ...approvedBy] });
         }
+        // Returned in the same commit as the posting that replaces it, which frees its key, and logged.
+        if (returned) {
+          tx.saveProposal({ ...returned, status: "returned" });
+          tx.appendAudit(returnEntry(tx, returned, keyScope, request.key, requestHash, postedBy, postingId, recordedAt));
+        }
         // Open items go in before the settlements that pair them.
         for (const item of newItems) tx.addOpenItem(item);
         // The journals are appended above, so item balances already include their lines.
@@ -371,20 +423,44 @@ export class PostingEngine {
         if (ev && doc) {
           number = doc.number ?? (ev.number ? `${ev.number.prefix}-${String(tx.allocateNumber(doc.entityId, ev.number.key)).padStart(6, "0")}` : undefined);
           if (ev.version) tx.saveDocumentVersion(doc.id, ev.version.number, ev.version.payload);
-          const own = ev.documentJournals ? ev.documentJournals.map((i) => journalIds[i]!).filter(Boolean) : journalIds;
+          for (const d of ev.dueDates ?? []) {
+            if (ev.version) tx.setItemDueDate({ itemId: d.itemId, dueDate: d.dueDate, documentVersion: ev.version.number, postingId, recordedAt });
+          }
+          const own = ev.keepJournals ? doc.journalIds : ev.documentJournals ? ev.documentJournals.map((i) => journalIds[i]!).filter(Boolean) : journalIds;
           tx.setDocumentState({ ...doc, status: ev.status, number, journalIds: own, eventCount: doc.eventCount + 1, version: ev.version?.number ?? doc.version });
         }
         return { status: "posted", postingId, journalIds, token, replay: false, number, response: request.response } as const;
       });
     } catch (e) {
-      // A concurrent request with the same key, or a second reversal, lost the race.
-      if (isUniqueViolation(e)) {
-        const replay = await this.replay(keyScope, request.key, requestHash);
-        if (replay) return replay;
-        return refused({ code: "JOURNAL_ALREADY_REVERSED", message: (e as Error).message });
+      if (e instanceof ReturnNotLogged && !lockAudit) {
+        return this.commit(request, snapshot, token, keyScope, requestHash, postedBy, approvedBy, proposal, true);
       }
+      const answer = await this.afterUniqueViolation(e, keyScope, request.key, requestHash);
+      if (answer) return answer;
+      const tooLarge = outOfRange(e);
+      if (tooLarge) return refused(tooLarge);
       throw e;
     }
+  }
+
+  /**
+   * What a store's "Unique violation" becomes (LED-12). Only a violation of
+   * the request key is answered with a replay: the same key lost a race, so
+   * it gets the winner's answer. Any other duplicate is refused by what was
+   * duplicated, on a direct post and on a release alike; a replay there would
+   * answer a release with its own waiting proposal. A violation the engine
+   * has no name for isn't a duplicate the caller sent: it is returned as
+   * undefined so the caller rethrows it.
+   */
+  private async afterUniqueViolation(e: unknown, keyScope: string, key: string, requestHash: string): Promise<PostingResult | undefined> {
+    if (!isUniqueViolation(e)) return undefined;
+    const what = (e as Error).message.replace(/^Unique violation:?\s*/, "");
+    if (what.startsWith("request key")) {
+      return (await this.replay(keyScope, key, requestHash))
+        ?? refused({ code: "DUPLICATE_RECORD", message: "This request key was in use while this was being posted; send the request again" });
+    }
+    const error = duplicateError(what);
+    return error ? refused(error) : undefined;
   }
 }
 
@@ -400,6 +476,7 @@ function buildSnapshot(s: LedgerSetup, request: PostingRequest): { snapshot: Sna
   const setupVersions: Record<string, number> = {};
 
   const journals = request.journals.map((draft, ji): SnapshotJournal => {
+    const conversions: LineConversions = new Map();
     const at = (e: Omit<LedgerError, "journal">) => errors.push({ ...e, journal: ji });
     const entity = s.entity(draft.entityId);
     const type = draft.type ?? (draft.reversesJournalId ? "reversal" : "standard");
@@ -441,6 +518,9 @@ function buildSnapshot(s: LedgerSetup, request: PostingRequest): { snapshot: Sna
       let reportingRate: Rate | undefined;
       let functionalAmount: bigint;
       let reportingAmount: bigint;
+      // How the amounts were converted, if they were: the rounding line needs it (addRoundingLine).
+      let toFunctional: ExactRate | undefined;
+      let reportingConverted = false;
       const differenceOnly = type === "settlement" && line.amount === 0n && line.functionalAmount !== undefined && line.reportingAmount === undefined;
       if ((line.functionalAmount !== undefined || line.reportingAmount !== undefined) && !STATED_AMOUNT_TYPES.includes(type) && !differenceOnly) {
         lat({ code: "STATED_AMOUNT_NOT_ALLOWED", message: "Only opening, migration and reversal journals may state converted amounts, and settlement journals on lines with no transaction amount" });
@@ -458,12 +538,14 @@ function buildSnapshot(s: LedgerSetup, request: PostingRequest): { snapshot: Sna
       } else if (line.rate !== undefined && txCurrency !== functionalCurrency) {
         functionalRate = { from: txCurrency, to: functionalCurrency, date: draft.effectiveDate, type: "contract", rate: normalizeDecimal(line.rate), source: "transaction" };
         functionalAmount = convert(line.amount, txScale, functionalRate.rate, functionalScale);
+        toFunctional = exactRate(functionalRate.rate, txScale);
       } else if (txCurrency === functionalCurrency) {
         functionalAmount = rescale(line.amount, txScale, functionalScale);
       } else {
         functionalRate = s.rate(txCurrency, functionalCurrency, draft.effectiveDate);
         if (!functionalRate) lat({ code: "RATE_MISSING", message: `No ${txCurrency}→${functionalCurrency} rate on or before ${draft.effectiveDate}`, field: "currency" });
         functionalAmount = functionalRate ? convert(line.amount, txScale, functionalRate.rate, functionalScale) : 0n;
+        if (functionalRate) toFunctional = exactRate(functionalRate.rate, txScale);
       }
       if (line.reportingAmount !== undefined) {
         reportingAmount = line.reportingAmount;
@@ -473,6 +555,7 @@ function buildSnapshot(s: LedgerSetup, request: PostingRequest): { snapshot: Sna
         reportingRate = s.rate(functionalCurrency, reportingCurrency, draft.effectiveDate);
         if (!reportingRate) lat({ code: "RATE_MISSING", message: `No ${functionalCurrency}→${reportingCurrency} rate on or before ${draft.effectiveDate}`, field: "currency" });
         reportingAmount = reportingRate ? convert(functionalAmount, functionalScale, reportingRate.rate, reportingScale) : 0n;
+        reportingConverted = reportingRate !== undefined;
       } else if (reportingCurrency === functionalCurrency) {
         reportingAmount = rescale(functionalAmount, functionalScale, reportingScale);
         reportingRate = functionalRate;
@@ -482,6 +565,7 @@ function buildSnapshot(s: LedgerSetup, request: PostingRequest): { snapshot: Sna
         reportingRate = s.rate(txCurrency, reportingCurrency, draft.effectiveDate);
         if (!reportingRate) lat({ code: "RATE_MISSING", message: `No ${txCurrency}→${reportingCurrency} rate on or before ${draft.effectiveDate}`, field: "currency" });
         reportingAmount = reportingRate ? convert(line.amount, txScale, reportingRate.rate, reportingScale) : 0n;
+        reportingConverted = reportingRate !== undefined;
       }
 
       // A stated amount in a currency the line already has is that amount:
@@ -505,7 +589,7 @@ function buildSnapshot(s: LedgerSetup, request: PostingRequest): { snapshot: Sna
         const v = s.dimensionValue(valueId);
         if (v) setupVersions[`dimensionValue:${v.id}`] = v.version;
       }
-      return {
+      const snapshotLine: SnapshotLine = {
         lineNo: li + 1,
         accountId: line.accountId,
         dimensionSetId: dimensionSetId(dimensions),
@@ -528,6 +612,8 @@ function buildSnapshot(s: LedgerSetup, request: PostingRequest): { snapshot: Sna
         subledgerKind: line.subledgerRecordId ? account?.controlSubledger : undefined,
         subledgerRecordId: line.subledgerRecordId,
       };
+      conversions.set(snapshotLine, { toFunctional, reportingConverted });
+      return snapshotLine;
     });
 
     const journal: SnapshotJournal = {
@@ -539,20 +625,31 @@ function buildSnapshot(s: LedgerSetup, request: PostingRequest): { snapshot: Sna
     // included, so it balances exactly as the original did (or is refused).
     if (entity && errors.length === 0 && type !== "reversal") {
       addBalancingLines(s, journal, (e) => at(e));
-      addRoundingLine(s, journal, entity.roundingAccountId, (e) => at(e));
+      addRoundingLine(s, journal, conversions, entity.roundingAccountId, (e) => at(e));
     }
     return journal;
   });
 
   return {
-    snapshot: { source: request.source, module, correctionId: request.correctionId, journals, setupVersions },
+    snapshot: {
+      source: request.source, module, ...(request.otherModules?.length ? { otherModules: [...request.otherModules] } : {}),
+      correctionId: request.correctionId, journals, setupVersions,
+    },
     errors,
   };
 }
 
-/** Step 4: each value of a balancing dimension sums to zero (ENT-4). */
+/**
+ * Step 4: each value of a balancing dimension sums to zero (ENT-4).
+ *
+ * Due-to/due-from lines only move value between the funds of a journal that
+ * already balances as a whole. They never make up a difference: a journal
+ * that is out overall gets no balancing lines and is refused at step 5, or
+ * goes to the rounding step if the difference is rounding.
+ */
 function addBalancingLines(s: LedgerSetup, j: SnapshotJournal, err: (e: Omit<LedgerError, "journal">) => void): void {
   if (j.type === "migration") return; // the importer reports imbalance instead
+  if (sum(j.lines.map((l) => l.functionalAmount)) !== 0n || sum(j.lines.map((l) => l.reportingAmount)) !== 0n) return;
   for (const dim of s.dimensions()) {
     if (!dim.balancing || !dim.balancingFrom || j.effectiveDate < dim.balancingFrom) continue;
     const fn = new Map<Id, bigint>();
@@ -585,23 +682,111 @@ function addBalancingLines(s: LedgerSetup, j: SnapshotJournal, err: (e: Omit<Led
   }
 }
 
+/** A rate as an exact fraction: one minor unit of the source is digits / 10^exp major units of the target. */
+interface ExactRate {
+  digits: bigint;
+  exp: number;
+}
+/** How the engine converted each drafted line. Engine lines aren't in the map. */
+type LineConversions = Map<SnapshotLine, { toFunctional: ExactRate | undefined; reportingConverted: boolean }>;
+
+function exactRate(rate: string, fromScale: number): ExactRate {
+  const { digits, scale } = parseDecimal(rate);
+  return { digits, exp: fromScale + scale };
+}
+
 /**
- * Step 4: one rounding line for a conversion residual of at most half a
- * minor unit per line, the most rounding alone can produce (LED-9).
+ * Whether the journal balances in home currency once rounding is set aside
+ * (LED-9). Worked in exact fractions, never by converting again.
+ *
+ * Each converted line has an exact home value: its amount times its rate,
+ * unrounded. The other lines (home-currency lines, and stated home amounts)
+ * are exact as they stand.
+ *   - With a home-currency amount in the journal, that amount must be the
+ *     converted lines' exact total, rounded once. One minor unit either way
+ *     is a real difference.
+ *   - With none (two foreign currencies facing each other), the exact total
+ *     must be within half a minor unit of one of the currencies involved:
+ *     one side was worked out from the other and rounded to its own unit.
+ *   - Where the lines already sum to zero as converted, the home-currency
+ *     amount may instead be the sum of the line conversions, but only where
+ *     it faces foreign value: a converted currency that doesn't net to zero.
+ *     Foreign lines that net to zero are worth nothing, so their rounding
+ *     can't make up a difference in the home-currency lines.
+ * Zero lines and unconverted lines give no allowance.
  */
-function addRoundingLine(s: LedgerSetup, j: SnapshotJournal, roundingAccountId: Id, err: (e: Omit<LedgerError, "journal">) => void): void {
+function balancesBeforeRounding(j: SnapshotJournal, conversions: LineConversions, sumsToZero: boolean): boolean {
+  let stated = 0n;
+  // Converted lines, grouped by currency and rate: each group's net amount and the exact home value of one of its minor units.
+  const groups = new Map<string, { net: bigint; rate: ExactRate }>();
+  for (const l of j.lines) {
+    const rate = conversions.get(l)?.toFunctional;
+    if (!rate) { stated += l.functionalAmount; continue; }
+    const key = `${l.txCurrency}@${rate.digits}/${rate.exp}`;
+    const g = groups.get(key);
+    if (g) g.net += l.txAmount;
+    else groups.set(key, { net: l.txAmount, rate });
+  }
+  // One common denominator: 10^exp major units of home currency.
+  const exp = [...groups.values()].reduce((m, g) => Math.max(m, g.rate.exp), 0);
+  const scale = j.lines[0]?.functionalScale ?? 2;
+  const unit = (g: { rate: ExactRate }) => g.rate.digits * pow10(exp - g.rate.exp) * pow10(scale);
+  const total = sum([...groups.values()].map((g) => g.net * unit(g)));
+  if (sumsToZero && stated !== 0n && [...groups.values()].some((g) => g.net !== 0n)) return true;
+  if (stated !== 0n) return stated + roundDiv(total, pow10(exp)) === 0n;
+  // A group that nets to zero is worth exactly zero, so it wasn't the side that was rounded.
+  const coarsest = [...groups.values()].reduce((m, g) => (g.net !== 0n && unit(g) > m ? unit(g) : m), 0n);
+  return abs(total) * 2n <= coarsest;
+}
+
+/**
+ * Step 4: one rounding line, for rounding only (LED-9). Converting line by
+ * line can leave a journal slightly out in home or reporting currency.
+ *
+ * Home currency. The journal must balance before rounding (see
+ * balancesBeforeRounding), even where its lines already sum to zero as
+ * converted: there, the rounding of some lines can hide a real difference
+ * in others, which would then reach the rounding line as reporting
+ * "rounding". Anything else is a real imbalance, left for step 5 to refuse.
+ *
+ * Reporting currency. Reporting amounts translate a journal that balances
+ * in home currency. Home amounts are already rounded, and the rates to
+ * reporting currency need not agree exactly with the rates to home
+ * currency, so there is no exact reporting total to test. The reporting
+ * residual is held to the spec's bound instead: half a minor unit for each
+ * line converted for either currency.
+ *
+ * Balancing dimensions. From its start date a dimension balances by value
+ * (ENT-4), so the rounding line takes the journal's value when every line
+ * carries the same one. A residual spread over several values needs a
+ * rounding line per value, which isn't built yet (#95): refused by name.
+ * Before the start date the dimension is an ordinary one.
+ */
+function addRoundingLine(s: LedgerSetup, j: SnapshotJournal, conversions: LineConversions, roundingAccountId: Id, err: (e: Omit<LedgerError, "journal">) => void): void {
   const f = sum(j.lines.map((l) => l.functionalAmount));
   const r = sum(j.lines.map((l) => l.reportingAmount));
   if (f === 0n && r === 0n) return;
-  const limit = BigInt(j.lines.length); // |residual| * 2 <= lines
-  if (abs(f) * 2n > limit || abs(r) * 2n > limit) return; // a real imbalance: step 5 refuses it
-  if (s.dimensions().some((d) => d.balancing && j.lines.some((l) => d.id in l.dimensions))) {
-    err({ code: "ROUNDING_WITH_BALANCING_DIMENSION", message: "Rounding per fund value is not built yet (M1 follow-up)" });
-    return;
+  const moved = j.lines.filter((l) => l.txAmount !== 0n || l.functionalAmount !== 0n);
+  const forHome = BigInt(moved.filter((l) => conversions.get(l)?.toFunctional).length);
+  const forEither = BigInt(moved.filter((l) => conversions.get(l)?.toFunctional || conversions.get(l)?.reportingConverted).length);
+  if (!balancesBeforeRounding(j, conversions, f === 0n)) return; // a real imbalance: step 5 refuses it
+  // A backstop: once the test above holds, the residual can't be larger than this.
+  if (abs(f) * 2n > forHome) return;
+  if (j.reportingCurrency === j.functionalCurrency ? r !== f : abs(r) * 2n > forEither) return;
+  const dimensions: Record<Id, Id> = {};
+  for (const d of s.dimensions()) {
+    if (!d.balancing || !d.balancingFrom || j.effectiveDate < d.balancingFrom) continue;
+    // A line with no value is reported at step 5 (DIMENSION_REQUIRED).
+    const values = new Set(j.lines.map((l) => l.dimensions[d.id]).filter((v) => v !== undefined));
+    if (values.size > 1) {
+      err({ code: "ROUNDING_WITH_BALANCING_DIMENSION", message: `Rounding a journal across more than one ${d.code} value isn't built yet` });
+      return;
+    }
+    for (const v of values) dimensions[d.id] = v;
   }
   j.lines.push({
     lineNo: j.lines.length + 1, accountId: roundingAccountId,
-    dimensionSetId: dimensionSetId({}), dimensions: {},
+    dimensionSetId: dimensionSetId(dimensions), dimensions,
     txCurrency: j.functionalCurrency, txScale: j.lines[0]?.functionalScale ?? 2, txAmount: 0n,
     functionalScale: j.lines[0]?.functionalScale ?? 2, functionalAmount: -f,
     reportingScale: j.lines[0]?.reportingScale ?? 2, reportingAmount: -r,
@@ -625,9 +810,9 @@ function validate(s: LedgerSetup, snapshot: Snapshot, principal: Principal, reve
     if (!s.layer(j.layerId)) at({ code: "LAYER_UNKNOWN", message: "Unknown book layer", field: "layerId" });
     if (j.lines.length === 0) at({ code: "JOURNAL_EMPTY", message: "A journal needs at least one line" });
 
-    // Period: the module's own status and the general ledger's (CLS-1).
+    // Period: the module's own status and the general ledger's, and any other module the posting touches (CLS-1).
     if (j.periodId) {
-      for (const module of new Set([j.module, "gl"])) {
+      for (const module of modulesOf(s, snapshot, j)) {
         const status = moduleStatus(s, j.entityId, j.periodId, module, j.layerId);
         if (status === "closed") at({ code: "PERIOD_CLOSED", message: `The ${module} period is closed`, field: "effectiveDate" });
         else if (status === "not_yet_open") at({ code: "PERIOD_NOT_OPEN", message: `The ${module} period is not yet open`, field: "effectiveDate" });
@@ -653,8 +838,10 @@ function validate(s: LedgerSetup, snapshot: Snapshot, principal: Principal, reve
       for (const m of settlementJournalProblems(s, j, ji, request.settlements)) typeRefused(m);
     }
 
-    // A reversal of a migration journal undoes it exactly, fund imbalance included.
-    const fundExempt = j.type === "migration" || (j.type === "reversal" && j.reversesJournalId !== undefined && reversals.get(j.reversesJournalId)?.migrationRoot === true);
+    // Migration journals are exempt by name. So is a reversal: it mirrors a
+    // posted journal exactly (checked below), so it restores the funds to
+    // where they stood before its original, whatever rule is in force now.
+    const fundExempt = j.type === "migration" || j.type === "reversal";
 
     if (j.reversesJournalId) {
       const fact = reversals.get(j.reversesJournalId);
@@ -689,6 +876,14 @@ function validate(s: LedgerSetup, snapshot: Snapshot, principal: Principal, reve
       if (a.statistical) {
         if (l.quantity === undefined) lat({ code: "STATISTICAL_NEEDS_QUANTITY", message: "A statistical account needs a quantity and unit", field: "quantity" });
         if (l.txAmount !== 0n || l.functionalAmount !== 0n) lat({ code: "STATISTICAL_HAS_AMOUNT", message: "A statistical account holds quantities, not money", field: "amount" });
+      }
+      // Every stored amount fits the cap, so sums stay inside 64-bit columns (LED-9).
+      // One error per line, naming the first amount that is too large.
+      const tooLarge = ([["amount", l.txAmount], ["functionalAmount", l.functionalAmount], ["reportingAmount", l.reportingAmount], ["quantity", l.quantity ?? 0n]] as const)
+        .find(([, v]) => !withinAmountCap(v));
+      if (tooLarge) lat({ code: "AMOUNT_TOO_LARGE", message: `An amount or quantity can't be more than ${AMOUNT_MAX} minor units`, field: tooLarge[0] });
+      if (l.quantityScale !== undefined && !(Number.isInteger(l.quantityScale) && l.quantityScale >= 0 && l.quantityScale <= QUANTITY_MAX_SCALE)) {
+        lat({ code: "QUANTITY_INVALID", message: `A quantity has a whole number of decimals, from 0 to ${QUANTITY_MAX_SCALE}`, field: "quantity.scale" });
       }
       if (!s.taxCodeExists(l.taxCode)) lat({ code: "TAX_CODE_UNKNOWN", message: `Unknown tax code ${l.taxCode}`, field: "taxCode" });
 
@@ -727,6 +922,7 @@ function validate(s: LedgerSetup, snapshot: Snapshot, principal: Principal, reve
     }
     if (!fundExempt) {
       for (const d of balancingDims) {
+        if (j.effectiveDate < d.balancingFrom!) continue;
         const byValue = new Map<Id, bigint>();
         for (const l of j.lines) {
           const v = l.dimensions[d.id];
@@ -736,6 +932,31 @@ function validate(s: LedgerSetup, snapshot: Snapshot, principal: Principal, reve
       }
     }
   });
+
+  // Settlements and tax entries are stored in 64-bit columns too.
+  request.settlements.forEach((st, i) => {
+    if (!withinAmountCap(st.amount) || !withinAmountCap(st.functionalAmount)) {
+      errors.push({ code: "AMOUNT_TOO_LARGE", message: `An amount can't be more than ${AMOUNT_MAX} minor units`, field: `settlements.${i}` });
+    }
+  });
+  request.taxEntries.forEach((e, i) => {
+    if (!withinAmountCap(e.base) || !withinAmountCap(e.tax) || !withinAmountCap(e.nonRecoverable ?? 0n)) {
+      errors.push({ code: "AMOUNT_TOO_LARGE", message: `An amount can't be more than ${AMOUNT_MAX} minor units`, field: `taxEntries.${i}` });
+    }
+    // The rate a tax code gave it, held to the same rule as the code's rates.
+    if (e.rate !== undefined && !isFraction(e.rate)) {
+      errors.push({ code: "RATE_INVALID", message: `A tax entry's rate is a decimal fraction with at most ${RATE_MAX_SCALE} decimals, such as 0.0625`, field: `taxEntries.${i}` });
+    }
+  });
+  // The other numbers a posting stores, checked here so that no store meets
+  // one its column can't hold, and every store refuses it alike (LED-9).
+  const version = snapshot.source.version;
+  if (version !== undefined && !(Number.isInteger(version) && version >= 1 && version <= SOURCE_VERSION_MAX)) {
+    errors.push({ code: "SOURCE_INVALID", message: `A source version is a whole number from 1 to ${SOURCE_VERSION_MAX}`, field: "source.version" });
+  }
+  if (request.taxReturn?.action === "file" && !withinAmountCap(request.taxReturn.taxReturn.amountDue)) {
+    errors.push({ code: "AMOUNT_TOO_LARGE", message: `A return's amount due can't be more than ${AMOUNT_MAX} minor units`, field: "taxReturn.amountDue" });
+  }
 
   return errors;
 }
@@ -789,7 +1010,7 @@ function recheckUnderLock(tx: CommitTx, snapshot: Snapshot, principalId: Id): Le
     }
   }
   snapshot.journals.forEach((j, ji) => {
-    for (const module of new Set([j.module, "gl"])) {
+    for (const module of modulesOf(tx, snapshot, j)) {
       const status = moduleStatus(tx, j.entityId, j.periodId, module, j.layerId);
       if (status === "closed" || status === "not_yet_open") {
         errors.push({ code: "PERIOD_CLOSED", message: `The ${module} period closed while posting`, journal: ji });
@@ -809,11 +1030,13 @@ function recheckUnderLock(tx: CommitTx, snapshot: Snapshot, principalId: Id): Le
  * this commit's own lines and earlier settlements in the same request.
  * An item that ends at zero in its own currency must end at zero in home
  * currency too: the currency difference has to post with the settlement.
+ * That last rule holds for every item the commit's lines name, settlements
+ * or not (CLS-11, #64): a line that closes an item at another rate than the
+ * item's own would leave value on the control account with nothing open.
  */
 function checkSettlements(
   tx: CommitTx, snapshot: Snapshot, settlements: readonly SettlementDraft[], opened: ReadonlyMap<Id, OpenItem>,
 ): LedgerError[] {
-  if (settlements.length === 0) return [];
   const errors: LedgerError[] = [];
   const balances = new Map<Id, ItemBalance>();
   const balance = (id: Id): ItemBalance => {
@@ -853,6 +1076,13 @@ function checkSettlements(
         || st.amount !== -orig.amount || st.functionalAmount !== -orig.functionalAmount || st.entityId !== orig.entityId) {
         return bad("SETTLEMENT_RELEASE_INVALID", "A release must undo one settlement exactly, once");
       }
+      // The release reverses what the settlement posted, in the same commit: a bare release would
+      // reopen the item with the currency difference, or the tax made due, still booked (LED-2, CLS-11).
+      // A journal reversed before settlements owned their journals has nothing left to reverse.
+      const missing = ([["currency difference", orig.differenceJournalId], ["tax", orig.taxJournalId]] as const)
+        .filter(([, id]) => id !== undefined && !tx.isReversed(id) && !snapshot.journals.some((j) => j.reversesJournalId === id));
+      for (const [what] of missing) bad("SETTLEMENT_RELEASE_INVALID", `A release reverses the settlement's ${what} journal in the same request`);
+      if (missing.length > 0) return;
     } else {
       if (st.amount <= 0n) return bad("SETTLEMENT_INVALID", "A settlement moves a positive amount");
       if (d.entityId !== st.entityId || c.entityId !== st.entityId) return bad("SETTLEMENT_INVALID", "Both items must belong to the settlement's entity");
@@ -868,11 +1098,45 @@ function checkSettlements(
     balances.set(d.id, { tx: bd.tx - st.amount, functional: bd.functional - st.functionalAmount });
     balances.set(c.id, { tx: bc.tx + st.amount, functional: bc.functional + st.functionalAmount });
   });
+  // A refused settlement didn't move its items, so their end balances would mislead.
+  if (errors.length > 0) return errors;
+  for (const j of snapshot.journals) for (const l of j.lines) if (l.subledgerRecordId && item(l.subledgerRecordId)) balance(l.subledgerRecordId);
   for (const [id, b] of balances) {
     if (b.tx === 0n && b.functional !== 0n) {
-      errors.push({ code: "SETTLEMENT_UNBALANCED", message: `Item ${id} would be settled with ${b.functional} of home-currency value left; post the currency difference`, field: "settlements" });
+      errors.push({ code: "SETTLEMENT_UNBALANCED", message: `Item ${id} would be at zero in its own currency with ${b.functional} of home-currency value left; post the currency difference`, field: "settlements" });
     }
   }
+  return errors;
+}
+
+/**
+ * Under the locks: a journal a settlement owns, as its currency difference
+ * or the tax it made due, is reversed only by the request that releases that
+ * settlement (LED-2, CLS-11). Reversed on its own, the item would stay
+ * settled while its home-currency value came back. Once released, those
+ * reversals stand: reversing one would post the difference or the tax again
+ * with no settlement behind it; settle again instead.
+ */
+function checkOwnedJournalReversals(tx: CommitTx, snapshot: Snapshot, settlements: readonly SettlementDraft[]): LedgerError[] {
+  const errors: LedgerError[] = [];
+  const releasing = new Set(settlements.flatMap((x) => (x.releasesSettlementId ? [x.releasesSettlementId] : [])));
+  snapshot.journals.forEach((j, ji) => {
+    if (!j.reversesJournalId) return;
+    const owners = tx.settlementsOwning(j.reversesJournalId);
+    if (owners.some((o) => !releasing.has(o.id))) {
+      errors.push({
+        code: "JOURNAL_OWNED_BY_SETTLEMENT", journal: ji, field: "reversesJournalId",
+        message: "That journal belongs to a settlement (its currency difference or its tax); release the settlement to reverse it",
+      });
+    }
+    const target = tx.journal(j.reversesJournalId);
+    if (target?.reversesJournalId && tx.settlementsOwning(target.reversesJournalId).length > 0) {
+      errors.push({
+        code: "JOURNAL_OWNED_BY_SETTLEMENT", journal: ji, field: "reversesJournalId",
+        message: "That journal reversed a released settlement's posting; settle the items again instead of reversing it",
+      });
+    }
+  });
   return errors;
 }
 
@@ -939,6 +1203,21 @@ function checkTaxEntries(snapshot: Snapshot, entries: readonly TaxEntryDraft[]):
     }
   });
   return errors;
+}
+
+/**
+ * The close modules a journal needs open (CLS-1): its own, any other the
+ * request names, the subledger of each control account it posts to, and the
+ * general ledger. "A netting needs both receivables and payables open", and
+ * so does its reversal, which names only the module it was posted under:
+ * the accounts say what it touches, so nothing is stored or hashed for it.
+ */
+function modulesOf(s: LedgerSetup, snapshot: Snapshot, j: SnapshotJournal): Set<string> {
+  const control = j.lines.flatMap((l) => {
+    const sub = s.account(l.accountId)?.controlSubledger;
+    return sub ? [sub] : [];
+  });
+  return new Set([j.module, ...(snapshot.otherModules ?? []), ...control, "gl"]);
 }
 
 /**
@@ -1107,16 +1386,139 @@ function checkSettlementValues(
   return errors;
 }
 
+/**
+ * Under the locks: where a settlement's currency difference posts is set up,
+ * not chosen by the caller (LED-9). It posts to the entity's realized
+ * currency gain and loss account; an entity without one can't settle at a
+ * difference. One exception, earned from the ledger and not from the
+ * settlement's type: a deposit or advance paid on or before the document
+ * keeps its own rate, and the gap adjusts one of the document's own income or
+ * expense accounts instead (decision 5). A deposit paid after the document is
+ * a currency difference like any payment's.
+ */
+function checkDifferenceAccounts(
+  tx: CommitTx, snapshot: Snapshot, settlements: readonly SettlementDraft[], opened: ReadonlyMap<Id, OpenItem>,
+  documentEvent: PostingRequest["documentEvent"],
+): LedgerError[] {
+  const errors: LedgerError[] = [];
+  settlements.forEach((st, i) => {
+    if (st.releasesSettlementId || st.differenceJournal === undefined) return;
+    const own = snapshot.journals[st.differenceJournal]?.lines.filter((l) => l.engineLine === undefined) ?? [];
+    const itemLine = own.find((l) => l.subledgerRecordId !== undefined);
+    const gain = own.find((l) => l.subledgerRecordId === undefined);
+    if (!itemLine || !gain) return; // not a settlement journal's shape: refused in validation
+    const bad = (code: ErrorCode, message: string) => errors.push({ code, message, field: `settlements.${i}` });
+    const targetId = itemLine.subledgerRecordId!;
+    const target = opened.get(targetId) ?? tx.openItem(targetId);
+    const deposit = st.type === "deposit" ? depositBehind(tx, snapshot, opened, targetId === st.debitItemId ? st.creditItemId : st.debitItemId) : undefined;
+    if (target && deposit && deposit.openedOn <= target.openedOn) {
+      // The document's accounts as this commit leaves them: a correction's replacement, or what is posted.
+      // A settlement journal is never the document's, so a gap can't qualify its own account.
+      const accounts = documentEvent && target.documentId === documentEvent.documentId
+        ? (documentEvent.documentJournals ?? snapshot.journals.map((_, k) => k))
+          .flatMap((k) => (snapshot.journals[k]?.type === "settlement" ? [] : snapshot.journals[k]?.lines.map((l) => l.accountId) ?? []))
+        : tx.documentAccounts(targetId);
+      // Validation already holds the gain line to an income or expense account.
+      if (!accounts.includes(gain.accountId)) {
+        bad("SETTLEMENT_DIFFERENCE_INVALID", "A deposit paid before the document keeps its own rate: the gap posts to one of the document's own income or expense accounts");
+      }
+      return;
+    }
+    const fx = tx.entity(st.entityId)?.realizedFxAccountId;
+    if (gain.accountId === fx) return;
+    if (fx === undefined) {
+      bad("REALIZED_FX_ACCOUNT_MISSING", "This settlement has a currency difference, and the entity has no realized currency gain and loss account; set one on the entity");
+    } else {
+      bad("SETTLEMENT_DIFFERENCE_INVALID", "A currency difference posts to the entity's realized currency gain and loss account");
+    }
+  });
+  return errors;
+}
+
+/**
+ * Control accounts that hold deposits and advances, by the subledger that
+ * owns them (DOC-14): customer deposits, refundable customer deposits and
+ * supplier advances. A deposit keeps the rate of the day it was paid
+ * (decision 5), so a settlement against one is told apart (depositBehind).
+ */
+export const DEPOSIT_SUBLEDGERS = ["customer_deposits", "customer_deposits_refundable", "supplier_advances"] as const;
+
+/**
+ * The deposit or advance behind a settlement's source item, if it is one. A
+ * deposit application opens the item with a journal that also draws on an
+ * earlier item of the same party, in the same currency, on a deposit or
+ * advance account (DEPOSIT_SUBLEDGERS): its line moves that item toward nil.
+ * Anything else, such as a receipt straight from the bank or in transit, a
+ * bill moved onto receivables, a netting that opens both its items, or a
+ * journal that adds to a deposit, has no deposit behind it.
+ */
+function depositBehind(tx: CommitTx, snapshot: Snapshot, opened: ReadonlyMap<Id, OpenItem>, sourceId: Id): OpenItem | undefined {
+  const source = opened.get(sourceId) ?? tx.openItem(sourceId);
+  if (!source) return undefined;
+  const lines: readonly { subledgerRecordId?: Id | undefined; txAmount: bigint }[] | undefined = opened.has(sourceId)
+    ? snapshot.journals.find((j) => j.lines.some((l) => l.subledgerRecordId === sourceId))?.lines
+    : tx.openingJournal(sourceId)?.lines;
+  for (const l of lines ?? []) {
+    const id = l.subledgerRecordId;
+    if (!id || id === sourceId || opened.has(id) || l.txAmount === 0n) continue;
+    const d = tx.openItem(id);
+    const side = tx.itemOpening(id);
+    if (d && DEPOSIT_SUBLEDGERS.includes(tx.account(d.controlAccountId)?.controlSubledger as never) && d.partyId === source.partyId
+      && d.entityId === source.entityId && d.currency === source.currency && side !== 0n && (l.txAmount > 0n) !== (side > 0n)) return d;
+  }
+  return undefined;
+}
+
 function factsOf(request: PostingRequest): RequestFacts {
-  return { settlements: request.settlements ?? [] };
+  return { settlements: request.settlements ?? [], taxEntries: request.taxEntries ?? [], taxReturn: request.taxReturn };
 }
 
 function refused(error: LedgerError): PostingResult {
   return { status: "refused", errors: [error] };
 }
 
+/**
+ * What a store's "out of range" becomes (LED-9, LED-14). The commit wrote
+ * nothing. A line above the cap can't reach a store through validate(), so
+ * that one is a backstop.
+ */
+function outOfRange(e: unknown): LedgerError | undefined {
+  if (!(e instanceof Error)) return undefined;
+  if (e.message.startsWith("Balance out of range")) {
+    return { code: "BALANCE_TOO_LARGE", message: "An account's total for the period would be too large to store" };
+  }
+  if (e.message.startsWith("Amount out of range")) {
+    return { code: "AMOUNT_TOO_LARGE", message: `An amount or quantity can't be more than ${AMOUNT_MAX} minor units` };
+  }
+  return undefined;
+}
+
 function isUniqueViolation(e: unknown): boolean {
   return e instanceof Error && e.message.startsWith("Unique violation");
+}
+
+/**
+ * The refusal for what a store says was duplicated (the words listed on
+ * LedgerStore.commit), or undefined for anything else. The more specific
+ * phrases come first.
+ */
+function duplicateError(what: string): LedgerError | undefined {
+  const known: readonly [string, ErrorCode, string][] = [
+    ["journal already reversed", "JOURNAL_ALREADY_REVERSED", "That journal has already been reversed"],
+    ["settlement already released", "SETTLEMENT_RELEASE_INVALID", "That settlement is already released"],
+    ["settlement", "SETTLEMENT_INVALID", "That settlement already exists"],
+    ["tax entry already filed", "TAX_ENTRY_FILED", "An entry in this return was filed in another while it was prepared; prepare it again"],
+    ["tax entry already reported", "TAX_ENTRY_REPORTED", "An entry this return reports was already reported to its authorities; prepare it again"],
+    ["tax entry", "DUPLICATE_RECORD", "That tax entry already exists"],
+    ["tax return", "TAX_RETURN_INVALID", "That return is already filed"],
+    ["return already paid", "TAX_RETURN_INVALID", "That return is already paid"],
+    ["document version", "DOCUMENT_STALE", "The document changed while this was being posted; open it again"],
+    ["open item", "DUPLICATE_RECORD", "That open item already exists"],
+  ];
+  for (const [phrase, code, message] of known) {
+    if (what.startsWith(phrase)) return { code, message };
+  }
+  return undefined;
 }
 
 function scopeOf(request: PostingRequest): string {
@@ -1132,12 +1534,46 @@ function intentRequestHash(intentHash: string): string {
   return hashOf({ intentHash });
 }
 
-/** The request's content, without mode or token, so validate→post keeps one key. */
-export function requestHashOf(request: PostingRequest): string {
+/**
+ * The request's content, without mode or token, so validate→post keeps one key.
+ *
+ * Defaults are filled in before hashing (LED-12), so a retry that spells one
+ * out hashes the same as one that leaves it out: key scope "caller", module
+ * "gl", each journal's layer (the base layer) and type, each line's currency
+ * (its entity's functional currency), tax code and dimensions, and the empty
+ * lists. A stated rate is hashed in its shortest form. The form is written
+ * down in docs/hash-spec.md; change both together.
+ */
+export function requestHashOf(request: PostingRequest, s: Pick<LedgerSetup, "entity" | "baseLayerId">): string {
   // A service's intent stands for the request: what it builds depends on state that moves.
-  if (request.intentHash !== undefined) return intentRequestHash(request.intentHash);
-  const { mode: _mode, token: _token, ...content } = request;
-  return hashOf(content);
+  if (request.intentHash != null) return intentRequestHash(request.intentHash);
+  const { mode: _mode, token: _token, otherModules, ...content } = request;
+  return hashOf({
+    ...content,
+    // Named only when it names a module: an empty list is none, and a request with none hashes as before the field.
+    ...(otherModules?.length ? { otherModules } : {}),
+    keyScope: content.keyScope ?? "caller",
+    module: content.module ?? "gl",
+    openItems: content.openItems ?? [],
+    settlements: content.settlements ?? [],
+    taxEntries: content.taxEntries ?? [],
+    journals: content.journals.map((j) => {
+      const functionalCurrency = s.entity(j.entityId)?.functionalCurrency;
+      return {
+        ...j,
+        layerId: j.layerId ?? s.baseLayerId(),
+        type: j.type ?? (j.reversesJournalId ? "reversal" : "standard"),
+        lines: j.lines.map((l) => ({
+          ...l,
+          currency: l.currency ?? functionalCurrency,
+          taxCode: l.taxCode ?? OUT_OF_SCOPE,
+          dimensions: l.dimensions ?? {},
+          // "1.06" and "1.060" are one rate; a rate the engine will refuse is hashed as sent.
+          rate: l.rate !== undefined && rateProblem(l.rate) === undefined ? normalizeDecimal(l.rate) : l.rate,
+        })),
+      };
+    }),
+  });
 }
 
 function rescale(amount: bigint, from: number, to: number): bigint {
@@ -1150,6 +1586,46 @@ function storeText(tx: CommitTx, body: string): string {
   const digest = sha256Hex(`${salt}:${body}`);
   tx.storeText(digest, salt, body);
   return digest;
+}
+
+/**
+ * Whether a posting may go ahead over a proposal waiting under its key
+ * (`PostingRequest.returnAgentProposal`): the service asked for it, a person
+ * is posting, and the proposal is an AI agent's, still waiting, for something
+ * else. The same intent is the same request: it replays the proposal.
+ */
+function outranks(
+  request: PostingRequest, requestHash: string, poster: Principal, proposal: Proposal | undefined, principalOf: (id: Id) => Principal | undefined,
+): boolean {
+  return request.returnAgentProposal === true && poster.kind === "person" && proposal?.status === "waiting"
+    && proposal.requestHash !== requestHash && principalOf(proposal.proposedBy)?.kind === "ai_agent";
+}
+
+/** A commit found a proposal to return with the audit chain unlocked: it runs again with the chain locked. */
+class ReturnNotLogged extends Error {}
+
+/** The key of the audit entry that logs a return. A posting key returns at most one proposal, so it is unique. */
+function returnKeyOf(keyScope: string, key: string): { keyScope: string; key: string } {
+  return { keyScope, key: `proposal.return:${key}` };
+}
+
+/**
+ * The audit entry for a returned proposal, in the organization's chain
+ * (CTL-6): who returned it, the agent who proposed it, the posting that
+ * replaced it, and why.
+ */
+function returnEntry(
+  tx: CommitTx, returned: Proposal, keyScope: string, key: string, requestHash: string, postedBy: Id, postingId: Id, recordedAt: string,
+): AuditEntry {
+  const head = tx.auditHead(undefined);
+  const unhashed: Omit<AuditEntry, "hash"> = {
+    id: uuidv7(), scopeEntityId: undefined, sequenceNo: head.sequenceNo + 1, principalId: postedBy,
+    command: "proposal.return", targetType: "proposal", targetId: returned.id,
+    oldValue: { status: returned.status, proposedBy: returned.proposedBy },
+    newValue: { status: "returned", postingId, reason: "A person posted under the same request key, so the AI agent's proposal went back to the agent" },
+    recordedAt, ...returnKeyOf(keyScope, key), requestHash, hashVersion: 1, prevHash: head.hash,
+  };
+  return { ...unhashed, hash: auditHash(unhashed) };
 }
 
 /** The draft that reverses a posted journal at its original amounts, naming the same subledger items. */

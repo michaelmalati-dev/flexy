@@ -241,7 +241,7 @@ describe("balancing dimensions (ENT-4, invariant 3)", () => {
     const lines = store.journal(r.journalIds[0]!)!.lines;
     const engineLines = lines.filter((l) => l.engineLine === "balancing").map((l) => [l.accountId, l.dimensions[FUND], l.functionalAmount]);
     expect(engineLines).toEqual([[A.dueTo, GRANT, -40000n], [A.dueFrom, OPERATING, 40000n]]);
-    expect(checkInvariants(store, [FUND])).toEqual([]);
+    expect(checkInvariants(store, store.dimensions())).toEqual([]);
     expect(trialBalance(store, { dimensions: { [FUND]: GRANT } })).toEqual([
       { accountId: A.supplies, debit: 40000n, credit: 0n },
       { accountId: A.dueTo, debit: 0n, credit: 40000n },

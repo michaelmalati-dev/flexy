@@ -5,8 +5,8 @@
 import { describe, expect, it } from "vitest";
 import { checkInvariants, trialBalance, type PostingResult } from "@flexy/ledger";
 import { DocumentService, InMemoryDocumentStore, openItemBalances, type DocumentResult, type DocumentRecord, type DocumentVersion } from "../src";
-import { A, BOT, CONTROLLER, MICHAEL, UK, US, journal, line, post } from "../../ledger/test/fixtures";
-import { ACME, ANN, AP, CONSULT, FX, PAPERCO, WIDGET, world } from "./world";
+import { A, BOT, CLERK, CONTROLLER, MICHAEL, UK, US, journal, line, post } from "../../ledger/test/fixtures";
+import { ACME, ANN, AP, CONSULT, PAPERCO, WIDGET, world } from "./world";
 
 function codes(r: DocumentResult | PostingResult): string[] {
   return r.status === "refused" ? r.errors.map((e) => e.code) : [];
@@ -212,8 +212,22 @@ describe("approval like any posting (CTL-4, AI-4, LED-12)", () => {
   it("posts once when two people approve the same document at once", async () => {
     const { store, service, draft } = await world();
     const d = saved(await draft("invoice", "sales"));
+    // Two different people: the natural key is the organization's, so they send the same key with different intents.
+    const [a, b] = await Promise.all([service.approve(d.documentId, 1, MICHAEL), service.approve(d.documentId, 1, CLERK)]);
+    expect(a.status === "saved" && [a.record.status, a.record.number]).toEqual(["approved", "INV-000001"]);
+    // The second person is told the document changed, not that a request key was reused.
+    expect(b.status === "refused" && b.errors.map((e) => [e.code, e.message])).toEqual([["VERSION_STALE", "The document changed since you opened it"]]);
+    expect(store.allJournals()).toHaveLength(1);
+    expect(store.journal(store.allJournals()[0]!.id)!.postedBy).toBe(MICHAEL);
+    expect(store.allOpenItems()).toHaveLength(1);
+  });
+
+  it("answers both calls alike when one person approves twice at once", async () => {
+    const { store, service, draft } = await world();
+    const d = saved(await draft("invoice", "sales"));
     const [a, b] = await Promise.all([service.approve(d.documentId, 1, MICHAEL), service.approve(d.documentId, 1, MICHAEL)]);
-    expect(a.status === "saved" && b.status === "saved" && [a.record.number, b.record.number]).toEqual(["INV-000001", "INV-000001"]);
+    expect(saved(b).record).toEqual(saved(a).record);
+    expect(saved(a).record.number).toBe("INV-000001");
     expect(store.allJournals()).toHaveLength(1);
   });
 
@@ -243,7 +257,7 @@ describe("a save racing an approval or a void keeps the document's state (DOC-3,
   async function racy() {
     const w = await world();
     const docs = new RacyStore(w.store);
-    const service = new DocumentService(docs, w.engine, { now: () => "2026-12-03T20:00:00.000Z", realizedFxAccountId: FX });
+    const service = new DocumentService(docs, w.engine, { now: () => "2026-12-03T20:00:00.000Z" });
     return { ...w, docs, service };
   }
   const header = { entityId: US, partyId: ACME, documentDate: "2026-12-03" };
@@ -262,7 +276,13 @@ describe("a save racing an approval or a void keeps the document's state (DOC-3,
     const w = await racy();
     const d = saved(await w.service.saveDraft({ kind: "invoice", direction: "sales", principalId: MICHAEL, header, lines: [{ itemId: CONSULT, quantity: "3" }] }));
     const a = saved(await w.service.approve(d.documentId, 1, MICHAEL));
-    w.docs.before = () => w.service.void(d.documentId, 1, MICHAEL);
+    // A words-only correction is an engine commit: the void lands inside it, before its locked work.
+    const commit = w.store.commit.bind(w.store);
+    let raced = false;
+    w.store.commit = async (plan, work) => {
+      if (!raced) { raced = true; saved(await w.service.void(d.documentId, 1, MICHAEL)); }
+      return commit(plan, work);
+    };
     const v: DocumentVersion = (await w.docs.loadVersion(d.documentId, 1))!;
     const memo = await w.service.correct({ documentId: d.documentId, expectedVersion: 1, kind: "invoice", direction: "sales", principalId: MICHAEL, header: { ...header, memo: "Per call" }, lines: v.lines.map((l) => ({ itemId: l.itemId, quantity: l.quantity })) });
     expect(codes(memo)).toEqual(["VERSION_STALE"]);
