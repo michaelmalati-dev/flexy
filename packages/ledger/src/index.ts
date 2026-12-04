@@ -9,6 +9,6 @@ export type { EngineOptions } from "./engine";
 export { InMemoryLedgerStore } from "./memory-store";
 export { checkInvariants, postingsWhileReopened, trialBalance, verifyAuditChains, verifyChains } from "./verify";
 export type { ReopenWindow } from "./verify";
-export { CommandEngine, auditHash } from "./commands";
+export { CommandEngine, auditHash, normalizeTaxComponents } from "./commands";
 export type { CommandEngineOptions } from "./commands";
 export type { ChainVerification, LedgerReader, TrialBalanceQuery, TrialBalanceRow } from "./verify";

@@ -571,7 +571,7 @@ function decide(s: LedgerSetup, c: SetupCommand, actorId: Id): Decision | { erro
       const components = c.components ?? [];
       const errors = checkComponents(s, kind, components);
       if (errors.length) return { errors };
-      const taxCode: TaxCode = { code: c.code, name: c.name, kind, components: normalizedComponents(components), version: 1 };
+      const taxCode: TaxCode = { code: c.code, name: c.name, kind, components: normalizeTaxComponents(components), version: 1 };
       return { changes: [{ kind: "taxCode", code: c.code, name: c.name, taxCode }], targetType: "taxCode", targetId: c.code, newValue: taxCode };
     }
 
@@ -679,12 +679,21 @@ function isFraction(text: string): boolean {
   return d.scale <= RATE_MAX_SCALE && d.digits <= pow10(d.scale);
 }
 
-/** Tax-code components with their rates and recoverable shares stored normalized. */
-function normalizedComponents(components: readonly TaxComponent[]): TaxComponent[] {
+/**
+ * Tax-code components with their rates and recoverable shares in normalized
+ * text ("0.06250" becomes "0.0625"), so every store holds the same strings
+ * (LED-9). The commands store them this way, and a store applies it again
+ * when it loads setup, for rows written before they did. Text that isn't a
+ * decimal is left as it is.
+ */
+export function normalizeTaxComponents(components: readonly TaxComponent[]): TaxComponent[] {
+  const norm = (text: string): string => {
+    try { return normalizeDecimal(text); } catch { return text; }
+  };
   return components.map((x) => ({
     ...x,
-    rates: x.rates.map((r) => ({ ...r, rate: normalizeDecimal(r.rate) })),
-    ...(x.recoverable !== undefined ? { recoverable: normalizeDecimal(x.recoverable) } : {}),
+    rates: x.rates.map((r) => ({ ...r, rate: norm(r.rate) })),
+    ...(x.recoverable !== undefined ? { recoverable: norm(x.recoverable) } : {}),
   }));
 }
 
