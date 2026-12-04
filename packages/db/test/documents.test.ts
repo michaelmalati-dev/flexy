@@ -490,6 +490,12 @@ if (!DATABASE_URL) {
       expect(codes(await fileRaw("raw-2", randomUUID(), [randomUUID()]))).toEqual(["TAX_ENTRY_UNKNOWN"]);
       const { rows: reportedRows } = await db.pool.query("select authority from tax_return_reported where org_id = $1 order by authority", [o.orgId]);
       expect(reportedRows.map((r) => r.authority)).toEqual(["City", "State"]);
+      // While an AI agent's filing waits, a person filing the same return is pointed at it.
+      const next = await prep(["State"], "2026-12-11", "2026-12-20");
+      const proposal = await returns.file({ prepared: next, principalId: o.ids.bot!, filedOn: "2026-12-21" });
+      if (proposal.status !== "proposed") throw new Error(JSON.stringify(proposal));
+      const mine = await returns.file({ prepared: next, principalId: o.ids.michael!, filedOn: "2026-12-21" });
+      expect(mine.status === "refused" && [mine.errors.map((e) => e.code), mine.proposalId]).toEqual([["TAX_RETURN_PROPOSED"], proposal.proposalId]);
       let error = "";
       try { await db.pool.query("delete from tax_return_reported where org_id = $1", [o.orgId]); } catch (e) { error = (e as Error).message; }
       expect(error).toMatch(/APPEND_ONLY/);

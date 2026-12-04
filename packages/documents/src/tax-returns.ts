@@ -70,7 +70,8 @@ export interface RemitRequest {
   allowanceAccountId?: Id | undefined;
 }
 
-export type TaxResultOf<T> = T | { status: "refused"; errors: DocumentError[] } | { status: "proposed"; proposalId: Id };
+/** A refusal names the waiting proposal when an AI agent's filing of the same return holds it (TAX_RETURN_PROPOSED). */
+export type TaxResultOf<T> = T | { status: "refused"; errors: DocumentError[]; proposalId?: Id | undefined } | { status: "proposed"; proposalId: Id };
 
 export class TaxReturnService {
   constructor(private readonly store: DocumentStore, private readonly engine: PostingEngine) {}
@@ -79,6 +80,8 @@ export class TaxReturnService {
   async prepare(req: PrepareRequest): Promise<PreparedReturn | { status: "refused"; errors: DocumentError[] }> {
     if (req.from > req.to) return { status: "refused", errors: [{ code: "TAX_RETURN_INVALID", message: "The period ends before it starts", field: "to" }] };
     if (!req.authorities.length) return { status: "refused", errors: [{ code: "TAX_RETURN_INVALID", message: "Name the authorities this return covers", field: "authorities" }] };
+    // Each authority once: a repeated one would file and report twice under one return.
+    req = { ...req, authorities: [...new Set(req.authorities)] };
     const s = await this.store.setup();
     const entries = await this.store.taxEntriesForEntity(req.entityId);
     const filed = await this.store.filedTaxEntryIds(req.entityId);
@@ -121,7 +124,14 @@ export class TaxReturnService {
     const prior = await this.engine.replayOf("natural", key, intent);
     if (prior?.status === "posted") return { status: "filed", taxReturn: (await this.store.loadTaxReturn(req.prepared.id))! };
     const filed = await this.store.loadTaxReturn(req.prepared.id);
-    if (prior && !filed) return notPosted(prior); // a proposal, its replay or a conflict with one
+    if (prior && !filed) {
+      // An AI agent's filing of this return is waiting: a person decides on it rather than filing over it.
+      const waiting = prior.status === "refused" ? await this.store.waitingProposalId("natural", key) : undefined;
+      if (waiting) {
+        return { status: "refused", proposalId: waiting, errors: [{ code: "TAX_RETURN_PROPOSED", message: "An AI agent's filing of this return is waiting for approval; approve or reject it first", field: "prepared" }] };
+      }
+      return notPosted(prior); // the proposal's replay, or a conflict
+    }
     if (filed) {
       // Filed already. A twin of this very request that committed since the first look replays;
       // anyone else is told it is filed, not that their copy is stale.

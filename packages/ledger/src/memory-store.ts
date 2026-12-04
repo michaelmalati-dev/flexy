@@ -343,6 +343,7 @@ export class InMemoryLedgerStore implements LedgerStore {
         return out;
       },
       taxEntryExists(entryId: Id) { return staged.taxEntries.some((e) => e.id === entryId) || store.taxEntryExists(entryId); },
+      taxEntryEntity(entryId: Id) { return (staged.taxEntries.find((e) => e.id === entryId) ?? store.taxEntryList.find((e) => e.id === entryId))?.entityId; },
       taxReturn(id: Id) { return staged.returns.get(id) ?? store.taxReturns.get(id); },
       addTaxReturn(r: TaxReturn) {
         if (this.taxReturn(r.id)) throw new Error(`Unique violation: tax return ${r.id}`);

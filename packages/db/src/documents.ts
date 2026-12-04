@@ -136,6 +136,14 @@ export class PgDocumentStore implements DocumentStore {
   filedTaxEntryIds(entityId: Id): Promise<Set<Id>> { return this.returnEntries(entityId, false); }
   paidTaxEntryIds(entityId: Id): Promise<Set<Id>> { return this.returnEntries(entityId, true); }
 
+  waitingProposalId(keyScope: string, key: string): Promise<Id | undefined> {
+    return this.tx(async (c) => {
+      const { rows } = await c.query(
+        "select id from proposal where org_id = $1 and key_scope = $2 and request_key = $3 and status = 'waiting'", [this.orgId, keyScope, key]);
+      return rows[0] ? String(rows[0].id) : undefined;
+    }, true);
+  }
+
   reportedTaxEntries(entityId: Id): Promise<Map<Id, Set<string>>> {
     return this.tx(async (c) => {
       const { rows } = await c.query(

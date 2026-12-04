@@ -183,13 +183,15 @@ export class PgLedgerStore implements LedgerStore {
       // Tax entries a return files, and returns a commit files or pays, read under the entity lock.
       const filedEntries = new Map<Id, Id>();
       const existingEntries = new Set<Id>();
+      const entryEntity = new Map<Id, Id>();
       const reportedTo = new Map<Id, Set<string>>();
       if (plan.taxEntryIds?.length) {
         const { rows } = await client.query(
-          `select e.id, r.return_id from tax_entry e left join tax_return_entry r on r.entry_id = e.id
+          `select e.id, e.entity_id, r.return_id from tax_entry e left join tax_return_entry r on r.entry_id = e.id
             where e.org_id = $1 and e.id = any($2::uuid[])`, [this.orgId, plan.taxEntryIds]);
         for (const r of rows) {
           existingEntries.add(str(r.id));
+          entryEntity.set(str(r.id), str(r.entity_id));
           if (r.return_id) filedEntries.set(str(r.id), str(r.return_id));
         }
         const { rows: reported } = await client.query(
@@ -297,10 +299,11 @@ export class PgLedgerStore implements LedgerStore {
         },
         settlement: (id: Id) => settlements.get(id),
         isReleased: (id: Id) => released.has(id),
-        addTaxEntry: (e: TaxEntry) => { writes.taxEntries.push(e); existingEntries.add(e.id); },
+        addTaxEntry: (e: TaxEntry) => { writes.taxEntries.push(e); existingEntries.add(e.id); entryEntity.set(e.id, e.entityId); },
         filedIn: (entryId: Id) => filedEntries.get(entryId),
         reportedTo: (entryId: Id) => reportedTo.get(entryId) ?? new Set<string>(),
         taxEntryExists: (entryId: Id) => existingEntries.has(entryId),
+        taxEntryEntity: (entryId: Id) => entryEntity.get(entryId),
         taxReturn: (id: Id) => returns.get(id),
         addTaxReturn: (r: TaxReturn) => {
           if (returns.has(r.id)) throw new Error("Unique violation: tax return already filed");

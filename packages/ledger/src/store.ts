@@ -143,6 +143,8 @@ export interface CommitTx extends LedgerSetup {
   /** The authorities an entry was reported to by filed returns without being filed (zero-rated, exempt). */
   reportedTo(entryId: Id): ReadonlySet<string>;
   taxEntryExists(entryId: Id): boolean;
+  /** The entity a tax entry belongs to, if it exists. */
+  taxEntryEntity(entryId: Id): Id | undefined;
   taxReturn(id: Id): TaxReturn | undefined;
   /** Files a return. Its reported entries are recorded for each of its authorities that hasn't had them. */
   addTaxReturn(r: TaxReturn): void;

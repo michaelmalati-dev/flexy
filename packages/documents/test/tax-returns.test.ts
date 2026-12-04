@@ -6,7 +6,7 @@
 import { describe, expect, it } from "vitest";
 import { checkInvariants, trialBalance, type SetupCommand } from "@flexy/ledger";
 import { TaxReturnService, type DocumentResult, type PreparedReturn } from "../src";
-import { A, BOT, CONTROLLER, MICHAEL, US } from "../../ledger/test/fixtures";
+import { A, BOT, CONTROLLER, MICHAEL, UK, US } from "../../ledger/test/fixtures";
 import { ACME, AP, PAPERCO, TRANSIT, world } from "./world";
 
 type World = Awaited<ReturnType<typeof world>>;
@@ -353,11 +353,34 @@ describe("filing and paying a return like any posting", () => {
     expect(late.status === "refused" && late.errors.map((e) => e.code)).toEqual(["TAX_TIE_OUT"]);
   });
 
-  it("turns an AI agent's filing into a proposal for a person", async () => {
+  it("turns an AI agent's filing into a proposal for a person, and tells a person filing it meanwhile to decide on it", async () => {
     const w = await setup();
     await sell(w, "invoice", "2026-12-02", "1000.00");
     const p = await prepared(w, "2026-12-01", "2026-12-10");
-    expect((await w.returns.file({ prepared: p, principalId: BOT, filedOn: "2026-12-12" })).status).toBe("proposed");
+    const proposal = await w.returns.file({ prepared: p, principalId: BOT, filedOn: "2026-12-12" });
+    if (proposal.status !== "proposed") throw new Error(show(proposal));
+    for (const prepared_ of [p, await prepared(w, "2026-12-01", "2026-12-10")]) {
+      const mine = await w.returns.file({ prepared: prepared_, principalId: MICHAEL, filedOn: "2026-12-12" });
+      expect(mine.status === "refused" && [mine.errors.map((e) => e.code), mine.proposalId]).toEqual([["TAX_RETURN_PROPOSED"], proposal.proposalId]);
+    }
+  });
+
+  it("files each authority once: a repeated authority is dropped in prepare and refused by the engine", async () => {
+    const w = await setup();
+    await sell(w, "invoice", "2026-12-02", "1000.00");
+    const p = await w.returns.prepare({ entityId: US, authorities: ["State", "State", "City"], from: "2026-12-01", to: "2026-12-10" });
+    expect(p.status === "prepared" && p.request.authorities).toEqual(["State", "City"]);
+    const raw = (authorities: string[], reportedEntryIds: string[], entityId = US) => w.engine.submit({
+      mode: "post", key: `raw-${authorities.join()}-${entityId}`, principalId: MICHAEL, source: { type: "tax.return.file" }, journals: [],
+      taxReturn: { action: "file", taxReturn: { id: `00000000-0000-8000-8000-00000000000${authorities.length}`, entityId, authorities, from: "2026-12-01", to: "2026-12-31",
+        status: "filed", entryIds: [], reportedEntryIds, amountDue: 0n, figures: {}, filedBy: MICHAEL, filedOn: "2026-12-31" } },
+    });
+    const codesOf = (r: { status: string; errors?: { code: string }[] }) => (r.status === "refused" ? r.errors!.map((e) => e.code) : [r.status]);
+    expect(codesOf(await raw(["State", "State"], []))).toEqual(["TAX_RETURN_INVALID"]);
+    // A reported entry of another entity can't be reported on this entity's return.
+    const zero = await sell(w, "invoice", "2026-12-03", "400.00", "ZERO");
+    const entry = w.store.allTaxEntries().find((e) => e.documentId === zero.documentId)!.id;
+    expect(codesOf(await raw(["Other"], [entry], UK))).toEqual(["TAX_RETURN_INVALID"]);
   });
 
   it("pays a return once, straight from the bank", async () => {
