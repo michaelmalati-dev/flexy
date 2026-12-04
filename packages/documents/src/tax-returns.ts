@@ -10,7 +10,7 @@
 // The remittance clears the tax accounts for exactly what was filed.
 
 import {
-  hashOf, type DraftLine, type Id, type IsoDate, type LedgerSetup, type OpenItem, type PostingEngine, type PostingResult, type TaxEntry, type TaxReturn,
+  convert, hashOf, roundDiv, type DraftLine, type Id, type IsoDate, type LedgerSetup, type OpenItem, type PostingEngine, type PostingResult, type TaxEntry, type TaxReturn,
 } from "@flexy/ledger";
 import type { DocumentError } from "./model";
 import { formatMinor, toMinor } from "./payments";
@@ -29,6 +29,8 @@ export interface ReturnLine {
   entry: TaxEntry;
   /** The tax as posted, in the entity's currency: negative is owed to the authority. */
   functional: bigint;
+  /** The base in the entity's currency, signed as posted: what the entry stored, or worked out for an older row. */
+  functionalBase: bigint;
   /** Set when the entry belongs to an earlier period: an adjustment. */
   adjustmentFor?: IsoDate | undefined;
 }
@@ -91,6 +93,7 @@ export class TaxReturnService {
       && !e.notYetDue && !e.baseGroup?.startsWith("due:")).map(docCodeOf));
     const lines: ReturnLine[] = [];
     const reported: ReturnLine[] = [];
+    const baseProblems: string[] = [];
     for (const e of entries) {
       if (!e.authority) {
         // Zero-rated and exempt sales and purchases name no authority and carry no tax, so no
@@ -98,17 +101,17 @@ export class TaxReturnService {
         // earlier ones as adjustments, so returns filed separately per authority all show them.
         const by = alreadyReported.get(e.id);
         if (e.taxDate > req.to || req.authorities.every((a) => by?.has(a))) continue;
-        reported.push({ entry: e, functional: 0n, adjustmentFor: e.taxDate < req.from ? e.taxDate : undefined });
+        reported.push({ entry: e, functional: 0n, functionalBase: await this.functionalBase(s, e, baseProblems), adjustmentFor: e.taxDate < req.from ? e.taxDate : undefined });
         continue;
       }
       // Tax not yet due waits for its payment; the settlement's own entry joins the return.
       if (!req.authorities.includes(e.authority) || filed.has(e.id) || e.taxDate > req.to || e.notYetDue) continue;
-      lines.push({ entry: e, functional: await this.functionalTax(e), adjustmentFor: e.taxDate < req.from ? e.taxDate : undefined });
+      lines.push({ entry: e, functional: await this.functionalTax(e), functionalBase: await this.functionalBase(s, e, baseProblems), adjustmentFor: e.taxDate < req.from ? e.taxDate : undefined });
     }
     const amountDue = -lines.reduce((t, l) => t + l.functional, 0n);
     return {
       status: "prepared", id: derivedUuid(`tax-return:${req.entityId}:${[...req.authorities].sort().join(",")}:${req.from}:${req.to}`),
-      request: req, lines, reported, amountDue, figures: figuresOf([...lines, ...reported], onInvoice), problems: await this.tieOut(s, req.entityId),
+      request: req, lines, reported, amountDue, figures: figuresOf([...lines, ...reported], onInvoice), problems: [...await this.tieOut(s, req.entityId), ...baseProblems],
     };
   }
 
@@ -232,6 +235,27 @@ export class TaxReturnService {
     return (await this.store.loadJournal(e.journalId))?.lines.find((l) => l.lineNo === e.lineNo)?.functionalAmount ?? 0n;
   }
 
+  /**
+   * An entry's base in the entity's currency (#36 M5): what the engine stored
+   * when it was written. A row from before that was stored is worked out the
+   * same way: at its tax line's rate (or the rate that line's amounts imply),
+   * or, with no tax line, at the day's rate on its tax date. With no rate at
+   * all the base can't be stated, and the return says so instead of filing.
+   */
+  private async functionalBase(s: LedgerSetup, e: TaxEntry, problems: string[]): Promise<bigint> {
+    if (e.functionalBase !== undefined) return e.functionalBase;
+    const home = s.entity(e.entityId)?.functionalCurrency;
+    if (!home || e.currency === home) return e.base;
+    const fromScale = s.currency(e.currency)?.minorScale ?? 2, toScale = s.currency(home)?.minorScale ?? 2;
+    const line = e.journalId ? (await this.store.loadJournal(e.journalId))?.lines.find((l) => l.lineNo === e.lineNo) : undefined;
+    if (line?.functionalRate) return convert(e.base, fromScale, line.functionalRate.rate, toScale);
+    if (line && line.txAmount !== 0n) return roundDiv(e.base * line.functionalAmount, line.txAmount);
+    const rate = s.rate(e.currency, home, e.taxDate);
+    if (rate) return convert(e.base, fromScale, rate.rate, toScale);
+    problems.push(`A ${e.taxCode} entry dated ${e.taxDate} is in ${e.currency} and there is no ${e.currency} to ${home} rate to state its base in ${home}`);
+    return 0n;
+  }
+
   /** Check 1: every tax account equals its unremitted tax entries. */
   private async tieOut(s: LedgerSetup, entityId: Id): Promise<string[]> {
     const entries = await this.store.taxEntriesForEntity(entityId);
@@ -276,10 +300,10 @@ function figuresOf(lines: readonly ReturnLine[], onInvoice: ReadonlySet<string>)
     counted.add(e.baseGroup);
     return true;
   };
-  for (const { entry: e, functional, adjustmentFor } of lines) {
+  for (const { entry: e, functional, functionalBase, adjustmentFor } of lines) {
     const side = e.direction === "sales" ? "sales" : "purchases";
-    // Sales bases are credits; show them as positive sales.
-    const base = e.direction === "sales" ? -e.base : e.base;
+    // In the entity's currency, like the tax (#36 M5). Sales bases are credits; show them as positive sales.
+    const base = e.direction === "sales" ? -functionalBase : functionalBase;
     if (reportsBase(e)) add(`${side}.base.${e.kind}`, base);
     if (e.componentId) add(`${side}.tax.${e.authority}.${e.componentId}`, -functional);
     if (adjustmentFor) add("adjustments", -functional);

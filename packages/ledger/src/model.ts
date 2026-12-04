@@ -397,6 +397,14 @@ export interface TaxEntryDraft {
   currency: string;
   /** The base taxed, in the document's currency. Signed like the base lines. */
   base: bigint;
+  /**
+   * The base in the entity's own currency, which returns add up (LED-16).
+   * The engine works it out when the entry is written: at the rate of the
+   * entry's tax line, or of the posting's other lines in that currency, or
+   * the day's rate. Only an entry that undoes an earlier one states it, as
+   * the negation of what that one stored, so the two cancel exactly.
+   */
+  functionalBase?: bigint | undefined;
   /** Tax posted to the tax account, in the document's currency, signed as posted. */
   tax: bigint;
   /** Tax that couldn't be recovered and joined the cost of the lines. */
@@ -418,6 +426,7 @@ export interface TaxEntryDraft {
   baseGroup?: string | undefined;
 }
 
+/** `functionalBase` is missing only on rows written before it was stored; a return then works it out. */
 export interface TaxEntry extends Omit<TaxEntryDraft, "journal"> {
   postingId: Id;
   journalId?: Id | undefined;

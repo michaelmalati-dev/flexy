@@ -446,6 +446,53 @@ if (!DATABASE_URL) {
       expect(rows[0]!.n).toBe(2);
     });
 
+    it("states return bases in the entity's currency on Postgres: GBP and EUR sales of a GBP entity add up as pounds (#36 M5)", async () => {
+      const o = await newOrg(db.pool);
+      await withParties(o);
+      const vat = randomUUID();
+      const run = async (key: string, command: SetupCommand) => {
+        const r = await o.commands.execute({ key, principalId: o.ids.michael!, command });
+        if (r.status !== "done") throw new Error(JSON.stringify(r));
+      };
+      await run("acct-vat", { type: "account.create", account: { id: vat, code: "2210", name: "VAT payable", type: "liability", statistical: false, activeFrom: "2020-01-01", dimensionRules: {} } });
+      await run("vat", { type: "taxCode.create", code: "VAT20", name: "VAT 20%", kind: "taxable", components: [
+        { id: "vat", name: "VAT", authority: "HMRC", accountId: vat, rates: [{ from: "2026-01-01", rate: "0.2" }], boxes: { base: "6", tax: "1" } }] });
+      await run("zero", { type: "taxCode.create", code: "ZERO", name: "Zero-rated", kind: "zero_rated" });
+      const docs = new PgDocumentStore(db.pool, o.orgId);
+      const service = new DocumentService(docs, o.engine);
+      const returns = new TaxReturnService(docs, o.engine);
+      const invoice = async (currency: string, amount: string, taxCode: string) => {
+        const d = await service.saveDraft({ kind: "invoice", direction: "sales", principalId: o.ids.michael!, header: { entityId: o.ids.uk!, partyId: ids.acme, documentDate: "2026-12-15", currency }, lines: [{ accountId: o.ids.software!, description: "Goods", quantity: "1", unitPrice: amount, taxCode }] });
+        if (d.status !== "saved") throw new Error(JSON.stringify(d));
+        const a = await service.approve(d.documentId, 1, o.ids.michael!);
+        if (a.status !== "saved") throw new Error(JSON.stringify(a));
+        return d.documentId;
+      };
+      const hmrc = async () => {
+        const p = await returns.prepare({ entityId: o.ids.uk!, authorities: ["HMRC"], from: "2026-12-01", to: "2026-12-31" });
+        if (p.status !== "prepared") throw new Error(JSON.stringify(p));
+        return p;
+      };
+      await invoice("GBP", "1000.00", "VAT20");
+      await invoice("EUR", "1000.00", "VAT20"); // 0.8333 on Dec 15
+      const zero = await invoice("EUR", "500.00", "ZERO");
+      const p = await hmrc();
+      expect([p.figures, p.amountDue, p.problems]).toEqual([
+        { "box.1": "36666", "box.6": "183330", "sales.base.taxable": "183330", "sales.base.zero_rated": "41665", "sales.tax.HMRC.vat": "36666" }, 36666n, []]);
+      const stored = async () => (await db.pool.query("select currency, base::text, functional_base::text from tax_entry where org_id = $1 order by currency desc, base", [o.orgId])).rows.map((r) => [String(r.currency), r.base, r.functional_base]);
+      expect(await stored()).toEqual([["GBP", "-100000", "-100000"], ["EUR", "-100000", "-83330"], ["EUR", "-50000", "-41665"]]);
+      // Voiding undoes exactly what was stored.
+      expect((await service.void(zero, 1, o.ids.michael!)).status).toBe("saved");
+      expect((await hmrc()).figures["sales.base.zero_rated"]).toBe("0");
+      expect((await stored()).at(-1)).toEqual(["EUR", "50000", "41665"]);
+      // The database refuses a new entry with no functional base, and one in pounds that isn't its base.
+      const insert = (currency: string, functional: string | null) => db.pool.query(
+        `insert into tax_entry (id, org_id, entity_id, posting_id, tax_code, direction, kind, currency, base, tax, tax_date, functional_base)
+         select gen_random_uuid(), org_id, entity_id, posting_id, tax_code, direction, kind, $2, base, 0, tax_date, $3::bigint from tax_entry where org_id = $1 limit 1`, [o.orgId, currency, functional]);
+      await expect(insert("EUR", null)).rejects.toThrow(/tax_entry_functional_base_stated/);
+      await expect(insert("GBP", "-1")).rejects.toThrow(/TAX_ENTRY_MISMATCH/);
+    });
+
     it("keeps base groups and reported zero-rated sales on Postgres: State and City file separately, each counting a base once", async () => {
       const o = await newOrg(db.pool);
       await withParties(o);

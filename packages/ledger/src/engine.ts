@@ -305,6 +305,7 @@ export class PostingEngine {
         recheck.push(...checkSettlementValues(tx, snapshot, settlements, opened));
         recheck.push(...checkItemsPastZero(tx, snapshot, settlements, opened));
         recheck.push(...checkTaxEntries(snapshot, request.taxEntries ?? []));
+        const functionalBases = functionalBasesOf(tx, snapshot, request.taxEntries ?? [], recheck);
         const tr = request.taxReturn;
         if (tr?.action === "file") {
           if (tx.taxReturn(tr.taxReturn.id)) recheck.push({ code: "TAX_RETURN_INVALID", message: "That return is already filed" });
@@ -361,9 +362,9 @@ export class PostingEngine {
         // The journals are appended above, so item balances already include their lines.
         if (request.taxReturn?.action === "file") tx.addTaxReturn(request.taxReturn.taxReturn);
         if (request.taxReturn?.action === "remit") tx.markTaxReturnPaid(request.taxReturn.returnId, postingId);
-        for (const { journal, ...e } of request.taxEntries ?? []) {
-          tx.addTaxEntry({ ...e, postingId, journalId: journal === undefined ? undefined : journalIds[journal] });
-        }
+        (request.taxEntries ?? []).forEach(({ journal, ...e }, i) => {
+          tx.addTaxEntry({ ...e, functionalBase: functionalBases[i], postingId, journalId: journal === undefined ? undefined : journalIds[journal] });
+        });
         for (const { differenceJournal, taxJournal, ...st } of settlements) {
           tx.addSettlement({
             ...st, postingId, recordedAt,
@@ -917,6 +918,35 @@ function checkTaxEntries(snapshot: Snapshot, entries: readonly TaxEntryDraft[]):
     }
   });
   return errors;
+}
+
+/**
+ * Each tax entry's base in its entity's own currency, which returns add up
+ * (LED-16, #36 M5). In the entity's currency it is the base. Otherwise an
+ * entry that undoes an earlier one states the negation of what that one
+ * stored, and any other is converted at the rate of its own tax line, or,
+ * with no tax line, at the rate of the posting's other lines in the
+ * currency, or the day's rate on the tax date.
+ */
+function functionalBasesOf(tx: CommitTx, snapshot: Snapshot, entries: readonly TaxEntryDraft[], errors: LedgerError[]): bigint[] {
+  return entries.map((e, i) => {
+    const bad = (message: string) => { errors.push({ code: "TAX_ENTRY_MISMATCH", message, field: `taxEntries.${i}` }); return e.base; };
+    const home = tx.entity(e.entityId)?.functionalCurrency;
+    if (!home) return bad("A tax entry names an entity that doesn't exist");
+    if (e.currency === home) {
+      return e.functionalBase !== undefined && e.functionalBase !== e.base ? bad(`In ${home}, a tax entry's functional base is its base`) : e.base;
+    }
+    if (e.functionalBase !== undefined) return e.functionalBase;
+    const fromScale = tx.currency(e.currency)?.minorScale ?? 2;
+    const toScale = tx.currency(home)?.minorScale ?? 2;
+    const own = e.journal === undefined ? undefined : snapshot.journals[e.journal]?.lines.find((l) => l.lineNo === e.lineNo);
+    if (own?.functionalRate) return convert(e.base, fromScale, own.functionalRate.rate, toScale);
+    // A tax line with stated amounts has no rate of its own: use the one its amounts imply.
+    if (own && own.txAmount !== 0n) return roundDiv(e.base * own.functionalAmount, own.txAmount);
+    const rate = snapshot.journals.filter((j) => j.entityId === e.entityId).flatMap((j) => j.lines)
+      .find((l) => l.txCurrency === e.currency && l.functionalRate)?.functionalRate ?? tx.rate(e.currency, home, e.taxDate);
+    return rate ? convert(e.base, fromScale, rate.rate, toScale) : bad(`No ${e.currency}→${home} rate to state the tax base in ${home}`);
+  });
 }
 
 /**

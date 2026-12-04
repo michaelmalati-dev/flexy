@@ -177,6 +177,8 @@ export function allocate(total: bigint, weights: readonly bigint[]): bigint[] {
 export function reversingEntries(entries: readonly TaxEntryDraft[], journal: number, seed: string, groupSeed = seed): TaxEntryDraft[] {
   return entries.map((e) => ({
     ...e, id: entryId(seed, e.taxCode, e.componentId ?? "", `${e.direction}:${e.id}`), base: -e.base, tax: -e.tax,
+    // Undo exactly the home-currency base the original stored, whatever the rate is now (#36 M5).
+    functionalBase: e.functionalBase === undefined ? undefined : -e.functionalBase,
     baseGroup: e.baseGroup === undefined ? undefined : `${e.baseGroup.startsWith("due:") ? "due:" : ""}${groupSeed}>${e.taxCode}:${e.direction}`,
     nonRecoverable: e.nonRecoverable === undefined ? undefined : -e.nonRecoverable, journal: e.lineNo === undefined ? undefined : journal,
   }));
@@ -191,16 +193,21 @@ export function reversingEntries(entries: readonly TaxEntryDraft[], journal: num
  * base and unrecoverable tax, once per posting.
  */
 export function standingUntaxed(entries: readonly TaxEntry[]): TaxEntryDraft[] {
-  const groups = new Map<string, { first: TaxEntry; base: bigint; nonRecoverable: bigint }>();
+  // `functional` is left out once any entry of the group has none stored: the engine then converts the base again.
+  const groups = new Map<string, { first: TaxEntry; base: bigint; functional: bigint | undefined; nonRecoverable: bigint }>();
   for (const e of entries) {
     if (e.journalId !== undefined || e.tax !== 0n) continue;
     const k = JSON.stringify([e.taxCode, e.componentId, e.authority, e.direction, e.kind, e.currency, e.taxDate, e.boxes]);
     const g = groups.get(k);
-    if (g) { g.base += e.base; g.nonRecoverable += e.nonRecoverable ?? 0n; } else groups.set(k, { first: e, base: e.base, nonRecoverable: e.nonRecoverable ?? 0n });
+    if (g) {
+      g.base += e.base;
+      g.functional = g.functional === undefined || e.functionalBase === undefined ? undefined : g.functional + e.functionalBase;
+      g.nonRecoverable += e.nonRecoverable ?? 0n;
+    } else groups.set(k, { first: e, base: e.base, functional: e.functionalBase, nonRecoverable: e.nonRecoverable ?? 0n });
   }
-  return [...groups.values()].filter((g) => g.base !== 0n || g.nonRecoverable !== 0n).map(({ first, base, nonRecoverable }) => {
+  return [...groups.values()].filter((g) => g.base !== 0n || g.nonRecoverable !== 0n).map(({ first, base, functional, nonRecoverable }) => {
     const { postingId: _p, journalId: _j, ...rest } = first;
-    return { ...rest, base, nonRecoverable: nonRecoverable || undefined, lineNo: undefined };
+    return { ...rest, base, functionalBase: functional, nonRecoverable: nonRecoverable || undefined, lineNo: undefined };
   });
 }
 

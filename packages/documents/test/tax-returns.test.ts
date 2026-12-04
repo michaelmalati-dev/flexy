@@ -417,3 +417,75 @@ describe("filing and paying a return like any posting", () => {
     expect(taxBalance(w)).toBe(0n);
   });
 });
+
+describe("return bases in the entity's currency (LED-16, #36 M5)", () => {
+  const VAT = "acct-2210";
+  async function uk() {
+    const w = await setup();
+    const run = async (command: SetupCommand) => { const r = await w.cmd(command); if (r.status !== "done") throw new Error(`${command.type}: ${show(r)}`); };
+    await run({ type: "account.create", account: { id: VAT, code: "2210", name: "VAT payable", type: "liability", statistical: false, activeFrom: "2020-01-01", dimensionRules: {} } });
+    await run({ type: "taxCode.create", code: "VAT20", name: "VAT 20%", kind: "taxable", components: [
+      { id: "vat", name: "VAT", authority: "HMRC", accountId: VAT, rates: [{ from: "2026-01-01", rate: "0.2" }], boxes: { base: "6", tax: "1" } },
+    ] });
+    const invoice = async (currency: string, amount: string, taxCode = "VAT20", date = "2026-12-15") => {
+      const d = saved(await w.draft("invoice", "sales", { header: { entityId: UK, partyId: ACME, documentDate: date, currency }, lines: [{ accountId: A.software, description: "Goods", quantity: "1", unitPrice: amount, taxCode }] }));
+      return saved(await w.service.approve(d.documentId, 1, MICHAEL));
+    };
+    const hmrc = async (from = "2026-12-01", to = "2026-12-31") => {
+      const p = await w.returns.prepare({ entityId: UK, authorities: ["HMRC"], from, to });
+      if (p.status !== "prepared") throw new Error(show(p));
+      return p;
+    };
+    return { ...w, invoice, hmrc };
+  }
+
+  it("adds a GBP 1,000.00 and a EUR 1,000.00 sale as pounds, at the rate each posted at", async () => {
+    const w = await uk();
+    await w.invoice("GBP", "1000.00");
+    await w.invoice("EUR", "1000.00"); // 0.8333 on Dec 15: 833.30 of sales and 166.66 of VAT
+    const p = await w.hmrc();
+    expect(p.figures).toEqual({ "box.1": "36666", "box.6": "183330", "sales.base.taxable": "183330", "sales.tax.HMRC.vat": "36666" });
+    expect([p.amountDue, p.problems]).toEqual([36666n, []]);
+    expect(w.store.allTaxEntries().filter((e) => e.entityId === UK).map((e) => [e.currency, e.base, e.functionalBase])).toEqual([["GBP", -100000n, -100000n], ["EUR", -100000n, -83330n]]);
+  });
+
+  it("converts zero-rated sales, which have no tax line, at the day's rate, and takes them off exactly when voided", async () => {
+    const w = await uk();
+    const zero = await w.invoice("EUR", "1000.00", "ZERO");
+    expect((await w.hmrc()).figures["sales.base.zero_rated"]).toBe("83330");
+    saved(await w.service.void(zero.documentId, 1, MICHAEL));
+    expect((await w.hmrc()).figures["sales.base.zero_rated"]).toBe("0");
+    expect(w.store.allTaxEntries().filter((e) => e.entityId === UK).map((e) => e.functionalBase)).toEqual([-83330n, 83330n]);
+  });
+
+  it("takes a foreign sale off at exactly the pounds it went on at, when it is unapproved", async () => {
+    const w = await uk();
+    const inv = await w.invoice("EUR", "1000.00", "VAT20", "2026-12-02"); // 0.8350 on Dec 2
+    expect((await w.hmrc()).figures["sales.base.taxable"]).toBe("83500");
+    saved(await w.service.unapprove(inv.documentId, 1, MICHAEL));
+    const p = await w.hmrc();
+    expect([p.figures["sales.base.taxable"], p.amountDue]).toEqual(["0", 0n]);
+  });
+
+  it("works out the base of an entry stored without one from its tax line's rate, and from the day's rate when it has no tax line", async () => {
+    const w = await uk();
+    await w.invoice("EUR", "1000.00");
+    await w.invoice("EUR", "500.00", "ZERO");
+    // Rows from before the functional base was stored: the same entries without it.
+    const legacy: typeof w.docs = Object.assign(Object.create(w.docs) as typeof w.docs, {
+      taxEntriesForEntity: async (id: string) => (await w.docs.taxEntriesForEntity(id)).map(({ functionalBase: _f, ...e }) => e),
+    });
+    const p = await new TaxReturnService(legacy, w.engine).prepare({ entityId: UK, authorities: ["HMRC"], from: "2026-12-01", to: "2026-12-31" });
+    if (p.status !== "prepared") throw new Error(show(p));
+    expect([p.figures["sales.base.taxable"], p.figures["sales.base.zero_rated"], p.problems]).toEqual(["83330", "41665", []]);
+  });
+
+  it("refuses an entry in the entity's own currency whose stated functional base isn't its base", async () => {
+    const w = await uk();
+    const r = await w.engine.submit({
+      mode: "post", key: "odd-base", principalId: MICHAEL, source: { type: "manual_journal" }, journals: [],
+      taxEntries: [{ id: "00000000-0000-8000-8000-0000000000aa", entityId: UK, taxCode: "ZERO", direction: "sales", kind: "zero_rated", currency: "GBP", base: -1000n, functionalBase: -900n, tax: 0n, taxDate: "2026-12-15" }],
+    });
+    expect(r.status === "refused" && r.errors.map((e) => e.code)).toEqual(["TAX_ENTRY_MISMATCH"]);
+  });
+});
