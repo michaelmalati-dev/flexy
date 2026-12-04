@@ -484,8 +484,13 @@ export class InMemoryLedgerStore implements LedgerStore {
         need(listed.taxReturns.has(id) || staged.returns.has(id), `tax return ${id}`);
         return staged.returns.get(id) ?? store.taxReturns.get(id);
       },
+      carriedInto(returnId: Id) {
+        need(listed.taxReturns.has(returnId) || staged.returns.has(returnId), `tax return ${returnId}`);
+        return [...staged.returns.values(), ...store.taxReturns.values()].find((r) => r.carriedReturnIds?.includes(returnId))?.id;
+      },
       addTaxReturn(r: TaxReturn) {
         if (this.taxReturn(r.id)) throw new Error(`Unique violation: tax return ${r.id}`);
+        for (const c of r.carriedReturnIds ?? []) if (this.carriedInto(c)) throw new Error(`Unique violation: the credit of return ${c} is already carried`);
         for (const e of r.entryIds) if (this.filedIn(e)) throw new Error(`Unique violation: tax entry already filed: ${e}`);
         // One row per entry and authority, as the database's unique key: only the authorities that haven't had it.
         const rows = (r.reportedEntryIds ?? []).flatMap((e) => r.authorities.filter((a) => !this.reportedTo(e).has(a)).map((authority) => ({ entryId: e, authority })));

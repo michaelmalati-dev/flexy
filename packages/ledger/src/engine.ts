@@ -8,7 +8,7 @@
 import { canonicalJson, hashOf, randomSalt, sha256Hex, uuidv7 } from "./canonical";
 import { auditHash } from "./commands";
 import type {
-  AuditEntry, DraftJournal, DraftLine, Id, ItemBalance, JournalType, LedgerError, ErrorCode, OpenItem, SettlementDraft, TaxEntryDraft, PostedJournal, PostedLine, PostingRequest,
+  AuditEntry, DraftJournal, DraftLine, Id, ItemBalance, JournalType, LedgerError, ErrorCode, OpenItem, SettlementDraft, TaxEntryDraft, TaxReturn, PostedJournal, PostedLine, PostingRequest,
   PostingResult, Principal, Proposal, Rate, Snapshot, SnapshotJournal, SnapshotLine, TaxReturnEvent,
 } from "./model";
 import { AMOUNT_MAX, QUANTITY_MAX_SCALE, RATE_MAX_SCALE, abs, convert, isFraction, normalizeDecimal, parseDecimal, pow10, rateProblem, ratio, roundDiv, sum, withinAmountCap } from "./money";
@@ -288,13 +288,15 @@ export class PostingEngine {
         // The stored entries that this posting's entries undo, read under the locks.
         ...(request.taxEntries ?? []).flatMap((x) => x.reverses ?? []),
       ],
-      taxReturnIds: request.taxReturn ? [request.taxReturn.action === "file" ? request.taxReturn.taxReturn.id : request.taxReturn.returnId] : [],
+      // The return itself, and the returns whose credit it carries or settles with it.
+      taxReturnIds: !request.taxReturn ? [] : request.taxReturn.action === "file"
+        ? [request.taxReturn.taxReturn.id, ...(request.taxReturn.taxReturn.carriedReturnIds ?? [])]
+        : [request.taxReturn.returnId, ...(request.taxReturn.carriedReturnIds ?? [])],
       ...(lockAudit ? { auditScopes: [null], commandKey: returnKeyOf(keyScope, request.key) } : {}),
     };
     // A return locks its entity's tax, so it takes the entity's chain lock even when nothing posts.
-    if (request.taxReturn?.action === "file" && !plan.entityIds.includes(request.taxReturn.taxReturn.entityId)) {
-      plan.entityIds = [...plan.entityIds, request.taxReturn.taxReturn.entityId].sort();
-    }
+    const returnEntity = request.taxReturn?.action === "file" ? request.taxReturn.taxReturn.entityId : request.taxReturn?.entityId;
+    if (returnEntity && !plan.entityIds.includes(returnEntity)) plan.entityIds = [...plan.entityIds, returnEntity].sort();
     try {
       return await this.store.commit(plan, (tx) => {
         // The request key goes in first, under a unique constraint.
@@ -372,9 +374,34 @@ export class PostingEngine {
               recheck.push({ code: "TAX_ENTRY_REPORTED", message: "An entry this return reports was reported to its authorities by another return while it was prepared; prepare it again" });
             }
           }
+          // A credit carried from an earlier return: owed back, unsettled, for the same registration, carried once.
+          const carried = tr.taxReturn.carriedReturnIds ?? [];
+          if (new Set(carried).size !== carried.length || carried.includes(tr.taxReturn.id)) {
+            recheck.push({ code: "TAX_RETURN_INVALID", message: "A return carries each earlier credit once" });
+          }
+          for (const id of carried) {
+            const c = tx.taxReturn(id);
+            if (!c || c.entityId !== tr.taxReturn.entityId || !sameAuthorities(c.authorities, tr.taxReturn.authorities)) {
+              recheck.push({ code: "TAX_RETURN_INVALID", message: `Return ${id} isn't an earlier return for the same entity and authorities` });
+            } else if (c.status !== "filed" || c.amountDue >= 0n || tx.carriedInto(id)) {
+              recheck.push({ code: "TAX_RETURN_INVALID", message: "A credit this return carries was refunded or carried by another return while it was prepared; prepare it again" });
+            }
+          }
         } else if (tr?.action === "remit") {
           const r = tx.taxReturn(tr.returnId);
           if (!r || r.status !== "filed") recheck.push({ code: "TAX_RETURN_INVALID", message: r ? "That return is already paid" : "No such return" });
+          else if (tr.entityId !== undefined && tr.entityId !== r.entityId) recheck.push({ code: "TAX_RETURN_INVALID", message: "That return belongs to another entity" });
+          else if (tx.carriedInto(r.id)) recheck.push({ code: "TAX_RETURN_INVALID", message: "That return's credit was carried into a later return, which settles it" });
+          else {
+            // Settling a return settles every return whose credit it carried: the request must name exactly those.
+            const named = new Set(tr.carriedReturnIds ?? []);
+            const chain = carriedChain(tx, r, named);
+            if (chain === undefined || chain.length !== named.size || chain.some((c) => !named.has(c.id))) {
+              recheck.push({ code: "TAX_RETURN_INVALID", message: "The returns settled with this one aren't the ones whose credit it carried; try again" });
+            } else if (chain.some((c) => c.status !== "filed")) {
+              recheck.push({ code: "TAX_RETURN_INVALID", message: "A return whose credit this one carried is already paid" });
+            }
+          }
         }
         if (recheck.length > 0) return { status: "refused", errors: recheck } as const;
 
@@ -413,7 +440,9 @@ export class PostingEngine {
         for (const item of newItems) tx.addOpenItem(item);
         // The journals are appended above, so item balances already include their lines.
         if (request.taxReturn?.action === "file") tx.addTaxReturn(request.taxReturn.taxReturn);
-        if (request.taxReturn?.action === "remit") tx.markTaxReturnPaid(request.taxReturn.returnId, postingId);
+        if (request.taxReturn?.action === "remit") {
+          for (const id of [request.taxReturn.returnId, ...(request.taxReturn.carriedReturnIds ?? [])]) tx.markTaxReturnPaid(id, postingId);
+        }
         (request.taxEntries ?? []).forEach(({ journal, reverses: _reverses, ...e }, i) => {
           tx.addTaxEntry({ ...e, functionalBase: functionalBases[i], postingId, journalId: journal === undefined ? undefined : journalIds[journal] });
         });
@@ -1208,6 +1237,29 @@ function checkTaxEntries(snapshot: Snapshot, entries: readonly TaxEntryDraft[]):
     }
   });
   return errors;
+}
+
+function sameAuthorities(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((x) => b.includes(x));
+}
+
+/**
+ * The returns whose credit a return carried, directly or through another.
+ * Undefined when the request didn't name one of them: only named returns
+ * are loaded under the lock, so it isn't read.
+ */
+function carriedChain(tx: CommitTx, r: TaxReturn, named: ReadonlySet<Id>): TaxReturn[] | undefined {
+  const out: TaxReturn[] = [];
+  const queue = [...(r.carriedReturnIds ?? [])];
+  for (let id = queue.shift(); id !== undefined; id = queue.shift()) {
+    if (!named.has(id)) return undefined;
+    const c = tx.taxReturn(id);
+    if (!c) return undefined;
+    if (out.some((x) => x.id === c.id)) continue;
+    out.push(c);
+    queue.push(...(c.carriedReturnIds ?? []));
+  }
+  return out;
 }
 
 /**
