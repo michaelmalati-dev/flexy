@@ -15,7 +15,7 @@ import { EMPLOYEE_CLAIMS_SUBLEDGER } from "./model";
 import { AMOUNT_MAX, QUANTITY_MAX_SCALE, RATE_MAX_SCALE, abs, convert, isFraction, normalizeDecimal, parseDecimal, pow10, rateProblem, ratio, roundDiv, sum, withinAmountCap } from "./money";
 import { checkRevaluation, mayRevalue, revaluationJournalProblems, revaluationRequestProblems, revaluationScope, REVALUATION_JOBS, REVALUATION_ROLES } from "./revaluation";
 import { dimensionSetId, isActiveOn, isIsoDate } from "./setup";
-import { isStorableText } from "./text";
+import { isStorableText, storableTextErrors, textErrors, unstorableCharacter } from "./text";
 import type { CommitPlan, CommitTx, LedgerSetup, LedgerStore, TaxEntryScope } from "./store";
 
 export const OUT_OF_SCOPE = "OUT_OF_SCOPE";
@@ -76,6 +76,11 @@ export class PostingEngine {
     if (!principal) return refused({ code: "PRINCIPAL_UNKNOWN", message: "Unknown principal" });
     const keyScope = scopeOf(request);
     const requestHash = requestHashOf(request, setup);
+    // A key with a character no store can keep was never used, and looking it up would fail on
+    // Postgres (#99). The rest of the rule for keys, and their length, is checked after the replay:
+    // an earlier posting under such a key still answers.
+    const badKey = storableTextErrors({ key: request.key });
+    if (badKey.length > 0) return { status: "refused", errors: badKey };
 
     // A person's request may outrank an AI agent's waiting proposal under the same key (see
     // `returnAgentProposal`). Each replay check judges the proposal it reads itself, so a proposal
@@ -85,6 +90,13 @@ export class PostingEngine {
       const replay = await this.replay(keyScope, request.key, requestHash, outranked);
       if (replay) return replay;
     }
+    // The key is new text, held to the rule for new text (#99). The rest of the request is only
+    // checked for what no store can keep: it also carries text that services copy from stored
+    // records, such as a reversal's lines or a party's name, which must never be refused for rules
+    // made since. The services check their own new text (review of #115). A journal's source and a
+    // line's unit have checks of their own (SOURCE_INVALID, QUANTITY_INVALID, #108).
+    const text = [...textErrors(request.key, "key"), ...storableTextErrors(request, ownRulePath)];
+    if (text.length > 0) return { status: "refused", errors: text };
 
     // ---- 2. Derive (manual journals: the drafts are the journals) ---------
     // ---- 3. Enrich and 4. Balance ----------------------------------------
@@ -232,6 +244,8 @@ export class PostingEngine {
    * this before their own checks, which read state a twin may have moved.
    */
   async replayOf(keyScope: string, key: string, intentHash: string): Promise<PostingResult | undefined> {
+    // A key no store can keep was never used: nothing to look up (#99).
+    if (unstorableCharacter(keyScope) || unstorableCharacter(key)) return undefined;
     return this.replay(keyScope, key, intentRequestHash(intentHash));
   }
 
@@ -1112,6 +1126,11 @@ function requestShapeErrors(request: PostingRequest): LedgerError[] {
     if (!isIsoDate(value)) errors.push({ code: "DATE_INVALID", message: "A date is a calendar date written YYYY-MM-DD, such as 2026-12-03", field });
   }
   return errors;
+}
+
+/** The parts of a request whose text #108's checks hold to their own rules and codes: its source's type and ID, and a line's unit. */
+function ownRulePath(path: string): boolean {
+  return path === "source.type" || path === "source.id" || /^journals\.\d+\.lines\.\d+\.quantity\.unit$/.test(path);
 }
 
 /** The longest source type or ID, and quantity unit, kept (LED-2). */

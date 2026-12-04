@@ -14,7 +14,7 @@ import { standingMileageRates } from "./mileage";
 import { isFraction, normalizeDecimal, parseDecimal, RATE_MAX_SCALE, rateProblem } from "./money";
 import { checkPartyDetails } from "./party-contacts";
 import { buildMonthlyCalendar, buildWeekCalendar } from "./setup";
-import { isStorableText } from "./text";
+import { isStorableText, storableTextErrors, textErrors } from "./text";
 import type { CommitPlan, CommitTx, LedgerSetup, LedgerStore } from "./store";
 
 /** Who may change setup in M1. Full permission keys arrive with M3 (CTL-1). */
@@ -83,8 +83,16 @@ export class CommandEngine {
     if (!principal) return refused({ code: "PRINCIPAL_UNKNOWN", message: "Unknown principal" });
     const keyScope = request.keyScope === "natural" ? "natural" : principal.id;
     const requestHash = hashOf({ keyScope, command: request.command });
+    // A key with a character no store can keep was never used, and looking it up would fail on
+    // Postgres (#99). The rest of the rule for keys, and their length, is checked after the replay.
+    const badKey = storableTextErrors({ key: request.key });
+    if (badKey.length > 0) return { status: "refused", errors: badKey };
     const prior = await this.store.loadCommand(keyScope, request.key);
     if (prior) return replayOf(prior, requestHash);
+    // Every string the command carries: the same refusal on every store, and nothing cleaned up (#99).
+    // Contacts, addresses and a mileage rate's reason keep rules of their own, and their codes.
+    const text = [...textErrors(request.key, "key"), ...textErrors(request.command, "", ownTextRules(request.command))];
+    if (text.length > 0) return { status: "refused", errors: text };
 
     // ---- 6. Authorize ----------------------------------------------------
     const auth = authorize(principal, request.command);
@@ -901,6 +909,11 @@ function signInValue(r: PartyRole): { principalId: Id | null; noSignIn: boolean 
 /** The longest reason kept, as for a receipt reference (#99). */
 const REASON_MAX = 500;
 const REASON_INVALID = `A reason is plain text on one line, up to ${REASON_MAX} characters`;
+
+/** The fields of a command whose text has a rule of its own (`checkPartyDetails`, `reasonText`), which the shared check leaves to it (#99). */
+function ownTextRules(c: SetupCommand): ReadonlySet<string> {
+  return new Set(c.type === "mileageRate.add" || c.type === "mileageRate.withdraw" ? ["contacts", "addresses", "reason"] : ["contacts", "addresses"]);
+}
 
 /** A reason as given, trimmed: "" when none is given, null when it isn't text both stores can keep (CTL-6, #99). */
 function reasonText(given: unknown): string | null {

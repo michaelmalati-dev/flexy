@@ -3,7 +3,7 @@
 // its value came from. Approval, posting and open items arrive in slice 2.
 
 import {
-  AMOUNT_MAX, EMPLOYEE_CLAIMS_SUBLEDGER, hashOf, parseDecimal, pow10, reversalDraft, roundDiv, uuidv7, withinAmountCap,
+  AMOUNT_MAX, EMPLOYEE_CLAIMS_SUBLEDGER, hashOf, parseDecimal, pow10, reversalDraft, roundDiv, textErrors, uuidv7, withinAmountCap,
   type DraftLine, type Id, type LedgerError, type LedgerSetup, type OpenItem, type Party, type PartyRole,
   type PostingEngine, type PostingRequest, type PostingResult, type Settlement, type SettlementDraft, type TaxEntry, type TaxEntryDraft,
 } from "@flexy/ledger";
@@ -94,6 +94,8 @@ export class DocumentService {
   async saveDraft(req: SaveDraftRequest): Promise<DocumentResult> {
     const s = await this.store.setup();
     if (!s.principal(req.principalId)) return refused({ code: "PRINCIPAL_UNKNOWN", message: "Unknown principal" });
+    const text = requestTextErrors(req);
+    if (text.length) return { status: "refused", errors: text };
     const type = DOCUMENT_TYPES[req.kind]?.[req.direction];
     if (!type) return refused({ code: "TYPE_UNSUPPORTED", message: `There is no ${req.direction} ${req.kind.replace("_", " ")} in this release`, field: "kind" });
 
@@ -575,6 +577,21 @@ export function correctionIntent(req: SaveDraftRequest): string {
     })),
   };
   return hashOf({ event: "document.correct", req: canonical });
+}
+
+/** Fields of a draft whose text has a rule of its own, with its own code: addresses (`checkPostalAddress`) and receipt references (`isReceiptReference`). */
+const OWN_TEXT_RULES: ReadonlySet<string> = new Set(["billTo", "shipTo", "supplierAddress", "receipt"]);
+
+/**
+ * Every string a draft or correction carries, checked before anything is read
+ * or saved with it, as the engine checks a posting's (#99). A line's problem
+ * names its line; a header field is named alone.
+ */
+export function requestTextErrors(req: SaveDraftRequest): DocumentError[] {
+  return textErrors(req, "", OWN_TEXT_RULES).map((e) => {
+    const line = /^lines\.(\d+)\.(.+)$/.exec(e.field);
+    return line ? { code: e.code, message: e.message, line: Number(line[1]) + 1, field: line[2] } : { code: e.code, message: e.message, field: e.field.replace(/^header\./, "") };
+  });
 }
 
 /** A refusal from the service's own reading of the document, which a twin that committed first can cause. */
