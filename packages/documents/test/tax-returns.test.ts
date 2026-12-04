@@ -54,7 +54,7 @@ describe("the design's example: a return, a remittance and a late credit note", 
     expect([first.amountDue, first.problems]).toEqual([41250n, []]);
     expect(first.figures).toEqual({
       "box.1": "500000", "box.2": "31250", "box.3": "10000",
-      "sales.base.taxable": "1000000", "sales.tax.City.city": "10000", "sales.tax.State.state": "31250",
+      "sales.base.taxable": "500000", "sales.tax.City.city": "10000", "sales.tax.State.state": "31250",
     });
     const filed = await w.returns.file({ prepared: first, principalId: MICHAEL, filedOn: "2026-12-12", reference: "ST-2026-12A" });
     expect(filed.status).toBe("filed");
@@ -82,6 +82,19 @@ describe("the design's example: a return, a remittance and a late credit note", 
     expect(next.lines.map((l) => [l.entry.authority, l.functional, l.adjustmentFor])).toEqual([["State", 625n, "2026-12-08"], ["City", 200n, "2026-12-08"]]);
     expect([next.amountDue, next.figures.adjustments, next.problems]).toEqual([-825n, "-825", []]);
     expect(checkInvariants(w.store)).toEqual([]);
+  });
+});
+
+describe("return bases (LED-16)", () => {
+  it("counts a base once however many components tax it, and once on a return for one authority", async () => {
+    const w = await setup();
+    await sell(w, "invoice", "2026-12-02", "1000.00");
+    await sell(w, "credit_note", "2026-12-03", "100.00");
+    const both = await prepared(w, "2026-12-01", "2026-12-10");
+    expect([both.figures["sales.base.taxable"], both.figures["box.1"]]).toEqual(["90000", "90000"]);
+    const city = await w.returns.prepare({ entityId: US, authorities: ["City"], from: "2026-12-01", to: "2026-12-10" });
+    if (city.status !== "prepared") throw new Error(show(city));
+    expect([city.figures["sales.base.taxable"], city.figures["box.1"], city.amountDue]).toEqual(["90000", undefined, 1800n]);
   });
 });
 

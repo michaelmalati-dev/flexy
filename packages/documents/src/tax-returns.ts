@@ -200,14 +200,24 @@ export class TaxReturnService {
 function figuresOf(lines: readonly ReturnLine[]): Record<string, string> {
   const f = new Map<string, bigint>();
   const add = (k: string, v: bigint) => f.set(k, (f.get(k) ?? 0n) + v);
+  // Every component of a tax code carries the same base (State and City both
+  // tax the same 1,000.00 of sales), so a base counts once per journal, tax
+  // code and direction, and once per box, however many components share it.
+  const counted = new Set<string>();
+  const once = (k: string, e: TaxEntry) => {
+    const id = `${k}|${e.postingId}|${e.journalId ?? ""}|${e.documentId ?? ""}|${e.taxCode}|${e.direction}`;
+    if (counted.has(id)) return false;
+    counted.add(id);
+    return true;
+  };
   for (const { entry: e, functional, adjustmentFor } of lines) {
     const side = e.direction === "sales" ? "sales" : "purchases";
     // Sales bases are credits; show them as positive sales.
     const base = e.direction === "sales" ? -e.base : e.base;
-    if (e.direction !== "self_assessed_input") add(`${side}.base.${e.kind}`, base);
+    if (e.direction !== "self_assessed_input" && once(`${side}.base.${e.kind}`, e)) add(`${side}.base.${e.kind}`, base);
     if (e.componentId) add(`${side}.tax.${e.authority}.${e.componentId}`, -functional);
     if (adjustmentFor) add("adjustments", -functional);
-    if (e.boxes?.base && e.direction !== "self_assessed_input") add(`box.${e.boxes.base}`, base);
+    if (e.boxes?.base && e.direction !== "self_assessed_input" && once(`box.${e.boxes.base}`, e)) add(`box.${e.boxes.base}`, base);
     if (e.boxes?.tax) add(`box.${e.boxes.tax}`, -functional);
   }
   return Object.fromEntries([...f].sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => [k, String(v)]));
