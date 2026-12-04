@@ -1447,9 +1447,11 @@ function intentRequestHash(intentHash: string): string {
 export function requestHashOf(request: PostingRequest, s: Pick<LedgerSetup, "entity" | "baseLayerId">): string {
   // A service's intent stands for the request: what it builds depends on state that moves.
   if (request.intentHash != null) return intentRequestHash(request.intentHash);
-  const { mode: _mode, token: _token, ...content } = request;
+  const { mode: _mode, token: _token, otherModules, ...content } = request;
   return hashOf({
     ...content,
+    // Named only when it names a module: an empty list is none, and a request with none hashes as before the field.
+    ...(otherModules?.length ? { otherModules } : {}),
     keyScope: content.keyScope ?? "caller",
     module: content.module ?? "gl",
     openItems: content.openItems ?? [],
