@@ -26,13 +26,14 @@ insert into dimension_set (id, org_id) values (encode(sha256(''::bytea), 'hex'),
 insert into posting (id, org_id, key_scope, request_key, request_hash, principal_id, result)
   values (:post, :org, 'natural', 'state-1', repeat('d', 64), :who, '{}');
 
--- Helper: run a statement that must be refused with an error starting `code`.
-create function pg_temp.must_refuse(what text, code text, stmt text) returns void language plpgsql as $$
+-- Helper: run a statement that must be refused with an error matching
+-- `pattern` (a LIKE pattern, matched from the start of the message).
+create function pg_temp.must_refuse(what text, pattern text, stmt text) returns void language plpgsql as $$
 begin
   begin
     execute stmt;
   exception when others then
-    if sqlerrm like code || '%' then return; end if;
+    if sqlerrm like pattern || '%' then return; end if;
     raise exception 'FAILED %: wrong error: %', what, sqlerrm;
   end;
   raise exception 'FAILED %: accepted', what;
@@ -47,17 +48,40 @@ create function pg_temp.proposal(n text, key text) returns void language sql as 
   values (('00000000-0000-0000-0000-00000000820' || n)::uuid, '00000000-0000-0000-0000-000000000081', 'natural', key,
           repeat('a', 64), '{}', repeat('b', 64), '00000000-0000-0000-0000-0000000008a1', 'waiting');
 $$;
+-- The engine's own write (pg-store.ts saveProposal): an insert that turns
+-- into an update when the proposal is already there.
+create function pg_temp.save_proposal(n text, key text, status text, approved uuid[]) returns void language sql as $$
+  insert into proposal (id, org_id, key_scope, request_key, request_hash, request, snapshot_hash, proposed_by, status, approved_by)
+  values (('00000000-0000-0000-0000-00000000820' || n)::uuid, '00000000-0000-0000-0000-000000000081', 'natural', key,
+          repeat('a', 64), '{}', repeat('b', 64), '00000000-0000-0000-0000-0000000008a1', status, approved)
+  on conflict (id) do update set status = excluded.status, approved_by = excluded.approved_by, updated_at = now()
+     where proposal.org_id = excluded.org_id;
+$$;
 select pg_temp.proposal('1', 'p-posted');
 select pg_temp.proposal('2', 'p-returned');
 select pg_temp.proposal('3', 'p-rejected');
 select pg_temp.proposal('4', 'p-waiting');
+select pg_temp.proposal('9', 'p-released');
+select pg_temp.proposal('a', 'p-given-back');
 
 -- S1. The forward moves work: an approval is added, then each final status.
+-- The engine releases and returns through its upsert, which the insert
+-- guard must let through: the row is already there, so it is an update.
 update proposal set approved_by = array[:who2]::uuid[] where id = '00000000-0000-0000-0000-000000008201';
 update proposal set status = 'posted', approved_by = approved_by || array[:who]::uuid[] where id = '00000000-0000-0000-0000-000000008201';
 update proposal set status = 'returned' where id = '00000000-0000-0000-0000-000000008202';
 update proposal set status = 'rejected' where id = '00000000-0000-0000-0000-000000008203';
 update proposal set approved_by = array[:who2]::uuid[] where id = '00000000-0000-0000-0000-000000008204';
+select pg_temp.save_proposal('9', 'p-released', 'posted', array[:who2]::uuid[]);
+select pg_temp.save_proposal('a', 'p-given-back', 'returned', '{}');
+do $$
+begin
+  if (select status from proposal where id = '00000000-0000-0000-0000-000000008209') <> 'posted'
+     or (select status from proposal where id = '00000000-0000-0000-0000-00000000820a') <> 'returned' then
+    raise exception 'FAILED S1: the engine''s upsert did not release or return the proposal';
+  end if;
+end;
+$$;
 
 -- S2. A final proposal doesn't move, and its approvals stay (the review's
 -- scenario first).
@@ -75,14 +99,18 @@ select pg_temp.must_refuse('S2 (returned to posted)', 'PROPOSAL_FINAL',
   $q$update proposal set status = 'posted' where id = '00000000-0000-0000-0000-000000008202'$q$);
 select pg_temp.must_refuse('S2 (rejected back to waiting)', 'PROPOSAL_FINAL',
   $q$update proposal set status = 'waiting' where id = '00000000-0000-0000-0000-000000008203'$q$);
+select pg_temp.must_refuse('S2 (posted back to waiting through the upsert)', 'PROPOSAL_FINAL',
+  $q$select pg_temp.save_proposal('9', 'p-released', 'waiting', '{}')$q$);
 
--- S3. While waiting, approvals only grow.
+-- S3. While waiting, approvals only grow, and each names someone.
 select pg_temp.must_refuse('S3 (approval removed)', 'PROPOSAL_APPROVALS',
   $q$update proposal set approved_by = '{}' where id = '00000000-0000-0000-0000-000000008204'$q$);
 select pg_temp.must_refuse('S3 (approval swapped)', 'PROPOSAL_APPROVALS',
   $q$update proposal set approved_by = array['00000000-0000-0000-0000-0000000008a1']::uuid[] where id = '00000000-0000-0000-0000-000000008204'$q$);
 select pg_temp.must_refuse('S3 (approval removed while posting)', 'PROPOSAL_APPROVALS',
   $q$update proposal set status = 'posted', approved_by = '{}' where id = '00000000-0000-0000-0000-000000008204'$q$);
+select pg_temp.must_refuse('S3 (an approval that names no one)', 'PROPOSAL_APPROVALS',
+  $q$update proposal set approved_by = approved_by || null::uuid where id = '00000000-0000-0000-0000-000000008204'$q$);
 select pg_temp.must_refuse('S3 (key changed)', 'APPEND_ONLY',
   $q$update proposal set key_scope = 'someone-else' where id = '00000000-0000-0000-0000-000000008204'$q$);
 
@@ -112,20 +140,24 @@ $$;
 insert into document (id, org_id, kind, direction, entity_id, status, current_version, created_by, created_at)
   values (:doc, :org, 'invoice', 'sales', :ent, 'draft', 1, :who, now()),
          ('00000000-0000-0000-0000-000000000842', :org, 'invoice', 'sales', :ent, 'draft', 1, :who, now()),
-         ('00000000-0000-0000-0000-000000000843', :org, 'invoice', 'sales', :ent, 'draft', 1, :who, now());
+         ('00000000-0000-0000-0000-000000000843', :org, 'invoice', 'sales', :ent, 'draft', 1, :who, now()),
+         ('00000000-0000-0000-0000-000000000844', :org, 'invoice', 'sales', :ent, 'draft', 1, :who, now()),
+         ('00000000-0000-0000-0000-000000000845', :org, 'invoice', 'sales', :ent, 'draft', 1, :who, now());
 
--- Helper: a balanced journal, the next in the entity's chain, for a posting commit.
-create function pg_temp.state_journal(j uuid) returns void language plpgsql as $$
+-- Helper: a balanced journal, the next in the entity's chain, for a posting
+-- commit. Given `reverses`, it is that journal's reversal.
+create function pg_temp.state_journal(j uuid, reverses uuid default null) returns void language plpgsql as $$
 begin
   insert into journal (id, org_id, posting_id, entity_id, book_layer_id, sequence_no, effective_date, period_id, recorded_at,
-                       journal_type, module, source_type, posted_by, functional_currency, reporting_currency, prev_hash, hash)
+                       journal_type, module, source_type, posted_by, functional_currency, reporting_currency, prev_hash, hash,
+                       reverses_journal_id)
     select j, '00000000-0000-0000-0000-000000000081', '00000000-0000-0000-0000-0000000008d1', '00000000-0000-0000-0000-0000000008e1',
            '00000000-0000-0000-0000-0000000008b1',
            coalesce((select max(sequence_no) from journal where entity_id = '00000000-0000-0000-0000-0000000008e1'), 0) + 1,
-           '2026-12-03', '00000000-0000-0000-0000-0000000008f1', now(), 'standard', 'gl', 'manual_journal',
-           '00000000-0000-0000-0000-0000000008a1', 'USD', 'USD',
+           '2026-12-03', '00000000-0000-0000-0000-0000000008f1', now(), case when reverses is null then 'standard' else 'reversal' end,
+           'gl', 'manual_journal', '00000000-0000-0000-0000-0000000008a1', 'USD', 'USD',
            coalesce((select hash from journal where entity_id = '00000000-0000-0000-0000-0000000008e1' order by sequence_no desc limit 1), repeat('0', 64)),
-           md5(j::text) || md5(j::text);
+           md5(j::text) || md5(j::text), reverses;
   insert into journal_line (id, journal_id, line_no, org_id, entity_id, book_layer_id, period_id, effective_date, account_id,
                             dimension_set_id, tx_currency, tx_scale, tx_amount, functional_scale, functional_amount,
                             reporting_scale, reporting_amount, tax_code)
@@ -133,13 +165,15 @@ begin
            '00000000-0000-0000-0000-0000000008b1', '00000000-0000-0000-0000-0000000008f1', '2026-12-03', a,
            encode(sha256(''::bytea), 'hex'), 'USD', 2, amt, 2, amt, 2, amt, 'OUT_OF_SCOPE'
       from (values (1, '00000000-0000-0000-0000-000000000811'::uuid, 100::bigint),
-                   (2, '00000000-0000-0000-0000-000000000812'::uuid, -100::bigint)) v(n, a, amt);
+                   (2, '00000000-0000-0000-0000-000000000812'::uuid, -100::bigint)) v(n, a, sign_amt),
+           lateral (select case when reverses is null then sign_amt else -sign_amt end as amt) x;
 end;
 $$;
 
 -- S5. Every move the services make is accepted, in the order a document
--- lives: save, submit, withdraw, submit, approve, words, correct, unapprove,
--- re-approve, void.
+-- lives: save, submit, withdraw, submit, approve, a words-only correction,
+-- a flags change, a correction, unapprove, approve again, void. Each move
+-- off the journals a document stands on reverses them in the same commit.
 update document set current_version = 2 where id = :doc;                                  -- save a draft
 update document set status = 'submitted' where id = :doc;                                 -- submit
 update document set status = 'draft' where id = :doc;                                     -- withdraw
@@ -149,38 +183,53 @@ select pg_temp.state_journal('00000000-0000-0000-0000-000000000851');
 update document set status = 'approved', number = 'INV-000001', event_count = 1,
                     journal_ids = array['00000000-0000-0000-0000-000000000851']::uuid[] where id = :doc;
 commit;
-update document set current_version = 3 where id = :doc;                                  -- words-only correction
+-- A words-only correction is a keyed commit that posts nothing (#67): a new
+-- version and an event, on the same journals.
+update document set current_version = 3, event_count = 2 where id = :doc;
 update document set flags = '{"sent": true, "disputed": false, "onHold": false}' where id = :doc;
-begin;                                                                                    -- correction: replacement journal
-select pg_temp.state_journal('00000000-0000-0000-0000-000000000852');
-update document set current_version = 4, event_count = 2,
-                    journal_ids = array['00000000-0000-0000-0000-000000000852']::uuid[] where id = :doc;
-commit;
-begin;                                                                                    -- unapprove: back to draft
+begin;                                                                                    -- correction: reversal and replacement
+select pg_temp.state_journal('00000000-0000-0000-0000-000000000852', '00000000-0000-0000-0000-000000000851');
 select pg_temp.state_journal('00000000-0000-0000-0000-000000000853');
-update document set status = 'draft', event_count = 3,
+update document set current_version = 4, event_count = 3,
                     journal_ids = array['00000000-0000-0000-0000-000000000853']::uuid[] where id = :doc;
 commit;
-begin;                                                                                    -- approve again, straight from draft
-select pg_temp.state_journal('00000000-0000-0000-0000-000000000854');
-update document set status = 'approved', event_count = 4,
+begin;                                                                                    -- unapprove: back to draft
+select pg_temp.state_journal('00000000-0000-0000-0000-000000000854', '00000000-0000-0000-0000-000000000853');
+update document set status = 'draft', event_count = 4,
                     journal_ids = array['00000000-0000-0000-0000-000000000854']::uuid[] where id = :doc;
 commit;
--- (the second document stays approved for the refusals below)
+begin;                                                                                    -- approve again, straight from draft
+select pg_temp.state_journal('00000000-0000-0000-0000-000000000856');
+update document set status = 'approved', event_count = 5,
+                    journal_ids = array['00000000-0000-0000-0000-000000000856']::uuid[] where id = :doc;
+commit;
+begin;                                                                                    -- void
+select pg_temp.state_journal('00000000-0000-0000-0000-000000000857', '00000000-0000-0000-0000-000000000856');
+update document set status = 'voided', event_count = 6,
+                    journal_ids = array['00000000-0000-0000-0000-000000000857']::uuid[] where id = :doc;
+commit;
+-- 842 stays approved for the refusals below.
 begin;
 select pg_temp.state_journal('00000000-0000-0000-0000-000000000855');
 update document set status = 'approved', number = 'INV-000002', event_count = 1,
                     journal_ids = array['00000000-0000-0000-0000-000000000855']::uuid[]
  where id = '00000000-0000-0000-0000-000000000842';
 commit;
-begin;                                                                                    -- void
-select pg_temp.state_journal('00000000-0000-0000-0000-000000000856');
-update document set status = 'voided', event_count = 5,
-                    journal_ids = array['00000000-0000-0000-0000-000000000856']::uuid[] where id = :doc;
-commit;
 update document set status = 'deleted' where id = '00000000-0000-0000-0000-000000000843'; -- delete a draft
+-- 844 is approved, and its journal is then reversed by a separate posting
+-- that leaves the document alone.
+begin;
+select pg_temp.state_journal('00000000-0000-0000-0000-000000000858');
+update document set status = 'approved', number = 'INV-000003', event_count = 1,
+                    journal_ids = array['00000000-0000-0000-0000-000000000858']::uuid[]
+ where id = '00000000-0000-0000-0000-000000000844';
+commit;
+select pg_temp.state_journal('00000000-0000-0000-0000-000000000859', '00000000-0000-0000-0000-000000000858');
+-- 845 stays a draft.
+update document set current_version = 2 where id = '00000000-0000-0000-0000-000000000845';
 
--- S6. Everything else is refused. 841 is voided, 842 approved, 843 deleted.
+-- S6. Everything else is refused. 841 is voided, 842 approved, 843 deleted,
+-- 844 approved on a journal reversed earlier, 845 a draft.
 select pg_temp.must_refuse('S6 (voided back to approved)', 'DOCUMENT_STATE',
   $q$update document set status = 'approved' where id = '00000000-0000-0000-0000-000000000841'$q$);
 select pg_temp.must_refuse('S6 (voided back to draft, as a posting)', 'DOCUMENT_STATE',
@@ -195,12 +244,12 @@ select pg_temp.must_refuse('S6 (approved to submitted)', 'DOCUMENT_STATE',
   $q$update document set status = 'submitted', event_count = event_count + 1 where id = '00000000-0000-0000-0000-000000000842'$q$);
 select pg_temp.must_refuse('S6 (approved to deleted)', 'DOCUMENT_STATE',
   $q$update document set status = 'deleted' where id = '00000000-0000-0000-0000-000000000842'$q$);
+select pg_temp.must_refuse('S6 (approved: a new version without a posting)', 'DOCUMENT_STATE',
+  $q$update document set current_version = current_version + 1 where id = '00000000-0000-0000-0000-000000000842'$q$);
 select pg_temp.must_refuse('S6 (journal_ids overwritten without a posting)', 'DOCUMENT_STATE',
   $q$update document set journal_ids = '{}' where id = '00000000-0000-0000-0000-000000000842'$q$);
-select pg_temp.must_refuse('S6 (journal_ids gains a journal posted earlier)', 'DOCUMENT_STATE',
-  $q$update document set event_count = event_count + 1, journal_ids = journal_ids || '00000000-0000-0000-0000-000000000851'::uuid where id = '00000000-0000-0000-0000-000000000842'$q$);
-select pg_temp.must_refuse('S6 (journal_ids gains a journal that doesn''t exist)', 'DOCUMENT_STATE',
-  $q$update document set event_count = event_count + 1, journal_ids = journal_ids || gen_random_uuid() where id = '00000000-0000-0000-0000-000000000842'$q$);
+select pg_temp.must_refuse('S6 (a number set on a draft without a posting)', 'DOCUMENT_STATE',
+  $q$update document set number = 'INV-999999' where id = '00000000-0000-0000-0000-000000000845'$q$);
 select pg_temp.must_refuse('S6 (event_count reset)', 'DOCUMENT_STATE',
   $q$update document set event_count = 0 where id = '00000000-0000-0000-0000-000000000842'$q$);
 select pg_temp.must_refuse('S6 (event_count jumps)', 'DOCUMENT_STATE',
@@ -212,6 +261,47 @@ select pg_temp.must_refuse('S6 (version jumps)', 'DOCUMENT_STATE',
 select pg_temp.must_refuse('S6 (entity changed)', 'DOCUMENT_STATE',
   $q$update document set direction = 'purchase' where id = '00000000-0000-0000-0000-000000000842'$q$);
 
+-- Journals a document gains must be this transaction's own (845 is a draft,
+-- so these are approvals).
+select pg_temp.must_refuse('S6 (approved on a journal posted earlier)', 'DOCUMENT_STATE: journal % was not posted with this change',
+  $q$update document set status = 'approved', event_count = event_count + 1, journal_ids = array['00000000-0000-0000-0000-000000000851']::uuid[] where id = '00000000-0000-0000-0000-000000000845'$q$);
+select pg_temp.must_refuse('S6 (approved on a journal that doesn''t exist)', 'DOCUMENT_STATE: journal % was not posted with this change',
+  $q$update document set status = 'approved', event_count = event_count + 1, journal_ids = array[gen_random_uuid()] where id = '00000000-0000-0000-0000-000000000845'$q$);
+select pg_temp.must_refuse('S6 (approved on a NULL journal)', 'DOCUMENT_STATE: journal % was not posted with this change',
+  $q$update document set status = 'approved', event_count = event_count + 1, journal_ids = array[null]::uuid[] where id = '00000000-0000-0000-0000-000000000845'$q$);
+
+-- An approved document that leaves its journals reverses each of them in
+-- the same commit, whatever else the update says (the review's probe first:
+-- without this, approve would then post the invoice a second time).
+create function pg_temp.swap_journal(doc uuid, status text) returns void language plpgsql as $$
+begin
+  -- In this transaction: a journal, its reversal, and a replacement. None of
+  -- them is the document's own journal.
+  perform pg_temp.state_journal('00000000-0000-0000-0000-00000000085c');
+  perform pg_temp.state_journal('00000000-0000-0000-0000-00000000085b', '00000000-0000-0000-0000-00000000085c');
+  perform pg_temp.state_journal('00000000-0000-0000-0000-00000000085a');
+  update document d set status = swap_journal.status, event_count = d.event_count + 1,
+                        current_version = d.current_version + case when swap_journal.status = 'approved' then 1 else 0 end,
+                        journal_ids = case when swap_journal.status = 'approved' then array['00000000-0000-0000-0000-00000000085a']::uuid[]
+                                           else array['00000000-0000-0000-0000-00000000085b']::uuid[] end
+   where d.id = doc;
+end;
+$$;
+select pg_temp.must_refuse('S6 (the review''s probe: approved to draft, nothing reversed)', 'DOCUMENT_STATE: journal % is not reversed with this change',
+  $q$update document set status = 'draft', event_count = event_count + 1 where id = '00000000-0000-0000-0000-000000000842'$q$);
+select pg_temp.must_refuse('S6 (approved to voided, nothing reversed)', 'DOCUMENT_STATE: journal % is not reversed with this change',
+  $q$update document set status = 'voided', event_count = event_count + 1 where id = '00000000-0000-0000-0000-000000000842'$q$);
+select pg_temp.must_refuse('S6 (approved: journals dropped, nothing reversed)', 'DOCUMENT_STATE: journal % is not reversed with this change',
+  $q$update document set event_count = event_count + 1, journal_ids = '{}' where id = '00000000-0000-0000-0000-000000000842'$q$);
+select pg_temp.must_refuse('S6 (approved: journal_ids gains a NULL)', 'DOCUMENT_STATE: journal % is not reversed with this change',
+  $q$update document set event_count = event_count + 1, journal_ids = journal_ids || null::uuid where id = '00000000-0000-0000-0000-000000000842'$q$);
+select pg_temp.must_refuse('S6 (corrected onto a new journal, the old one not reversed)', 'DOCUMENT_STATE: journal % is not reversed with this change',
+  $q$select pg_temp.swap_journal('00000000-0000-0000-0000-000000000842', 'approved')$q$);
+select pg_temp.must_refuse('S6 (unapproved on another journal''s reversal)', 'DOCUMENT_STATE: journal % is not reversed with this change',
+  $q$select pg_temp.swap_journal('00000000-0000-0000-0000-000000000842', 'draft')$q$);
+select pg_temp.must_refuse('S6 (unapproved on a reversal posted earlier)', 'DOCUMENT_STATE: journal % is not reversed with this change',
+  $q$update document set status = 'draft', event_count = event_count + 1 where id = '00000000-0000-0000-0000-000000000844'$q$);
+
 -- S7. pgcrypto is gone and the core functions the schema uses still work.
 do $$
 begin
@@ -222,4 +312,65 @@ begin
 end;
 $$;
 
-\echo 'state guards: all 7 checks passed'
+-- S8. A row can't be born in a later state: a proposal starts out waiting
+-- with no approvals, and a document as a new draft.
+select pg_temp.must_refuse('S8 (a proposal born posted, with an approver)', 'PROPOSAL_STATE',
+  $q$select pg_temp.save_proposal('b', 'p-born-posted', 'posted', array['00000000-0000-0000-0000-0000000008a2']::uuid[])$q$);
+select pg_temp.must_refuse('S8 (a proposal born waiting with an approval)', 'PROPOSAL_STATE',
+  $q$select pg_temp.save_proposal('b', 'p-born-approved', 'waiting', array['00000000-0000-0000-0000-0000000008a2']::uuid[])$q$);
+select pg_temp.must_refuse('S8 (a proposal born returned)', 'PROPOSAL_STATE',
+  $q$select pg_temp.save_proposal('b', 'p-born-returned', 'returned', '{}')$q$);
+create function pg_temp.new_document(status text, num text, version integer, events integer, journals uuid[]) returns void language sql as $$
+  insert into document (id, org_id, kind, direction, entity_id, status, number, current_version, created_by, created_at, event_count, journal_ids)
+  values ('00000000-0000-0000-0000-0000000008ff', '00000000-0000-0000-0000-000000000081', 'invoice', 'sales',
+          '00000000-0000-0000-0000-0000000008e1', status, num, version, '00000000-0000-0000-0000-0000000008a1', now(), events, journals);
+$$;
+select pg_temp.must_refuse('S8 (a document born voided, with events and another document''s journal)', 'DOCUMENT_STATE: a new document',
+  $q$select pg_temp.new_document('voided', null, 1, 9, array['00000000-0000-0000-0000-000000000855']::uuid[])$q$);
+select pg_temp.must_refuse('S8 (a document born approved)', 'DOCUMENT_STATE: a new document',
+  $q$select pg_temp.new_document('approved', null, 1, 0, '{}')$q$);
+select pg_temp.must_refuse('S8 (a document born submitted)', 'DOCUMENT_STATE: a new document',
+  $q$select pg_temp.new_document('submitted', null, 1, 0, '{}')$q$);
+select pg_temp.must_refuse('S8 (a document born with a number)', 'DOCUMENT_STATE: a new document',
+  $q$select pg_temp.new_document('draft', 'INV-999998', 1, 0, '{}')$q$);
+select pg_temp.must_refuse('S8 (a document born with events)', 'DOCUMENT_STATE: a new document',
+  $q$select pg_temp.new_document('draft', null, 1, 1, '{}')$q$);
+select pg_temp.must_refuse('S8 (a document born with a journal)', 'DOCUMENT_STATE: a new document',
+  $q$select pg_temp.new_document('draft', null, 1, 0, array['00000000-0000-0000-0000-000000000855']::uuid[])$q$);
+select pg_temp.must_refuse('S8 (a document born at version 2)', 'DOCUMENT_STATE: a new document',
+  $q$select pg_temp.new_document('draft', null, 2, 0, '{}')$q$);
+-- The column itself refuses a NULL journal ID, before any trigger.
+select pg_temp.must_refuse('S8 (a NULL journal ID)', 'new row for relation "document" violates check constraint "document_journal_ids_named"',
+  $q$select pg_temp.new_document('draft', null, 1, 0, array[null]::uuid[])$q$);
+-- A new draft is still fine.
+select pg_temp.new_document('draft', null, 1, 0, '{}');
+
+-- S9. The same, as the application role in its own organization (the
+-- review ran its probes this way).
+grant flexy_app to current_user;
+do $$
+begin
+  set local role flexy_app;
+  perform set_config('app.org_id', '00000000-0000-0000-0000-000000000081', true);
+  perform pg_temp.must_refuse('S9 (app role: approved to draft, nothing reversed)', 'DOCUMENT_STATE: journal % is not reversed with this change',
+    $q$update document set status = 'draft', event_count = event_count + 1 where id = '00000000-0000-0000-0000-000000000842'$q$);
+  perform pg_temp.must_refuse('S9 (app role: approved to voided, nothing reversed)', 'DOCUMENT_STATE: journal % is not reversed with this change',
+    $q$update document set status = 'voided', event_count = event_count + 1 where id = '00000000-0000-0000-0000-000000000842'$q$);
+  perform pg_temp.must_refuse('S9 (app role: a document born voided)', 'DOCUMENT_STATE: a new document',
+    $q$insert into document (id, org_id, kind, direction, entity_id, status, current_version, created_by, created_at, event_count, journal_ids)
+       values ('00000000-0000-0000-0000-0000000008fe', '00000000-0000-0000-0000-000000000081', 'invoice', 'sales',
+               '00000000-0000-0000-0000-0000000008e1', 'voided', 1, '00000000-0000-0000-0000-0000000008a1', now(), 9,
+               array['00000000-0000-0000-0000-000000000855']::uuid[])$q$);
+  perform pg_temp.must_refuse('S9 (app role: a proposal born posted, with an approver)', 'PROPOSAL_STATE',
+    $q$select pg_temp.save_proposal('c', 'p-app-born-posted', 'posted', array['00000000-0000-0000-0000-0000000008a2']::uuid[])$q$);
+  perform pg_temp.must_refuse('S9 (app role: posted back to waiting)', 'PROPOSAL_FINAL',
+    $q$update proposal set status = 'waiting', approved_by = '{}' where id = '00000000-0000-0000-0000-000000008201'$q$);
+  -- Its own moves still go through: a save, a new proposal and its release.
+  update document set current_version = current_version + 1 where id = '00000000-0000-0000-0000-000000000845';
+  perform pg_temp.proposal('d', 'p-app');
+  perform pg_temp.save_proposal('d', 'p-app', 'posted', array['00000000-0000-0000-0000-0000000008a2']::uuid[]);
+  reset role;
+end;
+$$;
+
+\echo 'state guards: all 9 checks passed'
