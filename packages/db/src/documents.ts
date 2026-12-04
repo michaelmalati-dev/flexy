@@ -5,7 +5,7 @@
 
 import type { Id, LedgerSetup, PostedJournal, Settlement, TaxEntry, TaxReturn } from "@flexy/ledger";
 import type {
-  DocumentRecord, DocumentStatus, DocumentStore, DocumentVersion, ExpectedState, OpenItemBalance, OpenItemFilter,
+  DocumentRecord, DocumentStatus, DocumentStore, DocumentVersion, DueDateEntry, ExpectedState, OpenItemBalance, OpenItemFilter,
 } from "@flexy/documents";
 import { beginAppTransaction } from "./app-role";
 import { fromJson, toJson } from "./json";
@@ -91,6 +91,17 @@ export class PgDocumentStore implements DocumentStore {
     return this.tx(async (c) => (await loadJournals(c, this.orgId, [id]))[0], true);
   }
 
+  journalsNaming(itemId: Id): Promise<PostedJournal[]> {
+    return this.tx(async (c) => {
+      const { rows } = await c.query(
+        `select j.id from journal j
+          where j.org_id = $1 and exists (select 1 from journal_line l where l.journal_id = j.id and l.subledger_record_id = $2)
+          order by j.recorded_at, j.sequence_no`, [this.orgId, itemId]);
+      const loaded = new Map((await loadJournals(c, this.orgId, rows.map((r) => String(r.id)))).map((j) => [j.id, j]));
+      return rows.map((r) => loaded.get(String(r.id))!).filter(Boolean);
+    }, true);
+  }
+
   openItemsFor(documentId: Id): Promise<OpenItemBalance[]> {
     return this.openItems({ documentId });
   }
@@ -118,6 +129,22 @@ export class PgDocumentStore implements DocumentStore {
         const b = balances.get(item.id) ?? { tx: 0n, functional: 0n };
         return { item, original: original.get(item.id) ?? 0n, open: b.tx, openFunctional: b.functional };
       });
+    }, true);
+  }
+
+  dueDatesFor(itemId: Id): Promise<DueDateEntry[]> {
+    return this.tx(async (c) => {
+      const { rows: opened } = await c.query("select due_date::text from open_item where org_id = $1 and id = $2", [this.orgId, itemId]);
+      if (!opened[0]) return [];
+      const { rows } = await c.query(
+        `select due_date::text, document_version, posting_id,
+                to_char(recorded_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') as recorded_at
+           from open_item_due_date where org_id = $1 and item_id = $2 order by document_version`, [this.orgId, itemId]);
+      const date = (v: unknown) => (v === null || v === undefined ? undefined : String(v));
+      return [
+        { dueDate: date(opened[0].due_date) },
+        ...rows.map((r) => ({ dueDate: date(r.due_date), documentVersion: Number(r.document_version), postingId: String(r.posting_id), recordedAt: String(r.recorded_at) })),
+      ];
     }, true);
   }
 

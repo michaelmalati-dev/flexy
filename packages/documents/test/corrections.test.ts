@@ -94,7 +94,10 @@ describe("the four kinds of change", () => {
     const b = await paidBill(w);
     const before = w.store.allJournals().length;
     const r = saved(await w.service.correct(b.edit({ header: { ...b.header, memo: "Per call with PaperCo", reference: "R-77" } })));
-    expect([r.record.currentVersion, r.record.eventCount, w.store.allJournals().length]).toEqual([2, 1, before]);
+    // It counts as an event of the document (its own request key, so a retry replays), and posts no journal.
+    expect([r.record.currentVersion, r.record.eventCount, w.store.allJournals().length]).toEqual([2, 2, before]);
+    expect(r.record.journalIds).toEqual((await w.docs.loadDocument(b.id))!.journalIds);
+    expect(r.record.journalIds).toHaveLength(1);
     expect(r.current.header.memo).toBe("Per call with PaperCo");
   });
 
@@ -175,6 +178,26 @@ describe("the four kinds of change", () => {
   });
 });
 
+describe("a foreign item that a correction closes holds no home-currency value (#64, CLS-11)", () => {
+  it("amount down to exactly what was paid, in EUR: the payment is applied again, so no rounding is left on the item", async () => {
+    const w = await world();
+    const header = { entityId: UK, partyId: ACME, documentDate: "2026-12-03", currency: "EUR" };
+    const line = (unitPrice: string) => [{ accountId: A.software, description: "Work", quantity: "1", unitPrice }];
+    const d = saved(await w.draft("invoice", "sales", { header, lines: line("0.05") }));
+    saved(await w.service.approve(d.documentId, 1, MICHAEL));
+    const item = (await w.docs.openItemsFor(d.documentId))[0]!.item.id;
+    // EUR 0.05 at 0.8350 is GBP 0.04; the 0.03 paid carries 0.02 of it by share but is worth 0.03 on its own.
+    posted(await w.payments.record({
+      key: "r", principalId: MICHAEL, entityId: UK, partyId: ACME, role: "customer", direction: "in", date: "2026-12-03", currency: "EUR", amount: "0.03",
+      via: { accountId: A.eurBank }, applications: [{ itemId: item, amount: "0.03" }],
+    }));
+    saved(await w.service.correct({ documentId: d.documentId, expectedVersion: 1, kind: "invoice", direction: "sales", principalId: MICHAEL, header, lines: line("0.03") }));
+    expect(w.store.itemBalance(item)).toEqual({ tx: 0n, functional: 0n });
+    expect(net(w, FX, UK)).toBe(0n);
+    tiesOut(w);
+  });
+});
+
 describe("changes to tax are classed by what posts (LED-2, LED-16, DOC-3)", () => {
   const TAX = "acct-2200";
   async function taxed() {
@@ -243,7 +266,22 @@ describe("what an edit can't do", () => {
     const b = await paidBill(w);
     const change = b.edit({ lines: [{ ...b.lines[0]!, unitPrice: "950.00" }] });
     const [x, y] = await Promise.all([w.service.correct(change), w.service.correct(change)]);
-    expect([x.status, y.status].sort()).toContain("saved");
+    // The same edit sent twice is one correction: both calls get the same new version.
+    expect(saved(y).record).toEqual(saved(x).record);
+    expect(saved(x).record).toMatchObject({ currentVersion: 2, eventCount: 2 });
+    expect([saved(x).current.subtotal, saved(y).current.subtotal]).toEqual([95000n, 95000n]);
+    expect(w.store.allJournals().filter((j) => j.type === "reversal").length).toBe(1);
+    tiesOut(w);
+  });
+
+  it("two different corrections at once: one wins, and the other is told the document changed", async () => {
+    const w = await world();
+    const b = await paidBill(w);
+    const to = (unitPrice: string) => w.service.correct(b.edit({ lines: [{ ...b.lines[0]!, unitPrice }] }));
+    const [x, y] = await Promise.all([to("950.00"), to("900.00")]);
+    expect(saved(x).current.subtotal).toBe(95000n);
+    expect(y.status === "refused" && y.errors.map((e) => e.code)).toEqual(["VERSION_STALE"]);
+    expect((await w.docs.loadDocument(b.id))!).toMatchObject({ currentVersion: 2, eventCount: 2 });
     expect(w.store.allJournals().filter((j) => j.type === "reversal").length).toBe(1);
     tiesOut(w);
   });
