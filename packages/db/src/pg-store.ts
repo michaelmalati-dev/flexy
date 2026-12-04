@@ -1156,9 +1156,12 @@ async function upsertBalances(c: SqlClient, orgId: Id, journals: readonly Posted
 // ---------------------------------------------------------------------------
 
 /**
- * Replaces a party's roles with the given list. Both statements name the
- * organization, so the SQL is right on its own and doesn't lean on row-level
- * security: called for another organization's party, it removes nothing.
+ * Replaces a party's roles with the given list. The delete names the
+ * organization, so it doesn't lean on row-level security: called for another
+ * organization's party, it removes nothing. The insert names the organization
+ * too, but doesn't itself check that the party is that organization's. The
+ * key party_role_party_fk (0021) refuses another organization's party, and
+ * applySetup has already checked the party with own() before it calls this.
  */
 export async function savePartyRoles(c: SqlClient, orgId: Id, p: { id: Id; roles: readonly PartyRole[] }): Promise<void> {
   await c.query("delete from party_role where org_id = $1 and party_id = $2", [orgId, p.id]);
