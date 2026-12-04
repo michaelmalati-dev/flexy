@@ -23,6 +23,7 @@ export class InMemoryLedgerStore implements LedgerStore {
   private readonly periodsById = new Map<Id, FiscalPeriod>();
   private readonly statuses = new Map<string, PeriodStatus>();
   private readonly lockHolders = new Map<string, Id>();
+  private readonly lockEpochs = new Map<string, number>();
   private readonly reopenRequests = new Map<Id, ReopenRequest>();
   private readonly partyMap = new Map<Id, Party>();
   private readonly itemMap = new Map<Id, Item>();
@@ -90,8 +91,12 @@ export class InMemoryLedgerStore implements LedgerStore {
   addDimensionValue(v: DimensionValue): this { this.dimValues.set(v.id, v); return this; }
   addCalendar(c: FiscalCalendar): this { this.calendars.set(c.id, c); return this; }
   addPeriods(ps: readonly FiscalPeriod[]): this { for (const p of ps) this.periodsById.set(p.id, p); return this; }
-  setPeriodStatus(entityId: Id, periodId: Id, status: PeriodStatus, module = "gl", layerId?: Id, lockHolderId?: Id): this {
+  /** Without a lock epoch, the epoch rises by one if the status or the holder changes. */
+  setPeriodStatus(entityId: Id, periodId: Id, status: PeriodStatus, module = "gl", layerId?: Id, lockHolderId?: Id, lockEpoch?: number): this {
     const key = statusKey(entityId, periodId, module, layerId ?? this.baseLayerId());
+    const before = this.lockEpochs.get(key) ?? 0;
+    const changed = (this.statuses.get(key) ?? "not_yet_open") !== status || this.lockHolders.get(key) !== (lockHolderId || undefined);
+    this.lockEpochs.set(key, lockEpoch ?? (changed ? before + 1 : before));
     this.statuses.set(key, status);
     if (lockHolderId) this.lockHolders.set(key, lockHolderId);
     else this.lockHolders.delete(key);
@@ -144,6 +149,9 @@ export class InMemoryLedgerStore implements LedgerStore {
   }
   periodLockHolder(entityId: Id, periodId: Id, module: string, layerId: Id): Id | undefined {
     return this.lockHolders.get(statusKey(entityId, periodId, module, layerId));
+  }
+  periodLockEpoch(entityId: Id, periodId: Id, module: string, layerId: Id): number {
+    return this.lockEpochs.get(statusKey(entityId, periodId, module, layerId)) ?? 0;
   }
   reopenRequest(id: Id): ReopenRequest | undefined { return this.reopenRequests.get(id); }
   party(id: Id): Party | undefined { return this.partyMap.get(id); }
@@ -433,7 +441,7 @@ export class InMemoryLedgerStore implements LedgerStore {
       case "accountCode": this.codes.set(c.code, c.accountId); break;
       case "dimension": this.dims.set(c.dimension.id, c.dimension); break;
       case "dimensionValue": this.dimValues.set(c.value.id, c.value); break;
-      case "periodStatus": this.setPeriodStatus(c.entityId, c.periodId, c.status, c.module, c.layerId, c.lockHolderId); break;
+      case "periodStatus": this.setPeriodStatus(c.entityId, c.periodId, c.status, c.module, c.layerId, c.lockHolderId, c.lockEpoch); break;
       case "reopenRequest": this.addReopenRequest(c.request); break;
       case "rate": this.rates.push(c.rate); break;
       case "taxCode": this.taxCodes.set(c.code, c.taxCode ?? { code: c.code, name: c.name, kind: c.code === "EXEMPT" ? "exempt" : "out_of_scope", components: [], version: 1 }); break;

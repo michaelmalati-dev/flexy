@@ -130,6 +130,77 @@ describe("reopen requests (CLS-2)", () => {
     expect(store.periodStatus(US, DEC, "gl", "layer-base")).toBe("closed");
   });
 
+  it("makes a request stale when the lock is handed away and back: A to B to A (#55)", async () => {
+    const { store, cmd } = withCommands();
+    await cmd(close(), CONTROLLER);
+    await cmd({ type: "period.requestReopen", requestId: "r1", entityId: US, periodId: DEC, module: "gl", status: "open", reason: "x" }, CLERK);
+    expect((await cmd(close(MICHAEL), CONTROLLER)).status).toBe("done");
+    expect((await cmd(close(CONTROLLER), MICHAEL)).status).toBe("done");
+    // The controller holds the lock again, but it isn't the lock the request was made against.
+    expect(store.periodLockHolder(US, DEC, "gl", "layer-base")).toBe(CONTROLLER);
+    expect(codes(await cmd({ type: "period.decideReopen", requestId: "r1", decision: "approve" }, CONTROLLER))).toEqual(["REOPEN_REQUEST_STALE"]);
+    expect(codes(await cmd({ type: "period.decideReopen", requestId: "r1", decision: "reject" }, CONTROLLER))).toEqual(["REOPEN_REQUEST_STALE"]);
+    expect(store.periodStatus(US, DEC, "gl", "layer-base")).toBe("closed");
+    expect(store.reopenRequest("r1")!.state).toBe("waiting");
+  });
+
+  it("makes a request stale when its own holder reopens and closes the period again (#55)", async () => {
+    const { store, cmd } = withCommands();
+    await cmd(close(), CONTROLLER);
+    await cmd({ type: "period.requestReopen", requestId: "r1", entityId: US, periodId: DEC, module: "gl", status: "open", reason: "x" }, CLERK);
+    expect((await cmd(reopen, CONTROLLER)).status).toBe("done");
+    expect((await cmd(close(), CONTROLLER)).status).toBe("done");
+    expect(codes(await cmd({ type: "period.decideReopen", requestId: "r1", decision: "approve" }, CONTROLLER))).toEqual(["REOPEN_REQUEST_STALE"]);
+    expect(store.periodStatus(US, DEC, "gl", "layer-base")).toBe("closed");
+    // A request made against the new close is decided as usual.
+    await cmd({ type: "period.requestReopen", requestId: "r2", entityId: US, periodId: DEC, module: "gl", status: "open", reason: "x" }, CLERK);
+    expect((await cmd({ type: "period.decideReopen", requestId: "r2", decision: "approve" }, CONTROLLER)).status).toBe("done");
+  });
+
+  it("keeps a request alive when the holder re-closes without changing anything", async () => {
+    const { cmd } = withCommands();
+    await cmd(close(), CONTROLLER);
+    await cmd({ type: "period.requestReopen", requestId: "r1", entityId: US, periodId: DEC, module: "gl", status: "open", reason: "x" }, CLERK);
+    expect((await cmd(close(CONTROLLER), CONTROLLER)).status).toBe("done");
+    expect((await cmd({ type: "period.decideReopen", requestId: "r1", decision: "approve" }, CONTROLLER)).status).toBe("done");
+  });
+
+  it("refuses a decision by a lock holder who no longer holds close_periods (#55)", async () => {
+    const { store, cmd } = withCommands();
+    await cmd(close(), CONTROLLER);
+    await cmd({ type: "period.requestReopen", requestId: "r1", entityId: US, periodId: DEC, module: "gl", status: "open", reason: "x" }, CLERK);
+    expect((await cmd({ type: "principal.setRoles", principalId: CONTROLLER, roles: [] })).status).toBe("done");
+    expect(codes(await cmd({ type: "period.decideReopen", requestId: "r1", decision: "approve" }, CONTROLLER))).toEqual(["NOT_AUTHORIZED"]);
+    expect(codes(await cmd({ type: "period.decideReopen", requestId: "r1", decision: "reject" }, CONTROLLER))).toEqual(["NOT_AUTHORIZED"]);
+    expect(store.periodStatus(US, DEC, "gl", "layer-base")).toBe("closed");
+    // With the role back, the same holder decides.
+    expect((await cmd({ type: "principal.setRoles", principalId: CONTROLLER, roles: ["close_periods"] })).status).toBe("done");
+    expect((await cmd({ type: "period.decideReopen", requestId: "r1", decision: "approve" }, CONTROLLER)).status).toBe("done");
+  });
+
+  it("checks the role again under the locks: a holder de-roled after the first check can't decide", async () => {
+    const { store, cmd } = withCommands();
+    await cmd(close(), CONTROLLER);
+    await cmd({ type: "period.requestReopen", requestId: "r1", entityId: US, periodId: DEC, module: "gl", status: "open", reason: "x" }, CLERK);
+    // The role goes inside commit, after the command was authorized and before its work runs.
+    const commit = store.commit.bind(store);
+    let done = false;
+    store.commit = (plan, work) => {
+      if (!done) { done = true; store.addPrincipal({ id: CONTROLLER, kind: "person", name: "Controller", roles: [] }); }
+      return commit(plan, work);
+    };
+    expect(codes(await cmd({ type: "period.decideReopen", requestId: "r1", decision: "approve" }, CONTROLLER))).toEqual(["NOT_AUTHORIZED"]);
+    expect(store.periodStatus(US, DEC, "gl", "layer-base")).toBe("closed");
+  });
+
+  it("refuses to name a lock holder who couldn't reopen: they need close_periods or admin", async () => {
+    const { store, cmd } = withCommands();
+    store.addPrincipal({ id: "p-outsider", kind: "person", name: "Outsider", roles: [] });
+    expect(codes(await cmd(close("p-outsider"), CONTROLLER))).toEqual(["NOT_AUTHORIZED"]);
+    expect(store.periodStatus(US, DEC, "gl", "layer-base")).toBe("open");
+    expect((await cmd(close(MICHAEL), CONTROLLER)).status).toBe("done"); // an admin can hold it
+  });
+
   it("refuses a request for a period that isn't closed", async () => {
     const { cmd } = withCommands();
     const ask: SetupCommand = { type: "period.requestReopen", requestId: "r1", entityId: US, periodId: DEC, module: "gl", status: "open", reason: "x" };

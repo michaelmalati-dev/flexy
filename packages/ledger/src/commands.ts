@@ -23,8 +23,8 @@ const ROLE_FOR: Record<SetupCommand["type"], string | null> = {
   "dimensionValue.update": "manage_chart",
   "period.setStatus": "close_periods",
   "period.requestReopen": "close_periods",
-  // The lock holder decides by identity, whatever their roles: often an outside accountant.
-  "period.decideReopen": null,
+  // The lock holder decides, and must still hold the role when they do (CLS-2).
+  "period.decideReopen": "close_periods",
   "rate.add": "manage_rates",
   "taxCode.create": "manage_chart",
   "taxCode.addRate": "manage_chart",
@@ -93,7 +93,11 @@ export class CommandEngine {
       return await this.store.commit(plan, (tx) => {
         const again = tx.findCommand(keyScope, request.key);
         if (again) return replayOf(again, requestHash);
-        // Decide again under the locks: setup may have changed since.
+        // Authorize and decide again under the locks: roles and setup may have changed since.
+        const actor = tx.principal(principal.id);
+        if (!actor) return refused({ code: "PRINCIPAL_UNKNOWN", message: "Unknown principal" });
+        const authNow = authorize(actor, request.command);
+        if (authNow.length > 0) return { status: "refused", errors: authNow } as const;
         const d = decide(tx, request.command, principal.id);
         if ("errors" in d) return { status: "refused", errors: d.errors } as const;
         for (const c of d.changes) tx.applySetup(c);
@@ -282,12 +286,19 @@ function decide(s: LedgerSetup, c: SetupCommand, actorId: Id): Decision | { erro
           : "Only the lock holder can reopen this period; send them a reopen request", "status");
       }
       const lockHolderId = c.status === "closed" ? (c.lockHolderId ?? actorId) : undefined;
-      if (lockHolderId && s.principal(lockHolderId)?.kind !== "person") {
+      const named = lockHolderId ? s.principal(lockHolderId) : undefined;
+      if (lockHolderId && named?.kind !== "person") {
         fail("PRINCIPAL_UNKNOWN", "The lock holder must be a person", "lockHolderId");
+      } else if (named && !CAN_HOLD_LOCK.some((role) => named.roles.includes(role))) {
+        // A holder who can't reopen or decide requests would lock the period for good.
+        fail("NOT_AUTHORIZED", "The lock holder needs the close_periods role, to reopen the period or decide requests", "lockHolderId");
       }
       if (errors.length) return { errors };
+      // Any change of status or holder starts a new lock epoch: requests made against the old one go stale.
+      const epoch = s.periodLockEpoch(c.entityId, c.periodId, c.module, layerId);
+      const lockEpoch = old !== c.status || holder !== lockHolderId ? epoch + 1 : epoch;
       return {
-        changes: [{ kind: "periodStatus", entityId: c.entityId, periodId: c.periodId, module: c.module, layerId, status: c.status, lockHolderId }],
+        changes: [{ kind: "periodStatus", entityId: c.entityId, periodId: c.periodId, module: c.module, layerId, status: c.status, lockHolderId, lockEpoch }],
         targetType: "periodStatus", targetId: statusTarget(c.entityId, c.periodId, c.module, layerId),
         oldValue: { status: old, lockHolderId: holder }, newValue: { status: c.status, lockHolderId },
       };
@@ -303,7 +314,8 @@ function decide(s: LedgerSetup, c: SetupCommand, actorId: Id): Decision | { erro
       }
       const request: ReopenRequest = {
         id: c.requestId, entityId: c.entityId, periodId: c.periodId, module: c.module, layerId,
-        status: c.status, reason: c.reason, requestedBy: actorId, lockHolderId: holder, state: "waiting",
+        status: c.status, reason: c.reason, requestedBy: actorId, lockHolderId: holder,
+        lockEpoch: s.periodLockEpoch(c.entityId, c.periodId, c.module, layerId), state: "waiting",
       };
       return { changes: [{ kind: "reopenRequest", request }], targetType: "reopenRequest", targetId: request.id, newValue: request };
     }
@@ -312,13 +324,15 @@ function decide(s: LedgerSetup, c: SetupCommand, actorId: Id): Decision | { erro
       const r = s.reopenRequest(c.requestId);
       if (!r) return { errors: [{ code: "REOPEN_REQUEST_UNKNOWN", message: "No such reopen request", field: "requestId" }] };
       if (r.state !== "waiting") return { errors: [{ code: "REOPEN_NOT_WAITING", message: `This request was already ${r.state}`, field: "requestId" }] };
-      // The request went to whoever held the lock when it was filed. If the lock
-      // has changed hands since, neither the former holder nor the new one
-      // decides it: it is stale, and the requester asks the new holder (CLS-2).
-      if (s.periodLockHolder(r.entityId, r.periodId, r.module, r.layerId) !== r.lockHolderId) {
-        return { errors: [{ code: "REOPEN_REQUEST_STALE", message: "The period's lock has changed hands since this request was made; ask the current lock holder", field: "requestId" }] };
+      // The request was made against one lock: the holder and the lock epoch
+      // when it was filed. Any change of the period's status or holder since
+      // (a hand-off, a hand-back, a reopen and re-close) makes it stale. Nobody
+      // decides a stale request; the requester asks the current holder (CLS-2).
+      const holderNow = s.periodLockHolder(r.entityId, r.periodId, r.module, r.layerId);
+      if (holderNow !== r.lockHolderId || s.periodLockEpoch(r.entityId, r.periodId, r.module, r.layerId) !== r.lockEpoch) {
+        return { errors: [{ code: "REOPEN_REQUEST_STALE", message: "The period's status or lock holder has changed since this request was made; ask the current lock holder", field: "requestId" }] };
       }
-      if (actorId !== r.lockHolderId) return { errors: [{ code: "NOT_LOCK_HOLDER", message: "Only the period's lock holder decides this request" }] };
+      if (actorId !== holderNow) return { errors: [{ code: "NOT_LOCK_HOLDER", message: "Only the period's lock holder decides this request" }] };
       if (actorId === r.requestedBy) return { errors: [{ code: "SELF_APPROVAL", message: "The lock holder can reopen directly instead of approving their own request" }] };
       const decided: ReopenRequest = { ...r, state: c.decision === "approve" ? "approved" : "rejected", decidedBy: actorId };
       if (c.decision === "reject") {
@@ -329,9 +343,10 @@ function decide(s: LedgerSetup, c: SetupCommand, actorId: Id): Decision | { erro
       checkCloseOrder(s, r.entityId, r.periodId, r.module, r.layerId, r.status, fail);
       if (errors.length) return { errors };
       return {
+        // The decision is written first, while the period still stands at the request's epoch.
         changes: [
-          { kind: "periodStatus", entityId: r.entityId, periodId: r.periodId, module: r.module, layerId: r.layerId, status: r.status },
           { kind: "reopenRequest", request: decided },
+          { kind: "periodStatus", entityId: r.entityId, periodId: r.periodId, module: r.module, layerId: r.layerId, status: r.status, lockEpoch: r.lockEpoch + 1 },
         ],
         targetType: "periodStatus", targetId: statusTarget(r.entityId, r.periodId, r.module, r.layerId),
         oldValue: { status: "closed", lockHolderId: r.lockHolderId }, newValue: { status: r.status, reopenRequestId: r.id },
@@ -618,6 +633,9 @@ function checkAccountRefs(
     if (!s.entity(e)) fail("ENTITY_UNKNOWN", "An allowed entity doesn't exist", "entityIds");
   }
 }
+
+/** Who can be named a period's lock holder: they must be able to reopen it (CLS-2). */
+const CAN_HOLD_LOCK: readonly string[] = ["close_periods", "admin"];
 
 const RANK: Record<PeriodStatus, number> = { not_yet_open: 0, open: 1, soft_closed: 2, closed: 3 };
 function rank(s: PeriodStatus): number {
