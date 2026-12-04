@@ -6,7 +6,8 @@
 //   3. lock each entity's chain row, in entity-ID order, held to COMMIT
 //   4. load setup, keys and journals under those locks
 //   5. run the engine's commit step against that loaded state
-//   6. insert what it wrote, update chain heads and the balance cache, COMMIT
+//   6. insert what it wrote (a trigger checks and advances each chain head),
+//      update the balance cache, COMMIT
 //
 // Unique constraints back up the locks: a duplicate request key or a second
 // reversal raises 23505, which this store reports as "Unique violation".
@@ -115,23 +116,15 @@ export class PgLedgerStore implements LedgerStore {
       // Lock the chains in entity-ID order so two postings can't deadlock.
       const heads = new Map<Id, ChainHead>();
       for (const entityId of [...plan.entityIds].sort()) {
-        await client.query(
-          "insert into entity_chain (entity_id, org_id) values ($1, $2) on conflict (entity_id) do nothing",
-          [entityId, this.orgId]);
-        const { rows } = await client.query(
-          "select last_sequence_no, last_hash from entity_chain where entity_id = $1 for update", [entityId]);
+        // The app role can't write a chain head (0022): this locks the row, creating it if needed.
+        const { rows } = await client.query("select last_sequence_no, last_hash from lock_entity_chain($1)", [entityId]);
         heads.set(entityId, { sequenceNo: Number(rows[0]!.last_sequence_no), hash: str(rows[0]!.last_hash) });
       }
 
       // Lock the audit chains this commit appends to.
       const auditHeads = new Map<string, ChainHead>();
       for (const scope of plan.auditScopes ?? []) {
-        await client.query(
-          `insert into audit_chain (org_id, scope_entity_id) values ($1, $2)
-           on conflict (org_id, scope_entity_id) do nothing`, [this.orgId, scope]);
-        const { rows } = await client.query(
-          `select last_sequence_no, last_hash from audit_chain
-            where org_id = $1 and scope_entity_id is not distinct from $2 for update`, [this.orgId, scope]);
+        const { rows } = await client.query("select last_sequence_no, last_hash from lock_audit_chain($1)", [scope ?? null]);
         auditHeads.set(scope ?? "", { sequenceNo: Number(rows[0]!.last_sequence_no), hash: str(rows[0]!.last_hash) });
       }
 
@@ -404,20 +397,12 @@ export class PgLedgerStore implements LedgerStore {
           `update document set status = $3, number = $4, journal_ids = $5::uuid[], event_count = $6, current_version = $7
             where org_id = $1 and id = $2`, [this.orgId, d.id, d.status, d.number ?? null, [...d.journalIds], d.eventCount, d.version]);
       }
-      for (const [entityId, h] of heads) {
-        await client.query("update entity_chain set last_sequence_no = $2, last_hash = $3 where entity_id = $1",
-          [entityId, h.sequenceNo, h.hash]);
-      }
+      // The chain heads move with each journal and audit row: a trigger checks the
+      // sequence and the previous hash, then advances the head (0022).
       await upsertBalances(client, this.orgId, writes.journals);
       for (const p of writes.proposals) await saveProposal(client, this.orgId, p);
       for (const change of writes.setup) await applySetup(client, this.orgId, change);
       for (const a of writes.audit) await insertAudit(client, this.orgId, a);
-      for (const [scope, h] of auditHeads) {
-        await client.query(
-          `update audit_chain set last_sequence_no = $3, last_hash = $4
-            where org_id = $1 and scope_entity_id is not distinct from $2`,
-          [this.orgId, scope || null, h.sequenceNo, h.hash]);
-      }
 
       await client.query("commit");
       return result;

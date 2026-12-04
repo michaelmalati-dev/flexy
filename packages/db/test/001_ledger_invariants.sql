@@ -97,7 +97,11 @@ begin
             '00000000-0000-0000-0000-0000000000f1', now(), 'standard', 'gl', 'manual_journal',
             '00000000-0000-0000-0000-0000000000a1', 'USD', 'USD', repeat('1', 64), repeat('2', 64));
   raise exception 'FAILED: duplicate sequence number allowed';
-exception when unique_violation then null;
+exception
+  when unique_violation then null;
+  -- Since 0022 the chain trigger answers first: sequence 1 is not the next number.
+  when others then
+    if sqlerrm not like 'CHAIN_BROKEN%' then raise; end if;
 end;
 $$;
 

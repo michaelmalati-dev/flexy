@@ -32,10 +32,12 @@ begin;
 create temp table journal_line as select * from public.journal_line where false;
 insert into public.journal (id, org_id, posting_id, entity_id, book_layer_id, sequence_no, effective_date, period_id, recorded_at,
                             journal_type, module, source_type, posted_by, functional_currency, reporting_currency, prev_hash, hash)
-values ('00000000-0000-0000-0000-000000000499', '00000000-0000-0000-0000-000000000002', '00000000-0000-0000-0000-0000000002d1',
-        '00000000-0000-0000-0000-0000000002e1', '00000000-0000-0000-0000-0000000002b1', 98, '2026-12-03',
-        '00000000-0000-0000-0000-0000000002f1', now(), 'standard', 'gl', 'manual_journal', '00000000-0000-0000-0000-0000000002a1',
-        'USD', 'USD', repeat('0', 64), repeat('9', 64));
+-- The next journal in its entity's chain (0022).
+select '00000000-0000-0000-0000-000000000499', '00000000-0000-0000-0000-000000000002', '00000000-0000-0000-0000-0000000002d1',
+       '00000000-0000-0000-0000-0000000002e1', '00000000-0000-0000-0000-0000000002b1', c.last_sequence_no + 1, '2026-12-03',
+       '00000000-0000-0000-0000-0000000002f1', now(), 'standard', 'gl', 'manual_journal', '00000000-0000-0000-0000-0000000002a1',
+       'USD', 'USD', c.last_hash, repeat('9', 64)
+  from public.entity_chain c where c.entity_id = '00000000-0000-0000-0000-0000000002e1';
 insert into public.journal_line (id, journal_id, line_no, org_id, entity_id, book_layer_id, period_id, effective_date, account_id,
                                  dimension_set_id, tx_currency, tx_scale, tx_amount, functional_scale, functional_amount,
                                  reporting_scale, reporting_amount, tax_code)
