@@ -929,7 +929,10 @@ export async function loadJournals(c: SqlClient, orgId: Id, ids: readonly Id[]):
       engineLine: opt(r.engine_line) as PostedLine["engineLine"],
       subledgerKind: opt(r.subledger_kind), subledgerRecordId: opt(r.subledger_record_id),
     };
-    byJournal.set(str(r.journal_id), [...(byJournal.get(str(r.journal_id)) ?? []), line]);
+    // Appended in place: copying the journal's list for each line made one large journal quadratic.
+    const lines = byJournal.get(str(r.journal_id));
+    if (lines) lines.push(line);
+    else byJournal.set(str(r.journal_id), [line]);
   }
   const byId = new Map(heads.map((h): [Id, PostedJournal] => [str(h.id), {
     id: str(h.id), postingId: str(h.posting_id), entityId: str(h.entity_id), layerId: str(h.book_layer_id),
@@ -1168,9 +1171,12 @@ async function upsertBalances(c: SqlClient, orgId: Id, journals: readonly Posted
 // ---------------------------------------------------------------------------
 
 /**
- * Replaces a party's roles with the given list. Both statements name the
- * organization, so the SQL is right on its own and doesn't lean on row-level
- * security: called for another organization's party, it removes nothing.
+ * Replaces a party's roles with the given list. The delete names the
+ * organization, so it doesn't lean on row-level security: called for another
+ * organization's party, it removes nothing. The insert names the organization
+ * too, but doesn't itself check that the party is that organization's. The
+ * key party_role_party_fk (0021) refuses another organization's party, and
+ * applySetup has already checked the party with own() before it calls this.
  */
 export async function savePartyRoles(c: SqlClient, orgId: Id, p: { id: Id; roles: readonly PartyRole[] }): Promise<void> {
   await c.query("delete from party_role where org_id = $1 and party_id = $2", [orgId, p.id]);
