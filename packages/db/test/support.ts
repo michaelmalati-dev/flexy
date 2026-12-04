@@ -87,7 +87,7 @@ export async function newOrg(pool: SqlPool): Promise<Org> {
   });
 
   await run({ type: "principal.setRoles", principalId: ids.michael!, roles: ["admin", "soft_close"] });
-  await run({ type: "principal.create", principal: { id: ids.controller!, kind: "person", name: "Controller", roles: [] } });
+  await run({ type: "principal.create", principal: { id: ids.controller!, kind: "person", name: "Controller", roles: ["approve_journals"] } });
   await run({ type: "principal.create", principal: { id: ids.bot!, kind: "ai_agent", name: "Categorizer", ownerPrincipalId: ids.michael!, roles: [] } });
   await run({ type: "calendar.create", calendar: { id: ids.cal!, name: "Calendar year", kind: "monthly", startMonth: 1 }, fiscalYears: [2026] });
   await run({ type: "dimension.create", dimension: { id: ids.dept!, code: "DEPT", name: "Department", balancing: false } });
