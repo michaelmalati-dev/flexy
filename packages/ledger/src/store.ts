@@ -154,7 +154,7 @@ export interface CommitTx extends LedgerSetup {
   taxReturn(id: Id): TaxReturn | undefined;
   /** The filed return that carried this return's credit, if any. Answers for returns named in the plan. */
   carriedInto(returnId: Id): Id | undefined;
-  /** Files a return. Its reported entries are recorded for each of its authorities that hasn't had them. */
+  /** Files a return. Each reported entry is recorded for the authorities the return reports it to: all of its own unless it lists fewer. */
   addTaxReturn(r: TaxReturn): void;
   markTaxReturnPaid(id: Id, postingId: Id): void;
 }

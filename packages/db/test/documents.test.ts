@@ -626,6 +626,53 @@ if (!DATABASE_URL) {
       expect(checkInvariants(Object.assign(reader, { account: (id: string) => setup.account(id) }))).toEqual([]);
     });
 
+    it("reports a zero-rated sale once to each authority on Postgres when a combined return and a single one are filed at the same moment (#63)", async () => {
+      const o = await newOrg(db.pool);
+      await withParties(o);
+      const run = async (key: string, command: SetupCommand) => {
+        const r = await o.commands.execute({ key, principalId: o.ids.michael!, command });
+        if (r.status !== "done") throw new Error(JSON.stringify(r));
+      };
+      await run("zero", { type: "taxCode.create", code: "ZERO", name: "Zero-rated", kind: "zero_rated" });
+      const docs = new PgDocumentStore(db.pool, o.orgId);
+      const service = new DocumentService(docs, o.engine);
+      const returns = new TaxReturnService(docs, o.engine);
+      const sell = async (date: string, amount: string) => {
+        const d = await service.saveDraft({ kind: "invoice", direction: "sales", principalId: o.ids.michael!, header: { entityId: o.ids.us!, partyId: ids.acme, documentDate: date }, lines: [{ accountId: o.ids.software!, description: "Export", quantity: "1", unitPrice: amount, taxCode: "ZERO" }] });
+        if (d.status !== "saved") throw new Error(JSON.stringify(d));
+        expect((await service.approve(d.documentId, 1, o.ids.michael!)).status).toBe("saved");
+      };
+      const prep = async (authorities: string[]) => {
+        const p = await returns.prepare({ entityId: o.ids.us!, authorities, from: "2026-12-01", to: "2026-12-10" });
+        if (p.status !== "prepared") throw new Error(JSON.stringify(p));
+        return p;
+      };
+      const file = async (p: Awaited<ReturnType<typeof prep>>) => (await returns.file({ prepared: p, principalId: o.ids.michael!, filedOn: "2026-12-12" })).status;
+      await sell("2026-12-03", "400.00");
+      expect(await file(await prep(["State"]))).toBe("filed");
+      await sell("2026-12-05", "100.00"); // late: no authority has had it
+      // [State, City] reports the first sale to City only and the late one to both; [City] reports both to City.
+      const [combined, city] = [await prep(["State", "City"]), await prep(["City"])];
+      expect(combined.reported.map((l) => [l.entry.base, l.authorities])).toEqual([[-40000n, ["City"]], [-10000n, ["State", "City"]]]);
+      expect([combined.figures["sales.base.zero_rated"], combined.figures["sales.base.zero_rated.State"], combined.figures["sales.base.zero_rated.City"]]).toEqual(["50000", "10000", "50000"]);
+      // Filed at once, both would report to City: one is refused.
+      expect((await Promise.all([file(combined), file(city)])).sort()).toEqual(["filed", "refused"]);
+      // Prepared again, the loser reports only what is still missing, and files.
+      const won = (await docs.loadTaxReturn(combined.id)) ? combined : city;
+      const again = await prep(won === combined ? ["City"] : ["State", "City"]);
+      expect(again.reported.map((l) => [l.entry.base, l.authorities])).toEqual(won === combined ? [] : [[-10000n, ["State"]]]);
+      expect(await file(again)).toBe("filed");
+      // Each sale reached each authority exactly once.
+      const { rows } = await db.pool.query(
+        `select e.base::text as base, r.authority, count(*)::int as n from tax_return_reported r join tax_entry e on e.id = r.entry_id
+          where r.org_id = $1 group by 1, 2 order by 1, 2`, [o.orgId]);
+      expect(rows.map((r) => [r.base, r.authority, r.n])).toEqual([["-10000", "City", 1], ["-10000", "State", 1], ["-40000", "City", 1], ["-40000", "State", 1]]);
+      // The stored return gives back which authorities a partly reported entry went to.
+      const partly = (await docs.loadTaxReturn(won === combined ? combined.id : again.id))!;
+      const [first, late] = combined.reported.map((l) => l.entry.id) as [string, string];
+      expect(partly.reportedAuthorities).toEqual(won === combined ? { [first]: ["City"] } : { [late]: ["State"] });
+    });
+
     it("keeps base groups and reported zero-rated sales on Postgres: State and City file separately, each counting a base once", async () => {
       const o = await newOrg(db.pool);
       await withParties(o);

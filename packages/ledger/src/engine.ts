@@ -331,10 +331,19 @@ export class PostingEngine {
           for (const id of tr.taxReturn.reportedEntryIds ?? []) {
             if (!tx.taxEntryExists(id)) recheck.push({ code: "TAX_ENTRY_UNKNOWN", message: `Tax entry ${id} doesn't exist` });
             else if (tx.taxEntryEntity(id) !== tr.taxReturn.entityId) recheck.push({ code: "TAX_RETURN_INVALID", message: `Tax entry ${id} belongs to another entity` });
-            // Never twice to one authority: a combined return reports an entry only when none of its authorities has had it.
-            else if (tr.taxReturn.authorities.some((a) => tx.reportedTo(id).has(a))) {
-              recheck.push({ code: "TAX_ENTRY_REPORTED", message: "An entry this return reports was reported to one of its authorities by another return while it was prepared; prepare it again" });
+            else {
+              // Never twice to one authority: the return reports an entry to the authorities it names for it
+              // (all of its own, unless it says fewer), and none of those may have had it.
+              const to = tr.taxReturn.reportedAuthorities?.[id] ?? tr.taxReturn.authorities;
+              if (!to.length || new Set(to).size !== to.length || to.some((a) => !tr.taxReturn.authorities.includes(a))) {
+                recheck.push({ code: "TAX_RETURN_INVALID", message: "A return reports an entry to one or more of its own authorities, each once" });
+              } else if (to.some((a) => tx.reportedTo(id).has(a))) {
+                recheck.push({ code: "TAX_ENTRY_REPORTED", message: "An entry this return reports was reported to one of the same authorities by another return while it was prepared; prepare it again" });
+              }
             }
+          }
+          if (Object.keys(tr.taxReturn.reportedAuthorities ?? {}).some((id) => !(tr.taxReturn.reportedEntryIds ?? []).includes(id))) {
+            recheck.push({ code: "TAX_RETURN_INVALID", message: "A return names authorities only for entries it reports" });
           }
           // Prepared from the entity's tax entries as they stand now (an approval reaches here later than its proposal).
           if (tr.taxEntryCount !== undefined && tr.taxEntryCount !== tx.taxEntryCount(tr.taxReturn.entityId)) {
@@ -405,7 +414,7 @@ export class PostingEngine {
         // Open items go in before the settlements that pair them.
         for (const item of newItems) tx.addOpenItem(item);
         // The journals are appended above, so item balances already include their lines.
-        if (request.taxReturn?.action === "file") tx.addTaxReturn(request.taxReturn.taxReturn);
+        if (request.taxReturn?.action === "file") tx.addTaxReturn(withReportedAuthorities(request.taxReturn.taxReturn));
         if (request.taxReturn?.action === "remit") {
           for (const id of [request.taxReturn.returnId, ...(request.taxReturn.carriedReturnIds ?? [])]) tx.markTaxReturnPaid(id, postingId);
         }
@@ -965,6 +974,17 @@ function checkTaxEntries(snapshot: Snapshot, entries: readonly TaxEntryDraft[]):
     }
   });
   return errors;
+}
+
+/**
+ * The return as stored: authorities are listed only for a reported entry
+ * that goes to fewer than all of the return's, in a fixed order, so both
+ * stores hold and give back the same thing.
+ */
+function withReportedAuthorities(r: TaxReturn): TaxReturn {
+  const some = Object.entries(r.reportedAuthorities ?? {}).filter(([, to]) => to.length < r.authorities.length)
+    .map(([id, to]) => [id, [...to].sort()] as const).sort(([a], [b]) => (a < b ? -1 : 1));
+  return { ...r, reportedAuthorities: some.length ? Object.fromEntries(some) : undefined };
 }
 
 /** Refusals that mean a proposed tax-return filing is out of date, not that something can be fixed and approved. */

@@ -354,9 +354,9 @@ export class InMemoryLedgerStore implements LedgerStore {
         if (this.taxReturn(r.id)) throw new Error(`Unique violation: tax return ${r.id}`);
         for (const c of r.carriedReturnIds ?? []) if (this.carriedInto(c)) throw new Error(`Unique violation: the credit of return ${c} is already carried`);
         for (const e of r.entryIds) if (this.filedIn(e)) throw new Error(`Unique violation: tax entry ${e} already filed`);
-        // One row per entry and authority, as the database's unique key: only the authorities that haven't had it.
-        const rows = (r.reportedEntryIds ?? []).flatMap((e) => r.authorities.filter((a) => !this.reportedTo(e).has(a)).map((authority) => ({ entryId: e, authority })));
-        if ((r.reportedEntryIds ?? []).some((e) => !rows.some((x) => x.entryId === e))) throw new Error("Unique violation: tax entry already reported to every authority");
+        // One row per entry and authority it is reported to, as the database's unique key.
+        const rows = (r.reportedEntryIds ?? []).flatMap((e) => (r.reportedAuthorities?.[e] ?? r.authorities).map((authority) => ({ entryId: e, authority })));
+        if (rows.some((x) => this.reportedTo(x.entryId).has(x.authority))) throw new Error("Unique violation: tax entry already reported to that authority");
         staged.reported.push(...rows);
         staged.returns.set(r.id, structuredClone(r));
       },

@@ -340,13 +340,13 @@ export class PgLedgerStore implements LedgerStore {
             if (filedEntries.has(e)) throw new Error("Unique violation: tax entry already filed");
             filedEntries.set(e, r.id);
           }
-          // One row per entry and authority that hasn't had it; the table's unique key backs this up.
+          // One row per entry and authority it is reported to; the table's unique key backs this up.
           for (const e of r.reportedEntryIds ?? []) {
             const had = reportedTo.get(e) ?? new Set<string>();
-            const fresh = r.authorities.filter((a) => !had.has(a));
-            if (!fresh.length) throw new Error("Unique violation: tax entry already reported to every authority");
-            for (const a of fresh) writes.reported.push({ returnId: r.id, entryId: e, authority: a });
-            reportedTo.set(e, new Set([...had, ...fresh]));
+            const to = r.reportedAuthorities?.[e] ?? r.authorities;
+            if (to.some((a) => had.has(a))) throw new Error("Unique violation: tax entry already reported to that authority");
+            for (const a of to) writes.reported.push({ returnId: r.id, entryId: e, authority: a });
+            reportedTo.set(e, new Set([...had, ...to]));
           }
           returns.set(r.id, r);
           writes.returns.push(r);
@@ -824,6 +824,10 @@ export async function loadTaxReturns(c: SqlClient, orgId: Id, where: string, par
             filed_by, filed_on::text, reference, remittance_posting_id,
             (select to_json(coalesce(array_agg(entry_id order by entry_id), '{}')) from tax_return_entry e where e.return_id = tax_return.id) as entry_ids,
             (select to_json(coalesce(array_agg(distinct entry_id order by entry_id), '{}')) from tax_return_reported e where e.return_id = tax_return.id) as reported_ids,
+            (select coalesce(json_object_agg(x.entry_id, x.authorities), '{}'::json)
+               from (select e.entry_id, array_agg(e.authority order by e.authority) as authorities from tax_return_reported e
+                      where e.return_id = tax_return.id group by e.entry_id) x
+              where cardinality(x.authorities) < cardinality(tax_return.authorities)) as reported_authorities,
             (select to_json(coalesce(array_agg(carried_return_id order by carried_return_id), '{}')) from tax_return_carried e where e.return_id = tax_return.id) as carried_ids
        from tax_return where org_id = $1 ${where}`, [orgId, ...params]);
   return rows.map((r): TaxReturn => ({
@@ -832,6 +836,7 @@ export async function loadTaxReturns(c: SqlClient, orgId: Id, where: string, par
     reportedEntryIds: (r.reported_ids as string[]).length ? (r.reported_ids as string[]) : undefined, amountDue: big(r.amount_due), figures: fromJson(str(r.figures)),
     filedBy: str(r.filed_by), filedOn: str(r.filed_on), reference: opt(r.reference), remittancePostingId: opt(r.remittance_posting_id),
     carriedReturnIds: (r.carried_ids as string[]).length ? (r.carried_ids as string[]) : undefined,
+    reportedAuthorities: Object.keys(r.reported_authorities as object).length ? (r.reported_authorities as Record<string, string[]>) : undefined,
   }));
 }
 

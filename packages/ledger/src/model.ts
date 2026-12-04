@@ -469,10 +469,16 @@ export interface TaxReturn {
   entryIds: readonly Id[];
   /**
    * Zero-rated and exempt entries it reported without locking them: they
-   * name no authority and carry no tax. Each authority of the return has
-   * reported them, so later returns for that authority leave them out.
+   * name no authority and carry no tax. An entry is reported to an
+   * authority once, so later returns for that authority leave it out.
    */
   reportedEntryIds?: readonly Id[] | undefined;
+  /**
+   * For a reported entry that some of the return's authorities had already
+   * had: the authorities this return reports it to. An entry not listed
+   * here is reported to every authority of the return.
+   */
+  reportedAuthorities?: Readonly<Record<Id, readonly string[]>> | undefined;
   /**
    * The figures as filed, in the entity's currency: tax owed less tax
    * recoverable, less any credit carried from earlier returns. Negative

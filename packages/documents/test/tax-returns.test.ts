@@ -808,28 +808,59 @@ describe("review follow-ups for returns (#63, #61)", () => {
     expect([w.store.taxReturn(p.id)!.amountDue, w.store.taxReturn(p.id)!.entryIds.length]).toEqual([9900n, 4]);
   });
 
-  it("never reports a zero-rated sale twice to one authority: a combined return says to file the other authority alone first", async () => {
+  it("reports a zero-rated sale on a combined return only to the authority that hasn't had it: [State, City] after a State-only filing", async () => {
     const w = await setup();
     controller(w);
     await sell(w, "invoice", "2026-12-03", "400.00", "ZERO");
-    // An agent's [State, City] filing waits while a person files City alone: approving it would report to City twice.
+    // An agent's [State, City] filing, which reports the sale to both, waits while a person files State alone.
     const both = await prep(w, ["State", "City"], "2026-12-01", "2026-12-10");
+    expect([both.figures["sales.base.zero_rated"], both.figures["sales.base.zero_rated.State"], both.figures["sales.base.zero_rated.City"]]).toEqual(["40000", "40000", "40000"]);
     const proposal = await w.returns.file({ prepared: both, principalId: BOT, filedOn: "2026-12-11" });
     if (proposal.status !== "proposed") throw new Error(show(proposal));
-    await file(w, await prep(w, ["City"], "2026-12-01", "2026-12-10"));
-    expect(codesOf(await w.engine.approve(proposal.proposalId, CONTROLLER))).toEqual(["TAX_ENTRY_REPORTED"]);
-    // Prepared now, the combined return reports nothing and says why; it can't be filed.
-    const combined = await prep(w, ["State", "City"], "2026-12-01", "2026-12-10");
-    expect([combined.reported, combined.figures["sales.base.zero_rated"]]).toEqual([[], undefined]);
-    expect(combined.problems).toEqual(["1 zero-rated or exempt entry dated 2026-12-03 is still to be reported to State but not to City, which had it already or began filing later. File a return for State alone first"]);
-    expect(codesOf(await w.returns.file({ prepared: combined, principalId: MICHAEL, filedOn: "2026-12-31" }))).toEqual(["TAX_RETURN_COMBINED"]);
-    // State alone catches up; then the combined return is clean and has nothing left to report.
     const state = await prep(w, ["State"], "2026-12-01", "2026-12-10");
     expect(state.figures["sales.base.zero_rated"]).toBe("40000");
     await file(w, state);
-    const after = await prep(w, ["State", "City"], "2026-12-01", "2026-12-10");
-    expect([after.reported, after.problems]).toEqual([[], []]);
-    expect((await file(w, after)).reportedEntryIds).toBeUndefined();
+    // Approving the agent's copy would report to State twice: refused, and it returns to the agent.
+    expect(codesOf(await w.engine.approve(proposal.proposalId, CONTROLLER))).toEqual(["TAX_ENTRY_REPORTED"]);
+    // Prepared now, the combined return reports the sale to City only, and files.
+    const combined = await prep(w, ["State", "City"], "2026-12-01", "2026-12-10");
+    expect(combined.reported.map((l) => l.authorities)).toEqual([["City"]]);
+    expect([combined.figures["sales.base.zero_rated"], combined.figures["sales.base.zero_rated.State"], combined.figures["sales.base.zero_rated.City"], combined.problems])
+      .toEqual(["40000", undefined, "40000", []]);
+    const filed = await file(w, combined);
+    const entry = combined.reported[0]!.entry.id;
+    expect([filed.reportedEntryIds, filed.reportedAuthorities]).toEqual([[entry], { [entry]: ["City"] }]);
+    expect([...w.store.reportedTo(entry)].sort()).toEqual(["City", "State"]);
+    // Each authority has had it once: no later return reports it again.
+    for (const authorities of [["State", "City"], ["State"], ["City"]]) expect((await prep(w, authorities, "2026-12-01", "2026-12-31")).reported).toEqual([]);
+  });
+
+  it("reports to County only on [City, County] after [State, City], and to all three on a return none has had", async () => {
+    const w = await setup();
+    await sell(w, "invoice", "2026-12-03", "400.00", "ZERO");
+    await file(w, await prep(w, ["State", "City"], "2026-12-01", "2026-12-10"));
+    await sell(w, "invoice", "2026-12-05", "100.00", "ZERO"); // late: nobody has had it
+    const next = await prep(w, ["City", "County"], "2026-12-01", "2026-12-10");
+    expect(next.reported.map((l) => [l.entry.base, l.authorities])).toEqual([[-40000n, ["County"]], [-10000n, ["City", "County"]]]);
+    expect([next.figures["sales.base.zero_rated"], next.figures["sales.base.zero_rated.City"], next.figures["sales.base.zero_rated.County"], next.problems])
+      .toEqual(["50000", "10000", "50000", []]);
+    await file(w, next);
+    // State still lacks the late sale; City and County have had everything.
+    const rest = await prep(w, ["State", "City", "County"], "2026-12-01", "2026-12-10");
+    expect([rest.reported.map((l) => [l.entry.base, l.authorities]), rest.figures["sales.base.zero_rated.State"]]).toEqual([[[-10000n, ["State"]]], "10000"]);
+    // The engine refuses a return that would report to an authority that already has the entry, and nothing else.
+    const [first, late] = next.reported.map((l) => l.entry.id) as [string, string];
+    let n = 0;
+    const raw = (authorities: string[], reportedEntryIds: string[], reportedAuthorities?: Record<string, string[]>) => w.engine.submit({
+      mode: "post", key: `raw-${n}`, principalId: MICHAEL, source: { type: "tax.return.file" }, journals: [],
+      taxReturn: { action: "file", taxReturn: { id: `00000000-0000-8000-8000-00000000020${n++}`, entityId: US, authorities, from: "2026-12-01", to: "2026-12-10",
+        status: "filed", entryIds: [], reportedEntryIds, reportedAuthorities, amountDue: 0n, figures: {}, filedBy: MICHAEL, filedOn: "2026-12-31" } },
+    });
+    expect(codesOf(await raw(["State", "Parish"], [late]))).toEqual(["posted"]); // neither has had it
+    expect(codesOf(await raw(["State", "Borough"], [late]))).toEqual(["TAX_ENTRY_REPORTED"]); // State has it now
+    expect(codesOf(await raw(["State", "Borough"], [late], { [late]: ["Borough"] }))).toEqual(["posted"]);
+    expect(codesOf(await raw(["State", "Town"], [first], { [first]: ["Village"] }))).toEqual(["TAX_RETURN_INVALID"]); // not one of its authorities
+    expect(codesOf(await raw(["State", "Town"], [first], { [first]: [] }))).toEqual(["TAX_RETURN_INVALID"]);
   });
 
   it("gives City's tax its base on a combined return when State's entry was filed in a State-only return", async () => {

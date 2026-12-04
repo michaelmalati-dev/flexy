@@ -42,6 +42,8 @@ export interface ReturnLine {
   functionalBase: bigint;
   /** Set when the entry belongs to an earlier period: an adjustment. */
   adjustmentFor?: IsoDate | undefined;
+  /** For a reported (zero-rated or exempt) entry: the return's authorities that haven't had it, which this return reports it to. */
+  authorities?: readonly string[] | undefined;
 }
 
 export interface PreparedReturn {
@@ -137,7 +139,6 @@ export class TaxReturnService {
     const reported: ReturnLine[] = [];
     const issues: DocumentError[] = [];
     const baseProblems: string[] = [];
-    const split = new Map<string, { want: string[]; rest: string[]; count: number; from: IsoDate; to: IsoDate }>();
     for (const e of entries) {
       if (!e.authority) {
         // Zero-rated and exempt sales and purchases name no authority and carry no tax, so no
@@ -147,29 +148,14 @@ export class TaxReturnService {
         const by = alreadyReported.get(e.id);
         const want = req.authorities.filter((a) => !by?.has(a) && e.taxDate >= firstFrom.get(a)!);
         if (!want.length) continue;
-        if (want.length < req.authorities.length) {
-          // Never twice to one authority (LED-16). A combined return has one figure for all its
-          // authorities, so it can't report this entry to some and not the others: it says so.
-          const k = want.join(",");
-          const g = split.get(k) ?? { want, rest: req.authorities.filter((a) => !want.includes(a)), count: 0, from: e.taxDate, to: e.taxDate };
-          g.count += 1;
-          if (e.taxDate < g.from) g.from = e.taxDate;
-          if (e.taxDate > g.to) g.to = e.taxDate;
-          split.set(k, g);
-          continue;
-        }
-        reported.push({ entry: e, functional: 0n, functionalBase: await this.functionalBase(s, e, baseProblems), adjustmentFor: e.taxDate < req.from ? e.taxDate : undefined });
+        // Never twice to one authority (LED-16): on a combined return an entry goes only to the
+        // authorities still missing it, and each authority's own figures carry exactly those.
+        reported.push({ entry: e, functional: 0n, functionalBase: await this.functionalBase(s, e, baseProblems), adjustmentFor: e.taxDate < req.from ? e.taxDate : undefined, authorities: want });
         continue;
       }
       // Tax not yet due waits for its payment; the settlement's own entry joins the return.
       if (!req.authorities.includes(e.authority) || filedIn.has(e.id) || e.taxDate > req.to || e.notYetDue) continue;
       lines.push({ entry: e, functional: await this.functionalTax(e), functionalBase: await this.functionalBase(s, e, baseProblems), adjustmentFor: e.taxDate < req.from ? e.taxDate : undefined });
-    }
-    for (const g of split.values()) {
-      issues.push({ code: "TAX_RETURN_COMBINED", message:
-        `${g.count} zero-rated or exempt ${g.count === 1 ? "entry" : "entries"} dated ${g.from === g.to ? g.from : `${g.from} to ${g.to}`} `
-        + `${g.count === 1 ? "is" : "are"} still to be reported to ${g.want.join(" and ")} but not to ${g.rest.join(" and ")}, `
-        + `which had ${g.count === 1 ? "it" : "them"} already or began filing later. File a return for ${g.want.join(" and ")} alone first` });
     }
     const id = derivedUuid(`tax-return:${req.entityId}:${[...req.authorities].sort().join(",")}:${req.from}:${req.to}`);
     // "Less any credit carried from the last return": every return for these same authorities
@@ -180,7 +166,7 @@ export class TaxReturnService {
       .map((r) => ({ returnId: r.id, credit: -r.amountDue }));
     const credit = carried.reduce((t, c) => t + c.credit, 0n);
     const amountDue = -lines.reduce((t, l) => t + l.functional, 0n) - credit;
-    const figures = figuresOf([...lines, ...reported], onInvoice, groupOf);
+    const figures = figuresOf([...lines, ...reported], onInvoice, groupOf, req.authorities.length > 1);
     if (carried.length) figures["credit.carried"] = String(credit);
     issues.unshift(...(await this.tieOut(s, req.entityId)).map((message) => ({ code: "TAX_TIE_OUT", message })), ...baseProblems.map((message) => ({ code: "TAX_RATE_MISSING", message })));
     return {
@@ -231,9 +217,12 @@ export class TaxReturnService {
       return refused("TAX_RETURN_STALE", "The return has changed since it was prepared; prepare it again and check the figures", "prepared");
     }
     if (built.issues.length) return { status: "refused", errors: built.issues };
+    // Reported entries that go to fewer than all of the return's authorities.
+    const partly = p.reported.filter((l) => l.authorities && l.authorities.length < p.request.authorities.length);
     const taxReturn: TaxReturn = {
       id: p.id, entityId: p.request.entityId, authorities: p.request.authorities, from: p.request.from, to: p.request.to, status: "filed",
       entryIds: p.lines.map((l) => l.entry.id), reportedEntryIds: p.reported.length ? p.reported.map((l) => l.entry.id).sort() : undefined,
+      reportedAuthorities: partly.length ? Object.fromEntries(partly.map((l) => [l.entry.id, [...l.authorities!].sort()] as const).sort(([a], [b]) => (a < b ? -1 : 1))) : undefined,
       amountDue: p.amountDue, figures: p.figures, filedBy: req.principalId, filedOn: req.filedOn, reference: req.reference,
       carriedReturnIds: p.carried.length ? p.carried.map((c) => c.returnId) : undefined,
     };
@@ -424,7 +413,7 @@ function baseGroups(entries: readonly TaxEntry[]): (e: TaxEntry) => string | und
 }
 
 /** Bases and tax by direction and kind, by component, and by the authority's own boxes. */
-function figuresOf(lines: readonly ReturnLine[], onInvoice: ReadonlySet<string>, groupOf: (e: TaxEntry) => string | undefined): Record<string, string> {
+function figuresOf(lines: readonly ReturnLine[], onInvoice: ReadonlySet<string>, groupOf: (e: TaxEntry) => string | undefined, combined: boolean): Record<string, string> {
   const f = new Map<string, bigint>();
   const add = (k: string, v: bigint) => f.set(k, (f.get(k) ?? 0n) + v);
   // Every component of a tax code carries the same base (State and City both
@@ -446,11 +435,16 @@ function figuresOf(lines: readonly ReturnLine[], onInvoice: ReadonlySet<string>,
     counted.add(group);
     return true;
   };
-  for (const { entry: e, functional, functionalBase, adjustmentFor } of lines) {
+  for (const { entry: e, functional, functionalBase, adjustmentFor, authorities } of lines) {
     const side = e.direction === "sales" ? "sales" : "purchases";
     // In the entity's currency, like the tax (#36 M5). Sales bases are credits; show them as positive sales.
     const base = e.direction === "sales" ? -functionalBase : functionalBase;
-    if (reportsBase(e)) add(`${side}.base.${e.kind}`, base);
+    if (reportsBase(e)) {
+      add(`${side}.base.${e.kind}`, base);
+      // A zero-rated or exempt base, per authority it is reported to: on a combined return each
+      // authority's own line carries exactly the bases it hasn't had. The line above counts the entry once.
+      if (authorities && combined) for (const a of authorities) add(`${side}.base.${e.kind}.${a}`, base);
+    }
     if (e.componentId) add(`${side}.tax.${e.authority}.${e.componentId}`, -functional);
     if (adjustmentFor) add("adjustments", -functional);
     if (e.boxes?.base && e.direction !== "self_assessed_input") {
@@ -469,7 +463,7 @@ function docCodeOf(e: TaxEntry): string {
 
 /** What a person checks on a prepared return: its entries, what it reports, the credit it carries, the amount due and the figures. */
 function signature(p: PreparedReturn): string {
-  const line = (l: ReturnLine) => [l.entry.id, String(l.functional), l.adjustmentFor ?? ""];
+  const line = (l: ReturnLine) => [l.entry.id, String(l.functional), l.adjustmentFor ?? "", (l.authorities ?? []).join(",")];
   return JSON.stringify([p.id, p.lines.map(line), (p.reported ?? []).map(line), (p.carried ?? []).map((c) => [c.returnId, String(c.credit)]), String(p.amountDue), p.figures]);
 }
 
