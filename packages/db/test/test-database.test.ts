@@ -35,14 +35,35 @@ if (!DATABASE_URL) {
   const db = await scratchDatabase();
   afterAll(() => db.drop());
 
+  /**
+   * Runs `work` on one plain connection of the stores' login, outside any store
+   * transaction. The connection is closed after, not pooled: a session changed
+   * by hand never goes back to the stores.
+   */
+  async function asLogin<T>(work: (c: SqlClient) => Promise<T>): Promise<T> {
+    const c = await db.pool.connect();
+    try {
+      return await work(c);
+    } finally {
+      c.release(true);
+    }
+  }
+
   describe("Test database roles", () => {
     it("the stores' pool logs in as a role that owns nothing and is only a member of flexy_app", async () => {
-      const { rows } = await db.pool.query(
+      const { rows } = await asLogin((c) => c.query(
         `select session_user::text as login, r.rolsuper, r.rolcreaterole, r.rolbypassrls,
                 (select count(*)::int from pg_class c where c.relowner = r.oid) as owned,
                 (select array_agg(g.rolname::text) from pg_auth_members m join pg_roles g on g.oid = m.roleid where m.member = r.oid) as member_of
-           from pg_roles r where r.rolname = session_user`);
+           from pg_roles r where r.rolname = session_user`));
       expect(rows[0]).toEqual({ login: TEST_LOGIN, rolsuper: false, rolcreaterole: false, rolbypassrls: false, owned: 0, member_of: ["flexy_app"] });
+    });
+
+    it("direct SQL on the stores' pool fails at the call and points to db.owner", () => {
+      // Outside a store transaction the login has no organization set, so row-level
+      // security shows it no rows and raises no error: a check made that way would
+      // pass while checking nothing. The stores only connect() (review of #86, S1).
+      expect(() => db.pool.query("select 1")).toThrow(/db\.owner/);
     });
 
     it("migrations ran as another role, which owns the tables", async () => {
@@ -55,17 +76,23 @@ if (!DATABASE_URL) {
     it("outside a store transaction the login still can't change the ledger or see across organizations", async () => {
       const o = await newOrg(db.pool);
       expect((await post(o, "k1")).status).toBe("posted");
-      // No SET ROLE, no app.org_id: what RESET ROLE lands on.
-      // Row-level security shows it nothing: no rows, or (on a pooled connection whose
-      // app.org_id was reset to '') an error from the policy itself.
-      const seen = await db.pool.query("select count(*)::int as n from journal").then((r) => Number(r.rows[0]!.n), () => 0);
-      expect(seen).toBe(0);
-      for (const sql of [
-        "update journal set module = 'x'", "delete from journal_line", "truncate journal_text",
-        "alter table journal disable trigger journal_append_only", "create table public.scratch (id int)",
-      ]) {
-        await expect(db.pool.query(sql), sql).rejects.toThrow(/permission denied|must be owner/);
-      }
+      await asLogin(async (c) => {
+        // No SET ROLE, no app.org_id: what RESET ROLE lands on.
+        // Row-level security shows it nothing: no rows on a new connection, or (on a pooled
+        // connection whose app.org_id was reset to '') an error from the policy itself.
+        const seen = await c.query("select count(*)::int as n from journal").then((r) => r.rows[0]!.n, (e: Error) => e.message);
+        expect([0, 'invalid input syntax for type uuid: ""']).toContain(seen);
+        // Its grants refuse these even with its own organization set for the whole
+        // session, where row-level security shows it its journal.
+        await c.query("select set_config('app.org_id', $1, false)", [o.orgId]);
+        expect((await c.query("select count(*)::int as n from journal")).rows[0]!.n).toBe(1);
+        for (const sql of [
+          "update journal set module = 'x'", "delete from journal_line", "truncate journal_text",
+          "alter table journal disable trigger journal_append_only", "create table public.scratch (id int)",
+        ]) {
+          await expect(c.query(sql), sql).rejects.toThrow(/permission denied|must be owner/);
+        }
+      });
     });
   });
 

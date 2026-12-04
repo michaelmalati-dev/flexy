@@ -35,8 +35,22 @@ requireDatabaseInCi();
  */
 export const TEST_LOGIN = "flexy_test_api";
 
+/**
+ * What `pool.query()` throws. The stores never call it: they connect() and
+ * begin an app transaction, which sets the role and the organization. Direct
+ * SQL on the pool would run as the login with no organization set. Row-level
+ * security then shows no rows and raises no error, so a test reading rows that
+ * way could pass while checking nothing.
+ */
+export const DIRECT_SQL_ON_APP_POOL =
+  "Direct SQL in a test goes through db.owner. db.pool is for the stores: outside a store transaction its login sees no rows and gets no error.";
+
 export interface ScratchDatabase {
-  /** For the stores: logs in as TEST_LOGIN. */
+  /**
+   * For the stores: logs in as TEST_LOGIN. Its query() throws, at the call
+   * (DIRECT_SQL_ON_APP_POOL). Its connect() gives a plain connection of the
+   * login, for the stores and for tests that check the login itself.
+   */
   pool: SqlPool;
   /** The role that ran the migrations and owns the tables. For test setup and for checking rows directly, never for a store. */
   owner: SqlPool;
@@ -71,12 +85,18 @@ export async function scratchDatabase(): Promise<ScratchDatabase> {
   const appUrl = new URL(url);
   appUrl.username = TEST_LOGIN;
   appUrl.password = TEST_LOGIN;
-  const pool = new pg.Pool({ connectionString: appUrl.toString(), max: 20 }) as unknown as SqlPool & { end(): Promise<void> };
+  const app = new pg.Pool({ connectionString: appUrl.toString(), max: 20 }) as unknown as SqlPool & { end(): Promise<void> };
+  // It throws instead of returning a rejected promise, so a .catch() or a
+  // .then(…, onError) in a test can't swallow it.
+  const pool: SqlPool = {
+    query: () => { throw new Error(DIRECT_SQL_ON_APP_POOL); },
+    connect: () => app.connect(),
+  };
   return {
     pool,
     owner,
     drop: async () => {
-      await pool.end();
+      await app.end();
       await owner.end();
       // Wait for the pools' connections to finish closing, then drop. A forced
       // drop would kill connections mid-close and surface as unhandled errors.
