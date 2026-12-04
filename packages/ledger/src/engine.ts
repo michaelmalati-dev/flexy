@@ -10,7 +10,7 @@ import type {
   DraftJournal, DraftLine, Id, ItemBalance, JournalType, LedgerError, ErrorCode, OpenItem, SettlementDraft, TaxEntryDraft, PostedJournal, PostedLine, PostingRequest,
   PostingResult, Principal, Proposal, Rate, Snapshot, SnapshotJournal, SnapshotLine,
 } from "./model";
-import { abs, convert, normalizeDecimal, sum } from "./money";
+import { abs, convert, normalizeDecimal, rateProblem, sum } from "./money";
 import { dimensionSetId, isActiveOn } from "./setup";
 import type { CommitPlan, CommitTx, LedgerSetup, LedgerStore } from "./store";
 
@@ -375,11 +375,16 @@ function buildSnapshot(s: LedgerSetup, request: PostingRequest): { snapshot: Sna
       if ((line.functionalAmount !== undefined || line.reportingAmount !== undefined) && !STATED_AMOUNT_TYPES.includes(type) && !differenceOnly) {
         lat({ code: "STATED_AMOUNT_NOT_ALLOWED", message: "Only opening, migration and reversal journals may state converted amounts, and settlement journals on lines with no transaction amount" });
       }
-      if (line.rate !== undefined && (txCurrency === functionalCurrency || line.functionalAmount !== undefined || !/^\d+(\.\d+)?$/.test(line.rate) || /^0+(\.0+)?$/.test(line.rate))) {
-        lat({ code: "RATE_INVALID", message: "A stated rate needs a foreign-currency line, a positive decimal, and no stated amount", field: "rate" });
+      // A stated rate must fit the rate columns exactly, or the stored
+      // journal wouldn't hash as posted (LED-2). A bad rate converts nothing.
+      const badRate = line.rate === undefined ? undefined : rateProblem(line.rate);
+      if (line.rate !== undefined && (txCurrency === functionalCurrency || line.functionalAmount !== undefined || badRate)) {
+        lat({ code: "RATE_INVALID", message: badRate ?? "A stated rate needs a foreign-currency line and no stated amount", field: "rate" });
       }
       if (line.functionalAmount !== undefined) {
         functionalAmount = line.functionalAmount;
+      } else if (line.rate !== undefined && badRate) {
+        functionalAmount = 0n;
       } else if (line.rate !== undefined && txCurrency !== functionalCurrency) {
         functionalRate = { from: txCurrency, to: functionalCurrency, date: draft.effectiveDate, type: "contract", rate: normalizeDecimal(line.rate), source: "transaction" };
         functionalAmount = convert(line.amount, txScale, functionalRate.rate, functionalScale);
