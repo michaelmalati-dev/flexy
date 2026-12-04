@@ -93,7 +93,7 @@ if (!DATABASE_URL) {
       expect((await docs.loadDocument(v1.documentId))!.currentVersion).toBe(2);
       expect((await docs.loadVersion(v1.documentId, 1))!.subtotal).toBe(37531n);
 
-      const { rows } = await db.pool.query("select count(*)::int as n from journal where org_id = $1", [o.orgId]);
+      const { rows } = await db.owner.query("select count(*)::int as n from journal where org_id = $1", [o.orgId]);
       expect(rows[0]!.n).toBe(0);
     });
 
@@ -107,7 +107,7 @@ if (!DATABASE_URL) {
       expect((await service.deleteDraft(d.documentId, 1)).status).toBe("saved");
       for (const sql of ["update document_version set subtotal = 1 where document_id = $1", "delete from document where id = $1"]) {
         let error = "";
-        try { await db.pool.query(sql, [d.documentId]); } catch (e) { error = (e as Error).message; }
+        try { await db.owner.query(sql, [d.documentId]); } catch (e) { error = (e as Error).message; }
         expect(error).toMatch(/APPEND_ONLY/);
       }
       expect((await docs.loadVersion(d.documentId, 1))!.subtotal).toBe(2000n);
@@ -120,9 +120,9 @@ if (!DATABASE_URL) {
       const r = await b.commands.execute({ key: "steal", principalId: b.ids.michael!, command: { type: "party.create", party: {
         id: ids.acme, name: "Not Acme", roles: [{ role: "customer", controlAccountId: b.ids.receivables!, termsDays: 7 }] } } });
       expect(r.status === "refused" && r.errors.map((e) => e.code)).toEqual(["ID_IN_USE"]);
-      const { rows } = await db.pool.query("select org_id, name from party where id = $1", [ids.acme]);
+      const { rows } = await db.owner.query("select org_id, name from party where id = $1", [ids.acme]);
       expect(rows).toEqual([{ org_id: a.orgId, name: "Acme Corp" }]);
-      const audit = await db.pool.query("select count(*)::int as n from audit_log where org_id = $1 and request_key = 'steal'", [b.orgId]);
+      const audit = await db.owner.query("select count(*)::int as n from audit_log where org_id = $1 and request_key = 'steal'", [b.orgId]);
       expect(audit.rows[0]!.n).toBe(0);
     });
 
@@ -158,7 +158,7 @@ if (!DATABASE_URL) {
       const setup = await o.store.setup();
       expect(checkInvariants(Object.assign(reader, { account: (id: string) => setup.account(id) }))).toEqual([]);
       expect(verifyChains(reader.allJournals()).ok).toBe(true);
-      const { rows } = await db.pool.query(
+      const { rows } = await db.owner.query(
         `select sum(l.functional_amount)::text as ledger,
                 (select sum(x.functional_amount)::text from journal_line x where x.org_id = $1 and x.subledger_record_id is not null) as items
            from journal_line l where l.org_id = $1 and l.account_id = $2`, [o.orgId, o.ids.receivables]);
@@ -218,7 +218,7 @@ if (!DATABASE_URL) {
       docs.before = () => service.void(d.documentId, 1, me);
       expect(stale(await service.correct({ documentId: d.documentId, expectedVersion: 1, kind: "invoice", direction: "sales", principalId: me, header: { ...header, memo: "Per call" }, lines: lines("3") }))).toEqual(["VERSION_STALE"]);
       expect(await docs.loadDocument(d.documentId)).toMatchObject({ status: "voided", number: "INV-000001", currentVersion: 1, eventCount: 2 });
-      const { rows } = await db.pool.query("select count(*)::int as n from document_version where org_id = $1 and document_id = $2", [o.orgId, d.documentId]);
+      const { rows } = await db.owner.query("select count(*)::int as n from document_version where org_id = $1 and document_id = $2", [o.orgId, d.documentId]);
       expect(rows[0]!.n).toBe(1);
     });
 
@@ -263,7 +263,7 @@ if (!DATABASE_URL) {
       const setup = await o.store.setup();
       expect(checkInvariants(Object.assign(reader, { account: (id: string) => setup.account(id) }))).toEqual([]);
       expect(verifyChains(reader.allJournals()).ok).toBe(true);
-      const { rows } = await db.pool.query(
+      const { rows } = await db.owner.query(
         `select a.id, coalesce(sum(l.functional_amount), 0)::text as ledger,
                 (select coalesce(sum(x.fn), 0)::text from (
                    select l2.functional_amount as fn from journal_line l2 where l2.org_id = $1 and l2.account_id = a.id and l2.subledger_record_id is not null
@@ -274,7 +274,7 @@ if (!DATABASE_URL) {
       for (const r of rows) expect(r.ledger).toBe(r.items);
       for (const sql of ["update settlement set amount = 1", "delete from settlement"]) {
         let error = "";
-        try { await db.pool.query(`${sql} where org_id = $1`, [o.orgId]); } catch (e) { error = (e as Error).message; }
+        try { await db.owner.query(`${sql} where org_id = $1`, [o.orgId]); } catch (e) { error = (e as Error).message; }
         expect(error).toMatch(/APPEND_ONLY/);
       }
     });
@@ -307,7 +307,7 @@ if (!DATABASE_URL) {
       expect((await docs.loadJournal(record.journalIds[0]!))!.lines.map((l) => [l.accountId, l.functionalAmount])).toEqual([[ids.ap, -90000n], [o.ids.supplies, 90000n]]);
       const balances = await docs.openItems({ ids: [item, pay.itemIds[0]!] });
       expect(balances.map((x) => x.open)).toEqual([0n, 10000n]);
-      const { rows } = await db.pool.query("select count(*)::int as n from journal where org_id = $1 and journal_type = 'reversal'", [o.orgId]);
+      const { rows } = await db.owner.query("select count(*)::int as n from journal where org_id = $1 and journal_type = 'reversal'", [o.orgId]);
       expect(rows[0]!.n).toBe(1);
 
       const reader = await o.store.reader();
@@ -365,7 +365,7 @@ if (!DATABASE_URL) {
       const item = (await docs.openItemsFor(inv.documentId))[0]!.item.id;
       const applied = await payments.applyDeposit({ key: "apply", principalId: o.ids.michael!, depositItemId: dep.itemIds[0]!, targetItemId: item, amount: "300.00", date: "2026-12-16" });
       expect(applied.status).toBe("posted");
-      const { rows } = await db.pool.query(
+      const { rows } = await db.owner.query(
         "select account_id, sum(functional_amount)::text as v from journal_line where org_id = $1 and account_id = any($2::uuid[]) group by account_id",
         [o.orgId, [o.ids.software, deposits]]);
       expect(Object.fromEntries(rows.map((r) => [r.account_id, r.v]))).toEqual({ [o.ids.software!]: "-83381", [deposits]: "0" });
@@ -400,7 +400,7 @@ if (!DATABASE_URL) {
       expect((await o.store.setup()).taxCode("SALES")!.components[0]!.rates.map((r) => r.rate)).toEqual(["0.0625", "0.07"]);
       const v = await service.void(d.documentId, 1, o.ids.michael!);
       expect(v.status).toBe("saved");
-      const { rows } = await db.pool.query("select sum(tax)::text as t, count(*)::int as n from tax_entry where org_id = $1", [o.orgId]);
+      const { rows } = await db.owner.query("select sum(tax)::text as t, count(*)::int as n from tax_entry where org_id = $1", [o.orgId]);
       expect(rows[0]).toEqual({ t: "0", n: 4 });
       const reader = await o.store.reader();
       const setup = await o.store.setup();
@@ -439,10 +439,10 @@ if (!DATABASE_URL) {
       expect(await docs.accountBalance(o.ids.us!, tax)).toBe(0n);
       for (const sql of ["update tax_return set amount_due = 1 where org_id = $1", "delete from tax_return_entry where org_id = $1", "update tax_return set status = 'filed' where org_id = $1"]) {
         let error = "";
-        try { await db.pool.query(sql, [o.orgId]); } catch (e) { error = (e as Error).message; }
+        try { await db.owner.query(sql, [o.orgId]); } catch (e) { error = (e as Error).message; }
         expect(error).toMatch(/APPEND_ONLY/);
       }
-      const { rows } = await db.pool.query("select count(*)::int as n from tax_return_entry where org_id = $1", [o.orgId]);
+      const { rows } = await db.owner.query("select count(*)::int as n from tax_return_entry where org_id = $1", [o.orgId]);
       expect(rows[0]!.n).toBe(2);
     });
 
@@ -488,7 +488,7 @@ if (!DATABASE_URL) {
       const codes = (r: Awaited<ReturnType<typeof fileRaw>>) => (r.status === "refused" ? r.errors.map((e) => e.code) : [r.status]);
       expect(codes(await fileRaw("raw-1", randomUUID(), state.reported.map((l) => l.entry.id)))).toEqual(["TAX_ENTRY_REPORTED"]);
       expect(codes(await fileRaw("raw-2", randomUUID(), [randomUUID()]))).toEqual(["TAX_ENTRY_UNKNOWN"]);
-      const { rows: reportedRows } = await db.pool.query("select authority from tax_return_reported where org_id = $1 order by authority", [o.orgId]);
+      const { rows: reportedRows } = await db.owner.query("select authority from tax_return_reported where org_id = $1 order by authority", [o.orgId]);
       expect(reportedRows.map((r) => r.authority)).toEqual(["City", "State"]);
       // While an AI agent's filing waits, a person filing the same return is pointed at it.
       const next = await prep(["State"], "2026-12-11", "2026-12-20");
@@ -497,7 +497,7 @@ if (!DATABASE_URL) {
       const mine = await returns.file({ prepared: next, principalId: o.ids.michael!, filedOn: "2026-12-21" });
       expect(mine.status === "refused" && [mine.errors.map((e) => e.code), mine.proposalId]).toEqual([["TAX_RETURN_PROPOSED"], proposal.proposalId]);
       let error = "";
-      try { await db.pool.query("delete from tax_return_reported where org_id = $1", [o.orgId]); } catch (e) { error = (e as Error).message; }
+      try { await db.owner.query("delete from tax_return_reported where org_id = $1", [o.orgId]); } catch (e) { error = (e as Error).message; }
       expect(error).toMatch(/APPEND_ONLY/);
     });
 
@@ -549,13 +549,13 @@ if (!DATABASE_URL) {
       if (b.status !== "saved") throw new Error(JSON.stringify(b));
       expect((await docs.loadJournal(b.record.journalIds[0]!))!.lines.map((l) => [l.accountId, l.txAmount, l.functionalAmount])).toEqual([[o.ids.eurBank, 100000n, 106000n], [o.ids.cash, -106000n, -106000n]]);
       expect((await docs.loadVersion(t.documentId, 1))!.header).toMatchObject({ toAmount: "1000.00", amount: "1060.00" });
-      const { rows } = await db.pool.query("select count(*)::int as n from open_item where org_id = $1", [o.orgId]);
+      const { rows } = await db.owner.query("select count(*)::int as n from open_item where org_id = $1", [o.orgId]);
       expect(rows[0]!.n).toBe(0);
     });
 
     it("refuses at the database a control-account line that names no item", async () => {
       const o = await newOrg(db.pool);
-      const { rows } = await db.pool.query("select prosrc from pg_proc where proname = 'check_subledger_line'");
+      const { rows } = await db.owner.query("select prosrc from pg_proc where proname = 'check_subledger_line'");
       expect(rows).toHaveLength(1);
       const r = await o.engine.submit({ mode: "post", key: "raw", principalId: o.ids.michael!, source: { type: "import" }, journals: [{
         entityId: o.ids.us!, effectiveDate: "2026-12-03", lines: [
@@ -570,7 +570,7 @@ if (!DATABASE_URL) {
       const got = await Promise.all(Array.from({ length: 25 }, () => docs.allocateNumber(o.ids.us!, "INV")));
       expect([...got].sort((a, b) => a - b)).toEqual(Array.from({ length: 25 }, (_, i) => i + 1));
 
-      const c = await db.pool.connect();
+      const c = await db.owner.connect();
       await c.query("begin");
       expect(await allocateNumber(c, o.orgId, o.ids.us!, "INV")).toBe(26);
       await c.query("rollback");

@@ -1,5 +1,6 @@
-// Test support: a scratch database with every migration applied, and a fresh
-// organization per test so tests never see each other's rows.
+// Test support: a scratch database with every migration applied by its owner,
+// a pool for the stores that logs in as a plain member of flexy_app, and a
+// fresh organization per test so tests never see each other's rows.
 
 import { randomUUID } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
@@ -12,32 +13,72 @@ import { createOrganization, type PgLedgerStore, type SqlPool } from "../src";
 const here = dirname(fileURLToPath(import.meta.url));
 export const DATABASE_URL = process.env.DATABASE_URL;
 
-export async function scratchDatabase(): Promise<{ pool: SqlPool; drop: () => Promise<void> }> {
+/**
+ * In CI a missing database is a failure, not a skip (#23 M5). Without this,
+ * every Postgres suite would run only its "is skipped" placeholder and
+ * report green with nothing tested.
+ */
+export function requireDatabaseInCi(env: Record<string, string | undefined> = process.env): void {
+  const ci = env.CI !== undefined && env.CI !== "" && env.CI !== "false" && env.CI !== "0";
+  if (ci && !env.DATABASE_URL) {
+    throw new Error("CI is set but DATABASE_URL is not: the Postgres suites must run in CI, not skip");
+  }
+}
+// Every Postgres suite imports this file, so each one fails at import.
+requireDatabaseInCi();
+
+/**
+ * The login the stores use in tests, as the API should in production
+ * (docs/database-roles.md): it owns nothing, is not a superuser, and is only
+ * a member of flexy_app. A missing grant or a row-level security gap then
+ * fails a test instead of hiding behind the owner's rights (#23 M6).
+ */
+export const TEST_LOGIN = "flexy_test_api";
+
+export interface ScratchDatabase {
+  /** For the stores: logs in as TEST_LOGIN. */
+  pool: SqlPool;
+  /** The role that ran the migrations and owns the tables. For test setup and for checking rows directly, never for a store. */
+  owner: SqlPool;
+  drop: () => Promise<void>;
+}
+
+export async function scratchDatabase(): Promise<ScratchDatabase> {
   if (!DATABASE_URL) throw new Error("DATABASE_URL is not set");
   const name = `flexy_it_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
   const admin = new pg.Pool({ connectionString: DATABASE_URL });
   await admin.query(`create database ${name}`);
   const url = DATABASE_URL.replace(/\/[^/]*$/, `/${name}`);
-  const pool = new pg.Pool({ connectionString: url, max: 20 }) as unknown as SqlPool & { end(): Promise<void> };
+  const owner = new pg.Pool({ connectionString: url, max: 5 }) as unknown as SqlPool & { end(): Promise<void> };
   // Test files run in parallel, each migrating its own scratch database. The
-  // migrations also create a server-wide role, so take turns: two files
-  // creating flexy_app at the same moment would collide.
+  // migrations also create a server-wide role, and so does the test login,
+  // so take turns: two files creating a role at the same moment would collide.
   const dir = join(here, "..", "migrations");
   const lock = await admin.connect();
   try {
     await lock.query("select pg_advisory_lock(hashtextextended('flexy:test-migrations', 0))");
     for (const file of readdirSync(dir).filter((f) => f.endsWith(".sql")).sort()) {
-      await pool.query(readFileSync(join(dir, file), "utf8"));
+      await owner.query(readFileSync(join(dir, file), "utf8"));
     }
+    // As docs/database-roles.md creates the API login.
+    const { rows } = await lock.query("select 1 from pg_roles where rolname = $1", [TEST_LOGIN]);
+    if (rows.length === 0) await lock.query(`create role ${TEST_LOGIN} login password '${TEST_LOGIN}' noinherit`);
+    await lock.query(`grant flexy_app to ${TEST_LOGIN} with inherit true`);
   } finally {
     await lock.query("select pg_advisory_unlock(hashtextextended('flexy:test-migrations', 0))");
     lock.release();
   }
+  const appUrl = new URL(url);
+  appUrl.username = TEST_LOGIN;
+  appUrl.password = TEST_LOGIN;
+  const pool = new pg.Pool({ connectionString: appUrl.toString(), max: 20 }) as unknown as SqlPool & { end(): Promise<void> };
   return {
     pool,
+    owner,
     drop: async () => {
       await pool.end();
-      // Wait for the pool's connections to finish closing, then drop. A forced
+      await owner.end();
+      // Wait for the pools' connections to finish closing, then drop. A forced
       // drop would kill connections mid-close and surface as unhandled errors.
       for (let attempt = 0; ; attempt++) {
         const { rows } = await admin.query(

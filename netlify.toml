@@ -2,14 +2,23 @@
 # apps/web and apps/api don't exist yet; they arrive with the first screens.
 # Until then a deploy publishes the placeholder page in apps/placeholder.
 
+# The install is frozen to the committed pnpm-lock.yaml, as in CI.
+# No tests run here. A Netlify build has no database, so the Postgres suites
+# couldn't run, and a test run without them must never read as green (#23
+# M5). GitHub CI is the gate: it runs every suite against Postgres and nothing
+# merges red.
 [build]
-  command = "corepack enable && pnpm install --frozen-lockfile=false && pnpm typecheck && pnpm test"
+  command = "corepack enable && pnpm install --frozen-lockfile && pnpm typecheck"
   publish = "apps/placeholder"
 
 [build.environment]
   NODE_VERSION = "22"
 
-# Migrations on deploy: packages/db/scripts/migrate.sh applies every file in
-# packages/db/migrations in order against $DATABASE_URL and records each in
-# schema_migrations. It is wired into the build once the Netlify Database is
-# provisioned and DATABASE_URL is set for deploy contexts.
+# Migrations do NOT run on deploy yet. There is no database to migrate: the
+# deploy publishes a static placeholder. Until the Netlify Database is
+# provisioned, migrations are applied by hand as the owner role:
+#   DATABASE_URL=... pnpm db:migrate
+# (packages/db/scripts/migrate.sh: each file and its schema_migrations row in
+# one transaction). When the database exists, run that from a deploy step
+# that has psql and the owner's URL, before the new code goes live, and
+# update docs/BUILD_PLAN.md (M0).
