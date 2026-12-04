@@ -149,7 +149,8 @@ describe("netting (DOC-2)", () => {
     // A plain release posts nothing, so it is dated and kept; the netting's own items stay standing.
     for (const [i, id] of r.settlementIds.entries()) posted(await w.payments.release({ key: `rel-${i}`, principalId: MICHAEL, settlementId: id, date: "2026-12-11" }));
     const count = w.store.allJournals().length;
-    expect(codes(await w.engine.reverse({ journalId: r.journalIds[0]!, key: "undo", principalId: MICHAEL, effectiveDate: "2026-12-11" }))).toEqual(["PERIOD_CLOSED"]);
+    const undo = await w.engine.reverse({ journalId: r.journalIds[0]!, key: "undo", principalId: MICHAEL, effectiveDate: "2026-12-11" });
+    expect(undo.status === "refused" ? undo.errors.map((e) => e.code) : [undo.status]).toEqual(["PERIOD_CLOSED"]);
     expect(w.store.allJournals()).toHaveLength(count);
     tiesOut(w);
   });
