@@ -9,7 +9,7 @@ import type {
   Account, AuditEntry, FiscalCalendar, FiscalPeriod, ReopenRequest, CommandError, CommandRequest, CommandResult, Id, PeriodStatus, Principal,
   SetupChange, SetupCommand, TaxCode, TaxComponent,
 } from "./model";
-import { parseDecimal } from "./money";
+import { parseDecimal, rateProblem } from "./money";
 import { buildMonthlyCalendar, buildWeekCalendar } from "./setup";
 import type { CommitPlan, CommitTx, LedgerSetup, LedgerStore } from "./store";
 
@@ -336,9 +336,9 @@ function decide(s: LedgerSetup, c: SetupCommand, actorId: Id): Decision | { erro
       const r = c.rate;
       if (!s.currency(r.from)) fail("CURRENCY_UNKNOWN", `Unknown currency ${r.from}`, "from");
       if (!s.currency(r.to)) fail("CURRENCY_UNKNOWN", `Unknown currency ${r.to}`, "to");
-      let positive = false;
-      try { positive = parseDecimal(r.rate).digits > 0n; } catch { positive = false; }
-      if (!positive) fail("RATE_INVALID", "A rate is a positive exact decimal, such as 0.8350", "rate");
+      // The same limits as stated rates, so memory and Postgres store the same rate (LED-9).
+      const problem = rateProblem(r.rate);
+      if (problem) fail("RATE_INVALID", problem, "rate");
       const existing = s.rate(r.from, r.to, r.date);
       if (existing && existing.date === r.date && existing.type === r.type) fail("RATE_EXISTS", "A rate of this type already exists for that day", "date");
       if (errors.length) return { errors };
