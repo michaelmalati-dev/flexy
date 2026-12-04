@@ -9,7 +9,8 @@ import { fileURLToPath } from "node:url";
 import pg from "pg";
 import { afterAll, describe, expect, it } from "vitest";
 import { checkInvariants, type PostingResult } from "@flexy/ledger";
-import { appTransaction } from "../src";
+import { appTransaction, type SqlPool } from "../src";
+import { savePartyRoles } from "../src/pg-store";
 import { DATABASE_URL, newOrg, scratchDatabase, type Org } from "./support";
 
 const EMPTY_SET = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
@@ -103,6 +104,45 @@ if (!DATABASE_URL) {
           `select org_id from book_layer_member union select org_id from account_entity
            union select org_id from account_dimension_rule union select org_id from dimension_set_member`)).rows, { readOnly: true });
         expect(orgs.map((x) => x.org_id)).toEqual([o.orgId]);
+      }
+    });
+  });
+}
+
+// applySetup's deletes name the organization. Row-level security would hide
+// a mistake here, so this runs the store's SQL as the owner, where no policy
+// applies and only the SQL's own org_id keeps one organization out of another.
+if (DATABASE_URL) {
+  describe("The store's party-role SQL names the organization", () => {
+    it("run as the owner for another organization's party, it deletes none of that party's roles", async () => {
+      const db = await scratchDatabase();
+      try {
+        // The owner's connection. Today the scratch pool is the owner's; #86 gives the
+        // stores a plain login and adds a separate `owner` pool, so take that when it is there.
+        const owner = (db as { owner?: SqlPool }).owner ?? db.pool;
+        const a = await newOrg(db.pool);
+        const b = await newOrg(db.pool);
+        const acme = randomUUID();
+        const created = await a.commands.execute({
+          key: "acme", principalId: a.ids.michael!,
+          command: { type: "party.create", party: { id: acme, name: "Acme Corp", roles: [{ role: "customer", controlAccountId: a.ids.receivables!, termsDays: 30 }] } },
+        });
+        expect(created.status).toBe("done");
+        const roles = async () => (await owner.query("select org_id, role from party_role where party_id = $1", [acme])).rows;
+        expect(await roles()).toEqual([{ org_id: a.orgId, role: "customer" }]);
+        expect((await owner.query("select current_user as u")).rows[0]!.u).not.toBe("flexy_app");
+        expect((await owner.query("select tableowner = current_user as owns from pg_tables where tablename = 'party_role'")).rows[0]!.owns).toBe(true);
+
+        // Organization B replacing the roles of a party that carries A's ID, with an empty list, removes nothing of A's.
+        await savePartyRoles(owner, b.orgId, { id: acme, roles: [] });
+        expect(await roles()).toEqual([{ org_id: a.orgId, role: "customer" }]);
+        expect((await a.store.setup()).party(acme)?.roles.map((r) => r.role)).toEqual(["customer"]);
+
+        // The same call for A's own organization does replace them.
+        await savePartyRoles(owner, a.orgId, { id: acme, roles: [] });
+        expect(await roles()).toEqual([]);
+      } finally {
+        await db.drop();
       }
     });
   });
