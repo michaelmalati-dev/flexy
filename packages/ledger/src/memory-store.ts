@@ -468,6 +468,7 @@ export class InMemoryLedgerStore implements LedgerStore {
       journals: new Set(plan.journalIds),
       audit: new Set((plan.auditScopes ?? []).map((x) => x ?? "")),
       command: plan.commandKey ? `${plan.commandKey.keyScope}\u0000${plan.commandKey.key}` : undefined,
+      auditTargets: new Set((plan.auditTargets ?? []).map((t) => `${t.targetType}\u0000${t.targetId}`)),
       documents: new Set(plan.documentIds ?? []),
       numberKeys: new Set(plan.numberKeys ?? []),
       openItems: new Set(plan.openItemIds ?? []),
@@ -555,6 +556,10 @@ export class InMemoryLedgerStore implements LedgerStore {
       auditHead(scope: Id | undefined) {
         need(listed.audit.has(scope ?? ""), `audit chain ${scope ?? "of the organization"}`);
         return staged.auditHeads.get(scope ?? "") ?? store.auditHead(scope);
+      },
+      auditOf(targetType: string, targetId: Id) {
+        need(listed.auditTargets.has(`${targetType}\u0000${targetId}`), `audit of ${targetType} ${targetId}`);
+        return store.audit.filter((a) => a.targetType === targetType && a.targetId === targetId);
       },
       appendAudit(a: AuditEntry) {
         const head = this.auditHead(a.scopeEntityId);

@@ -5,10 +5,10 @@
 // a payment file reads them in full, never while the party is held.
 
 import { describe, expect, it } from "vitest";
-import { CommandEngine, type BankAccount } from "@flexy/ledger";
-import { BankDetailsService, type DocumentResult, type MoneyResult } from "../src";
+import { CommandEngine, type BankAccount, type SetupCommand } from "@flexy/ledger";
+import { BankDetailsService, TaxReturnService, type DocumentResult, type MoneyResult } from "../src";
 import { A, MICHAEL, US } from "../../ledger/test/fixtures";
-import { BOTH, DISCOUNTS, PAPERCO, world } from "./world";
+import { ACME, AP, BOTH, DISCOUNTS, PAPERCO, TRANSIT, world } from "./world";
 
 const ANNA = "p-anna", BEN = "p-ben";
 const JO = "4b1f3a7e-0000-4000-8000-0000000000aa";
@@ -22,8 +22,8 @@ function posted(r: MoneyResult): Extract<MoneyResult, { status: "posted" }> {
   if (r.status !== "posted") throw new Error(`expected posted, got ${JSON.stringify(r)}`);
   return r;
 }
-function codes(r: MoneyResult | DocumentResult): string[] {
-  return r.status === "refused" ? r.errors.map((e) => e.code) : [];
+function codes(r: MoneyResult | DocumentResult | { status: string; errors?: readonly { code: string }[] }): string[] {
+  return r.status === "refused" && "errors" in r && r.errors ? r.errors.map((e) => e.code) : [];
 }
 
 async function held() {
@@ -156,5 +156,67 @@ describe("reading bank details", () => {
     expect(await w.decider.reject({ key: "no", principalId: BEN, requestId: asked.requestId, reason: "Jo never asked" }))
       .toEqual({ status: "done", requestId: asked.requestId, replay: false });
     expect(await w.bank.view(PAPERCO)).toMatchObject({ current: undefined, waiting: undefined, hold: undefined, history: [] });
+  });
+});
+
+describe("paths that pay without saying so (review of #129, B2)", () => {
+  /** Spend money of 40.00 for paper, approved before any hold. */
+  async function spent(w: Awaited<ReturnType<typeof held>>, partyId: string) {
+    const header = { entityId: US, partyId, documentDate: "2026-12-03", bankAccountId: A.cash };
+    const d = saved(await w.draft("cash", "purchase", { header, lines: [{ accountId: A.supplies, description: "Paper", quantity: "1", unitPrice: "40.00" }] }));
+    saved(await w.service.approve(d.documentId, 1, MICHAEL));
+    return (change: { partyId?: string; accountId?: string; unitPrice?: string }) => w.service.correct({
+      documentId: d.documentId, expectedVersion: 1, kind: "cash", direction: "purchase", principalId: MICHAEL,
+      header: { ...header, partyId: change.partyId ?? partyId },
+      lines: [{ accountId: change.accountId ?? A.supplies, description: "Paper", quantity: "1", unitPrice: change.unitPrice ?? "40.00" }],
+    });
+  }
+
+  it("refuses correcting spend money to pay a held party: 40.00 made 4,000.00 (Q6), or the payee switched to it (Q6b)", async () => {
+    const w = await held();
+    const raise = await spent(w, PAPERCO);
+    const switchTo = await spent(w, BOTH);
+    await w.bank.propose({ key: "ask", principalId: ANNA, partyId: PAPERCO, details: { bankAccount: account } });
+    expect(codes(await raise({ unitPrice: "4000.00" }))).toEqual(["PAYMENT_HOLD"]);
+    expect(codes(await switchTo({ partyId: PAPERCO }))).toEqual(["PAYMENT_HOLD"]);
+  });
+
+  it("a correction of a held party's spend money waits for the decision, even one that only recodes it", async () => {
+    const w = await held();
+    const recode = await spent(w, PAPERCO);
+    const away = await spent(w, PAPERCO);
+    const asked = await w.bank.propose({ key: "ask", principalId: ANNA, partyId: PAPERCO, details: { bankAccount: account } });
+    if (asked.status !== "done") throw new Error(JSON.stringify(asked));
+    expect(codes(await recode({ accountId: A.software }))).toEqual(["PAYMENT_HOLD"]);
+    // Moving a payment away from the held party pays it nothing.
+    saved(await away({ partyId: BOTH }));
+    expect((await w.approve(asked.requestId)).status).toBe("done");
+    saved(await recode({ accountId: A.software }));
+  });
+
+  it("refuses remitting a tax return to a held authority, through payments in transit or the bank", async () => {
+    const w = await held();
+    const TAX = "acct-2200", STATE = "party-state";
+    const run = async (command: SetupCommand) => { const r = await w.cmd(command); if (r.status !== "done") throw new Error(JSON.stringify(r)); };
+    await run({ type: "account.create", account: { id: TAX, code: "2200", name: "Sales tax payable", type: "liability", statistical: false, activeFrom: "2020-01-01", dimensionRules: {} } });
+    await run({ type: "party.create", party: { id: STATE, name: "State Department of Revenue", roles: [{ role: "supplier", controlAccountId: AP, termsDays: 20 }] } });
+    await run({ type: "taxCode.create", code: "SALES", name: "State sales tax", kind: "taxable", components: [
+      { id: "state", name: "State", authority: "State", accountId: TAX, rates: [{ from: "2026-01-01", rate: "0.0625" }] },
+    ] });
+    const inv = saved(await w.draft("invoice", "sales", { header: { entityId: US, partyId: ACME, documentDate: "2026-12-02" },
+      lines: [{ accountId: A.software, description: "Goods", quantity: "1", unitPrice: "1000.00", taxCode: "SALES" }] }));
+    saved(await w.service.approve(inv.documentId, 1, MICHAEL));
+    const returns = new TaxReturnService(w.docs, w.engine);
+    const prepared = await returns.prepare({ entityId: US, authorities: ["State"], from: "2026-12-01", to: "2026-12-10" });
+    if (prepared.status !== "prepared") throw new Error(JSON.stringify(prepared, (_, v) => (typeof v === "bigint" ? String(v) : v)));
+    expect((await returns.file({ prepared, principalId: MICHAEL, filedOn: "2026-12-12", reference: "ST-1" })).status).toBe("filed");
+
+    const asked = await w.bank.propose({ key: "ask", principalId: ANNA, partyId: STATE, details: { bankAccount: { ...account, accountName: "State Treasury" } } });
+    if (asked.status !== "done") throw new Error(JSON.stringify(asked));
+    const remit = (key: string, viaAccountId: string) => returns.remit({ key, principalId: MICHAEL, returnId: prepared.id, date: "2026-12-12", viaAccountId, partyId: STATE });
+    expect(codes(await remit("via-transit", TRANSIT))).toEqual(["PAYMENT_HOLD"]);
+    expect(codes(await remit("via-bank", A.cash))).toEqual(["PAYMENT_HOLD"]);
+    expect(await w.decider.reject({ key: "no", principalId: BEN, requestId: asked.requestId, reason: "The state never wrote" })).toMatchObject({ status: "done" });
+    expect((await remit("via-transit", TRANSIT)).status).toBe("posted");
   });
 });

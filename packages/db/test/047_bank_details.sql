@@ -9,6 +9,7 @@
 \set ben    '''00000000-0000-0000-0000-0000000047b2'''
 \set bot    '''00000000-0000-0000-0000-0000000047b3'''
 \set mallory '''00000000-0000-0000-0000-0000000047b4'''
+\set carol  '''00000000-0000-0000-0000-0000000047b5'''
 \set acme   '''00000000-0000-0000-0000-0000000047c1'''
 \set other  '''00000000-0000-0000-0000-0000000047c2'''
 \set jo     '''00000000-0000-0000-0000-0000000047d1'''
@@ -16,16 +17,18 @@
 insert into organization (id, name, reporting_currency) values (:org, 'Bank Org', 'USD'), (:org2, 'Other Org', 'USD');
 insert into principal (id, org_id, kind, name, owner_principal_id) values
   (:anna, :org, 'person', 'Anna', null), (:ben, :org, 'person', 'Ben', null),
-  (:bot, :org, 'ai_agent', 'Inbox agent', :anna), (:mallory, :org2, 'person', 'Mallory', null);
+  (:bot, :org, 'ai_agent', 'Inbox agent', :anna), (:mallory, :org2, 'person', 'Mallory', null), (:carol, :org, 'person', 'Carol', null);
 insert into party (id, org_id, name) values (:acme, :org, 'Acme'), (:other, :org2, 'Other');
 
 set role flexy_app;
 select set_config('app.org_id', '00000000-0000-0000-0000-0000000047a1', false);
 
--- r1 asked by Anna, r2 by the agent Anna owns (each for its own party row below).
+-- r1 asked by Anna, r2 by the agent Anna owns (each for its own party row below). Carol put
+-- Jo's number on file; nobody is on record as putting Sam's there.
 insert into bank_details_request (id, org_id, party_id, details, base_version, proposed_by, proposed_at, phones_on_file, state) values
   ('00000000-0000-0000-0000-0000000047e1', :org, :acme, '{"bankAccount": {"accountName": "Acme", "country": "US"}}', 0, :anna,
-   '2026-12-03 20:00:00+00', '[{"contactId": "00000000-0000-0000-0000-0000000047d1", "phone": "+1 918 555 0100"}]', 'waiting');
+   '2026-12-03 20:00:00+00', '[{"contactId": "00000000-0000-0000-0000-0000000047d1", "phone": "+1 918 555 0100", "recordedBy": "00000000-0000-0000-0000-0000000047b5", "recordedAt": "2026-12-01T09:00:00.000Z"},
+                               {"contactId": "00000000-0000-0000-0000-0000000047d2", "phone": "+1 918 555 0111"}]', 'waiting');
 
 do $$
 declare
@@ -34,10 +37,12 @@ declare
   anna uuid := '00000000-0000-0000-0000-0000000047b1';
   ben uuid := '00000000-0000-0000-0000-0000000047b2';
   bot uuid := '00000000-0000-0000-0000-0000000047b3';
+  carol uuid := '00000000-0000-0000-0000-0000000047b5';
   acme uuid := '00000000-0000-0000-0000-0000000047c1';
   other uuid := '00000000-0000-0000-0000-0000000047c2';
   r1 uuid := '00000000-0000-0000-0000-0000000047e1';
   jo text := '00000000-0000-0000-0000-0000000047d1';
+  sam text := '00000000-0000-0000-0000-0000000047d2';
   ask text := 'insert into bank_details_request (id, org_id, party_id, details, base_version, proposed_by, proposed_at, phones_on_file, state) values (%L, %L, %L, %L, 0, %L, ''2026-12-03 20:00:00+00'', ''[]'', %L)';
   approve text := 'update bank_details_request set state = ''approved'', decided_by = %L, decided_at = ''2026-12-03 20:30:00+00'', called_by = %L, called_at = %L, called_phone = %L, called_contact_id = %L where id = %L';
   attempt record;
@@ -58,6 +63,9 @@ begin
       ('a call-back after the decision', format(approve, ben, ben, '2026-12-03 20:31:00+00', '+1 918 555 0100', jo, r1), '23514'),
       ('an approval by an AI agent', format(approve, bot, ben, '2026-12-03 20:15:00+00', '+1 918 555 0100', jo, r1), 'P0001'),
       ('a call-back by an AI agent', format(approve, ben, bot, '2026-12-03 20:15:00+00', '+1 918 555 0100', jo, r1), 'P0001'),
+      ('an approval by whoever put the number called on file', format(approve, carol, ben, '2026-12-03 20:15:00+00', '+1 918 555 0100', jo, r1), 'P0001'),
+      ('a call-back by whoever put the number called on file', format(approve, ben, carol, '2026-12-03 20:15:00+00', '+1 918 555 0100', jo, r1), 'P0001'),
+      ('a call-back to a number nobody is on record as putting on file', format(approve, ben, ben, '2026-12-03 20:15:00+00', '+1 918 555 0111', sam, r1), 'P0001'),
       ('a rejection that doesn''t say why', format('update bank_details_request set state = ''rejected'', decided_by = %L, decided_at = now() where id = %L', ben, r1), '23514'),
       ('a decision with no time', format('update bank_details_request set state = ''rejected'', decided_by = %L, decision_reason = ''No'' where id = %L', ben, r1), '23514'),
       ('changing what was asked', format('update bank_details_request set details = ''{"y": 2}'' where id = %L', r1), '42501'),
@@ -151,7 +159,7 @@ $$;
 -- The agent Anna owns asks; neither Anna nor her agent approves it, Ben does.
 insert into bank_details_request (id, org_id, party_id, details, base_version, proposed_by, proposed_at, phones_on_file, state) values
   ('00000000-0000-0000-0000-0000000047e2', :org, :acme, '{"bankAccount": {"accountName": "Acme 2", "country": "US"}}', 1, :bot,
-   '2026-12-04 09:00:00+00', '[{"contactId": "00000000-0000-0000-0000-0000000047d1", "phone": "+1 918 555 0100"}]', 'waiting');
+   '2026-12-04 09:00:00+00', '[{"contactId": "00000000-0000-0000-0000-0000000047d1", "phone": "+1 918 555 0100", "recordedBy": "00000000-0000-0000-0000-0000000047b5"}]', 'waiting');
 do $$
 declare
   got text;

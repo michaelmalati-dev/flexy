@@ -6,17 +6,21 @@
 // asking changes nothing and only holds payment. A different person decides,
 // never an AI agent (AI-4). An approval records a call-back to a phone number
 // the party had on file before the request was made (who called, when, which
-// number) and, when given, the second factor the approver used (DOC-9). From
-// the moment a change is asked until it is decided, the party is on payment
-// hold: the engine refuses any posting that pays it or settles its documents
-// (paymentHoldProblems), under the commit's locks.
+// number) and, when given, the second factor the approver used (DOC-9). The
+// number was put on file by someone other than the approver and the caller:
+// a call to a number you chose proves nothing. From the moment a change is
+// asked until it is decided, the party is on payment hold: the engine refuses
+// any posting that pays it or settles its documents (paymentHoldProblems),
+// under the commit's locks, finding the payee from the posting's own lines.
 //
 // Full numbers stay with the request. Reads for display mask them
-// (maskPaymentDetails); payment files read them in full.
+// (maskPaymentDetails); payment files read them in full. Nothing kept outside
+// the request holds them, a request hash included (proposalForHash).
 
 import { canonicalJson } from "./canonical";
-import type { CommandError, Id, LedgerError, Party, PostingRequest, SetupChange } from "./model";
+import type { Account, AuditEntry, CommandError, Id, LedgerError, Party, PostingRequest, SetupChange, SnapshotJournal } from "./model";
 import { checkPostalAddress, isCountryCode, rowId, type PostalAddress } from "./party-contacts";
+import { BANK_DETAIL_TYPES, detailKind, MONETARY_DETAIL_TYPES, NON_MONETARY_DETAIL_TYPES } from "./revaluation";
 import type { LedgerSetup } from "./store";
 import { isStorableText } from "./text";
 
@@ -53,6 +57,13 @@ export interface PaymentDetails {
 export interface PhoneOnFile {
   contactId: Id;
   phone: string;
+  /**
+   * Who put the number on file, and when, by the party's audit entries: the
+   * principal of the command that set it. Absent when nobody is on record,
+   * as for a party loaded outside the commands: then nobody calls it back.
+   */
+  recordedBy?: Id | undefined;
+  recordedAt?: string | undefined;
 }
 
 /** The call that confirmed a change with the party (CTL-7). */
@@ -174,9 +185,43 @@ export function paymentHoldOf(s: Pick<LedgerSetup, "bankDetails">, partyId: Id):
   return waiting && { partyId, requestId: waiting.id, proposedBy: waiting.proposedBy, since: waiting.proposedAt };
 }
 
-/** The phone numbers on a party's contacts, in contact order. */
-export function phonesOnFile(party: Pick<Party, "contacts">): PhoneOnFile[] {
-  return (party.contacts ?? []).flatMap((c) => (c.phone ? [{ contactId: c.id, phone: c.phone }] : []));
+/**
+ * The phone numbers on a party's contacts, in contact order. With the party's
+ * audit entries, each says who put it on file (phoneRecorders).
+ */
+export function phonesOnFile(party: Pick<Party, "contacts">, entries?: readonly AuditEntry[]): PhoneOnFile[] {
+  const recorders = entries ? phoneRecorders(entries) : undefined;
+  return (party.contacts ?? []).flatMap((c) => {
+    if (!c.phone) return [];
+    const r = recorders?.get(c.id);
+    return [{ contactId: c.id, phone: c.phone, ...(r && r.digits === digitsOf(c.phone) ? { recordedBy: r.recordedBy, recordedAt: r.recordedAt } : {}) }];
+  });
+}
+
+/**
+ * Who put each contact's number on file, from the party's audit entries,
+ * oldest first: the principal of the party.create or party.update that set
+ * the number its contact has now. A number counts as the same while its
+ * digits stay the same, so a change of spacing keeps its recorder. A number
+ * set outside the commands has no entry, so no recorder.
+ */
+export function phoneRecorders(entries: readonly AuditEntry[]): Map<Id, { digits: string; recordedBy: Id; recordedAt: string }> {
+  let now = new Map<Id, { digits: string; recordedBy: Id; recordedAt: string }>();
+  for (const e of entries) {
+    if (e.command !== "party.create" && e.command !== "party.update") continue;
+    const v = e.newValue;
+    // An update that left the contacts alone doesn't list them.
+    if (!isRecord(v) || (e.command === "party.update" && !("contacts" in v))) continue;
+    const next = new Map<Id, { digits: string; recordedBy: Id; recordedAt: string }>();
+    for (const c of Array.isArray(v.contacts) ? v.contacts : []) {
+      if (!isRecord(c) || typeof c.id !== "string" || typeof c.phone !== "string" || digitsOf(c.phone) === "") continue;
+      const digits = digitsOf(c.phone);
+      const before = now.get(c.id);
+      next.set(c.id, before?.digits === digits ? before : { digits, recordedBy: e.principalId, recordedAt: e.recordedAt });
+    }
+    now = next;
+  }
+  return now;
 }
 
 /**
@@ -205,28 +250,60 @@ export function samePaymentDetails(a: PaymentDetails | undefined, b: PaymentDeta
   return canonicalJson(a ?? {}) === canonicalJson(b ?? {});
 }
 
+type Proposal = Extract<BankDetailsCommand, { type: "bankDetails.propose" }>;
+
+/**
+ * A proposal as its request hash takes it: the details tidied and masked, as
+ * its audit entry shows them. The hash is kept in the audit log beside that
+ * entry, so over the full details it would let anyone who reads the log find
+ * the hidden digits by trying them (review of #129, B1). A retry with other
+ * hidden digits hashes the same; sameProposal tells it apart.
+ */
+export function proposalForHash(c: Proposal): unknown {
+  const checked = checkPaymentDetails(c.details, () => true);
+  return { ...c, details: checked.details ? maskPaymentDetails(checked.details) : "invalid" };
+}
+
+/** Whether a retried proposal asks for what its request holds, in full: the request it names has the same details. */
+export function sameProposal(s: Pick<LedgerSetup, "bankDetailsRequest">, c: Proposal): boolean {
+  const id = rowId(c.requestId);
+  const stored = id ? s.bankDetailsRequest(id) : undefined;
+  const checked = checkPaymentDetails(c.details, () => true);
+  return stored !== undefined && checked.details !== undefined && samePaymentDetails(stored.details, checked.details);
+}
+
 // ---------------------------------------------------------------------------
 // The payment hold, as the engine checks it
 // ---------------------------------------------------------------------------
 
+/** What the commit's locks let the hold check read: every item, and the side each opened on. */
+export interface HoldReads {
+  itemOf: (id: Id) => { partyId: Id } | undefined;
+  /** The item's opening amount, whose sign is its side (CommitTx.itemOpening). */
+  itemOpening: (id: Id) => bigint;
+}
+
 /**
  * Why a posting can't go ahead while a party it pays or settles with is on
- * payment hold (CTL-7): a party it names in `paysParties`, or the party of
- * either item of a settlement it makes. A release undoes a settlement and pays
- * nobody, so it goes ahead. Before the locks only the items the request opens
- * are known; under them `itemOf` reads every item.
+ * payment hold (CTL-7): a party it names in `paysParties`, a party its lines
+ * pay (partiesPaid), or the party of either item of a settlement it makes. A
+ * release undoes a settlement and pays nobody, so it goes ahead. Before the
+ * locks only the items the request opens are known; under them `locked`
+ * reads every item.
  */
 export function paymentHoldProblems(
-  s: Pick<LedgerSetup, "party" | "bankDetails">,
+  s: Pick<LedgerSetup, "party" | "bankDetails" | "account">,
   request: Pick<PostingRequest, "paysParties" | "settlements" | "openItems" | "documentEvent">,
-  itemOf?: (id: Id) => { partyId: Id } | undefined,
+  journals: readonly Pick<SnapshotJournal, "type" | "lines">[],
+  locked?: HoldReads,
 ): LedgerError[] {
   const opened = new Map([...(request.documentEvent?.openItems ?? []), ...(request.openItems ?? [])].map((i) => [i.id, i]));
   const parties = new Set(request.paysParties ?? []);
+  for (const partyId of partiesPaid(s, journals, (id) => opened.has(id), locked?.itemOpening)) parties.add(partyId);
   for (const st of request.settlements ?? []) {
     if (st.releasesSettlementId !== undefined) continue;
     for (const id of [st.debitItemId, st.creditItemId]) {
-      const partyId = opened.get(id)?.partyId ?? itemOf?.(id)?.partyId;
+      const partyId = opened.get(id)?.partyId ?? locked?.itemOf(id)?.partyId;
       if (partyId !== undefined) parties.add(partyId);
     }
   }
@@ -241,6 +318,68 @@ export function paymentHoldProblems(
     });
   }
   return errors;
+}
+
+/**
+ * Whether money comes and goes through an account: cash, bank and card
+ * accounts (BANK_DETAIL_TYPES), money in transit, and an asset account whose
+ * detail type says nothing known, which may be the bank: it counts, failing
+ * closed. Receivables, loans, prepayments and the like say otherwise.
+ */
+export function holdsMoney(a: Pick<Account, "type" | "statistical" | "controlSubledger" | "detailType">): boolean {
+  if (a.statistical) return false;
+  if (a.controlSubledger !== undefined) return a.controlSubledger.endsWith("_in_transit");
+  const kind = detailKind(a.detailType);
+  if (kind !== undefined && BANK_DETAIL_TYPES.includes(kind)) return true;
+  return a.type === "asset" && (kind === undefined || (!MONETARY_DETAIL_TYPES.includes(kind) && !NON_MONETARY_DETAIL_TYPES.includes(kind)));
+}
+
+/**
+ * The parties a posting pays, found from its lines, so the hold never rests
+ * on a caller naming the payee (review of #129, S2). A party is paid when
+ * its lines on money accounts (holdsMoney) net to money going out, in any
+ * currency; or when money goes out of the posting while a debit on a control
+ * account names it: the posting pays down what is owed to it, or advances it
+ * money. A coding correction nets to nil, so it pays nobody.
+ *
+ * Not counted: balance loads (opening and migration journals), which record
+ * money rather than move it; a reversal's credits, which give back money that
+ * came in (a reversal mirrors its original exactly); and a credit on money in
+ * transit that clears an item opened as money coming in, which is that money
+ * arriving. Lines with no transaction amount move no money. Before the locks
+ * an item's side can't be read, so a credit on money in transit that the
+ * posting doesn't open counts for nothing there, and the commit decides.
+ */
+export function partiesPaid(
+  s: Pick<LedgerSetup, "account">, journals: readonly Pick<SnapshotJournal, "type" | "lines">[],
+  opens: (itemId: Id) => boolean, itemOpening?: (itemId: Id) => bigint,
+): Id[] {
+  const byParty = new Map<string, bigint>();
+  const byCurrency = new Map<string, bigint>();
+  const debited = new Set<Id>();
+  const add = (m: Map<string, bigint>, k: string, v: bigint) => m.set(k, (m.get(k) ?? 0n) + v);
+  for (const j of journals) {
+    if (j.type === "opening" || j.type === "migration") continue;
+    for (const l of j.lines) {
+      const a = s.account(l.accountId);
+      if (!a || l.txAmount === 0n) continue;
+      if (!holdsMoney(a)) {
+        if (l.txAmount > 0n && a.controlSubledger !== undefined && l.partyId !== undefined && j.type !== "reversal") debited.add(l.partyId);
+        continue;
+      }
+      if (l.txAmount < 0n) {
+        if (j.type === "reversal") continue;
+        const item = l.subledgerRecordId;
+        if (item !== undefined && !opens(item) && (!itemOpening || itemOpening(item) > 0n)) continue;
+      }
+      add(byCurrency, l.txCurrency, l.txAmount);
+      if (l.partyId !== undefined) add(byParty, `${l.partyId}\u0000${l.txCurrency}`, l.txAmount);
+    }
+  }
+  const paid = new Set<Id>();
+  for (const [k, v] of byParty) if (v < 0n) paid.add(k.slice(0, k.indexOf("\u0000")));
+  if ([...byCurrency.values()].some((v) => v < 0n)) for (const p of debited) paid.add(p);
+  return [...paid];
 }
 
 // ---------------------------------------------------------------------------
@@ -412,13 +551,20 @@ export interface BankDetailsDecision {
 /**
  * Checks a bank-detail command against setup and works out the rows it
  * writes. `now` is the command's own clock, as an ISO timestamp: it dates the
- * request, the decision and the version.
+ * request, the decision and the version. `auditOf` reads a target's audit
+ * entries under the commit's locks: a request notes who put each number on
+ * file from them. Without it (before the locks) nobody is noted, and the
+ * request built is only checked, never written.
  */
-export function decideBankDetails(s: LedgerSetup, c: BankDetailsCommand, actorId: Id, now: string): BankDetailsDecision | { errors: CommandError[] } {
-  return c.type === "bankDetails.propose" ? propose(s, c, actorId, now) : decideRequest(s, c, actorId, now);
+export function decideBankDetails(
+  s: LedgerSetup, c: BankDetailsCommand, actorId: Id, now: string, auditOf?: (targetType: string, targetId: Id) => readonly AuditEntry[],
+): BankDetailsDecision | { errors: CommandError[] } {
+  return c.type === "bankDetails.propose" ? propose(s, c, actorId, now, auditOf) : decideRequest(s, c, actorId, now);
 }
 
-function propose(s: LedgerSetup, c: Extract<BankDetailsCommand, { type: "bankDetails.propose" }>, actorId: Id, now: string): BankDetailsDecision | { errors: CommandError[] } {
+function propose(
+  s: LedgerSetup, c: Proposal, actorId: Id, now: string, auditOf?: (targetType: string, targetId: Id) => readonly AuditEntry[],
+): BankDetailsDecision | { errors: CommandError[] } {
   const errors: CommandError[] = [];
   const fail = (code: CommandError["code"], message: string, field?: string) => errors.push({ code, message, field });
   const party = s.party(c.partyId);
@@ -446,7 +592,7 @@ function propose(s: LedgerSetup, c: Extract<BankDetailsCommand, { type: "bankDet
   const request: BankDetailsRequest = {
     id, partyId: party.id, details: checked.details, baseVersion: current?.version ?? 0,
     ...(reason ? { reason } : {}), ...(documentId ? { documentId } : {}),
-    proposedBy: actorId, proposedAt: now, phonesOnFile: phonesOnFile(party), state: "waiting",
+    proposedBy: actorId, proposedAt: now, phonesOnFile: phonesOnFile(party, auditOf?.("party", party.id)), state: "waiting",
   };
   return {
     changes: [{ kind: "bankDetailsRequest", request }],
@@ -510,6 +656,16 @@ function decideRequest(s: LedgerSetup, c: Extract<BankDetailsCommand, { type: "b
       message: r.phonesOnFile.length
         ? `That number wasn't on file for ${party.name} when the change was asked; call one that was`
         : `${party.name} had no phone number on file when the change was asked: reject it, record a number on a contact, and ask again` }] };
+  }
+  // Someone else put the number on file: a call to a number you chose proves nothing (review of #129, S1).
+  if (called.recordedBy === undefined) {
+    return { errors: [{ code: "CALL_BACK_NUMBER_NOT_ON_FILE", field: "callBack.phone",
+      message: `Nobody is on record as putting that number on file for ${party.name}: reject the change, have someone record the number on the contact, and ask again` }] };
+  }
+  if (called.recordedBy === actor.id || called.recordedBy === caller.id) {
+    const who = called.recordedBy === actor.id ? "You" : caller.name;
+    return { errors: [{ code: "SELF_APPROVAL", field: "callBack.phone",
+      message: `${who} recorded that number for ${party.name}. Someone who didn't record it calls it and approves the change` }] };
   }
   let secondFactor: SecondFactor | undefined;
   if (c.secondFactor !== undefined) {

@@ -10,7 +10,7 @@ export type { EngineOptions, ItemOf, PartyMoved } from "./engine";
 export { InMemoryLedgerStore } from "./memory-store";
 export { checkInvariants, postingsWhileReopened, trialBalance, verifyAuditChains, verifyChains } from "./verify";
 export type { ReopenWindow } from "./verify";
-export { CommandEngine, auditHash, engineAccountProblem, normalizeTaxComponents } from "./commands";
+export { CommandEngine, auditHash, engineAccountProblem, normalizeTaxComponents, requestHashInput } from "./commands";
 export { standingMileageRates } from "./mileage";
 export { isStorableText } from "./text";
 export {

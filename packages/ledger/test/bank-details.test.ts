@@ -6,14 +6,15 @@
 import { randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import {
-  bankDetailsAt, CommandEngine, isIban, isRoutingNumber, maskPaymentDetails, paymentHoldOf, verifyAuditChains,
+  bankDetailsAt, CommandEngine, hashOf, isIban, isRoutingNumber, maskPaymentDetails, paymentHoldOf, requestHashInput, verifyAuditChains,
   type BankAccount, type CommandResult, type PaymentDetails, type PostingResult, type SetupCommand,
 } from "../src";
 import { A, BOT, CLERK, MICHAEL, US, journal, line, post, setup } from "./fixtures";
 
 const AP = "acct-2000";
+const TRANSIT = "acct-1050";
 const SUPPLIER = "party-supplier";
-const ANNA = "p-anna", BEN = "p-ben", APP = "p-app";
+const ANNA = "p-anna", BEN = "p-ben", CAROL = "p-carol", APP = "p-app";
 const JO = "4b1f3a7e-0000-4000-8000-000000000001", SAM = "4b1f3a7e-0000-4000-8000-000000000002";
 const JO_PHONE = "+1 (918) 555-0100";
 
@@ -26,6 +27,7 @@ async function world() {
   store
     .addPrincipal({ id: ANNA, kind: "person", name: "Anna", roles: ["manage_parties"] })
     .addPrincipal({ id: BEN, kind: "person", name: "Ben", roles: ["manage_parties"] })
+    .addPrincipal({ id: CAROL, kind: "person", name: "Carol", roles: [] })
     .addPrincipal({ id: APP, kind: "app", name: "Inbox", roles: ["manage_parties"] });
   // The command engine's clock: a minute later at every reading, from 20:00 on Dec 3.
   let tick = 0;
@@ -41,6 +43,7 @@ async function world() {
     if (r.status !== "done") throw new Error(`${command.type}: ${JSON.stringify(r)}`);
   };
   await must({ type: "account.create", account: { id: AP, code: "2000", name: "Accounts payable", type: "liability", statistical: false, activeFrom: "2020-01-01", dimensionRules: {}, controlSubledger: "payables" } });
+  await must({ type: "account.create", account: { id: TRANSIT, code: "1050", name: "Payments in transit", type: "asset", statistical: false, activeFrom: "2020-01-01", dimensionRules: {}, controlSubledger: "payments_in_transit" } });
   await must({ type: "party.create", party: {
     id: SUPPLIER, name: "Supplier Inc", roles: [{ role: "supplier", controlAccountId: AP, termsDays: 30 }],
     contacts: [{ id: JO, name: "Jo Park", phone: JO_PHONE, roles: ["accounting"] }, { id: SAM, name: "Sam Ortiz", roles: [] }],
@@ -217,8 +220,9 @@ describe("deciding a change (CTL-7, AI-4)", () => {
     ] } });
     expect(codes(await w.approve(BEN, requestId, callBack({ phone: "+1 918 555 0199" })))).toEqual(["CALL_BACK_NUMBER_NOT_ON_FILE"]);
     expect(paymentHoldOf(await w.store.setup(), SUPPLIER)?.requestId).toBe(requestId);
-    // The caller may be someone other than the approver.
-    expect((await w.approve(BEN, requestId, callBack({ calledBy: MICHAEL }))).status).toBe("done");
+    // The caller may be someone other than the approver; Michael recorded Jo's number, so he may not call it.
+    expect(codes(await w.approve(BEN, requestId, callBack({ calledBy: MICHAEL })))).toEqual(["SELF_APPROVAL"]);
+    expect((await w.approve(BEN, requestId, callBack({ calledBy: CAROL }))).status).toBe("done");
   });
 
   it("a party with no number on file when the change was asked can't have it approved", async () => {
@@ -357,5 +361,134 @@ describe("the payment hold, in the engine (CTL-7)", () => {
     expect(r2).toMatchObject({ status: "posted", replay: true });
     // Naming a party is another request under the same key.
     expect(codes(await w.engine.submit(post("plain", [journal([line(A.supplies, 1n), line(A.cash, -1n)])], { paysParties: [bill.partyId] })))).toEqual(["IDEMPOTENCY_CONFLICT"]);
+  });
+});
+
+describe("nothing in the audit log gives back an account number (review of #129, B1)", () => {
+  it("the request hash is over the masked details: the hidden digits can't be found by trying them", async () => {
+    const w = await world();
+    const uk: BankAccount = { accountName: "Supplier Ltd", country: "GB", sortCode: "601613", accountNumber: "31926819" };
+    const requestId = randomUUID();
+    const command: SetupCommand = { type: "bankDetails.propose", requestId, partyId: SUPPLIER, details: { bankAccount: uk } };
+    expect((await w.run(ANNA, command, "ask-uk")).status).toBe("done");
+    const entry = w.store.allAuditEntries().find((e) => e.key === "ask-uk")!;
+    expect(JSON.stringify(entry)).not.toContain("31926819");
+    // What is hashed holds the last four digits only, as the entry shows them.
+    const input = requestHashInput(ANNA, command);
+    expect(JSON.stringify(input)).not.toContain("31926819");
+    expect(input).toMatchObject({ command: { details: { bankAccount: { accountNumber: "••••6819", sortCode: "601613" } } } });
+    expect(entry.requestHash).toBe(hashOf(input));
+    // The attack from the review: the entry shows the last four digits; try every first four.
+    let found: string | undefined;
+    for (let n = 0; n < 10_000 && !found; n++) {
+      const candidate = `${String(n).padStart(4, "0")}6819`;
+      const tried: SetupCommand = { ...command, details: { bankAccount: { ...uk, accountNumber: candidate } } };
+      if (hashOf({ keyScope: ANNA, command: tried }) === entry.requestHash) found = candidate;
+    }
+    expect(found).toBeUndefined();
+  });
+
+  it("a retry with the same details replays; the same key with other hidden digits is still a conflict", async () => {
+    const w = await world();
+    const requestId = randomUUID();
+    const ask = (accountNumber: string, spaced = false): SetupCommand => ({
+      type: "bankDetails.propose", requestId, partyId: SUPPLIER,
+      details: { bankAccount: { ...usAccount, accountNumber: spaced ? `${accountNumber.slice(0, 3)} ${accountNumber.slice(3)}` : accountNumber } },
+    });
+    expect(await w.run(ANNA, ask("123456789"), "ask")).toMatchObject({ status: "done", replay: false });
+    expect(await w.run(ANNA, ask("123456789", true), "ask")).toMatchObject({ status: "done", replay: true });
+    // Same last four, so the same masked form: told apart by the request it made.
+    expect(codes(await w.run(ANNA, ask("999456789"), "ask"))).toEqual(["IDEMPOTENCY_CONFLICT"]);
+  });
+});
+
+describe("the engine finds the payee itself (review of #129, S2)", () => {
+  async function heldWithBill() {
+    const w = await world();
+    const bill = { id: randomUUID(), entityId: US, partyId: SUPPLIER, controlAccountId: AP, subledger: "payables", currency: "USD", openedOn: "2026-12-03" };
+    const r = await w.engine.submit(post("bill", [journal([line(A.supplies, 10000n), line(AP, -10000n, { partyId: SUPPLIER, subledgerRecordId: bill.id })])], { openItems: [bill], source: { type: "document.invoice.purchase" } }));
+    if (r.status !== "posted") throw new Error(JSON.stringify(r));
+    return { w, bill };
+  }
+
+  it("refuses paying a held party by lines alone: money out with no settlement and no payee named, or a manual journal", async () => {
+    const { w, bill } = await heldWithBill();
+    // A payment in transit made before the hold, to clear during it; and money coming in through transit.
+    const transit = { id: randomUUID(), entityId: US, partyId: SUPPLIER, controlAccountId: TRANSIT, subledger: "payments_in_transit", currency: "USD", openedOn: "2026-12-03", kind: "in_transit" };
+    const money = { id: randomUUID(), entityId: US, partyId: SUPPLIER, controlAccountId: AP, subledger: "payables", currency: "USD", openedOn: "2026-12-03", kind: "payment" };
+    expect((await w.engine.submit(post("in-transit", [journal([line(AP, 500n, { partyId: SUPPLIER, subledgerRecordId: money.id }), line(TRANSIT, -500n, { partyId: SUPPLIER, subledgerRecordId: transit.id })])],
+      { openItems: [money, transit], source: { type: "money.out" } }))).status).toBe("posted");
+    const coming = { ...transit, id: randomUUID() };
+    expect((await w.engine.submit(post("coming-in", [journal([line(TRANSIT, 300n, { partyId: SUPPLIER, subledgerRecordId: coming.id }), line(A.sales, -300n)])],
+      { openItems: [coming], source: { type: "money.in" } }))).status).toBe("posted");
+    await w.propose(ANNA, { bankAccount: usAccount });
+
+    const byLines = await w.engine.submit(post("by-lines", [journal([line(AP, 10000n, { partyId: SUPPLIER, subledgerRecordId: bill.id }), line(A.cash, -10000n, { partyId: SUPPLIER })])], { source: { type: "money.out" } }));
+    expect(codes(byLines)).toEqual(["PAYMENT_HOLD"]);
+    // The same with nobody named on the cash line: money goes out while the bill is paid down.
+    expect(codes(await w.engine.submit(post("by-lines-2", [journal([line(AP, 10000n, { partyId: SUPPLIER, subledgerRecordId: bill.id }), line(A.cash, -10000n)])], { source: { type: "money.out" } }))))
+      .toEqual(["PAYMENT_HOLD"]);
+    expect(codes(await w.engine.submit(post("manual", [journal([line(A.supplies, 700n), line(A.cash, -700n, { partyId: SUPPLIER })])])))).toEqual(["PAYMENT_HOLD"]);
+    // Out through payments in transit, opening a new item.
+    const more = { ...transit, id: randomUUID() };
+    expect(codes(await w.engine.submit(post("transit-2", [journal([line(A.supplies, 100n), line(TRANSIT, -100n, { partyId: SUPPLIER, subledgerRecordId: more.id })])], { openItems: [more], source: { type: "money.out" } })))).toEqual(["PAYMENT_HOLD"]);
+
+    // What isn't paying them goes ahead: money in, and the bank clearing money that left before the hold.
+    expect((await w.engine.submit(post("in", [journal([line(A.cash, 300n, { partyId: SUPPLIER }), line(A.supplies, -300n)])]))).status).toBe("posted");
+    expect((await w.engine.submit(post("clear", [journal([line(TRANSIT, 500n, { partyId: SUPPLIER, subledgerRecordId: transit.id }), line(A.cash, -500n, { partyId: SUPPLIER })])], { source: { type: "bank.match" } }))).status).toBe("posted");
+    expect((await w.engine.submit(post("arrive", [journal([line(A.cash, 300n), line(TRANSIT, -300n, { partyId: SUPPLIER, subledgerRecordId: coming.id })])], { source: { type: "bank.match" } }))).status).toBe("posted");
+  });
+
+  it("a reversal of money in, or of a payment, pays nobody; a correction pays what it adds", async () => {
+    const w = await world();
+    const paid = async (key: string, lines: ReturnType<typeof line>[]) => {
+      const r = await w.engine.submit(post(key, [journal(lines)]));
+      if (r.status !== "posted") throw new Error(JSON.stringify(r));
+      return r.journalIds[0]!;
+    };
+    const moneyIn = await paid("in", [line(A.cash, 300n, { partyId: SUPPLIER }), line(A.sales, -300n)]);
+    const moneyOut = await paid("out", [line(A.supplies, 40n), line(A.cash, -40n, { partyId: SUPPLIER })]);
+    const toRecode = await paid("recode", [line(A.supplies, 40n), line(A.cash, -40n, { partyId: SUPPLIER })]);
+    const toRaise = await paid("raise", [line(A.supplies, 40n), line(A.cash, -40n, { partyId: SUPPLIER })]);
+    const unnamed = await paid("unnamed", [line(A.supplies, 40n), line(A.cash, -40n)]);
+    await w.propose(ANNA, { bankAccount: usAccount });
+
+    expect((await w.engine.reverse({ journalId: moneyIn, key: "undo-in", principalId: MICHAEL })).status).toBe("posted");
+    expect((await w.engine.reverse({ journalId: moneyOut, key: "undo-out", principalId: MICHAEL })).status).toBe("posted");
+    // Recoding a payment nets to nil: nobody is paid more.
+    const recoded = await w.engine.correct({ journalId: toRecode, key: "fix-recode", principalId: MICHAEL,
+      replacement: journal([line(A.software, 40n), line(A.cash, -40n, { partyId: SUPPLIER })]) });
+    expect(recoded.status).toBe("posted");
+    // 40.00 becomes 4,000.00 (the review's Q6), or a payment to nobody is put in the held party's name (Q6b).
+    expect(codes(await w.engine.correct({ journalId: toRaise, key: "fix-raise", principalId: MICHAEL,
+      replacement: journal([line(A.supplies, 4000n), line(A.cash, -4000n, { partyId: SUPPLIER })]) }))).toEqual(["PAYMENT_HOLD"]);
+    expect(codes(await w.engine.correct({ journalId: unnamed, key: "fix-name", principalId: MICHAEL,
+      replacement: journal([line(A.supplies, 40n), line(A.cash, -40n, { partyId: SUPPLIER })]) }))).toEqual(["PAYMENT_HOLD"]);
+  });
+});
+
+describe("the number called back was recorded by someone else (review of #129, S1)", () => {
+  it("refuses a call-back to a number the approver or the caller recorded, or one nobody is on record as recording", async () => {
+    const w = await world();
+    // Ben records a new number for Jo; then the inbox app asks for new details.
+    await w.run(BEN, { type: "party.update", partyId: SUPPLIER, expectedVersion: 1, changes: { contacts: [
+      { id: JO, name: "Jo Park", phone: "+1 539 555 0177", roles: ["accounting"] }, { id: SAM, name: "Sam Ortiz", roles: [] },
+    ] } });
+    const { requestId } = await w.propose(APP, { bankAccount: usAccount });
+    const call = (calledBy: string) => ({ callBack: { calledBy, calledAt: w.justBefore(), phone: "+1 539 555 0177" } });
+    const asBen = await w.approve(BEN, requestId, call(BEN));
+    expect(codes(asBen)).toEqual(["SELF_APPROVAL"]);
+    expect(asBen.status === "refused" && asBen.errors[0]!.message).toMatch(/recorded that number/);
+    expect(codes(await w.approve(MICHAEL, requestId, call(BEN)))).toEqual(["SELF_APPROVAL"]);
+    expect((await w.approve(MICHAEL, requestId, call(CAROL))).status).toBe("done");
+  });
+
+  it("a number on a party set up outside the commands has no recorder on record, so it can't be used", async () => {
+    const w = await world();
+    w.store.addParty({ id: "party-loaded", name: "Loaded Ltd", roles: [{ role: "supplier", controlAccountId: AP, termsDays: 30 }],
+      contacts: [{ id: JO, name: "Jo Park", phone: JO_PHONE, roles: [] }], archived: false, version: 1 });
+    const requestId = randomUUID();
+    await w.run(ANNA, { type: "bankDetails.propose", requestId, partyId: "party-loaded", details: { bankAccount: usAccount } });
+    expect(codes(await w.approve(BEN, requestId))).toEqual(["CALL_BACK_NUMBER_NOT_ON_FILE"]);
   });
 });
