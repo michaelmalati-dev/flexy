@@ -15,7 +15,8 @@ import type {
 import { EMPLOYEE_CLAIMS_SUBLEDGER } from "./model";
 import { AMOUNT_MAX, QUANTITY_MAX_SCALE, RATE_MAX_SCALE, abs, convert, isFraction, normalizeDecimal, parseDecimal, pow10, rateProblem, ratio, roundDiv, sum, withinAmountCap } from "./money";
 import { checkRevaluation, mayRevalue, revaluationJournalProblems, revaluationRequestProblems, revaluationScope, REVALUATION_JOBS, REVALUATION_ROLES } from "./revaluation";
-import { dimensionSetId, isActiveOn } from "./setup";
+import { dimensionSetId, isActiveOn, isIsoDate } from "./setup";
+import { isStorableText } from "./text";
 import type { CommitPlan, CommitTx, LedgerSetup, LedgerStore, TaxEntryScope } from "./store";
 
 export const OUT_OF_SCOPE = "OUT_OF_SCOPE";
@@ -468,7 +469,7 @@ export class PostingEngine {
           const unhashed: Omit<PostedJournal, "hash"> = {
             id, postingId, entityId: sj.entityId, layerId: sj.layerId, sequenceNo: head.sequenceNo + 1,
             effectiveDate: sj.effectiveDate, periodId: sj.periodId, recordedAt, type: sj.type, module: sj.module,
-            source: snapshot.source, postingGroupId, reversesJournalId: sj.reversesJournalId,
+            source: journalSource(snapshot.source), postingGroupId, reversesJournalId: sj.reversesJournalId,
             correctionId: snapshot.correctionId, postedBy, approvedBy,
             functionalCurrency: sj.functionalCurrency, reportingCurrency: sj.reportingCurrency,
             descriptionDigest: sj.description ? storeText(tx, sj.description) : undefined,
@@ -561,7 +562,7 @@ export class PostingEngine {
 
 /** Fill periods, rates, amounts, tax codes and dimension sets; add engine lines. */
 function buildSnapshot(s: LedgerSetup, request: PostingRequest): { snapshot: Snapshot; errors: LedgerError[] } {
-  const errors: LedgerError[] = [];
+  const errors: LedgerError[] = requestShapeErrors(request);
   const org = s.organization();
   const module = request.module ?? "gl";
   const setupVersions: Record<string, number> = {};
@@ -576,7 +577,9 @@ function buildSnapshot(s: LedgerSetup, request: PostingRequest): { snapshot: Sna
     const reportingCurrency = org.reportingCurrency;
 
     let periodId = draft.periodId ?? "";
-    if (entity) {
+    const dated = isIsoDate(draft.effectiveDate);
+    if (!dated) at({ code: "DATE_INVALID", message: "The effective date is a calendar date written YYYY-MM-DD, such as 2026-12-03", field: "effectiveDate" });
+    if (entity && dated) {
       if (draft.periodId) {
         const p = s.period(draft.periodId);
         if (!p || p.calendarId !== entity.calendarId || draft.effectiveDate < p.start || draft.effectiveDate > p.end) {
@@ -733,7 +736,7 @@ function buildSnapshot(s: LedgerSetup, request: PostingRequest): { snapshot: Sna
 
   return {
     snapshot: {
-      source: request.source, module, ...(request.otherModules?.length ? { otherModules: [...request.otherModules] } : {}),
+      source: isRecord(request.source) ? request.source : { type: "" }, module, ...(request.otherModules?.length ? { otherModules: [...request.otherModules] } : {}),
       correctionId: request.correctionId, journals, setupVersions,
       ...(scoped?.scope ? { revaluation: scoped.scope } : {}),
     },
@@ -905,8 +908,16 @@ function validate(s: LedgerSetup, snapshot: Snapshot, principal: Principal, reve
   const errors: LedgerError[] = [];
   const balancingDims = s.dimensions().filter((d) => d.balancing && d.balancingFrom);
 
+  // A reversal or correction carries its original's stored source, which
+  // already reads back as it was hashed: it isn't held to today's checks, so
+  // a journal posted before them can still be reversed (review of #108).
+  const stored = snapshot.journals.some((j) => j.reversesJournalId !== undefined && sameSource(reversals.get(j.reversesJournalId)?.original?.source, snapshot.source));
+  if (!stored) errors.push(...sourceErrors(snapshot.source));
+
   snapshot.journals.forEach((j, ji) => {
     const at = (e: Omit<LedgerError, "journal">) => errors.push({ ...e, journal: ji });
+    // A date that isn't one was refused as the snapshot was built; nothing is compared with it.
+    const dated = isIsoDate(j.effectiveDate);
     const entity = s.entity(j.entityId);
     if (!entity) { at({ code: "ENTITY_UNKNOWN", message: "Unknown entity", field: "entityId" }); return; }
     if (!s.layer(j.layerId)) at({ code: "LAYER_UNKNOWN", message: "Unknown book layer", field: "layerId" });
@@ -973,9 +984,9 @@ function validate(s: LedgerSetup, snapshot: Snapshot, principal: Principal, reve
       const lat = (e: Omit<LedgerError, "journal" | "line">) => at({ ...e, line: l.lineNo });
       const a = s.account(l.accountId);
       if (!a) { lat({ code: "ACCOUNT_UNKNOWN", message: "Unknown account", field: "accountId" }); return; }
-      if (!isActiveOn(j.effectiveDate, a.activeFrom, a.activeTo)) lat({ code: "ACCOUNT_INACTIVE", message: `Account ${a.code} is inactive on ${j.effectiveDate}`, field: "accountId" });
+      if (dated && !isActiveOn(j.effectiveDate, a.activeFrom, a.activeTo)) lat({ code: "ACCOUNT_INACTIVE", message: `Account ${a.code} is inactive on ${j.effectiveDate}`, field: "accountId" });
       if (s.accountHasChildren(a.id)) lat({ code: "ACCOUNT_IS_PARENT", message: `Account ${a.code} has children and takes no postings`, field: "accountId" });
-      if (a.lockedFrom && j.effectiveDate >= a.lockedFrom) lat({ code: "ACCOUNT_LOCKED", message: `Account ${a.code} is locked from ${a.lockedFrom}`, field: "accountId" });
+      if (dated && a.lockedFrom && j.effectiveDate >= a.lockedFrom) lat({ code: "ACCOUNT_LOCKED", message: `Account ${a.code} is locked from ${a.lockedFrom}`, field: "accountId" });
       if (a.entityIds && !a.entityIds.includes(j.entityId)) lat({ code: "ACCOUNT_NOT_ALLOWED_FOR_ENTITY", message: `Account ${a.code} is closed to this entity`, field: "accountId" });
       if (a.controlSubledger && MANUAL_SOURCES.includes(snapshot.source.type) && entity.kind !== "elimination") {
         lat({ code: "CONTROL_ACCOUNT", message: `Account ${a.code} belongs to the ${a.controlSubledger} subledger; post through its documents`, field: "accountId" });
@@ -1000,6 +1011,11 @@ function validate(s: LedgerSetup, snapshot: Snapshot, principal: Principal, reve
       if (l.quantityScale !== undefined && !(Number.isInteger(l.quantityScale) && l.quantityScale >= 0 && l.quantityScale <= QUANTITY_MAX_SCALE)) {
         lat({ code: "QUANTITY_INVALID", message: `A quantity has a whole number of decimals, from 0 to ${QUANTITY_MAX_SCALE}`, field: "quantity.scale" });
       }
+      // The unit is hashed: it must come back from Postgres as it was sent (LED-2). A reversal's
+      // lines mirror its stored original, or are refused, so they aren't held to this.
+      if (l.quantity !== undefined && j.reversesJournalId === undefined && !isStorableText(l.unit, UNIT_MAX)) {
+        lat({ code: "QUANTITY_INVALID", message: `A quantity's unit is plain text on one line, up to ${UNIT_MAX} characters`, field: "quantity.unit" });
+      }
       if (!s.taxCodeExists(l.taxCode)) lat({ code: "TAX_CODE_UNKNOWN", message: `Unknown tax code ${l.taxCode}`, field: "taxCode" });
 
       // Dimensions (DIM-3, DIM-7).
@@ -1008,7 +1024,7 @@ function validate(s: LedgerSetup, snapshot: Snapshot, principal: Principal, reve
         const v = s.dimensionValue(valueId);
         if (!d) { lat({ code: "DIMENSION_UNKNOWN", message: "Unknown dimension", field: `dimensions.${dimId}` }); continue; }
         if (!v || v.dimensionId !== dimId) { lat({ code: "DIMENSION_VALUE_UNKNOWN", message: `Unknown value for ${d.code}`, field: `dimensions.${d.code}` }); continue; }
-        if (!isActiveOn(j.effectiveDate, v.activeFrom, v.activeTo) || !v.acceptsPostings) {
+        if ((dated && !isActiveOn(j.effectiveDate, v.activeFrom, v.activeTo)) || !v.acceptsPostings) {
           lat({ code: "DIMENSION_VALUE_INACTIVE", message: `${d.code} ${v.code} doesn't take postings on ${j.effectiveDate}`, field: `dimensions.${d.code}` });
         }
         if (a.dimensionRules[dimId] === "not_allowed") lat({ code: "DIMENSION_NOT_ALLOWED", message: `${d.code} is not allowed on account ${a.code}`, field: `dimensions.${d.code}` });
@@ -1019,7 +1035,7 @@ function validate(s: LedgerSetup, snapshot: Snapshot, principal: Principal, reve
           lat({ code: "DIMENSION_REQUIRED", message: `${code} is required on account ${a.code}`, field: `dimensions.${code}` });
         }
       }
-      if (!fundExempt) {
+      if (!fundExempt && dated) {
         for (const d of balancingDims) {
           if (j.effectiveDate >= d.balancingFrom! && !(d.id in l.dimensions)) {
             lat({ code: "DIMENSION_REQUIRED", message: `${d.code} balances, so every line needs a value`, field: `dimensions.${d.code}` });
@@ -1035,7 +1051,7 @@ function validate(s: LedgerSetup, snapshot: Snapshot, principal: Principal, reve
     if (currencies.size === 1 && sum(j.lines.map((l) => l.txAmount)) !== 0n) {
       at({ code: "UNBALANCED_TRANSACTION", message: "Transaction amounts don't sum to zero" });
     }
-    if (!fundExempt) {
+    if (!fundExempt && dated) {
       for (const d of balancingDims) {
         if (j.effectiveDate < d.balancingFrom!) continue;
         const byValue = new Map<Id, bigint>();
@@ -1065,17 +1081,75 @@ function validate(s: LedgerSetup, snapshot: Snapshot, principal: Principal, reve
       errors.push({ code: "RATE_INVALID", message: `A tax entry's rate is a decimal fraction with at most ${RATE_MAX_SCALE} decimals, such as 0.0625`, field: `taxEntries.${i}` });
     }
   });
-  // The other numbers a posting stores, checked here so that no store meets
-  // one its column can't hold, and every store refuses it alike (LED-9).
-  const version = snapshot.source.version;
-  if (version !== undefined && !(Number.isInteger(version) && version >= 1 && version <= SOURCE_VERSION_MAX)) {
-    errors.push({ code: "SOURCE_INVALID", message: `A source version is a whole number from 1 to ${SOURCE_VERSION_MAX}`, field: "source.version" });
-  }
   if (request.taxReturn?.action === "file" && !withinAmountCap(request.taxReturn.taxReturn.amountDue)) {
     errors.push({ code: "AMOUNT_TOO_LARGE", message: `A return's amount due can't be more than ${AMOUNT_MAX} minor units`, field: "taxReturn.amountDue" });
   }
 
   return errors;
+}
+
+/**
+ * What a posting stores beside its amounts, held to the form both stores keep
+ * (LED-2, LED-9, LED-11). Postgres keeps a source as text type and ID and an
+ * integer version, and every date as a date, so anything else would come
+ * back changed: a journal's hash would no longer match, or the memory store
+ * would keep what Postgres can't. Checked before anything else reads them.
+ */
+function requestShapeErrors(request: PostingRequest): LedgerError[] {
+  const errors: LedgerError[] = [];
+  // The source is checked in validate(), which knows the journals a request reverses.
+  // Dates outside the journals: a journal's own date is checked as its snapshot is built.
+  const dates: [string, unknown][] = [];
+  const items = (list: readonly OpenItem[] | undefined, prefix: string) => (list ?? []).forEach((item, i) => {
+    dates.push([`${prefix}.${i}.openedOn`, item.openedOn]);
+    if (item.dueDate !== undefined) dates.push([`${prefix}.${i}.dueDate`, item.dueDate]);
+  });
+  items(request.openItems, "openItems");
+  items(request.documentEvent?.openItems, "documentEvent.openItems");
+  (request.documentEvent?.dueDates ?? []).forEach((d, i) => { if (d.dueDate !== undefined) dates.push([`documentEvent.dueDates.${i}.dueDate`, d.dueDate]); });
+  (request.settlements ?? []).forEach((st, i) => dates.push([`settlements.${i}.date`, st.date]));
+  (request.taxEntries ?? []).forEach((e, i) => dates.push([`taxEntries.${i}.taxDate`, e.taxDate]));
+  if (request.taxReturn?.action === "file") {
+    const r = request.taxReturn.taxReturn;
+    dates.push(["taxReturn.from", r.from], ["taxReturn.to", r.to], ["taxReturn.filedOn", r.filedOn]);
+  }
+  for (const [field, value] of dates) {
+    if (!isIsoDate(value)) errors.push({ code: "DATE_INVALID", message: "A date is a calendar date written YYYY-MM-DD, such as 2026-12-03", field });
+  }
+  return errors;
+}
+
+/** The longest source type or ID, and quantity unit, kept (LED-2). */
+const SOURCE_TEXT_MAX = 200;
+const UNIT_MAX = 100;
+
+/**
+ * Why a source can't be kept exactly as sent: Postgres keeps its type and ID
+ * as text, which can't hold a NUL or a lone surrogate, and its version as an
+ * integer (LED-2, LED-9).
+ */
+function sourceErrors(given: unknown): LedgerError[] {
+  const errors: LedgerError[] = [];
+  const source: Record<string, unknown> = isRecord(given) ? given : {};
+  if (!isStorableText(source.type, SOURCE_TEXT_MAX)) {
+    errors.push({ code: "SOURCE_INVALID", message: `A source has a type, such as manual_journal: plain text on one line, up to ${SOURCE_TEXT_MAX} characters`, field: "source.type" });
+  }
+  if (source.id !== undefined && !isStorableText(source.id, SOURCE_TEXT_MAX)) {
+    errors.push({ code: "SOURCE_INVALID", message: `A source's ID is plain text on one line, up to ${SOURCE_TEXT_MAX} characters, or left out`, field: "source.id" });
+  }
+  const version = source.version;
+  if (version !== undefined && !(typeof version === "number" && Number.isInteger(version) && version >= 1 && version <= SOURCE_VERSION_MAX)) {
+    errors.push({ code: "SOURCE_INVALID", message: `A source version is a whole number from 1 to ${SOURCE_VERSION_MAX}`, field: "source.version" });
+  }
+  return errors;
+}
+
+function sameSource(a: PostedJournal["source"] | undefined, b: PostedJournal["source"]): boolean {
+  return a !== undefined && a.type === b.type && a.id === b.id && a.version === b.version;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 /** Step 6. Full permission scopes arrive with M3 (CTL-1 to CTL-3). */
@@ -1965,13 +2039,27 @@ export function reversalDraft(original: PostedJournal, effectiveDate?: string): 
   };
 }
 
+/** A journal's source as the hash and both stores keep it: its type, ID and version (docs/hash-spec.md). */
+function journalSource(s: PostedJournal["source"]): PostedJournal["source"] {
+  return { type: s.type, ...(s.id === undefined ? {} : { id: s.id }), ...(s.version === undefined ? {} : { version: s.version }) };
+}
+
 /**
  * The journal hash: SHA-256 over the canonical JSON of the journal's fixed
  * content, including the previous journal's hash (LED-2). See docs/hash-spec.md.
  */
 export function journalHash(j: Omit<PostedJournal, "hash">): string {
+  return sha256Hex(canonicalJson(journalHashContent(j)));
+}
+
+/**
+ * What the journal hash covers, as docs/hash-spec.md publishes it (version
+ * 1): the lines in line-number order, the source as its type, ID and version,
+ * each rate as its decimal in shortest form.
+ */
+export function journalHashContent(j: Omit<PostedJournal, "hash">): unknown {
   const rate = (r: Rate | undefined) => (r ? normalizeDecimal(r.rate) : undefined);
-  return sha256Hex(canonicalJson({
+  return {
     v: j.hashVersion,
     prevHash: j.prevHash,
     id: j.id,
@@ -1983,7 +2071,7 @@ export function journalHash(j: Omit<PostedJournal, "hash">): string {
     recordedAt: j.recordedAt,
     type: j.type,
     module: j.module,
-    source: j.source,
+    source: journalSource(j.source),
     postingGroupId: j.postingGroupId,
     reversesJournalId: j.reversesJournalId,
     correctionId: j.correctionId,
@@ -1992,7 +2080,7 @@ export function journalHash(j: Omit<PostedJournal, "hash">): string {
     functionalCurrency: j.functionalCurrency,
     reportingCurrency: j.reportingCurrency,
     descriptionDigest: j.descriptionDigest,
-    lines: j.lines.map((l) => ({
+    lines: [...j.lines].sort((a, b) => a.lineNo - b.lineNo).map((l) => ({
       lineNo: l.lineNo, accountId: l.accountId, dimensionSetId: l.dimensionSetId, partyId: l.partyId,
       txCurrency: l.txCurrency, txScale: l.txScale, txAmount: l.txAmount,
       functionalRate: rate(l.functionalRate), functionalScale: l.functionalScale, functionalAmount: l.functionalAmount,
@@ -2001,5 +2089,5 @@ export function journalHash(j: Omit<PostedJournal, "hash">): string {
       descriptionDigest: l.descriptionDigest, engineLine: l.engineLine,
       subledgerKind: l.subledgerKind, subledgerRecordId: l.subledgerRecordId,
     })),
-  }));
+  };
 }

@@ -316,8 +316,10 @@ function decide(s: LedgerSetup, c: SetupCommand, actorId: Id, today: IsoDate, no
       const lockHolderId = c.status === "closed" ? (c.lockHolderId ?? actorId) : undefined;
       // A holder that is given but empty is refused too: a closed period always has a holder.
       const named = lockHolderId !== undefined ? s.principal(lockHolderId) : undefined;
-      if (lockHolderId !== undefined && named?.kind !== "person") {
-        fail("PRINCIPAL_UNKNOWN", "The lock holder must be a person", "lockHolderId");
+      if (lockHolderId !== undefined && !named) {
+        fail("PRINCIPAL_UNKNOWN", "No one with that ID can hold the lock: the lock holder must be a person", "lockHolderId");
+      } else if (named && named.kind !== "person") {
+        fail("LOCK_HOLDER_NOT_PERSON", LOCK_HOLDER_NOT_PERSON, "lockHolderId");
       } else if (named && !CAN_HOLD_LOCK.some((role) => named.roles.includes(role))) {
         // A holder who can't reopen or decide requests would lock the period for good.
         fail("NOT_AUTHORIZED", "The lock holder needs the close_periods role, to reopen the period or decide requests", "lockHolderId");
@@ -391,15 +393,17 @@ function decide(s: LedgerSetup, c: SetupCommand, actorId: Id, today: IsoDate, no
       if (!period || period.calendarId !== entity.calendarId) {
         return { errors: [{ code: "PERIOD_NOT_FOUND", message: "That period isn't on this entity's calendar", field: "periodId" }] };
       }
-      if (typeof c.reason !== "string" || !c.reason.trim()) fail("REASON_REQUIRED", "Say why the lock is being reassigned; the reason is kept in the audit log", "reason");
+      if (typeof c.reason !== "string" || !hasVisibleText(c.reason)) fail("REASON_REQUIRED", "Say why the lock is being reassigned; the reason is kept in the audit log", "reason");
       // Only the holder changes. A period that isn't closed has no lock to move.
       if (s.periodStatus(c.entityId, c.periodId, c.module, layerId) !== "closed") {
         fail("PERIOD_NOT_CLOSED", "Only a closed period has a lock to reassign", "periodId");
       }
       const holder = s.periodLockHolder(c.entityId, c.periodId, c.module, layerId);
       const named = s.principal(c.lockHolderId);
-      if (named?.kind !== "person") {
-        fail("PRINCIPAL_UNKNOWN", "The lock holder must be a person", "lockHolderId");
+      if (!named) {
+        fail("PRINCIPAL_UNKNOWN", "No one with that ID can hold the lock: the lock holder must be a person", "lockHolderId");
+      } else if (named.kind !== "person") {
+        fail("LOCK_HOLDER_NOT_PERSON", LOCK_HOLDER_NOT_PERSON, "lockHolderId");
       } else if (!CAN_HOLD_LOCK.some((role) => named.roles.includes(role))) {
         fail("NOT_AUTHORIZED", "The lock holder needs the close_periods or admin role, to reopen the period or decide requests", "lockHolderId");
       } else if (named.id === holder) {
@@ -931,6 +935,18 @@ function isIsoDate(d: unknown): d is IsoDate {
 
 /** Who can be named a period's lock holder: they must be able to reopen it (CLS-2). */
 const CAN_HOLD_LOCK: readonly string[] = ["close_periods", "admin"];
+
+/** An app, API client, rule, system job or AI agent exists, but only a person can hold a period's lock (CLS-2, #98). */
+const LOCK_HOLDER_NOT_PERSON = "Only a person can hold a period's lock, not an app, API client, rule, system job or AI agent";
+
+/**
+ * Whether text has a character that shows: not only white space, control and
+ * format characters, or others that are drawn as nothing, such as a zero-width
+ * space or a Hangul filler (#98).
+ */
+function hasVisibleText(text: string): boolean {
+  return text.replace(/[\s\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}]/gu, "") !== "";
+}
 
 const RANK: Record<PeriodStatus, number> = { not_yet_open: 0, open: 1, soft_closed: 2, closed: 3 };
 function rank(s: PeriodStatus): number {

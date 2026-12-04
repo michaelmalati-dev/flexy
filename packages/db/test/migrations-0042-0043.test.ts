@@ -21,6 +21,14 @@ const files = readdirSync(dir).filter((f) => f.endsWith(".sql")).sort();
 const held = (f: string) => f.startsWith("0042_") || f.startsWith("0043_");
 /** On main before 0020 and 0021 were merged. */
 const early = (f: string) => f < "0020" || ["0025_", "0026_", "0027_"].some((n) => f.startsWith(n));
+/**
+ * Each test builds a scratch database from every migration, waiting its turn for the
+ * migration lock that other test files hold, then fills it through the stores. That
+ * grows with every new migration and with the load on the runner (it passed CI in about
+ * 5 s, then timed out at vitest's default 5 s once a PR added a migration), so this
+ * timeout covers building the database. It isn't what the tests check.
+ */
+const BUILD_TIMEOUT = 120_000;
 
 /** As migrate.sh applies a file: its begin and commit lines left out, the rest in one transaction. */
 async function applyFile(c: { query(text: string): Promise<unknown> }, file: string): Promise<void> {
@@ -223,7 +231,7 @@ if (!DATABASE_URL) {
       } finally {
         await db.drop();
       }
-    });
+    }, BUILD_TIMEOUT);
 
     it("0042 stops, and changes nothing, when a posted line names an item but carries another party", async () => {
       const db: HeldDatabase = await heldDatabase();
@@ -272,6 +280,6 @@ if (!DATABASE_URL) {
       } finally {
         await db.drop();
       }
-    });
+    }, BUILD_TIMEOUT);
   });
 }
