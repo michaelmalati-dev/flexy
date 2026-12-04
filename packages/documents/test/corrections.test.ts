@@ -246,7 +246,22 @@ describe("what an edit can't do", () => {
     const b = await paidBill(w);
     const change = b.edit({ lines: [{ ...b.lines[0]!, unitPrice: "950.00" }] });
     const [x, y] = await Promise.all([w.service.correct(change), w.service.correct(change)]);
-    expect([x.status, y.status].sort()).toContain("saved");
+    // The same edit sent twice is one correction: both calls get the same new version.
+    expect(saved(y).record).toEqual(saved(x).record);
+    expect(saved(x).record).toMatchObject({ currentVersion: 2, eventCount: 2 });
+    expect([saved(x).current.subtotal, saved(y).current.subtotal]).toEqual([95000n, 95000n]);
+    expect(w.store.allJournals().filter((j) => j.type === "reversal").length).toBe(1);
+    tiesOut(w);
+  });
+
+  it("two different corrections at once: one wins, and the other is told the document changed", async () => {
+    const w = await world();
+    const b = await paidBill(w);
+    const to = (unitPrice: string) => w.service.correct(b.edit({ lines: [{ ...b.lines[0]!, unitPrice }] }));
+    const [x, y] = await Promise.all([to("950.00"), to("900.00")]);
+    expect(saved(x).current.subtotal).toBe(95000n);
+    expect(y.status === "refused" && y.errors.map((e) => e.code)).toEqual(["VERSION_STALE"]);
+    expect((await w.docs.loadDocument(b.id))!).toMatchObject({ currentVersion: 2, eventCount: 2 });
     expect(w.store.allJournals().filter((j) => j.type === "reversal").length).toBe(1);
     tiesOut(w);
   });

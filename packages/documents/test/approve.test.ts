@@ -5,7 +5,7 @@
 import { describe, expect, it } from "vitest";
 import { checkInvariants, trialBalance, type PostingResult } from "@flexy/ledger";
 import { DocumentService, InMemoryDocumentStore, openItemBalances, type DocumentResult, type DocumentRecord, type DocumentVersion } from "../src";
-import { A, BOT, CONTROLLER, MICHAEL, UK, US, journal, line, post } from "../../ledger/test/fixtures";
+import { A, BOT, CLERK, CONTROLLER, MICHAEL, UK, US, journal, line, post } from "../../ledger/test/fixtures";
 import { ACME, ANN, AP, CONSULT, FX, PAPERCO, WIDGET, world } from "./world";
 
 function codes(r: DocumentResult | PostingResult): string[] {
@@ -212,8 +212,22 @@ describe("approval like any posting (CTL-4, AI-4, LED-12)", () => {
   it("posts once when two people approve the same document at once", async () => {
     const { store, service, draft } = await world();
     const d = saved(await draft("invoice", "sales"));
+    // Two different people: the natural key is the organization's, so they send the same key with different intents.
+    const [a, b] = await Promise.all([service.approve(d.documentId, 1, MICHAEL), service.approve(d.documentId, 1, CLERK)]);
+    expect(a.status === "saved" && [a.record.status, a.record.number]).toEqual(["approved", "INV-000001"]);
+    // The second person is told the document changed, not that a request key was reused.
+    expect(b.status === "refused" && b.errors.map((e) => [e.code, e.message])).toEqual([["VERSION_STALE", "The document changed since you opened it"]]);
+    expect(store.allJournals()).toHaveLength(1);
+    expect(store.journal(store.allJournals()[0]!.id)!.postedBy).toBe(MICHAEL);
+    expect(store.allOpenItems()).toHaveLength(1);
+  });
+
+  it("answers both calls alike when one person approves twice at once", async () => {
+    const { store, service, draft } = await world();
+    const d = saved(await draft("invoice", "sales"));
     const [a, b] = await Promise.all([service.approve(d.documentId, 1, MICHAEL), service.approve(d.documentId, 1, MICHAEL)]);
-    expect(a.status === "saved" && b.status === "saved" && [a.record.number, b.record.number]).toEqual(["INV-000001", "INV-000001"]);
+    expect(saved(b).record).toEqual(saved(a).record);
+    expect(saved(a).record.number).toBe("INV-000001");
     expect(store.allJournals()).toHaveLength(1);
   });
 
