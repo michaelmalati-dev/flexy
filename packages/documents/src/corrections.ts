@@ -19,7 +19,7 @@ import {
 import type { DocumentError, DocumentRecord, DocumentResult, DocumentVersion, SaveDraftRequest } from "./model";
 import { DOCUMENT_TYPES } from "./model";
 import { DEPOSIT_SUBLEDGERS, formatMinor, laterOf, pair, type Working } from "./payments";
-import { asDraft, build, correctionIntent, postingPlan, type Plan } from "./service";
+import { asDraft, build, correctionIntent, postingPlan, requestTextErrors, type Plan } from "./service";
 import { derivedUuid } from "./ids";
 import { reversingEntries, untaxedReversals, withFunctionalBases } from "./tax";
 import { POSTED_ITEM_KINDS, linkedDiscountSeed, linkedDiscounts, undoPostedItem } from "./release";
@@ -46,6 +46,8 @@ export async function prepareCorrection(
   store: DocumentStore, req: SaveDraftRequest, at: string,
 ): Promise<PreparedCorrection> {
   if (!req.documentId) return refused({ code: "DOCUMENT_UNKNOWN", message: "Name the document to correct", field: "documentId" });
+  const text = requestTextErrors(req);
+  if (text.length) return { result: { status: "refused", errors: text } };
   const record = await store.loadDocument(req.documentId);
   if (!record) return refused({ code: "DOCUMENT_UNKNOWN", message: "No such document", field: "documentId" });
   if (record.status !== "approved") return refused({ code: "NOT_APPROVED", message: `Only an approved document is corrected; this one is ${record.status}` });

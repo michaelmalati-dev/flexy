@@ -12,6 +12,7 @@ import type {
 import { isFraction, normalizeDecimal, parseDecimal, RATE_MAX_SCALE, rateProblem } from "./money";
 import { checkPartyDetails } from "./party-contacts";
 import { buildMonthlyCalendar, buildWeekCalendar } from "./setup";
+import { textErrors } from "./text";
 import type { CommitPlan, CommitTx, LedgerSetup, LedgerStore } from "./store";
 
 /** Who may change setup in M1. Full permission keys arrive with M3 (CTL-1). */
@@ -76,8 +77,15 @@ export class CommandEngine {
     if (!principal) return refused({ code: "PRINCIPAL_UNKNOWN", message: "Unknown principal" });
     const keyScope = request.keyScope === "natural" ? "natural" : principal.id;
     const requestHash = hashOf({ keyScope, command: request.command });
+    // A key with a character no store can keep was never used, and looking it up would fail on
+    // Postgres (#99). Its length is checked with the rest, after the replay.
+    const badKey = textErrors(request.key, "key").filter((e) => e.code === "TEXT_INVALID");
+    if (badKey.length > 0) return { status: "refused", errors: badKey };
     const prior = await this.store.loadCommand(keyScope, request.key);
     if (prior) return replayOf(prior, requestHash);
+    // Every string the command carries: the same refusal on every store, and nothing cleaned up (#99).
+    const text = [...textErrors(request.key, "key"), ...textErrors(request.command)];
+    if (text.length > 0) return { status: "refused", errors: text };
 
     // ---- 6. Authorize ----------------------------------------------------
     const auth = authorize(principal, request.command);

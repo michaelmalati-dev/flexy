@@ -161,7 +161,8 @@ describe("Party changes are safe (review #66)", () => {
     expect(codes(r)).toEqual(["ADDRESS_INVALID"]);
     const long = await w.cmd(await update(w, { addresses: [{ ...HQ, lines: ["x".repeat(201)] }] }));
     expect(long).toMatchObject({ status: "refused", errors: [{ code: "ADDRESS_INVALID", message: expect.stringContaining("200 characters") }] });
-    expect(codes(await w.cmd(await update(w, { contacts: [{ ...JO, name: "Jo\u0000Park" }] })))).toEqual(["CONTACT_INVALID"]);
+    // A character no store can keep is refused with the one code every field gives it (#99).
+    expect(codes(await w.cmd(await update(w, { contacts: [{ ...JO, name: "Jo\u0000Park" }] })))).toEqual(["TEXT_INVALID"]);
   });
 
   it("a change to contacts or addresses names the party version it started from; a stale one is refused", async () => {

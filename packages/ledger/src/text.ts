@@ -1,0 +1,105 @@
+// Free text (#99; LED-2, LED-12). Postgres can't keep NUL in text or jsonb,
+// can't keep an unpaired UTF-16 surrogate in jsonb, and turns one into U+FFFD
+// in text, so the text kept would differ from the text hashed. So every string
+// a request or command carries is checked where requests and commands are
+// checked, the same way whatever the store, and refused, never cleaned up:
+// the hash chain hashes exactly the text that is stored.
+//
+// Refused: control characters other than tab, line feed and carriage return
+// (C0, DEL and C1), unpaired surrogates, and Unicode noncharacters (U+FDD0 to
+// U+FDEF, and the last two code points of every plane). Free-text fields also
+// have a length cap each, by the field's name (TEXT_CAPS); any other string
+// may hold up to TEXT_MAX.
+
+export type TextErrorCode = "TEXT_INVALID" | "TEXT_TOO_LONG";
+
+export interface TextError {
+  code: TextErrorCode;
+  message: string;
+  /** Where the string is in what was checked, such as "journals.0.lines.1.description". */
+  field: string;
+}
+
+const NONCHARACTERS = Array.from({ length: 17 }, (_, plane) =>
+  `\\u{${(plane * 0x10000 + 0xfffe).toString(16)}}\\u{${(plane * 0x10000 + 0xffff).toString(16)}}`).join("");
+/** With the u flag a surrogate pair is one code point, so the surrogate range matches only unpaired ones. */
+const UNSTORABLE = new RegExp(`[\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\\u007f-\\u009f\\ud800-\\udfff\\ufdd0-\\ufdef${NONCHARACTERS}]`, "u");
+
+/**
+ * The longest each free-text field may be, by the field's name wherever it
+ * appears, in UTF-16 code units (JavaScript's string length). The elements of
+ * a list take the list's cap.
+ */
+export const TEXT_CAPS: Readonly<Record<string, number>> = {
+  // Request keys sit in a unique index.
+  key: 200,
+  // Codes and other short labels.
+  code: 100, unit: 100, authority: 100, authorities: 100, roles: 100, module: 100, otherModules: 100, detailType: 100, taxId: 100,
+  // Names and references.
+  name: 200, reference: 200, source: 200,
+  email: 254,
+  // What a person writes: reasons, descriptions and memos.
+  reason: 1000,
+  description: 4000, memo: 4000,
+};
+
+/** The most any other string may hold. */
+export const TEXT_MAX = 10_000;
+
+/**
+ * Parts whose lengths and formats are checked by their own rules (contacts
+ * and addresses: `checkPartyDetails`, `checkPostalAddress`). Only their
+ * characters are checked here.
+ */
+const OWN_RULES = new Set(["contacts", "addresses", "billTo", "shipTo", "supplierAddress"]);
+
+/** The first character of `text` that can't be stored, as U+XXXX, or undefined when every one can. */
+export function unstorableCharacter(text: string): string | undefined {
+  const m = UNSTORABLE.exec(text);
+  return m ? `U+${m[0].codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}` : undefined;
+}
+
+/** One string's problem, if it has one: a character it can't hold, or more than `max` code units. */
+export function textError(text: string, field: string, max: number | undefined): TextError | undefined {
+  const bad = unstorableCharacter(text);
+  if (bad) {
+    return {
+      code: "TEXT_INVALID", field,
+      message: `The text holds a character that can't be stored (${bad}). Control characters other than tab and line breaks, unpaired surrogates and noncharacters are refused`,
+    };
+  }
+  if (max !== undefined && text.length > max) {
+    return { code: "TEXT_TOO_LONG", field, message: `The text is ${text.length} characters long; the most it can be is ${max}` };
+  }
+  return undefined;
+}
+
+/**
+ * Every string in `value`, the keys of its objects included, checked: each
+ * for its characters, and against the cap of its field's name (TEXT_CAPS) or
+ * TEXT_MAX. `field` names `value` itself when it is a single field, such as
+ * "key". Nothing is changed: a problem is reported, never fixed.
+ */
+export function textErrors(value: unknown, field = ""): TextError[] {
+  const out: TextError[] = [];
+  const nameOf = (path: string) => path.split(".").filter((p) => !/^\d+$/.test(p)).at(-1) ?? "";
+  const visit = (x: unknown, path: string, capped: boolean, depth: number): void => {
+    if (typeof x === "string") {
+      const e = textError(x, path, capped ? TEXT_CAPS[nameOf(path)] ?? TEXT_MAX : undefined);
+      if (e) out.push(e);
+      return;
+    }
+    if (x === null || typeof x !== "object" || depth > 32) return;
+    const entries: [string, unknown][] = Array.isArray(x) ? x.map((v, i) => [String(i), v]) : Object.entries(x);
+    for (const [k, v] of entries) {
+      const at = path ? `${path}.${k}` : k;
+      if (!Array.isArray(x)) {
+        const bad = textError(k, at, TEXT_MAX);
+        if (bad) out.push({ ...bad, message: `A field name: ${bad.message}` });
+      }
+      visit(v, at, capped && !OWN_RULES.has(k), depth + 1);
+    }
+  };
+  visit(value, field, true, 0);
+  return out;
+}

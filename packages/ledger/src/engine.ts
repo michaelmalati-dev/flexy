@@ -14,6 +14,7 @@ import type {
 import { AMOUNT_MAX, QUANTITY_MAX_SCALE, RATE_MAX_SCALE, abs, convert, isFraction, normalizeDecimal, parseDecimal, pow10, rateProblem, ratio, roundDiv, sum, withinAmountCap } from "./money";
 import { checkRevaluation, mayRevalue, revaluationJournalProblems, revaluationRequestProblems, revaluationScope, REVALUATION_JOBS, REVALUATION_ROLES } from "./revaluation";
 import { dimensionSetId, isActiveOn } from "./setup";
+import { textErrors, unstorableCharacter } from "./text";
 import type { CommitPlan, CommitTx, LedgerSetup, LedgerStore, TaxEntryScope } from "./store";
 
 export const OUT_OF_SCOPE = "OUT_OF_SCOPE";
@@ -74,6 +75,11 @@ export class PostingEngine {
     if (!principal) return refused({ code: "PRINCIPAL_UNKNOWN", message: "Unknown principal" });
     const keyScope = scopeOf(request);
     const requestHash = requestHashOf(request, setup);
+    // A key with a character no store can keep was never used, and looking it up would fail on
+    // Postgres (#99). Its length is checked with the rest, after the replay: an earlier posting
+    // under a longer key still answers.
+    const badKey = textErrors(request.key, "key").filter((e) => e.code === "TEXT_INVALID");
+    if (badKey.length > 0) return { status: "refused", errors: badKey };
 
     // A person's request may outrank an AI agent's waiting proposal under the same key (see
     // `returnAgentProposal`). Each replay check judges the proposal it reads itself, so a proposal
@@ -83,6 +89,10 @@ export class PostingEngine {
       const replay = await this.replay(keyScope, request.key, requestHash, outranked);
       if (replay) return replay;
     }
+    // Every string the request carries, before anything is looked up or stored with it: the same
+    // refusal on every store, and nothing cleaned up, so what is hashed is what is kept (#99).
+    const text = textErrors(request);
+    if (text.length > 0) return { status: "refused", errors: text };
 
     // ---- 2. Derive (manual journals: the drafts are the journals) ---------
     // ---- 3. Enrich and 4. Balance ----------------------------------------
@@ -227,6 +237,8 @@ export class PostingEngine {
    * this before their own checks, which read state a twin may have moved.
    */
   async replayOf(keyScope: string, key: string, intentHash: string): Promise<PostingResult | undefined> {
+    // A key no store can keep was never used: nothing to look up (#99).
+    if (unstorableCharacter(keyScope) || unstorableCharacter(key)) return undefined;
     return this.replay(keyScope, key, intentRequestHash(intentHash));
   }
 

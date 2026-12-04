@@ -15,7 +15,7 @@
 // amount due is less by it, and settling that return settles both.
 
 import {
-  hashOf, inTaxEntryScope, type DraftLine, type Id, type IsoDate, type LedgerSetup, type OpenItem, type PostingEngine, type PostingResult, type TaxEntry, type TaxReturn,
+  hashOf, inTaxEntryScope, textErrors, type DraftLine, type Id, type IsoDate, type LedgerSetup, type OpenItem, type PostingEngine, type PostingResult, type TaxEntry, type TaxReturn,
 } from "@flexy/ledger";
 import type { DocumentError } from "./model";
 import { formatMinor, toMinor } from "./payments";
@@ -109,6 +109,9 @@ export class TaxReturnService {
 
   /** Builds a return from the tax entries. Read-only: nothing is locked until it is filed. */
   async prepare(req: PrepareRequest): Promise<PreparedReturn | { status: "refused"; errors: DocumentError[] }> {
+    // Every string the request carries, before anything is read with it (#99).
+    const text = textErrors(req);
+    if (text.length) return { status: "refused", errors: text };
     const b = await this.build(req);
     return "prepared" in b ? b.prepared : b;
   }
@@ -202,6 +205,9 @@ export class TaxReturnService {
     // A retry is answered from the key first (LED-12).
     const prior = await this.engine.replayOf("natural", key, intent);
     if (prior?.status === "posted") return { status: "filed", taxReturn: (await this.store.loadTaxReturn(req.prepared.id))! };
+    // Every string the request carries, the copy of the return included, before anything is read or filed with it (#99).
+    const text = textErrors(req);
+    if (text.length) return { status: "refused", errors: text };
     const filed = await this.store.loadTaxReturn(req.prepared.id);
     if (prior && !filed) {
       // An AI agent's filing of this return is waiting: a person decides on it rather than filing over it.
@@ -280,6 +286,8 @@ export class TaxReturnService {
     const intent = hashOf({ event, req });
     const prior = await this.engine.replayOf(req.principalId, req.key, intent);
     if (prior) return answerOf(prior);
+    const text = textErrors(req);
+    if (text.length) return { status: "refused", errors: text };
     const r = await this.settleNow(event, req, intent);
     if (r.status !== "refused") return r;
     // A twin may have paid it between that look and the checks: ask again, exactly.
