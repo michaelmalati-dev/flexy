@@ -10,6 +10,7 @@ import type {
   SetupChange, SetupCommand, TaxCode, TaxComponent,
 } from "./model";
 import { EMPLOYEE_CLAIMS_SUBLEDGER } from "./model";
+import { standingMileageRates } from "./mileage";
 import { isFraction, normalizeDecimal, parseDecimal, RATE_MAX_SCALE, rateProblem } from "./money";
 import { checkPartyDetails } from "./party-contacts";
 import { buildMonthlyCalendar, buildWeekCalendar } from "./setup";
@@ -31,6 +32,7 @@ const ROLE_FOR: Record<SetupCommand["type"], string | null> = {
   "period.reassignLock": "admin",
   "rate.add": "manage_rates",
   "mileageRate.add": "manage_rates",
+  "mileageRate.withdraw": "manage_rates",
   "taxCode.create": "manage_chart",
   "taxCode.addRate": "manage_chart",
   "calendar.create": "manage_organization",
@@ -86,7 +88,9 @@ export class CommandEngine {
     if (auth.length > 0) return { status: "refused", errors: auth };
 
     // ---- 7. Decide, before taking locks: refuse early what can't pass ------
-    const early = decide(setup, request.command, principal.id);
+    // The day the command runs, in UTC: mileage rates dated on or before it are in force.
+    const today = this.now().slice(0, 10);
+    const early = decide(setup, request.command, principal.id, today);
     if ("errors" in early) return { status: "refused", errors: early.errors };
 
     // ---- 8. Commit -------------------------------------------------------
@@ -108,7 +112,7 @@ export class CommandEngine {
         if (!actor) return refused({ code: "PRINCIPAL_UNKNOWN", message: "Unknown principal" });
         const authNow = authorize(actor, request.command);
         if (authNow.length > 0) return { status: "refused", errors: authNow } as const;
-        const d = decide(tx, request.command, principal.id);
+        const d = decide(tx, request.command, principal.id, today);
         if ("errors" in d) return { status: "refused", errors: d.errors } as const;
         for (const c of d.changes) tx.applySetup(c);
         const entry = this.auditEntry(tx, scope, principal.id, request, keyScope, requestHash, d);
@@ -196,7 +200,7 @@ function authorize(principal: Principal, c: SetupCommand): CommandError[] {
 }
 
 /** Checks a command against setup and works out the rows it writes. */
-function decide(s: LedgerSetup, c: SetupCommand, actorId: Id): Decision | { errors: CommandError[] } {
+function decide(s: LedgerSetup, c: SetupCommand, actorId: Id, today: IsoDate): Decision | { errors: CommandError[] } {
   const errors: CommandError[] = [];
   const fail = (code: CommandError["code"], message: string, field?: string) => errors.push({ code, message, field });
 
@@ -416,7 +420,7 @@ function decide(s: LedgerSetup, c: SetupCommand, actorId: Id): Decision | { erro
     }
 
     case "mileageRate.add": {
-      let r = c.rate;
+      const r = c.rate;
       if (!s.entity(r.entityId)) fail("ENTITY_UNKNOWN", "No such entity", "entityId");
       if (!MILEAGE_UNITS.includes(r.unit)) fail("MILEAGE_RATE_INVALID", "A mileage rate is per mile (mi) or per kilometre (km)", "unit");
       if (!s.currency(r.currency)) fail("CURRENCY_UNKNOWN", `Unknown currency ${r.currency}`, "currency");
@@ -424,16 +428,38 @@ function decide(s: LedgerSetup, c: SetupCommand, actorId: Id): Decision | { erro
       // The same limits as currency rates, and stored as Postgres reads it back, so both stores hold the same text (LED-9).
       const problem = typeof r.rate === "string" ? rateProblem(r.rate) : "A rate is a positive exact decimal, such as 0.70";
       if (problem) fail("MILEAGE_RATE_INVALID", problem, "rate");
-      else r = { ...r, rate: normalizeDecimal(r.rate) };
-      // Never edited: a change is a rate from a later date (DOC-15). A claim keeps the rate it was priced at.
-      const last = s.mileageRates(r.entityId).filter((x) => x.unit === r.unit && x.currency === r.currency).at(-1);
-      if (last && r.from <= last.from) fail("MILEAGE_RATE_DATE", `Mileage rates are never edited; add one dated after ${last.from}`, "from");
       if (errors.length) return { errors };
-      const rate: MileageRate = { entityId: r.entityId, unit: r.unit, currency: r.currency, rate: r.rate, from: r.from };
-      return {
-        changes: [{ kind: "mileageRate", rate }], targetType: "mileageRate",
-        targetId: `${rate.entityId}/${rate.unit}/${rate.currency}/${rate.from}`, newValue: rate,
+      const series = mileageSeries(s, r.entityId, r.unit, r.currency);
+      // A rate in force is never changed: claims may have used it (DOC-15). A new rate is dated after the last
+      // one in force today. Rates not yet in force don't hold it back, so a mistyped future date blocks nothing.
+      const inForce = series.standing.filter((x) => x.from <= today).at(-1);
+      if (inForce && r.from <= inForce.from) {
+        return { errors: [{ code: "MILEAGE_RATE_DATE", message: `Mileage rates in force are never changed; add one dated after ${inForce.from}`, field: "from" }] };
+      }
+      // On the date of a rate not yet in force, it replaces that rate, and says why, as the date's next revision.
+      const revision = series.revisionOn(r.from) + 1;
+      const reason = typeof c.reason === "string" ? c.reason.trim() : "";
+      if (revision > 1 && !reason) {
+        return { errors: [{ code: "REASON_REQUIRED", message: `A rate dated ${r.from} was recorded before; say why this one replaces it`, field: "reason" }] };
+      }
+      const rate: MileageRate = {
+        entityId: r.entityId, unit: r.unit, currency: r.currency, rate: normalizeDecimal(r.rate), from: r.from, revision,
+        ...(revision > 1 ? { reason } : {}),
       };
+      return { changes: [{ kind: "mileageRate", rate }], targetType: "mileageRate", targetId: mileageTarget(rate), newValue: rate };
+    }
+
+    case "mileageRate.withdraw": {
+      const standing = mileageSeries(s, c.entityId, c.unit, c.currency).standing.find((x) => x.from === c.from);
+      if (!standing) return { errors: [{ code: "MILEAGE_RATE_UNKNOWN", message: `No mileage rate from ${c.from} stands for that entity, unit and currency`, field: "from" }] };
+      // Only one not yet in force: a trip is approved once it has happened, so no posted claim has used it (DOC-15).
+      if (standing.from <= today) {
+        return { errors: [{ code: "MILEAGE_RATE_IN_FORCE", message: "A rate in force is never withdrawn, since claims may have used it; add a new rate from a later date instead", field: "from" }] };
+      }
+      const reason = typeof c.reason === "string" ? c.reason.trim() : "";
+      if (!reason) return { errors: [{ code: "REASON_REQUIRED", message: "Say why the rate is withdrawn; the reason is kept with it", field: "reason" }] };
+      const rate: MileageRate = { entityId: c.entityId, unit: c.unit, currency: c.currency, from: c.from, revision: standing.revision + 1, reason };
+      return { changes: [{ kind: "mileageRate", rate }], targetType: "mileageRate", targetId: mileageTarget(rate), newValue: rate };
     }
 
     case "calendar.create": {
@@ -610,16 +636,19 @@ function decide(s: LedgerSetup, c: SetupCommand, actorId: Id): Decision | { erro
         } else if (r.role !== "employee" && ctl.controlSubledger === EMPLOYEE_CLAIMS_SUBLEDGER) {
           fail("PARTY_INVALID", `The employee claims account is for employees; the ${r.role} role needs its own control account`, "roles");
         }
-        // The person who signs in as the employee, so they can't approve their own claims (CTL-4).
-        if (r.principalId !== undefined) {
-          if (r.role !== "employee") fail("PARTY_INVALID", "Only an employee role names the person who signs in as them", "roles");
-          else if (s.principal(r.principalId)?.kind !== "person") fail("PRINCIPAL_UNKNOWN", "The employee signs in as a person of this organization", "roles");
+        // Whether the employee signs in, and as whom, so nobody approves their own records (CTL-4).
+        if (r.principalId !== undefined || r.noSignIn !== undefined) {
+          if (r.noSignIn !== undefined && r.noSignIn !== true) fail("PARTY_INVALID", "Record that an employee has no login as noSignIn: true, or leave it out", "roles");
+          else if (r.role !== "employee") fail("PARTY_INVALID", "Only an employee role says whether the employee signs in", "roles");
+          else if (r.principalId !== undefined && r.noSignIn) fail("PARTY_INVALID", "An employee signs in as a person, or has no login: not both", "roles");
+          else if (r.principalId !== undefined && s.principal(r.principalId)?.kind !== "person") fail("PRINCIPAL_UNKNOWN", "The employee signs in as a person of this organization", "roles");
         }
         if (r.defaultAccountId && !s.account(r.defaultAccountId)) fail("ACCOUNT_UNKNOWN", "A default account doesn't exist", "roles");
         if (r.defaultTaxCode && !s.taxCodeExists(r.defaultTaxCode)) fail("PARTY_INVALID", `Unknown tax code ${r.defaultTaxCode}`, "roles");
         if (r.currency && !s.currency(r.currency)) fail("CURRENCY_UNKNOWN", `Unknown currency ${r.currency}`, "roles");
         if (!(r.termsDays >= 0 && r.termsDays <= 3650)) fail("PARTY_INVALID", "Terms are 0 to 3,650 days", "roles");
       }
+      for (const e of signInChangeProblems(s, old, party, actorId)) fail(e.code, e.message, e.field);
       if (party.parentId) {
         let p: string | undefined = party.parentId;
         if (!s.party(p)) fail("PARTY_UNKNOWN", "No such parent party", "parentId");
@@ -764,6 +793,49 @@ function checkAccountRefs(
 
 /** What a mileage rate is per (DOC-15). */
 const MILEAGE_UNITS: readonly MileageUnit[] = ["mi", "km"];
+
+/** An entity's mileage rates for one unit and currency: those that stand, and the last revision recorded on a date. */
+function mileageSeries(s: LedgerSetup, entityId: Id, unit: MileageUnit, currency: string) {
+  const rows = s.mileageRates(entityId).filter((x) => x.unit === unit && x.currency === currency);
+  return {
+    standing: standingMileageRates(rows),
+    revisionOn: (from: IsoDate) => rows.filter((x) => x.from === from).reduce((m, x) => Math.max(m, x.revision), 0),
+  };
+}
+
+function mileageTarget(r: MileageRate): string {
+  return `${r.entityId}/${r.unit}/${r.currency}/${r.from}/${r.revision}`;
+}
+
+/**
+ * Who may say whether an employee signs in (CTL-4, DOC-15). The link is what
+ * stops the employee approving their own records, so it is recorded by someone
+ * who manages access, and never by the person it names before or after the
+ * change, nor by a login that person owns. Removing the employee role changes
+ * it too. Anything else on the record is the parties role's to change.
+ */
+function signInChangeProblems(s: LedgerSetup, old: Party | undefined, next: Party, actorId: Id): CommandError[] {
+  const before = signInOf(old), after = signInOf(next);
+  if (before === after) return [];
+  const actor = s.principal(actorId);
+  const named = [before, after].flatMap((x) => (x.startsWith("login:") ? [x.slice("login:".length)] : []));
+  if (actor && named.some((id) => id === actor.id || id === actor.ownerPrincipalId)) {
+    return [{ code: "SELF_APPROVAL", message: "Someone else records whether you sign in as an employee, and as which login", field: "roles" }];
+  }
+  if (!actor || !SIGN_IN_ROLES.some((role) => actor.roles.includes(role))) {
+    return [{ code: "NOT_AUTHORIZED", message: `Recording whether an employee signs in needs the ${SIGN_IN_ROLES.join(" or ")} role`, field: "roles" }];
+  }
+  return [];
+}
+
+/** Who may record whether an employee signs in. */
+const SIGN_IN_ROLES: readonly string[] = ["manage_access", "admin"];
+
+/** An employee role's sign-in, as one string: a login, none, or not yet said (also when there is no employee role). */
+function signInOf(p: Party | undefined): string {
+  const r = p?.roles.find((x) => x.role === "employee");
+  return r?.principalId !== undefined ? `login:${r.principalId}` : r?.noSignIn ? "none" : "unknown";
+}
 
 /** A calendar date, such as 2026-12-03, that exists. */
 function isIsoDate(d: unknown): d is IsoDate {

@@ -1,5 +1,6 @@
 import { ZERO_HASH } from "./canonical";
 import { normalizeTaxComponents } from "./commands";
+import { byDateUnitCurrency } from "./mileage";
 import { BALANCE_MAX, BALANCE_MIN, withinAmountCap } from "./money";
 import type {
   Account, AuditEntry, Book, DocumentState, ItemBalance, ItemDueDate, OpenItem, Settlement, TaxCode, TaxEntry, TaxReturn, BookLayer, Currency, Dimension, DimensionValue, Entity, FiscalCalendar, FiscalPeriod, Id, IsoDate,
@@ -200,10 +201,9 @@ export class InMemoryLedgerStore implements LedgerStore {
     }
     return best;
   }
-  /** Oldest first, then by unit and currency: the order the Postgres store loads them in. */
+  /** Every revision recorded, oldest first, then by unit, currency and revision (`standingMileageRates` picks those that stand). */
   mileageRates(entityId: Id): readonly MileageRate[] {
-    const key = (r: MileageRate) => `${r.from}|${r.unit}|${r.currency}`;
-    return this.mileage.filter((r) => r.entityId === entityId).sort((a, b) => (key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0));
+    return this.mileage.filter((r) => r.entityId === entityId).sort(byDateUnitCurrency);
   }
   taxCodeExists(code: string): boolean { return this.taxCodes.has(code); }
   taxCode(code: string): TaxCode | undefined { return this.taxCodes.get(code); }

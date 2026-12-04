@@ -4,14 +4,16 @@
 // the payment path. Whatever a bill supports, a claim supports the same way.
 
 import { describe, expect, it } from "vitest";
-import { checkInvariants, trialBalance, type CommandResult, type PostingResult, type SetupCommand } from "@flexy/ledger";
-import type { DocumentResult, DraftLineInput, MoneyRequest, MoneyResult, SaveDraftRequest } from "../src";
+import { CommandEngine, checkInvariants, trialBalance, type CommandResult, type PostingRequest, type PostingResult, type SetupCommand } from "@flexy/ledger";
+import { DocumentService, type DocumentResult, type DraftLineInput, type MoneyRequest, type MoneyResult, type SaveDraftRequest } from "../src";
 import { A, BOT, CONTROLLER, DEC, MICHAEL, UK, US } from "../../ledger/test/fixtures";
-import { ANN, AP, CLAIMS, FX, PAPERCO, WIDGET, world } from "./world";
+import { ACME, ADVANCES, ANN, AP, BOTH, CLAIMS, CONSULT, FX, PAPERCO, WIDGET, world } from "./world";
 
-/** Ann signs in as p-ann and holds the approval role, so only the employee rule can stop her. */
+/** Ann signs in as p-ann and holds the approval role, so only the employee rule can stop her. Bob has no login. */
 const ANN_LOGIN = "p-ann";
 const BOB = "party-bob";
+/** The day the claims are approved, and the commands run: every trip below is on or before it. */
+const NOW = "2026-12-31T20:00:00.000Z";
 const LODGING = "acct-6420", FARES = "acct-6430", MILEAGE = "acct-6410", VAT_IN = "acct-1500";
 
 const HOTEL: DraftLineInput = { accountId: LODGING, description: "Hotel, two nights", quantity: "2", unitPrice: "119.99", taxCode: "VAT20", receipt: "att-hotel-0412" };
@@ -23,8 +25,13 @@ type World = Awaited<ReturnType<typeof claims>>;
 
 async function claims() {
   const w = await world();
+  // The claims' own clock: mileage rates are dated against it, and a trip can't be approved before it happens.
+  const commands = new CommandEngine(w.store, { now: () => NOW });
+  const service = new DocumentService(w.docs, w.engine, { now: () => NOW });
+  let n = 0;
+  const cmd = (command: SetupCommand, principalId = MICHAEL) => commands.execute({ key: `claims-${n++}`, principalId, command });
   const must = async (command: SetupCommand) => {
-    const r = await w.cmd(command);
+    const r = await cmd(command);
     if (r.status !== "done") throw new Error(`${command.type}: ${show(r)}`);
   };
   await must({ type: "principal.create", principal: { id: ANN_LOGIN, kind: "person", name: "Ann Lee", roles: ["approve_journals"] } });
@@ -35,7 +42,7 @@ async function claims() {
   await account(MILEAGE, "6410", "Mileage");
   await account(VAT_IN, "1500", "VAT recoverable", "asset");
   await must({ type: "party.update", partyId: ANN, changes: { roles: [{ role: "employee", controlAccountId: CLAIMS, termsDays: 14, principalId: ANN_LOGIN }] } });
-  await must({ type: "party.create", party: { id: BOB, name: "Bob Ray", roles: [{ role: "employee", controlAccountId: CLAIMS, termsDays: 14 }] } });
+  await must({ type: "party.create", party: { id: BOB, name: "Bob Ray", roles: [{ role: "employee", controlAccountId: CLAIMS, termsDays: 14, noSignIn: true }] } });
   await must({ type: "taxCode.create", code: "VAT20", name: "VAT 20%", kind: "taxable", components: [
     { id: "vat", name: "VAT", authority: "HMRC", accountId: VAT_IN, rates: [{ from: "2020-01-01", rate: "0.20" }] }] });
   await must({ type: "taxCode.create", code: "HALF", name: "Tax, half recoverable", kind: "taxable", components: [
@@ -43,7 +50,7 @@ async function claims() {
   // The rate changes mid-month: 0.655 a mile until the 14th, 0.70 from the 15th.
   await must({ type: "mileageRate.add", rate: { entityId: US, unit: "mi", currency: "USD", rate: "0.655", from: "2026-01-01" } });
   await must({ type: "mileageRate.add", rate: { entityId: US, unit: "mi", currency: "USD", rate: "0.70", from: "2026-12-15" } });
-  const claim = (lines: DraftLineInput[], header: Partial<SaveDraftRequest["header"]> = {}, principalId = MICHAEL) => w.service.saveDraft({
+  const claim = (lines: DraftLineInput[], header: Partial<SaveDraftRequest["header"]> = {}, principalId = MICHAEL) => service.saveDraft({
     kind: "expense_claim", direction: "purchase", principalId, header: { entityId: US, partyId: ANN, documentDate: "2026-12-18", ...header }, lines,
   });
   const itemOf = async (documentId: string) => (await w.docs.openItemsFor(documentId))[0]!.item.id;
@@ -51,7 +58,12 @@ async function claims() {
     key, principalId: MICHAEL, entityId: US, partyId: ANN, role: "employee", direction: "out", date: "2026-12-22", currency: "USD", amount,
     via: { accountId: A.cash }, applications: [{ itemId, amount }], ...extra,
   });
-  return { ...w, must, claim, itemOf, pay };
+  /** A correction of a claim of Ann's, dated the 18th, as `principalId` makes it. */
+  const correct = (documentId: string, version: number, lines: DraftLineInput[], principalId = CONTROLLER, header: Partial<SaveDraftRequest["header"]> = {}) => service.correct({
+    documentId, expectedVersion: version, kind: "expense_claim", direction: "purchase", principalId,
+    header: { entityId: US, partyId: ANN, documentDate: "2026-12-18", ...header }, lines,
+  });
+  return { ...w, service, cmd, must, claim, itemOf, pay, correct };
 }
 
 function saved(r: DocumentResult): Extract<DocumentResult, { status: "saved" }> {
@@ -376,6 +388,160 @@ describe("closed periods (CLS-1)", () => {
     expect(codes(await w.service.approve(dec.documentId, 1, CONTROLLER))).toEqual(["PERIOD_CLOSED"]);
     expect(w.store.allJournals()).toHaveLength(0);
     expect(await w.docs.loadDocument(dec.documentId)).toMatchObject({ status: "draft", number: undefined });
+  });
+});
+
+describe("a control line carries its item's party, on every control account (B1, invariant 10)", () => {
+  /** Moves 10.00 of an item straight through the engine, with whatever party the caller puts on the line. */
+  const raw = (key: string, principalId: string, accountId: string, itemId: string, partyId: string | undefined, amount = 1000n): PostingRequest => ({
+    mode: "post", key, principalId, source: { type: "payment" }, module: accountId === A.receivables ? "receivables" : "payables",
+    journals: [{ entityId: US, effectiveDate: "2026-12-22", lines: [
+      { accountId, amount, partyId, subledgerRecordId: itemId },
+      { accountId: A.cash, amount: -amount },
+    ] }],
+  });
+
+  it("refuses Ann's payment of her own claim when the line leaves her off or names Bob, and anyone's line like that", async () => {
+    const w = await claims();
+    const d = saved(await w.claim([TAXI]));
+    saved(await w.service.approve(d.documentId, 1, CONTROLLER));
+    const item = await w.itemOf(d.documentId);
+    expect(codes(await w.engine.submit(raw("bare", ANN_LOGIN, CLAIMS, item, undefined)))).toEqual(["SUBLEDGER_MISMATCH", "SELF_APPROVAL"]);
+    expect(codes(await w.engine.submit(raw("bob", ANN_LOGIN, CLAIMS, item, BOB)))).toEqual(["SUBLEDGER_MISMATCH", "SELF_APPROVAL"]);
+    // An agent's proposal that names Bob: Ann can't release it, and nobody can, since its line doesn't carry the item's party.
+    const p = await w.engine.submit(raw("agent", BOT, CLAIMS, item, BOB));
+    if (p.status !== "proposed") throw new Error(show(p));
+    expect(codes(await w.engine.approve(p.proposalId, ANN_LOGIN)).sort()).toEqual(["SELF_APPROVAL", "SUBLEDGER_MISMATCH"]);
+    expect(codes(await w.engine.approve(p.proposalId, CONTROLLER))).toEqual(["SUBLEDGER_MISMATCH"]);
+    expect((await w.service.settlementState(d.documentId))!.state).toBe("unpaid");
+    tiesOut(w);
+  });
+
+  it("refuses a receivable or payable line that names another party's item, or no party, while the services' own postings go through", async () => {
+    const w = await claims();
+    const inv = saved(await w.draft("invoice", "sales", { lines: [{ itemId: CONSULT, quantity: "1" }] }));
+    saved(await w.service.approve(inv.documentId, 1, MICHAEL));
+    const bill = saved(await w.draft("invoice", "purchase"));
+    saved(await w.service.approve(bill.documentId, 1, MICHAEL));
+    const invItem = await w.itemOf(inv.documentId), billItem = await w.itemOf(bill.documentId);
+    // Acme's invoice received as if from Northwind; PaperCo's bill paid with no party.
+    expect(codes(await w.engine.submit(raw("ar", MICHAEL, A.receivables, invItem, BOTH, -1000n)))).toEqual(["SUBLEDGER_MISMATCH"]);
+    expect(codes(await w.engine.submit(raw("ap", MICHAEL, AP, billItem, undefined)))).toEqual(["SUBLEDGER_MISMATCH"]);
+    posted(await w.payments.record({
+      key: "acme", principalId: MICHAEL, entityId: US, partyId: ACME, role: "customer", direction: "in", date: "2026-12-22", currency: "USD", amount: "125.00",
+      via: { accountId: A.cash }, applications: [{ itemId: invItem, amount: "125.00" }],
+    }));
+    posted(await w.payments.record({
+      key: "paperco", principalId: MICHAEL, entityId: US, partyId: PAPERCO, role: "supplier", direction: "out", date: "2026-12-22", currency: "USD", amount: "375.00",
+      via: { accountId: A.cash }, applications: [{ itemId: billItem, amount: "375.00" }],
+    }));
+    expect([(await w.service.settlementState(inv.documentId))!.state, (await w.service.settlementState(bill.documentId))!.state]).toEqual(["paid", "paid"]);
+    expect(checkInvariants(w.store)).toEqual([]);
+  });
+});
+
+describe("nothing an employee does reaches their own claim (CTL-4)", () => {
+  it("refuses Ann's correction of her own claim, even a receipt or a due date that posts nothing (B2)", async () => {
+    const w = await claims();
+    const d = saved(await w.claim([TAXI]));
+    saved(await w.service.approve(d.documentId, 1, CONTROLLER));
+    expect(codes(await w.correct(d.documentId, 1, [{ ...TAXI, receipt: "att-some-other-receipt" }], ANN_LOGIN))).toEqual(["SELF_APPROVAL"]);
+    expect(codes(await w.correct(d.documentId, 1, [TAXI], ANN_LOGIN, { dueDate: "2026-12-18" }))).toEqual(["SELF_APPROVAL"]);
+    const item = await w.itemOf(d.documentId);
+    expect((await w.docs.dueDatesFor(item)).map((x) => x.dueDate)).toEqual(["2027-01-01"]);
+    // The controller's correction goes through.
+    const c = saved(await w.correct(d.documentId, 1, [{ ...TAXI, receipt: "att-taxi-0413-v2" }]));
+    expect([c.version, c.current.lines[0]!.receipt, c.current.savedBy]).toEqual([2, "att-taxi-0413-v2", CONTROLLER]);
+  });
+
+  it("counts a login Ann owns as Ann: her script can't approve or pay her claim (S1)", async () => {
+    const w = await claims();
+    await w.must({ type: "principal.create", principal: { id: "p-ann-api", kind: "api_client", name: "Ann's script", ownerPrincipalId: ANN_LOGIN, roles: [] } });
+    const d = saved(await w.claim([TAXI]));
+    expect(codes(await w.service.approve(d.documentId, 1, "p-ann-api"))).toEqual(["SELF_APPROVAL"]);
+    saved(await w.service.approve(d.documentId, 1, CONTROLLER));
+    expect(codes(await w.pay("api-pay", "23.45", await w.itemOf(d.documentId), { principalId: "p-ann-api" }))).toEqual(["SELF_APPROVAL"]);
+    expect((await w.service.settlementState(d.documentId))!.state).toBe("unpaid");
+  });
+
+  it("won't let Ann release the payment of her own paid claim, which would leave it open to be paid again (S2)", async () => {
+    const w = await claims();
+    const d = saved(await w.claim([TAXI]));
+    saved(await w.service.approve(d.documentId, 1, CONTROLLER));
+    const paid = posted(await w.pay("pay", "23.45", await w.itemOf(d.documentId)));
+    const release = (key: string, principalId: string) => w.payments.release({ key, principalId, settlementId: paid.settlementIds[0]!, date: "2026-12-23" });
+    expect(codes(await release("own", ANN_LOGIN))).toEqual(["SELF_APPROVAL"]);
+    expect((await w.service.settlementState(d.documentId))!.state).toBe("paid");
+    posted(await release("other", MICHAEL));
+    expect((await w.service.settlementState(d.documentId))!.state).toBe("unpaid");
+    tiesOut(w);
+  });
+
+  it("pays an employee's advance on their claims account, never on supplier advances, and applies it to a claim later (S4)", async () => {
+    const w = await claims();
+    const advance = (key: string, extra: Partial<MoneyRequest> = {}) => w.payments.record({
+      key, principalId: MICHAEL, entityId: US, partyId: ANN, role: "employee", direction: "out", date: "2026-12-05", currency: "USD", amount: "100.00",
+      via: { accountId: A.cash }, ...extra,
+    });
+    expect(codes(await advance("via-advances", { depositAccountId: ADVANCES }))).toEqual(["ACCOUNT_NOT_ALLOWED"]);
+    expect(codes(await advance("own", { principalId: ANN_LOGIN }))).toEqual(["SELF_APPROVAL"]);
+    const paid = posted(await advance("advance"));
+    const d = saved(await w.claim([TAXI]));
+    saved(await w.service.approve(d.documentId, 1, CONTROLLER));
+    posted(await w.payments.apply({ key: "apply", principalId: MICHAEL, targetItemId: await w.itemOf(d.documentId), sourceItemId: paid.itemIds[0]!, amount: "23.45", date: "2026-12-22" }));
+    expect((await w.service.settlementState(d.documentId))!.state).toBe("paid");
+    // 76.55 of the advance stays with Ann, for her next claim.
+    expect(w.store.itemBalance(paid.itemIds[0]!).tx).toBe(7655n);
+    tiesOut(w);
+  });
+
+  it("approves nothing for an employee whose sign-in nobody has recorded, until someone does (decision 1)", async () => {
+    const w = await claims();
+    await w.must({ type: "party.create", party: { id: "party-cy", name: "Cy Park", roles: [{ role: "employee", controlAccountId: CLAIMS, termsDays: 14 }] } });
+    const d = saved(await w.claim([TAXI], { partyId: "party-cy" }));
+    const r = await w.service.approve(d.documentId, 1, CONTROLLER);
+    expect(r.status === "refused" && r.errors.map((e) => [e.code, e.message])).toEqual([[
+      "EMPLOYEE_SIGN_IN_UNKNOWN", "Cy Park's employee role doesn't say whether they sign in; record their login, or that they have none, before anything of theirs posts",
+    ]]);
+    await w.must({ type: "party.update", partyId: "party-cy", changes: { roles: [{ role: "employee", controlAccountId: CLAIMS, termsDays: 14, noSignIn: true }] } });
+    expect(saved(await w.service.approve(d.documentId, 1, CONTROLLER)).record.number).toBe("EXP-000001");
+  });
+});
+
+describe("mileage, once more (S6, N1, N2)", () => {
+  it("approves a trip only once it has happened, so a rate not yet in force has priced nothing posted", async () => {
+    const w = await claims();
+    const ahead: DraftLineInput = { ...DRIVE, mileage: { unit: "mi", tripDate: "2027-01-04" } };
+    // A draft may plan a trip ahead.
+    const d = saved(await w.claim([ahead]));
+    const r = await w.service.approve(d.documentId, 1, CONTROLLER);
+    expect(r.status === "refused" && r.errors.map((e) => [e.code, e.line])).toEqual([["MILEAGE_TRIP_AHEAD", 1]]);
+    const ok = saved(await w.claim([DRIVE]));
+    saved(await w.service.approve(ok.documentId, 1, CONTROLLER));
+    expect(codes(await w.correct(ok.documentId, 1, [ahead]))).toEqual(["MILEAGE_TRIP_AHEAD"]);
+  });
+
+  it("reposts a distance that changes though the amount doesn't: 10.01 km to 10.02 km at 15 yen is 150 yen both ways (N1)", async () => {
+    const w = await claims();
+    await w.must({ type: "mileageRate.add", rate: { entityId: US, unit: "km", currency: "JPY", rate: "15", from: "2026-01-01" } });
+    const trip = (quantity: string): DraftLineInput => ({ accountId: MILEAGE, description: "Hire car", quantity, mileage: { unit: "km", tripDate: "2026-12-10" } });
+    const d = saved(await w.claim([trip("10.01")], { currency: "JPY" }));
+    saved(await w.service.approve(d.documentId, 1, CONTROLLER));
+    const c = saved(await w.correct(d.documentId, 1, [trip("10.02")], CONTROLLER, { currency: "JPY" }));
+    expect([d.current.lines[0]!.amount, c.current.lines[0]!.amount]).toEqual([150n, 150n]);
+    expect(w.store.allJournals().map((j) => j.type)).toEqual(["standard", "reversal", "standard"]);
+    expect(w.store.journal(c.record.journalIds[0]!)!.lines.map((l) => [l.accountId, l.txAmount, l.quantity ?? null])).toEqual([[CLAIMS, -150n, null], [MILEAGE, 150n, 1002n]]);
+  });
+
+  it("tells a submitted claim priced before a rate change to go back to draft first (N2)", async () => {
+    const w = await claims();
+    const d = saved(await w.claim([{ ...DRIVE, mileage: { unit: "mi", tripDate: "2026-12-20" } }]));
+    saved(await w.service.submit(d.documentId, 1));
+    await w.must({ type: "mileageRate.add", rate: { entityId: US, unit: "mi", currency: "USD", rate: "0.72", from: "2026-12-16" } });
+    const r = await w.service.approve(d.documentId, 1, CONTROLLER);
+    expect(r.status === "refused" && r.errors.map((e) => e.message)).toEqual([
+      "The mileage rate on 2026-12-20 is now 0.72 USD per mi, not the 0.7 this claim was priced at; withdraw it to draft and save it again to use it",
+    ]);
   });
 });
 

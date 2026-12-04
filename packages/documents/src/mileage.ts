@@ -7,10 +7,15 @@
 // A draft follows the rate table: it is priced when saved, and approval
 // refuses it if the rate in force has changed since. A posted claim keeps the
 // rate it was approved with, and so does a correction of it for the same trip
-// date and unit, so adding a rate never changes a claim.
+// date and unit, so adding a rate never changes a claim. A trip is approved
+// only once it has happened, so a rate not yet in force has priced nothing
+// posted, and can be replaced or withdrawn.
 
-import { normalizeDecimal, parseDecimal, pow10, withinAmountCap, type Id, type IsoDate, type LedgerSetup, type MileageRate, type MileageUnit } from "@flexy/ledger";
-import type { DocumentError, DocumentLine, DocumentVersion, DraftLineInput } from "./model";
+import {
+  normalizeDecimal, parseDecimal, pow10, standingMileageRates, withinAmountCap,
+  type Id, type IsoDate, type LedgerSetup, type MileageRate, type MileageUnit,
+} from "@flexy/ledger";
+import type { DocumentError, DocumentLine, DocumentStatus, DocumentVersion, DraftLineInput } from "./model";
 
 /** The decimals a distance may have. A mileage line posts its distance at this scale, so the balance cache adds like to like (REP-4). */
 export const DISTANCE_SCALE = 2;
@@ -18,10 +23,10 @@ export const DISTANCE_SCALE = 2;
 const UNITS: readonly MileageUnit[] = ["mi", "km"];
 const RECEIPT_MAX = 500;
 
-/** The entity's rate for a unit and currency in force on a date: the latest dated on or before it. */
+/** The entity's rate for a unit and currency in force on a date: the latest standing rate dated on or before it. */
 export function mileageRateOn(s: LedgerSetup, entityId: Id, unit: MileageUnit, currency: string, date: IsoDate): MileageRate | undefined {
   let found: MileageRate | undefined;
-  for (const r of s.mileageRates(entityId)) if (r.unit === unit && r.currency === currency && r.from <= date) found = r;
+  for (const r of standingMileageRates(s.mileageRates(entityId))) if (r.unit === unit && r.currency === currency && r.from <= date) found = r;
   return found;
 }
 
@@ -72,11 +77,25 @@ export function postedDistance(l: DocumentLine): { value: bigint; scale: number;
 }
 
 /**
+ * A trip is approved once it has happened (DOC-15): no mileage line posts
+ * with a trip date after `today`, on approval or in a correction. So a rate
+ * not yet in force has priced nothing posted.
+ */
+export function tripsAhead(lines: readonly DocumentLine[], today: IsoDate): DocumentError[] {
+  return lines.flatMap((l) => (l.mileage && l.mileage.tripDate > today ? [{
+    code: "MILEAGE_TRIP_AHEAD", line: l.lineNo, field: "mileage.tripDate",
+    message: `The trip on ${l.mileage.tripDate} hasn't happened yet; approve the claim on or after that day`,
+  }] : []));
+}
+
+/**
  * At approval, every mileage line must be priced at the rate in force now on
  * its trip date (DOC-15): a rate added since the draft was saved means saving
- * it again, so the approver approves the amount that will post.
+ * it again, so the approver approves the amount that will post. A submitted
+ * claim goes back to draft first.
  */
-export function staleMileage(s: LedgerSetup, entityId: Id, v: DocumentVersion): DocumentError[] {
+export function staleMileage(s: LedgerSetup, entityId: Id, v: DocumentVersion, status: DocumentStatus): DocumentError[] {
+  const again = status === "submitted" ? "withdraw it to draft and save it again to use it" : "save it again to use it";
   const errors: DocumentError[] = [];
   for (const l of v.lines) {
     if (!l.mileage) continue;
@@ -84,10 +103,10 @@ export function staleMileage(s: LedgerSetup, entityId: Id, v: DocumentVersion): 
     const now = mileageRateOn(s, entityId, unit, v.header.currency, tripDate);
     if (!now) {
       errors.push({ code: "MILEAGE_RATE_MISSING", message: `No mileage rate per ${unit} in ${v.header.currency} is in force on ${tripDate}`, line: l.lineNo, field: "mileage" });
-    } else if (normalizeDecimal(now.rate) !== normalizeDecimal(l.unitPrice)) {
+    } else if (normalizeDecimal(now.rate!) !== normalizeDecimal(l.unitPrice)) {
       errors.push({
         code: "MILEAGE_RATE_CHANGED", line: l.lineNo, field: "mileage",
-        message: `The mileage rate on ${tripDate} is now ${now.rate} ${v.header.currency} per ${unit}, not the ${l.unitPrice} this claim was priced at; save it again to use it`,
+        message: `The mileage rate on ${tripDate} is now ${now.rate} ${v.header.currency} per ${unit}, not the ${l.unitPrice} this claim was priced at; ${again}`,
       });
     }
   }

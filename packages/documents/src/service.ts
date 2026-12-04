@@ -19,7 +19,7 @@ import { activeSettlements, firstOpenDay, releaseAll } from "./release";
 import { canonicalDecimal, formatMinor, toMinor } from "./payments";
 import { derivedUuid } from "./ids";
 import { resolveAddresses, type PriorVersion } from "./addresses";
-import { isReceiptReference, priceMileage, staleMileage } from "./mileage";
+import { isReceiptReference, priceMileage, staleMileage, tripsAhead } from "./mileage";
 
 export { derivedUuid };
 
@@ -182,9 +182,9 @@ export class DocumentService {
     const s = await this.store.setup();
     const type = DOCUMENT_TYPES[r.kind][r.direction]!;
 
-    // A mileage line is approved at the rate in force now on its trip date (DOC-15).
-    const stale = staleMileage(s, r.entityId, v);
-    if (stale.length) return { status: "refused", errors: stale };
+    // A mileage line is approved once its trip has happened, at the rate in force now on its trip date (DOC-15).
+    const mileage = [...tripsAhead(v.lines, this.now().slice(0, 10)), ...staleMileage(s, r.entityId, v, r.status)];
+    if (mileage.length) return { status: "refused", errors: mileage };
     const plan = postingPlan(s, r, v);
     if ("errors" in plan) return { status: "refused", errors: plan.errors };
 

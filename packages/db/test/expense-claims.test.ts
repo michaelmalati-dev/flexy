@@ -5,7 +5,7 @@
 
 import { randomUUID } from "node:crypto";
 import { afterAll, describe, expect, it } from "vitest";
-import { checkInvariants, verifyAuditChains, type CommandResult, type PostingResult, type SetupCommand } from "@flexy/ledger";
+import { CommandEngine, checkInvariants, standingMileageRates, verifyAuditChains, type CommandResult, type PostingResult, type SetupCommand } from "@flexy/ledger";
 import { DocumentService, PaymentService, type DocumentResult, type DraftLineInput, type MoneyRequest, type MoneyResult } from "@flexy/documents";
 import { PgDocumentStore, type SqlPool } from "../src";
 import { DATABASE_URL, newOrg, scratchDatabase, type Org } from "./support";
@@ -25,14 +25,18 @@ function show(x: unknown): string {
   return JSON.stringify(x, (_, v) => (typeof v === "bigint" ? String(v) : v));
 }
 
-/** The memory tests' claims setup, with IDs of its own: Ann signs in and holds the approval role. */
+/** The claims' clock: rates are dated against it, and a trip can't be approved before it happens. */
+const NOW = "2026-12-31T20:00:00.000Z";
+
+/** The memory tests' claims setup, with IDs of its own: Ann signs in and holds the approval role; Bob has no login. */
 async function claims(o: Org, pool: SqlPool) {
   const c = {
     claims: randomUUID(), lodging: randomUUID(), fares: randomUUID(), mileage: randomUUID(), vatIn: randomUUID(),
     ann: randomUUID(), bob: randomUUID(), annLogin: randomUUID(),
   };
   let n = 0;
-  const run = (command: SetupCommand) => o.commands.execute({ key: `claims-${n++}`, principalId: o.ids.michael!, command });
+  const commands = new CommandEngine(o.store, { now: () => NOW });
+  const run = (command: SetupCommand, principalId = o.ids.michael!) => commands.execute({ key: `claims-${n++}`, principalId, command });
   const must = async (command: SetupCommand) => {
     const r = await run(command);
     if (r.status !== "done") throw new Error(`${command.type}: ${show(r)}`);
@@ -46,14 +50,14 @@ async function claims(o: Org, pool: SqlPool) {
   await account(c.mileage, "6410", "Mileage");
   await account(c.vatIn, "1500", "VAT recoverable", "asset");
   await must({ type: "party.create", party: { id: c.ann, name: "Ann Lee", roles: [{ role: "employee", controlAccountId: c.claims, termsDays: 14, principalId: c.annLogin }] } });
-  await must({ type: "party.create", party: { id: c.bob, name: "Bob Ray", roles: [{ role: "employee", controlAccountId: c.claims, termsDays: 14 }] } });
+  await must({ type: "party.create", party: { id: c.bob, name: "Bob Ray", roles: [{ role: "employee", controlAccountId: c.claims, termsDays: 14, noSignIn: true }] } });
   await must({ type: "taxCode.create", code: "VAT20", name: "VAT 20%", kind: "taxable", components: [
     { id: "vat", name: "VAT", authority: "HMRC", accountId: c.vatIn, rates: [{ from: "2020-01-01", rate: "0.20" }] }] });
   await must({ type: "mileageRate.add", rate: { entityId: o.ids.us!, unit: "mi", currency: "USD", rate: "0.655", from: "2026-01-01" } });
   await must({ type: "mileageRate.add", rate: { entityId: o.ids.us!, unit: "mi", currency: "USD", rate: "0.70", from: "2026-12-15" } });
 
   const docs = new PgDocumentStore(pool, o.orgId);
-  const service = new DocumentService(docs, o.engine, { now: () => "2026-12-18T20:00:00.000Z" });
+  const service = new DocumentService(docs, o.engine, { now: () => NOW });
   const payments = new PaymentService(docs, o.engine);
   const lines: DraftLineInput[] = [
     { accountId: c.lodging, description: "Hotel, two nights", quantity: "2", unitPrice: "119.99", taxCode: "VAT20", receipt: "att-hotel-0412" },
@@ -91,22 +95,43 @@ if (!DATABASE_URL) {
       const c = await claims(o, db.pool);
       const s = await o.store.setup();
       expect(s.mileageRates(o.ids.us!)).toEqual([
-        { entityId: o.ids.us!, unit: "mi", currency: "USD", rate: "0.655", from: "2026-01-01" },
-        { entityId: o.ids.us!, unit: "mi", currency: "USD", rate: "0.7", from: "2026-12-15" },
+        { entityId: o.ids.us!, unit: "mi", currency: "USD", rate: "0.655", from: "2026-01-01", revision: 1 },
+        { entityId: o.ids.us!, unit: "mi", currency: "USD", rate: "0.7", from: "2026-12-15", revision: 1 },
       ]);
       expect(s.mileageRates(o.ids.uk!)).toEqual([]);
       expect(s.party(c.ann)!.roles).toEqual([{ role: "employee", controlAccountId: c.claims, termsDays: 14, principalId: c.annLogin }]);
-      expect(s.party(c.bob)!.roles[0]!.principalId).toBeUndefined();
-      // Never edited: a change is a rate from a later date.
+      expect(s.party(c.bob)!.roles).toEqual([{ role: "employee", controlAccountId: c.claims, termsDays: 14, noSignIn: true }]);
+      // A rate in force is never changed: a change is a rate from a later date.
       expect(codes(await c.run({ type: "mileageRate.add", rate: { entityId: o.ids.us!, unit: "mi", currency: "USD", rate: "0.66", from: "2026-06-01" } }))).toEqual(["MILEAGE_RATE_DATE"]);
+      // One not yet in force is replaced, or withdrawn, with a reason, as a new revision.
+      const add = (rate: string, from: string, reason?: string): SetupCommand => ({ type: "mileageRate.add", rate: { entityId: o.ids.us!, unit: "mi", currency: "USD", rate, from }, reason });
+      await c.must(add("0.70", "2072-01-01"));
+      await c.must(add("0.70", "2027-01-01"));
+      await c.must(add("0.725", "2027-01-01", "Typed 0.70 for 0.725"));
+      await c.must({ type: "mileageRate.withdraw", entityId: o.ids.us!, unit: "mi", currency: "USD", from: "2072-01-01", reason: "Typed 2072 for 2027" });
+      const after = await o.store.setup();
+      // Every revision reads back with its reason, as the commands wrote it; the latest on each date stands.
+      expect(after.mileageRates(o.ids.us!).map((r) => [r.from, r.revision, r.rate ?? null, r.reason ?? null])).toEqual([
+        ["2026-01-01", 1, "0.655", null], ["2026-12-15", 1, "0.7", null], ["2027-01-01", 1, "0.7", null],
+        ["2027-01-01", 2, "0.725", "Typed 0.70 for 0.725"], ["2072-01-01", 1, "0.7", null], ["2072-01-01", 2, null, "Typed 2072 for 2027"],
+      ]);
+      expect(standingMileageRates(after.mileageRates(o.ids.us!)).map((r) => [r.from, r.rate])).toEqual([["2026-01-01", "0.655"], ["2026-12-15", "0.7"], ["2027-01-01", "0.725"]]);
       const audit = await o.store.loadAuditEntries();
-      expect(audit.filter((e) => e.command === "mileageRate.add").map((e) => e.newValue)).toEqual([
-        { entityId: o.ids.us!, unit: "mi", currency: "USD", rate: "0.655", from: "2026-01-01" },
-        { entityId: o.ids.us!, unit: "mi", currency: "USD", rate: "0.7", from: "2026-12-15" },
+      expect(audit.filter((e) => e.command === "mileageRate.add").map((e) => e.newValue).slice(0, 2)).toEqual([
+        { entityId: o.ids.us!, unit: "mi", currency: "USD", rate: "0.655", from: "2026-01-01", revision: 1 },
+        { entityId: o.ids.us!, unit: "mi", currency: "USD", rate: "0.7", from: "2026-12-15", revision: 1 },
       ]);
       expect(verifyAuditChains(audit).ok).toBe(true);
-      const { rows } = await db.owner.query("select rate::text, valid_from::text from mileage_rate where org_id = $1 order by valid_from", [o.orgId]);
-      expect(rows).toEqual([{ rate: "0.655000000000", valid_from: "2026-01-01" }, { rate: "0.700000000000", valid_from: "2026-12-15" }]);
+      const { rows } = await db.owner.query(
+        "select valid_from::text, revision, rate::text, reason from mileage_rate where org_id = $1 order by valid_from, revision", [o.orgId]);
+      expect(rows).toEqual([
+        { valid_from: "2026-01-01", revision: 1, rate: "0.655000000000", reason: null },
+        { valid_from: "2026-12-15", revision: 1, rate: "0.700000000000", reason: null },
+        { valid_from: "2027-01-01", revision: 1, rate: "0.700000000000", reason: null },
+        { valid_from: "2027-01-01", revision: 2, rate: "0.725000000000", reason: "Typed 0.70 for 0.725" },
+        { valid_from: "2072-01-01", revision: 1, rate: "0.700000000000", reason: null },
+        { valid_from: "2072-01-01", revision: 2, rate: null, reason: "Typed 2072 for 2027" },
+      ]);
     });
 
     it("posts a claim to the cent, with its receipts and distance, and refuses its own employee's approval", async () => {
@@ -164,6 +189,33 @@ if (!DATABASE_URL) {
         `select coalesce(sum(quantity), 0)::text as miles, coalesce(sum(functional_amount), 0)::text as amount
            from journal_line where org_id = $1 and account_id = $2`, [o.orgId, c.mileage]);
       expect(rows).toEqual([{ miles: "12340", amount: "8083" }]);
+      await c.tiesOut();
+    });
+
+    it("refuses a line that leaves off its item's party, Ann's own correction of her claim, and her release of its payment (B1, B2, S2)", async () => {
+      const o = await newOrg(db.pool);
+      const c = await claims(o, db.pool);
+      const d = saved(await c.claim(c.lines.slice(1, 2)));
+      saved(await c.service.approve(d.documentId, 1, o.ids.controller!));
+      const item = await c.itemOf(d.documentId);
+      // Ann pays her own claim with a line that names her item and no party.
+      const bare = await o.engine.submit({ mode: "post", key: "bare", principalId: c.annLogin, source: { type: "payment" }, module: "payables", journals: [{
+        entityId: o.ids.us!, effectiveDate: "2026-12-22", lines: [
+          { accountId: c.claims, amount: 2345n, subledgerRecordId: item }, { accountId: o.ids.cash!, amount: -2345n }] }] });
+      expect(codes(bare)).toEqual(["SUBLEDGER_MISMATCH", "SELF_APPROVAL"]);
+      // A new receipt posts nothing, and it is still hers to leave alone.
+      const correct = (principalId: string, receipt: string) => c.service.correct({
+        documentId: d.documentId, expectedVersion: 1, kind: "expense_claim", direction: "purchase", principalId,
+        header: { entityId: o.ids.us!, partyId: c.ann, documentDate: "2026-12-18" }, lines: [{ ...c.lines[1]!, receipt }],
+      });
+      expect(codes(await correct(c.annLogin, "att-some-other-receipt"))).toEqual(["SELF_APPROVAL"]);
+      expect(saved(await correct(o.ids.controller!, "att-taxi-0413-v2")).current.lines[0]!.receipt).toBe("att-taxi-0413-v2");
+      const paid = posted(await c.pay("pay", "23.45", item));
+      const release = (key: string, principalId: string) => c.payments.release({ key, principalId, settlementId: paid.settlementIds[0]!, date: "2026-12-23" });
+      expect(codes(await release("own", c.annLogin))).toEqual(["SELF_APPROVAL"]);
+      expect((await c.service.settlementState(d.documentId))!.state).toBe("paid");
+      posted(await release("other", o.ids.michael!));
+      expect((await c.service.settlementState(d.documentId))!.state).toBe("unpaid");
       await c.tiesOut();
     });
 

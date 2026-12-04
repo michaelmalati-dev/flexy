@@ -659,10 +659,12 @@ export async function loadSetup(c: SqlClient, orgId: Id): Promise<InMemoryLedger
       rate: normalizeDecimal(str(r.rate)), source: str(r.source),
     });
   }
-  // The setup snapshot lists them per entity, oldest first (DOC-15).
-  for (const r of await q("select entity_id, unit, currency, rate::text, valid_from::text from mileage_rate where org_id = $1 order by valid_from")) {
+  // Every revision, oldest first: the latest on a date stands, and one with no rate withdraws it (DOC-15).
+  for (const r of await q(`select entity_id, unit, currency, rate::text, valid_from::text, revision, reason
+                             from mileage_rate where org_id = $1 order by valid_from, revision`)) {
     s.addMileageRate({
-      entityId: str(r.entity_id), unit: r.unit as never, currency: str(r.currency), rate: normalizeDecimal(str(r.rate)), from: str(r.valid_from),
+      entityId: str(r.entity_id), unit: r.unit as never, currency: str(r.currency), from: str(r.valid_from), revision: Number(r.revision),
+      ...(r.rate === null ? {} : { rate: normalizeDecimal(str(r.rate)) }), ...(r.reason === null ? {} : { reason: str(r.reason) }),
     });
   }
   for (const r of await q("select code, name, kind, components::text as components, version from tax_code where org_id = $1")) {
@@ -673,13 +675,14 @@ export async function loadSetup(c: SqlClient, orgId: Id): Promise<InMemoryLedger
   }
   const roles = new Map<string, PartyRole[]>();
   for (const r of await q(`select party_id, role, control_account_id, terms_days, currency, default_account_id, default_tax_code,
-                                  default_dimensions, principal_id from party_role where org_id = $1 order by role`)) {
+                                  default_dimensions, principal_id, no_sign_in from party_role where org_id = $1 order by role`)) {
     const list = roles.get(str(r.party_id)) ?? [];
     const dims = r.default_dimensions as Record<string, string>;
     list.push({
       role: r.role as PartyRole["role"], controlAccountId: str(r.control_account_id), termsDays: Number(r.terms_days),
       currency: opt(r.currency), defaultAccountId: opt(r.default_account_id), defaultTaxCode: opt(r.default_tax_code),
       defaultDimensions: Object.keys(dims).length ? dims : undefined, principalId: opt(r.principal_id),
+      ...(r.no_sign_in === true ? { noSignIn: true } : {}),
     });
     roles.set(str(r.party_id), list);
   }
@@ -1058,10 +1061,10 @@ export async function savePartyRoles(c: SqlClient, orgId: Id, p: { id: Id; roles
   for (const r of p.roles) {
     await c.query(
       `insert into party_role (party_id, org_id, role, control_account_id, terms_days, currency, default_account_id,
-                               default_tax_code, default_dimensions, principal_id)
-       values ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10)`,
+                               default_tax_code, default_dimensions, principal_id, no_sign_in)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11)`,
       [p.id, orgId, r.role, r.controlAccountId, r.termsDays, r.currency ?? null, r.defaultAccountId ?? null,
-       r.defaultTaxCode ?? null, JSON.stringify(r.defaultDimensions ?? {}), r.principalId ?? null]);
+       r.defaultTaxCode ?? null, JSON.stringify(r.defaultDimensions ?? {}), r.principalId ?? null, r.noSignIn === true]);
   }
 }
 
@@ -1141,8 +1144,10 @@ async function applySetup(c: SqlClient, orgId: Id, change: SetupChange): Promise
       return;
     case "mileageRate":
       await c.query(
-        "insert into mileage_rate (org_id, entity_id, unit, currency, rate, valid_from) values ($1, $2, $3, $4, $5, $6)",
-        [orgId, change.rate.entityId, change.rate.unit, change.rate.currency, change.rate.rate, change.rate.from]);
+        `insert into mileage_rate (org_id, entity_id, unit, currency, valid_from, revision, rate, reason)
+         values ($1, $2, $3, $4, $5, $6, $7, $8)`,
+        [orgId, change.rate.entityId, change.rate.unit, change.rate.currency, change.rate.from, change.rate.revision,
+         change.rate.rate ?? null, change.rate.reason ?? null]);
       return;
     case "taxCode": {
       const t = change.taxCode;

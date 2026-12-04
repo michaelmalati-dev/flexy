@@ -47,7 +47,8 @@ export async function world() {
     { role: "customer", controlAccountId: A.receivables, termsDays: 10 },
     { role: "supplier", controlAccountId: AP, termsDays: 45 },
   ] } });
-  await must({ type: "party.create", party: { id: ANN, name: "Ann Lee", roles: [{ role: "employee", controlAccountId: CLAIMS, termsDays: 0 }] } });
+  // An employee says whether they sign in before anything of theirs posts; this Ann has no login.
+  await must({ type: "party.create", party: { id: ANN, name: "Ann Lee", roles: [{ role: "employee", controlAccountId: CLAIMS, termsDays: 0, noSignIn: true }] } });
   await must({ type: "item.create", item: { id: CONSULT, code: "CONSULT", name: "Consulting hour", unit: "hour", salePrice: "125.00", currency: "USD", incomeAccountId: A.software, salesTaxCode: "OUT_OF_SCOPE", tracked: false } });
   await must({ type: "item.create", item: { id: WIDGET, code: "WIDGET", name: "Widget", unit: "each", salePrice: "0.125", purchasePrice: "0.08", currency: "USD", incomeAccountId: A.software, expenseAccountId: A.supplies, tracked: true } });
 

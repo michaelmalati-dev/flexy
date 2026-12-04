@@ -42,7 +42,7 @@ export interface LedgerSetup {
   items(): readonly Item[];
   /** The latest rate on or before the date. */
   rate(from: string, to: string, date: IsoDate): Rate | undefined;
-  /** An entity's mileage rates, oldest first within each unit and currency (DOC-15). */
+  /** Every mileage rate revision recorded for an entity, oldest first (DOC-15); `standingMileageRates` picks those that stand. */
   mileageRates(entityId: Id): readonly MileageRate[];
   taxCodeExists(code: string): boolean;
   /** A tax code with its components and dated rates. */
