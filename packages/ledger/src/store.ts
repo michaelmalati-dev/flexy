@@ -91,7 +91,7 @@ export interface CommitPlan {
   /** Tax entries and returns the commit files or pays, loaded under the locks. */
   taxEntryIds?: readonly Id[] | undefined;
   taxReturnIds?: readonly Id[] | undefined;
-  /** Settlements the commit releases, loaded under the locks. */
+  /** Settlements the commit releases, and the IDs of the ones it adds, loaded under the locks. */
   settlementIds?: readonly Id[] | undefined;
   /** Number sequences the commit may draw from, per locked document's entity. */
   numberKeys?: readonly string[] | undefined;
@@ -176,7 +176,11 @@ export interface LedgerStore {
    * refuse by name: "request key", "journal already reversed", "settlement
    * already released", "settlement", "tax entry already filed", "tax entry
    * already reported", "tax entry", "tax return", "return already paid",
-   * "document version", "document number", "open item", "command key".
+   * "document version", "open item", "command key". These words are the
+   * whole contract. A violation of anything else (a chain sequence number,
+   * a journal hash, a document number) means the store's own promises were
+   * broken, not that the caller sent a duplicate: the store throws that
+   * error as it is, and the engine doesn't turn it into a refusal.
    */
   commit<T>(plan: CommitPlan, work: (tx: CommitTx) => T): Promise<T>;
 }

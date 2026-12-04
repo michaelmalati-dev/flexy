@@ -4,6 +4,7 @@
 
 import { afterAll, describe, expect, it } from "vitest";
 import type { DraftJournal, OpenItem, PostingRequest, PostingResult, SettlementDraft, TaxEntryDraft } from "@flexy/ledger";
+import { UNIQUE_SUBJECTS } from "../src";
 import { DATABASE_URL, newOrg, scratchDatabase, type Org } from "./support";
 
 function codes(r: PostingResult): string[] {
@@ -59,16 +60,51 @@ if (!DATABASE_URL) {
       const id = crypto.randomUUID();
       const settle = (amount: bigint): SettlementDraft => ({ id, entityId: o.ids.us!, type: "cash", debitItemId: d, creditItemId: c, amount, functionalAmount: amount, date: "2026-12-03" });
       expect((await post("pay", [on(c, -10000n), { accountId: o.ids.cash!, amount: 10000n }], { openItems: [item(c)], settlements: [settle(4000n)] })).status).toBe("posted");
-      expect(codes(await post("apply", [], { settlements: [settle(1000n)] }))).toEqual(["SETTLEMENT_INVALID"]);
+      // Seen under the locks, because the new settlement's ID is in the commit plan: the check names the settlement.
+      const again = await post("apply", [], { settlements: [settle(1000n)] });
+      expect(again.status === "refused" && again.errors).toEqual([{ code: "SETTLEMENT_INVALID", message: "That settlement already exists", field: "settlements.0" }]);
       expect((await db.pool.query("select count(*)::int as n from settlement where org_id = $1", [o.orgId])).rows[0]!.n).toBe(1);
+    });
+
+    it("refuses a settlement ID another organization holds through the constraint, with the same code", async () => {
+      const a = await world();
+      const id = crypto.randomUUID();
+      const settle = (w: Awaited<ReturnType<typeof world>>): SettlementDraft => ({ id, entityId: w.o.ids.us!, type: "cash", debitItemId: w.d, creditItemId: w.c, amount: 4000n, functionalAmount: 4000n, date: "2026-12-03" });
+      const pay = (w: Awaited<ReturnType<typeof world>>) => w.post("pay", [w.on(w.c, -10000n), { accountId: w.o.ids.cash!, amount: 10000n }], { openItems: [w.item(w.c)], settlements: [settle(w)] });
+      expect((await pay(a)).status).toBe("posted");
+      // The plan can't see another organization's row; settlement_pkey can.
+      const b = await world();
+      const r = await pay(b);
+      expect(r.status === "refused" && r.errors).toEqual([{ code: "SETTLEMENT_INVALID", message: "That settlement already exists" }]);
+      expect((await b.o.store.reader()).allJournals()).toHaveLength(1);
     });
 
     it("refuses a second open item with the same ID as DUPLICATE_RECORD", async () => {
       const { o, item, on, post, d } = await world();
       const again = await post("inv-2", [on(d, 500n), { accountId: o.ids.software!, amount: -500n }], { openItems: [item(d)] });
-      expect(codes(again)).toEqual(["DUPLICATE_RECORD"]);
-      expect(again.status === "refused" && again.errors[0]!.message).toMatch(/open item/);
+      expect(again.status === "refused" && again.errors).toEqual([{ code: "DUPLICATE_RECORD", message: "That open item already exists" }]);
       expect((await o.store.reader()).allJournals()).toHaveLength(1);
+      // An open item no line names isn't loaded for the commit: open_item_pkey answers, in the same words.
+      const unnamed = await post("inv-3", [{ accountId: o.ids.supplies!, amount: 500n }, { accountId: o.ids.software!, amount: -500n }], { openItems: [item(d)] });
+      expect(unnamed.status === "refused" && unnamed.errors).toEqual([{ code: "DUPLICATE_RECORD", message: "That open item already exists" }]);
+    });
+
+    it("refuses a duplicate met while releasing a proposal by name, and the proposal doesn't answer for it", async () => {
+      const { o, item, on, d } = await world();
+      const dup: PostingRequest = { mode: "propose", key: "inv-2", principalId: o.ids.michael!, source: { type: "money.in" }, openItems: [item(d)],
+        journals: [{ entityId: o.ids.us!, effectiveDate: "2026-12-03", lines: [on(d, 500n), { accountId: o.ids.software!, amount: -500n }] }] };
+      const p = await o.engine.submit(dup);
+      if (p.status !== "proposed") throw new Error(JSON.stringify(codes(p)));
+      const released = await o.engine.approve(p.proposalId, o.ids.controller!);
+      expect(released.status === "refused" && released.errors).toEqual([{ code: "DUPLICATE_RECORD", message: "That open item already exists" }]);
+
+      const entry: TaxEntryDraft = { id: crypto.randomUUID(), entityId: o.ids.us!, taxCode: "OUT_OF_SCOPE", direction: "sales", kind: "out_of_scope", currency: "USD", base: 10000n, tax: 0n, taxDate: "2026-12-03" };
+      expect((await o.engine.submit(req(o, "a", [simple(o)], { taxEntries: [entry] }))).status).toBe("posted");
+      const q = await o.engine.submit(req(o, "c", [simple(o)], { taxEntries: [entry], mode: "propose" }));
+      if (q.status !== "proposed") throw new Error(JSON.stringify(codes(q)));
+      const released2 = await o.engine.approve(q.proposalId, o.ids.controller!);
+      expect(released2.status === "refused" && released2.errors).toEqual([{ code: "DUPLICATE_RECORD", message: "That tax entry already exists" }]);
+      expect((await o.store.reader()).allJournals()).toHaveLength(2);
     });
 
     it("refuses a second tax entry with the same ID as DUPLICATE_RECORD", async () => {
@@ -76,9 +112,26 @@ if (!DATABASE_URL) {
       const entry: TaxEntryDraft = { id: crypto.randomUUID(), entityId: o.ids.us!, taxCode: "OUT_OF_SCOPE", direction: "sales", kind: "out_of_scope", currency: "USD", base: 10000n, tax: 0n, taxDate: "2026-12-03" };
       expect((await o.engine.submit(req(o, "a", [simple(o)], { taxEntries: [entry] }))).status).toBe("posted");
       const again = await o.engine.submit(req(o, "b", [simple(o)], { taxEntries: [entry] }));
-      expect(codes(again)).toEqual(["DUPLICATE_RECORD"]);
-      expect(again.status === "refused" && again.errors[0]!.message).toMatch(/tax entry/);
+      expect(again.status === "refused" && again.errors).toEqual([{ code: "DUPLICATE_RECORD", message: "That tax entry already exists" }]);
       expect((await o.store.reader()).allJournals()).toHaveLength(1);
+    });
+
+    it("every constraint the store names exists in the database", async () => {
+      const { rows } = await db.pool.query("select indexrelid::regclass::text as name from pg_index where indisunique");
+      const names = new Set(rows.map((r) => String(r.name)));
+      expect(Object.keys(UNIQUE_SUBJECTS).filter((n) => !names.has(n))).toEqual([]);
+    });
+
+    it("raises a constraint it has no name for: a chain head moved back is an error, not a duplicate", async () => {
+      const o = await newOrg(db.pool);
+      const first = await o.engine.submit(req(o, "a", [simple(o)]));
+      expect((await o.engine.submit(req(o, "b", [simple(o)]))).status).toBe("posted");
+      if (first.status !== "posted") throw new Error("setup");
+      const j = (await o.store.loadJournal(first.journalIds[0]!))!;
+      // Someone moves the chain head back by one behind the store's back.
+      await db.pool.query("update entity_chain set last_sequence_no = $2, last_hash = $3 where entity_id = $1", [o.ids.us, j.sequenceNo, j.hash]);
+      await expect(o.engine.submit(req(o, "c", [simple(o)]))).rejects.toThrow(/journal_entity_id_sequence_no_key/);
+      expect((await o.store.reader()).allJournals()).toHaveLength(2);
     });
   });
 
@@ -145,6 +198,35 @@ if (!DATABASE_URL) {
       expect(await outcome(o, "k")).toEqual({ postings: 0, proposals: 1, journals: 0 });
       expect(proposed).toMatchObject({ status: "proposed", replay: false });
       expect(posted).toMatchObject({ status: "proposed", replay: true });
+    });
+
+    it("the proposal that won the race is released once, and the key then names that posting", async () => {
+      const o = await newOrg(db.pool);
+      const [proposed] = await race("proposal",
+        () => o.engine.submit(req(o, "k", [simple(o)], { mode: "propose" })),
+        () => o.engine.submit(req(o, "k", [simple(o)])));
+      if (proposed.status !== "proposed") throw new Error("expected proposed");
+      expect(await o.engine.approve(proposed.proposalId, o.ids.controller!)).toMatchObject({ status: "posted", replay: false });
+      expect(await o.engine.submit(req(o, "k", [simple(o)]))).toMatchObject({ status: "posted", replay: true });
+      expect(await o.engine.submit(req(o, "k", [simple(o)], { mode: "propose" }))).toMatchObject({ status: "posted", replay: true });
+      expect(await outcome(o, "k")).toEqual({ postings: 1, proposals: 1, journals: 1 });
+    });
+
+    it("a returned or rejected proposal frees its key, for a new proposal and then for a post", async () => {
+      const o = await newOrg(db.pool);
+      const settle = async (proposalId: string, status: "returned" | "rejected") => {
+        const p = (await o.store.loadProposal(proposalId))!;
+        await o.store.commit({ entityIds: [], keys: [{ keyScope: p.keyScope, key: p.key }], journalIds: [] }, (tx) => tx.saveProposal({ ...p, status }));
+      };
+      const first = await o.engine.submit(req(o, "k", [simple(o)], { mode: "propose" }));
+      if (first.status !== "proposed") throw new Error("expected proposed");
+      await settle(first.proposalId, "returned");
+      expect(codes(await o.engine.approve(first.proposalId, o.ids.controller!))).toEqual(["PROPOSAL_NOT_WAITING"]);
+      const second = await o.engine.submit(req(o, "k", [simple(o, 500n)], { mode: "propose" }));
+      if (second.status !== "proposed") throw new Error(JSON.stringify(codes(second)));
+      await settle(second.proposalId, "rejected");
+      expect(await o.engine.submit(req(o, "k", [simple(o, 700n)]))).toMatchObject({ status: "posted", replay: false });
+      expect(await outcome(o, "k")).toEqual({ postings: 1, proposals: 0, journals: 1 });
     });
 
     it("with other content, the one that arrives second gets IDEMPOTENCY_CONFLICT", async () => {

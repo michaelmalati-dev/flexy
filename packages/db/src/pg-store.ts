@@ -295,7 +295,7 @@ export class PgLedgerStore implements LedgerStore {
         },
         openItem: (id: Id) => openItems.get(id),
         addOpenItem: (item: OpenItem) => {
-          if (openItems.has(item.id)) throw new Error("Unique violation: open item already exists");
+          if (openItems.has(item.id)) throw new Error("Unique violation: open item");
           openItems.set(item.id, item);
           writes.openItems.push(item);
         },
@@ -434,8 +434,12 @@ export class PgLedgerStore implements LedgerStore {
     } catch (e) {
       try { await client.query("rollback"); } catch { broken = true; }
       if (isPgError(e) && e.code === "23505") {
-        const what = (e.constraint && UNIQUE_SUBJECTS[e.constraint]) ?? "record";
-        throw new Error(`Unique violation: ${what} (${e.constraint ?? e.message})`);
+        // A constraint with no name here guards the store's own promises (a chain
+        // sequence number, a journal hash, a document number). That isn't a
+        // duplicate the caller sent: raise it as it is.
+        const what = e.constraint ? UNIQUE_SUBJECTS[e.constraint] : undefined;
+        if (what === undefined) throw e;
+        throw new Error(`Unique violation: ${what}`, { cause: e });
       }
       throw e;
     } finally {
@@ -1151,7 +1155,7 @@ function stripUndefined<T extends object>(o: T): T {
 }
 
 /** What each unique constraint guards, in the words LedgerStore.commit promises. */
-const UNIQUE_SUBJECTS: Readonly<Record<string, string>> = {
+export const UNIQUE_SUBJECTS: Readonly<Record<string, string>> = {
   posting_org_id_key_scope_request_key_key: "request key",
   proposal_live_key: "request key",
   journal_reverses_journal_id_key: "journal already reversed",
@@ -1163,7 +1167,6 @@ const UNIQUE_SUBJECTS: Readonly<Record<string, string>> = {
   tax_entry_pkey: "tax entry",
   tax_return_pkey: "tax return",
   document_version_pkey: "document version",
-  document_org_id_entity_id_kind_direction_number_key: "document number",
   open_item_pkey: "open item",
   audit_log_command_key: "command key",
 };
