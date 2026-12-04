@@ -5,7 +5,7 @@
 import {
   AMOUNT_MAX, hashOf, parseDecimal, pow10, reversalDraft, roundDiv, uuidv7, withinAmountCap,
   type DraftLine, type Id, type LedgerError, type LedgerSetup, type OpenItem, type Party, type PartyRole,
-  type PostingEngine, type PostingRequest, type PostingResult, type TaxEntry, type TaxEntryDraft,
+  type PostingEngine, type PostingRequest, type PostingResult, type Settlement, type SettlementDraft, type TaxEntry, type TaxEntryDraft,
 } from "@flexy/ledger";
 import {
   DOCUMENT_TYPES,
@@ -15,6 +15,7 @@ import {
 import { expectedStateOf, type DocumentStore, type OpenItemBalance } from "./store";
 import { prepareCorrection, type CorrectionKind } from "./corrections";
 import { reversingEntries, taxLines, untaxedReversals } from "./tax";
+import { activeSettlements, firstOpenDay, releaseAll } from "./release";
 import { canonicalDecimal, formatMinor, toMinor } from "./payments";
 import { derivedUuid } from "./ids";
 import { resolveAddresses, type PriorVersion } from "./addresses";
@@ -204,7 +205,7 @@ export class DocumentService {
     return this.reverse(documentId, version, principalId, "draft", "unapprove");
   }
 
-  /** Approved → voided, for good. Reverses the journal and keeps the number. */
+  /** Approved → voided, for good. Reverses the journal, releases any settlements and keeps the number. */
   async void(documentId: Id, version: number, principalId: Id): Promise<DocumentResult> {
     return this.reverse(documentId, version, principalId, "voided", "void");
   }
@@ -274,13 +275,36 @@ export class DocumentService {
       journals.push(reversalDraft(j));
     }
     taxEntries.push(...untaxedReversals(await this.store.taxEntriesFor(r.id), `${r.id}:${r.eventCount}:${event}`));
+    const module = r.kind === "cash" || r.kind === "transfer" ? "bank" : r.direction === "sales" ? "receivables" : "payables";
+    // Void is final, so it releases every settlement still applied, in this commit (DOC-3), by the
+    // same path as a release: the money goes back to its own item as a credit with the party, and
+    // what each settlement posted (a currency difference, tax made due) is reversed. Each release
+    // is dated as its settlement was; a date in a closed period moves to the first open day.
+    let settlements: SettlementDraft[] = [];
+    if (event === "void") {
+      const active = new Map<Id, Settlement>();
+      for (const { item } of await this.store.openItemsFor(documentId)) {
+        for (const st of activeSettlements(await this.store.settlementsFor(item.id))) active.set(st.id, st);
+      }
+      const s = await this.store.setup();
+      const poster = s.principal(principalId);
+      const on = new Map<Id, string>();
+      for (const st of active.values()) {
+        const day = poster && firstOpenDay(s, st.entityId, st.date, module, poster);
+        if (!day) {
+          return refused({ code: "PERIOD_CLOSED", message: `A settlement of this document is dated ${st.date}, and no period from then on is open to release it in` });
+        }
+        on.set(st.id, day);
+      }
+      settlements = await releaseAll(this.store, [...active.values()], (st) => on.get(st.id)!, journals, taxEntries);
+    }
     // A person's unapprove or void returns an AI agent's proposal waiting under the key: the person wins.
     const result = await this.submitEvent(r, {
       mode: "post", key: `doc:${documentId}:${r.eventCount}:${event}`, keyScope: "natural", returnAgentProposal: true, principalId,
       intentHash: eventIntent(event, documentId, version, principalId),
       source: { type: `document.${r.kind}.${r.direction}`, id: documentId, version },
-      module: r.kind === "cash" || r.kind === "transfer" ? "bank" : r.direction === "sales" ? "receivables" : "payables",
-      journals, taxEntries,
+      module, journals, settlements, taxEntries,
+      // The document's own journals come first; the rest undo what its settlements posted.
       documentEvent: { documentId, expect: { status: "approved", version, eventCount: r.eventCount }, status: to },
     });
     return this.afterPosting(documentId, result, (n) => n);
@@ -309,9 +333,7 @@ export class DocumentService {
   /** Whether any item the document opened still has a settlement that hasn't been released. */
   private async hasActiveSettlement(documentId: Id): Promise<boolean> {
     for (const { item } of await this.store.openItemsFor(documentId)) {
-      const all = await this.store.settlementsFor(item.id);
-      const released = new Set(all.flatMap((x) => (x.releasesSettlementId ? [x.releasesSettlementId] : [])));
-      if (all.some((x) => !x.releasesSettlementId && !released.has(x.id))) return true;
+      if (activeSettlements(await this.store.settlementsFor(item.id)).length) return true;
     }
     return false;
   }

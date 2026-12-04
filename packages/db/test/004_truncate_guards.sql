@@ -9,7 +9,7 @@ begin
   foreach t in array array['journal', 'journal_line', 'audit_log', 'open_item', 'settlement', 'tax_entry',
                            'posting', 'tax_return', 'tax_return_entry', 'tax_return_reported', 'document_version', 'proposal',
                            'reopen_request', 'account_code_history', 'dimension_set', 'dimension_set_member',
-                           'journal_text', 'entity_chain', 'audit_chain', 'number_sequence', 'document'] loop
+                           'journal_text', 'entity_chain', 'audit_chain', 'number_sequence', 'document', 'open_item_due_date'] loop
     -- A plain TRUNCATE of a referenced table already fails on its foreign
     -- keys, but TRUNCATE ... CASCADE doesn't, so each table needs its own guard.
     if not exists (select 1 from pg_trigger g join pg_class c on c.oid = g.tgrelid
