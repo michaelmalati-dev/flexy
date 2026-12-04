@@ -6,12 +6,15 @@
 
 import { canonicalJson, hashOf, sha256Hex, uuidv7 } from "./canonical";
 import type {
-  Account, AuditEntry, Entity, Party, FiscalCalendar, FiscalPeriod, ReopenRequest, CommandError, CommandRequest, CommandResult, Id, IsoDate, PeriodStatus, Principal,
+  Account, AuditEntry, Entity, Party, PartyRole, FiscalCalendar, FiscalPeriod, ReopenRequest, CommandError, CommandRequest, CommandResult, Id, IsoDate, MileageRate, MileageUnit, PeriodStatus, Principal,
   SetupChange, SetupCommand, TaxCode, TaxComponent,
 } from "./model";
+import { EMPLOYEE_CLAIMS_SUBLEDGER } from "./model";
+import { standingMileageRates } from "./mileage";
 import { isFraction, normalizeDecimal, parseDecimal, RATE_MAX_SCALE, rateProblem } from "./money";
 import { checkPartyDetails } from "./party-contacts";
 import { buildMonthlyCalendar, buildWeekCalendar } from "./setup";
+import { isStorableText } from "./text";
 import type { CommitPlan, CommitTx, LedgerSetup, LedgerStore } from "./store";
 
 /** Who may change setup in M1. Full permission keys arrive with M3 (CTL-1). */
@@ -29,6 +32,8 @@ const ROLE_FOR: Record<SetupCommand["type"], string | null> = {
   // Taking a lock from its holder is for admins only, and only for people (CLS-2).
   "period.reassignLock": "admin",
   "rate.add": "manage_rates",
+  "mileageRate.add": "manage_rates",
+  "mileageRate.withdraw": "manage_rates",
   "taxCode.create": "manage_chart",
   "taxCode.addRate": "manage_chart",
   "calendar.create": "manage_organization",
@@ -41,6 +46,8 @@ const ROLE_FOR: Record<SetupCommand["type"], string | null> = {
   "principal.setRoles": "manage_access",
   "party.create": "manage_parties",
   "party.update": "manage_parties",
+  // Who signs in as an employee is access, not party setup: an organization can keep the two apart (CTL-4).
+  "party.setSignIn": "manage_access",
   "item.create": "manage_items",
   "item.update": "manage_items",
 };
@@ -84,7 +91,9 @@ export class CommandEngine {
     if (auth.length > 0) return { status: "refused", errors: auth };
 
     // ---- 7. Decide, before taking locks: refuse early what can't pass ------
-    const early = decide(setup, request.command, principal.id);
+    // The day the command runs, in UTC: mileage rates dated on or before it are in force.
+    const today = this.now().slice(0, 10);
+    const early = decide(setup, request.command, principal.id, today);
     if ("errors" in early) return { status: "refused", errors: early.errors };
 
     // ---- 8. Commit -------------------------------------------------------
@@ -106,7 +115,7 @@ export class CommandEngine {
         if (!actor) return refused({ code: "PRINCIPAL_UNKNOWN", message: "Unknown principal" });
         const authNow = authorize(actor, request.command);
         if (authNow.length > 0) return { status: "refused", errors: authNow } as const;
-        const d = decide(tx, request.command, principal.id);
+        const d = decide(tx, request.command, principal.id, today);
         if ("errors" in d) return { status: "refused", errors: d.errors } as const;
         for (const c of d.changes) tx.applySetup(c);
         const entry = this.auditEntry(tx, scope, principal.id, request, keyScope, requestHash, d);
@@ -194,7 +203,7 @@ function authorize(principal: Principal, c: SetupCommand): CommandError[] {
 }
 
 /** Checks a command against setup and works out the rows it writes. */
-function decide(s: LedgerSetup, c: SetupCommand, actorId: Id): Decision | { errors: CommandError[] } {
+function decide(s: LedgerSetup, c: SetupCommand, actorId: Id, today: IsoDate): Decision | { errors: CommandError[] } {
   const errors: CommandError[] = [];
   const fail = (code: CommandError["code"], message: string, field?: string) => errors.push({ code, message, field });
 
@@ -205,6 +214,8 @@ function decide(s: LedgerSetup, c: SetupCommand, actorId: Id): Decision | { erro
       if (s.codeOwner(a.code)) fail("CODE_IN_USE", `Code ${a.code} belongs, or once belonged, to another account`, "code");
       checkAccountRefs(s, a.id, a, fail);
       if (errors.length) return { errors };
+      // The monetary flag stays unset unless given: unset, the account's kind decides (isMonetary), so a
+      // later change of the defaults never overrides a choice someone made on purpose (LED-9).
       const account: Account = { ...a, version: 1 };
       return {
         changes: [
@@ -299,8 +310,10 @@ function decide(s: LedgerSetup, c: SetupCommand, actorId: Id): Decision | { erro
       const lockHolderId = c.status === "closed" ? (c.lockHolderId ?? actorId) : undefined;
       // A holder that is given but empty is refused too: a closed period always has a holder.
       const named = lockHolderId !== undefined ? s.principal(lockHolderId) : undefined;
-      if (lockHolderId !== undefined && named?.kind !== "person") {
-        fail("PRINCIPAL_UNKNOWN", "The lock holder must be a person", "lockHolderId");
+      if (lockHolderId !== undefined && !named) {
+        fail("PRINCIPAL_UNKNOWN", "No one with that ID can hold the lock: the lock holder must be a person", "lockHolderId");
+      } else if (named && named.kind !== "person") {
+        fail("LOCK_HOLDER_NOT_PERSON", LOCK_HOLDER_NOT_PERSON, "lockHolderId");
       } else if (named && !CAN_HOLD_LOCK.some((role) => named.roles.includes(role))) {
         // A holder who can't reopen or decide requests would lock the period for good.
         fail("NOT_AUTHORIZED", "The lock holder needs the close_periods role, to reopen the period or decide requests", "lockHolderId");
@@ -374,15 +387,17 @@ function decide(s: LedgerSetup, c: SetupCommand, actorId: Id): Decision | { erro
       if (!period || period.calendarId !== entity.calendarId) {
         return { errors: [{ code: "PERIOD_NOT_FOUND", message: "That period isn't on this entity's calendar", field: "periodId" }] };
       }
-      if (typeof c.reason !== "string" || !c.reason.trim()) fail("REASON_REQUIRED", "Say why the lock is being reassigned; the reason is kept in the audit log", "reason");
+      if (typeof c.reason !== "string" || !hasVisibleText(c.reason)) fail("REASON_REQUIRED", "Say why the lock is being reassigned; the reason is kept in the audit log", "reason");
       // Only the holder changes. A period that isn't closed has no lock to move.
       if (s.periodStatus(c.entityId, c.periodId, c.module, layerId) !== "closed") {
         fail("PERIOD_NOT_CLOSED", "Only a closed period has a lock to reassign", "periodId");
       }
       const holder = s.periodLockHolder(c.entityId, c.periodId, c.module, layerId);
       const named = s.principal(c.lockHolderId);
-      if (named?.kind !== "person") {
-        fail("PRINCIPAL_UNKNOWN", "The lock holder must be a person", "lockHolderId");
+      if (!named) {
+        fail("PRINCIPAL_UNKNOWN", "No one with that ID can hold the lock: the lock holder must be a person", "lockHolderId");
+      } else if (named.kind !== "person") {
+        fail("LOCK_HOLDER_NOT_PERSON", LOCK_HOLDER_NOT_PERSON, "lockHolderId");
       } else if (!CAN_HOLD_LOCK.some((role) => named.roles.includes(role))) {
         fail("NOT_AUTHORIZED", "The lock holder needs the close_periods or admin role, to reopen the period or decide requests", "lockHolderId");
       } else if (named.id === holder) {
@@ -411,6 +426,52 @@ function decide(s: LedgerSetup, c: SetupCommand, actorId: Id): Decision | { erro
       if (existing && existing.date === r.date && existing.type === r.type) fail("RATE_EXISTS", "A rate of this type already exists for that day", "date");
       if (errors.length) return { errors };
       return { changes: [{ kind: "rate", rate: r }], targetType: "rate", targetId: `${r.from}/${r.to}/${r.date}/${r.type}`, newValue: r };
+    }
+
+    case "mileageRate.add": {
+      const r = c.rate;
+      if (!s.entity(r.entityId)) fail("ENTITY_UNKNOWN", "No such entity", "entityId");
+      if (!MILEAGE_UNITS.includes(r.unit)) fail("MILEAGE_RATE_INVALID", "A mileage rate is per mile (mi) or per kilometre (km)", "unit");
+      if (!s.currency(r.currency)) fail("CURRENCY_UNKNOWN", `Unknown currency ${r.currency}`, "currency");
+      if (!isIsoDate(r.from)) fail("MILEAGE_RATE_INVALID", "A mileage rate starts on a calendar date, such as 2027-01-01", "from");
+      // The same limits as currency rates, and stored as Postgres reads it back, so both stores hold the same text (LED-9).
+      const problem = typeof r.rate === "string" ? rateProblem(r.rate) : "A rate is a positive exact decimal, such as 0.70";
+      if (problem) fail("MILEAGE_RATE_INVALID", problem, "rate");
+      const given = reasonText(c.reason);
+      if (given === null) fail("REASON_INVALID", REASON_INVALID, "reason");
+      if (errors.length) return { errors };
+      const reason = given ?? "";
+      const series = mileageSeries(s, r.entityId, r.unit, r.currency);
+      // A rate in force is never changed: claims may have used it (DOC-15). A new rate is dated after the last
+      // one in force today. Rates not yet in force don't hold it back, so a mistyped future date blocks nothing.
+      const inForce = series.standing.filter((x) => x.from <= today).at(-1);
+      if (inForce && r.from <= inForce.from) {
+        return { errors: [{ code: "MILEAGE_RATE_DATE", message: `Mileage rates in force are never changed; add one dated after ${inForce.from}`, field: "from" }] };
+      }
+      // On the date of a rate not yet in force, it replaces that rate, and says why, as the date's next revision.
+      const revision = series.revisionOn(r.from) + 1;
+      if (revision > 1 && !reason) {
+        return { errors: [{ code: "REASON_REQUIRED", message: `A rate dated ${r.from} was recorded before; say why this one replaces it`, field: "reason" }] };
+      }
+      const rate: MileageRate = {
+        entityId: r.entityId, unit: r.unit, currency: r.currency, rate: normalizeDecimal(r.rate), from: r.from, revision,
+        ...(revision > 1 ? { reason } : {}),
+      };
+      return { changes: [{ kind: "mileageRate", rate }], targetType: "mileageRate", targetId: mileageTarget(rate), newValue: rate };
+    }
+
+    case "mileageRate.withdraw": {
+      const reason = reasonText(c.reason);
+      if (reason === null) return { errors: [{ code: "REASON_INVALID", message: REASON_INVALID, field: "reason" }] };
+      const standing = mileageSeries(s, c.entityId, c.unit, c.currency).standing.find((x) => x.from === c.from);
+      if (!standing) return { errors: [{ code: "MILEAGE_RATE_UNKNOWN", message: `No mileage rate from ${c.from} stands for that entity, unit and currency`, field: "from" }] };
+      // Only one not yet in force: a trip is approved once it has happened, so no posted claim has used it (DOC-15).
+      if (standing.from <= today) {
+        return { errors: [{ code: "MILEAGE_RATE_IN_FORCE", message: "A rate in force is never withdrawn, since claims may have used it; add a new rate from a later date instead", field: "from" }] };
+      }
+      if (!reason) return { errors: [{ code: "REASON_REQUIRED", message: "Say why the rate is withdrawn; the reason is kept with it", field: "reason" }] };
+      const rate: MileageRate = { entityId: c.entityId, unit: c.unit, currency: c.currency, from: c.from, revision: standing.revision + 1, reason };
+      return { changes: [{ kind: "mileageRate", rate }], targetType: "mileageRate", targetId: mileageTarget(rate), newValue: rate };
     }
 
     case "calendar.create": {
@@ -470,6 +531,7 @@ function decide(s: LedgerSetup, c: SetupCommand, actorId: Id): Decision | { erro
       if (!s.calendar(e.calendarId)) fail("CALENDAR_UNKNOWN", "No such calendar", "calendarId");
       checkEngineAccount(s, e, e.roundingAccountId, "roundingAccountId", fail);
       checkEngineAccount(s, e, e.realizedFxAccountId, "realizedFxAccountId", fail);
+      checkEngineAccount(s, e, e.unrealizedFxAccountId, "unrealizedFxAccountId", fail);
       if (errors.length) return { errors };
       return { changes: [{ kind: "entity", entity: e }], targetType: "entity", targetId: e.id, newValue: e };
     }
@@ -480,24 +542,29 @@ function decide(s: LedgerSetup, c: SetupCommand, actorId: Id): Decision | { erro
       // Only these change; code, kind, home currency and calendar are fixed when the entity is created.
       const keys = Object.keys(c.changes);
       const fixed = keys.filter((k) => !ENTITY_CHANGES.includes(k as never));
-      if (fixed.length) fail("ENTITY_FIELD_FIXED", `An entity's ${fixed.join(", ")} can't be changed; only its name, rounding account and realized currency account can`, fixed[0]);
+      if (fixed.length) fail("ENTITY_FIELD_FIXED", `An entity's ${fixed.join(", ")} can't be changed; only its name, rounding account and realized and unrealized currency accounts can`, fixed[0]);
       if (!keys.length) fail("ENTITY_INVALID", "Name what to change", "changes");
-      const { name, roundingAccountId, realizedFxAccountId } = c.changes;
+      const { name, roundingAccountId, realizedFxAccountId, unrealizedFxAccountId } = c.changes;
       if ("name" in c.changes && (typeof name !== "string" || !name.trim())) fail("ENTITY_INVALID", "An entity needs a name", "name");
       if ("roundingAccountId" in c.changes) {
         if (roundingAccountId === undefined) fail("ACCOUNT_UNKNOWN", "An entity needs a rounding account", "roundingAccountId");
         else checkEngineAccount(s, old, roundingAccountId, "roundingAccountId", fail);
       }
       if ("realizedFxAccountId" in c.changes) checkEngineAccount(s, old, realizedFxAccountId, "realizedFxAccountId", fail);
+      if ("unrealizedFxAccountId" in c.changes) checkEngineAccount(s, old, unrealizedFxAccountId, "unrealizedFxAccountId", fail);
       if (errors.length) return { errors };
       const entity: Entity = {
         ...old,
         ...("name" in c.changes ? { name: name! } : {}),
         ...("roundingAccountId" in c.changes ? { roundingAccountId: roundingAccountId! } : {}),
         ...("realizedFxAccountId" in c.changes ? { realizedFxAccountId } : {}),
+        ...("unrealizedFxAccountId" in c.changes ? { unrealizedFxAccountId } : {}),
       };
       return {
-        changes: [{ kind: "entitySettings", entityId: old.id, name: entity.name, roundingAccountId: entity.roundingAccountId, realizedFxAccountId: entity.realizedFxAccountId }],
+        changes: [{
+          kind: "entitySettings", entityId: old.id, name: entity.name, roundingAccountId: entity.roundingAccountId,
+          realizedFxAccountId: entity.realizedFxAccountId, unrealizedFxAccountId: entity.unrealizedFxAccountId,
+        }],
         targetType: "entity", targetId: old.id, oldValue: pick(old, keys), newValue: pick(entity, keys),
       };
     }
@@ -581,11 +648,20 @@ function decide(s: LedgerSetup, c: SetupCommand, actorId: Id): Decision | { erro
         seen.add(r.role);
         const ctl = s.account(r.controlAccountId);
         if (!ctl?.controlSubledger) fail("PARTY_INVALID", `The ${r.role} role needs a control account, such as receivables or payables`, "roles");
+        // What is owed to employees has its own control account (DOC-15): an employee role posts there, and nothing else does.
+        else if (r.role === "employee" && ctl.controlSubledger !== EMPLOYEE_CLAIMS_SUBLEDGER) {
+          fail("PARTY_INVALID", "The employee role needs an employee claims control account", "roles");
+        } else if (r.role !== "employee" && ctl.controlSubledger === EMPLOYEE_CLAIMS_SUBLEDGER) {
+          fail("PARTY_INVALID", `The employee claims account is for employees; the ${r.role} role needs its own control account`, "roles");
+        }
+        // Whether the employee signs in, and as whom, so nobody approves their own records (CTL-4).
+        for (const e of signInRoleProblems(s, r, true)) fail(e.code, e.message, e.field);
         if (r.defaultAccountId && !s.account(r.defaultAccountId)) fail("ACCOUNT_UNKNOWN", "A default account doesn't exist", "roles");
         if (r.defaultTaxCode && !s.taxCodeExists(r.defaultTaxCode)) fail("PARTY_INVALID", `Unknown tax code ${r.defaultTaxCode}`, "roles");
         if (r.currency && !s.currency(r.currency)) fail("CURRENCY_UNKNOWN", `Unknown currency ${r.currency}`, "roles");
         if (!(r.termsDays >= 0 && r.termsDays <= 3650)) fail("PARTY_INVALID", "Terms are 0 to 3,650 days", "roles");
       }
+      for (const e of signInChangeProblems(s, old, party, actorId)) fail(e.code, e.message, e.field);
       if (party.parentId) {
         let p: string | undefined = party.parentId;
         if (!s.party(p)) fail("PARTY_UNKNOWN", "No such parent party", "parentId");
@@ -599,6 +675,34 @@ function decide(s: LedgerSetup, c: SetupCommand, actorId: Id): Decision | { erro
         changes: [{ kind: "party", party }], targetType: "party", targetId: party.id,
         oldValue: old ? pick(old, Object.keys(changes)) : undefined,
         newValue: c.type === "party.update" ? pick(party, Object.keys(changes)) : party,
+      };
+    }
+
+    case "party.setSignIn": {
+      const old = s.party(c.partyId);
+      if (!old) return { errors: [{ code: "PARTY_UNKNOWN", message: "No such party", field: "partyId" }] };
+      if (c.expectedVersion !== undefined && c.expectedVersion !== old.version) {
+        return { errors: [{ code: "VERSION_STALE", message: "Someone changed this party since you opened it; reopen it to see their changes", field: "expectedVersion" }] };
+      }
+      const at = old.roles.findIndex((r) => r.role === "employee");
+      if (at < 0) return { errors: [{ code: "PARTY_INVALID", message: `${old.name} has no employee role; add one before recording whether they sign in`, field: "partyId" }] };
+      // Only the sign-in changes: the rest of the role, and of the party, is party setup's.
+      const role: PartyRole = { ...old.roles[at]! };
+      delete role.principalId;
+      delete role.noSignIn;
+      if (c.principalId !== undefined) role.principalId = c.principalId;
+      if (c.noSignIn !== undefined) role.noSignIn = c.noSignIn;
+      const invalid = signInRoleProblems(s, role, false);
+      if (invalid.length) return { errors: invalid };
+      const party: Party = { ...old, roles: old.roles.map((r, i) => (i === at ? role : r)), version: old.version + 1 };
+      if (signInOf(old) === signInOf(party)) {
+        return { errors: [{ code: "SIGN_IN_UNCHANGED", message: `${old.name}'s sign-in is already recorded that way`, field: "partyId" }] };
+      }
+      const who = signInChangeProblems(s, old, party, actorId);
+      if (who.length) return { errors: who };
+      return {
+        changes: [{ kind: "party", party }], targetType: "party", targetId: party.id,
+        oldValue: signInValue(old.roles[at]!), newValue: signInValue(role),
       };
     }
 
@@ -728,8 +832,111 @@ function checkAccountRefs(
   }
 }
 
+/** What a mileage rate is per (DOC-15). */
+const MILEAGE_UNITS: readonly MileageUnit[] = ["mi", "km"];
+
+/** An entity's mileage rates for one unit and currency: those that stand, and the last revision recorded on a date. */
+function mileageSeries(s: LedgerSetup, entityId: Id, unit: MileageUnit, currency: string) {
+  const rows = s.mileageRates(entityId).filter((x) => x.unit === unit && x.currency === currency);
+  return {
+    standing: standingMileageRates(rows),
+    revisionOn: (from: IsoDate) => rows.filter((x) => x.from === from).reduce((m, x) => Math.max(m, x.revision), 0),
+  };
+}
+
+function mileageTarget(r: MileageRate): string {
+  return `${r.entityId}/${r.unit}/${r.currency}/${r.from}/${r.revision}`;
+}
+
+/**
+ * Who may say whether an employee signs in (CTL-4, DOC-15). The link is what
+ * stops the employee approving their own records, so it is recorded by someone
+ * who manages access, and never by the person it names before or after the
+ * change, nor by a login that person owns. `party.setSignIn` needs nothing
+ * more; in a party command, which needs manage_parties, the same rule holds.
+ * Removing the employee role changes it too. Anything else on the record is
+ * the parties role's to change.
+ */
+function signInChangeProblems(s: LedgerSetup, old: Party | undefined, next: Party, actorId: Id): CommandError[] {
+  const before = signInOf(old), after = signInOf(next);
+  if (before === after) return [];
+  const actor = s.principal(actorId);
+  const named = [before, after].flatMap((x) => (x.startsWith("login:") ? [x.slice("login:".length)] : []));
+  if (actor && named.some((id) => id === actor.id || id === actor.ownerPrincipalId)) {
+    return [{ code: "SELF_APPROVAL", message: "Someone else records whether you sign in as an employee, and as which login", field: "roles" }];
+  }
+  if (!actor || !SIGN_IN_ROLES.some((role) => actor.roles.includes(role))) {
+    return [{ code: "NOT_AUTHORIZED", message: `Recording whether an employee signs in needs the ${SIGN_IN_ROLES.join(" or ")} role`, field: "roles" }];
+  }
+  return [];
+}
+
+/** Who may record whether an employee signs in. */
+const SIGN_IN_ROLES: readonly string[] = ["manage_access", "admin"];
+
+/**
+ * What an employee role's sign-in may be (CTL-4, DOC-15): a person of this
+ * organization, or "no login" (true), on an employee role only, never both.
+ * In a party command the field is the roles list; otherwise its own.
+ */
+function signInRoleProblems(s: LedgerSetup, r: PartyRole, inRoles: boolean): CommandError[] {
+  const field = (own: string) => (inRoles ? "roles" : own);
+  if (r.principalId === undefined && r.noSignIn === undefined) return [];
+  if (r.noSignIn !== undefined && r.noSignIn !== true) {
+    return [{ code: "PARTY_INVALID", message: "Record that an employee has no login as noSignIn: true, or leave it out", field: field("noSignIn") }];
+  }
+  if (r.role !== "employee") return [{ code: "PARTY_INVALID", message: "Only an employee role says whether the employee signs in", field: field("role") }];
+  if (r.principalId !== undefined && r.noSignIn) return [{ code: "PARTY_INVALID", message: "An employee signs in as a person, or has no login: not both", field: field("noSignIn") }];
+  if (r.principalId !== undefined && s.principal(r.principalId)?.kind !== "person") {
+    return [{ code: "PRINCIPAL_UNKNOWN", message: "The employee signs in as a person of this organization", field: field("principalId") }];
+  }
+  return [];
+}
+
+/** An employee role's sign-in as the audit log keeps it: the login, and whether "no login" is recorded. Neither: unknown. */
+function signInValue(r: PartyRole): { principalId: Id | null; noSignIn: boolean } {
+  return { principalId: r.principalId ?? null, noSignIn: r.noSignIn === true };
+}
+
+/** The longest reason kept, as for a receipt reference (#99). */
+const REASON_MAX = 500;
+const REASON_INVALID = `A reason is plain text on one line, up to ${REASON_MAX} characters`;
+
+/** A reason as given, trimmed: "" when none is given, null when it isn't text both stores can keep (CTL-6, #99). */
+function reasonText(given: unknown): string | null {
+  if (given === undefined || given === null) return "";
+  if (typeof given !== "string") return null;
+  const t = given.trim();
+  return t === "" || isStorableText(t, REASON_MAX) ? t : null;
+}
+
+/** An employee role's sign-in, as one string: a login, none, or not yet said (also when there is no employee role). */
+function signInOf(p: Party | undefined): string {
+  const r = p?.roles.find((x) => x.role === "employee");
+  return r?.principalId !== undefined ? `login:${r.principalId}` : r?.noSignIn ? "none" : "unknown";
+}
+
+/** A calendar date, such as 2026-12-03, that exists. */
+function isIsoDate(d: unknown): d is IsoDate {
+  if (typeof d !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(d)) return false;
+  const t = Date.parse(`${d}T00:00:00Z`);
+  return !Number.isNaN(t) && new Date(t).toISOString().startsWith(d);
+}
+
 /** Who can be named a period's lock holder: they must be able to reopen it (CLS-2). */
 const CAN_HOLD_LOCK: readonly string[] = ["close_periods", "admin"];
+
+/** An app, API client, rule, system job or AI agent exists, but only a person can hold a period's lock (CLS-2, #98). */
+const LOCK_HOLDER_NOT_PERSON = "Only a person can hold a period's lock, not an app, API client, rule, system job or AI agent";
+
+/**
+ * Whether text has a character that shows: not only white space, control and
+ * format characters, or others that are drawn as nothing, such as a zero-width
+ * space or a Hangul filler (#98).
+ */
+function hasVisibleText(text: string): boolean {
+  return text.replace(/[\s\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}]/gu, "") !== "";
+}
 
 const RANK: Record<PeriodStatus, number> = { not_yet_open: 0, open: 1, soft_closed: 2, closed: 3 };
 function rank(s: PeriodStatus): number {
@@ -784,11 +991,11 @@ function checkComponents(s: LedgerSetup, kind: TaxCode["kind"], components: read
 }
 
 /** What entity.update may change. */
-const ENTITY_CHANGES = ["name", "roundingAccountId", "realizedFxAccountId"] as const;
+const ENTITY_CHANGES = ["name", "roundingAccountId", "realizedFxAccountId", "unrealizedFxAccountId"] as const;
 
 /**
  * An account the engine posts an entity's own lines to: its conversion
- * rounding, or its realized currency differences (LED-9). Those lines carry
+ * rounding, or its realized or unrealized currency differences (LED-9). Those lines carry
  * the entity's currency and no dimensions, so the account must take exactly
  * that, or every posting that needs it is refused for a reason that names
  * something else: an income or expense account that holds money, open to the
@@ -809,11 +1016,12 @@ export function engineAccountProblem(s: LedgerSetup, entity: Pick<Entity, "id" |
 }
 
 function checkEngineAccount(
-  s: LedgerSetup, entity: Pick<Entity, "id" | "functionalCurrency">, accountId: Id | undefined, field: "roundingAccountId" | "realizedFxAccountId",
+  s: LedgerSetup, entity: Pick<Entity, "id" | "functionalCurrency">, accountId: Id | undefined,
+  field: "roundingAccountId" | "realizedFxAccountId" | "unrealizedFxAccountId",
   fail: (code: CommandError["code"], message: string, field?: string) => void,
 ): void {
   if (accountId === undefined) return;
-  const what = field === "roundingAccountId" ? "rounding" : "realized currency gain and loss";
+  const what = field === "roundingAccountId" ? "rounding" : field === "realizedFxAccountId" ? "realized currency gain and loss" : "unrealized currency gain and loss";
   const a = s.account(accountId);
   if (!a) return fail("ACCOUNT_UNKNOWN", `The ${what} account doesn't exist`, field);
   const problem = engineAccountProblem(s, entity, a);

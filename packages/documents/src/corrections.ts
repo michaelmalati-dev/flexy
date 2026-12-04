@@ -13,7 +13,7 @@
 //                                      money stays with the old party as a credit
 
 import {
-  convert, reversalDraft,
+  convert, ownPartyProblems, reversalDraft,
   type DraftJournal, type DraftLine, type Id, type LedgerSetup, type OpenItem, type PostingRequest, type Settlement, type SettlementDraft, type TaxEntryDraft,
 } from "@flexy/ledger";
 import type { DocumentError, DocumentRecord, DocumentResult, DocumentVersion, SaveDraftRequest } from "./model";
@@ -21,6 +21,7 @@ import { DOCUMENT_TYPES } from "./model";
 import { DEPOSIT_SUBLEDGERS, formatMinor, laterOf, pair, type Working } from "./payments";
 import { asDraft, build, correctionIntent, postingPlan, type Plan } from "./service";
 import { derivedUuid } from "./ids";
+import { distanceOf, tripsAhead } from "./mileage";
 import { reversingEntries, untaxedReversals, withFunctionalBases } from "./tax";
 import { POSTED_ITEM_KINDS, linkedDiscountSeed, linkedDiscounts, undoPostedItem } from "./release";
 import { moveTaxDue, undoSettlementPostings } from "./tax-due";
@@ -60,13 +61,44 @@ export async function prepareCorrection(
   }
   const s = await store.setup();
   const old = (await store.loadVersion(record.id, record.currentVersion))!;
-  // The issued version's addresses stay unless the correction names new ones (DOC-25).
-  const built = build(s, req, { version: old, issued: true });
+  // Nobody changes a document of their own as an employee, whatever the change (CTL-4, DOC-15): a new receipt or
+  // due date posts nothing, so the engine never sees it. The party before and after both count, and a claim
+  // waits while nobody has recorded whether its employee signs in.
+  const actor = s.principal(req.principalId);
+  const claims = record.kind === "expense_claim";
+  const parties = [old.header.partyId, req.header.partyId].flatMap((partyId) => (partyId === undefined ? [] : [{ partyId, claims }]));
+  const own = ownPartyProblems(s, parties, actor ? [actor] : []);
+  if (own.length) return { result: { status: "refused", errors: own } };
+  // The issued version's addresses stay unless the correction names new ones (DOC-25), and a claim keeps
+  // the mileage rate it was approved with for each trip date and unit (DOC-15).
+  const built = build(s, req, { version: old, issued: true }, old);
   if (built.errors.length) return { result: { status: "refused", errors: built.errors } };
+  // A trip is posted once it has happened (DOC-15).
+  const ahead = tripsAhead(built.lines, at.slice(0, 10));
+  if (ahead.length) return { result: { status: "refused", errors: ahead } };
   const next: DocumentVersion = {
     documentId: record.id, version: record.currentVersion + 1, header: built.header, lines: built.lines,
     subtotal: built.lines.reduce((t, l) => t + l.amount, 0n), savedBy: req.principalId, savedAt: at,
   };
+  // A correction keeps the document on its side: an invoice corrected below zero is a credit note.
+  const changesSide = () => {
+    // The remedy is the opposite document in the same direction; expense claims have none.
+    const opposite = record.kind === "credit_note" ? "invoice" : record.kind === "invoice" ? "credit_note" : undefined;
+    const remedy = opposite ? DOCUMENT_TYPES[opposite][record.direction]?.label : undefined;
+    const label = DOCUMENT_TYPES[record.kind][record.direction]?.label.toLowerCase() ?? "document";
+    return refused({
+      code: "TOTAL_CHANGES_SIDE",
+      message: remedy
+        ? `A correction can't take this ${label}'s total past zero; issue a ${remedy.toLowerCase()} for the difference instead`
+        : `A correction can't take this ${label}'s total past zero; void it and enter the right document instead`,
+      field: "lines",
+    });
+  };
+  // A quote or purchase order posts nothing, but its total keeps the side approval holds it to (DOC-3, DOC-10, #97).
+  if (record.kind === "quote" || record.kind === "order") {
+    const plan = postingPlan(s, record, next);
+    if ("errors" in plan && plan.errors.length > 0 && plan.errors.every((e) => e.code === "TOTAL_WRONG_SIGN")) return changesSide();
+  }
   let kind = classify(old, next);
   const nothingPosts = kind === "words" || record.kind === "quote" || record.kind === "order";
   // A new due date re-ages the item: it reaches the open item in the same commit as the version.
@@ -92,24 +124,14 @@ export async function prepareCorrection(
     };
   }
 
-  // A correction keeps the document on its side: an invoice corrected below zero is a credit note.
-  const changesSide = () => {
-    // The remedy is the opposite document in the same direction; expense claims have none.
-    const opposite = record.kind === "credit_note" ? "invoice" : record.kind === "invoice" ? "credit_note" : undefined;
-    const remedy = opposite ? DOCUMENT_TYPES[opposite][record.direction]?.label : undefined;
-    const label = DOCUMENT_TYPES[record.kind][record.direction]?.label.toLowerCase() ?? "document";
-    return refused({
-      code: "TOTAL_CHANGES_SIDE",
-      message: remedy
-        ? `A correction can't take this ${label}'s total past zero; issue a ${remedy.toLowerCase()} for the difference instead`
-        : `A correction can't take this ${label}'s total past zero; void it and enter the right document instead`,
-      field: "lines",
-    });
-  };
   const plan = postingPlan(s, record, next);
   // The approved version was on the right side, so a new total on the wrong side has crossed zero.
   if ("errors" in plan && plan.errors.length > 0 && plan.errors.every((e) => e.code === "TOTAL_WRONG_SIGN")) return changesSide();
-  if ("errors" in plan) return { result: { status: "refused", errors: plan.errors } };
+  // Lines that come to nothing are refused as at approval, but told what the correction did (#97).
+  const label = DOCUMENT_TYPES[record.kind][record.direction]?.label.toLowerCase() ?? "document";
+  const toZero = (e: DocumentError): DocumentError => (e.code === "DOCUMENT_EMPTY" && next.lines.length > 0
+    ? { code: "DOCUMENT_EMPTY", message: `The corrected total comes to zero; to cancel this ${label}, void it instead`, field: "lines" } : e);
+  if ("errors" in plan) return { result: { status: "refused", errors: plan.errors.map(toZero) } };
   // The total is what the control account takes, tax included: a change of tax code or tax mode can
   // move it with the subtotal unchanged, and then settlements must give way as for any amount change.
   const newControl = plan.lines.filter((l) => l.subledgerRecordId).reduce((t, l) => t + l.amount, 0n);
@@ -361,7 +383,8 @@ function classify(old: DocumentVersion, next: DocumentVersion): CorrectionKind {
   if (old.subtotal !== next.subtotal) return "amount";
   const coding = (v: DocumentVersion) => JSON.stringify([
     v.header.taxMode, v.header.bankAccountId, v.header.toBankAccountId, v.header.amount, v.header.toAmount,
-    v.lines.map((l) => [l.accountId, l.itemId, l.amount, l.taxCode, l.dimensions]),
+    // A mileage line posts its distance and unit too (REP-4).
+    v.lines.map((l) => [l.accountId, l.itemId, l.amount, l.taxCode, l.dimensions, l.mileage ? [distanceOf(l.quantity), l.mileage.unit] : null]),
   ], (_, x) => (typeof x === "bigint" ? String(x) : x));
   return coding(old) === coding(next) ? "words" : "coding";
 }

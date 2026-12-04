@@ -214,13 +214,13 @@ if (!DATABASE_URL) {
       expect(await state(o)).toMatchObject({ status: "closed", holder: o.ids.controller, epoch: before.epoch });
       expect((await w.as(o.ids.michael!, take(w, w.clerk))).status).toBe("done");
       expect(await state(o)).toMatchObject({ status: "closed", holder: w.clerk, epoch: before.epoch + 1 });
-      const audit = await o.store.loadAuditEntries();
+      const { entries: audit, heads } = await o.store.loadAuditChains();
       expect(audit.find((a) => a.command === "period.reassignLock")).toMatchObject({
         principalId: o.ids.michael, scopeEntityId: o.ids.us,
         oldValue: { status: "closed", lockHolderId: o.ids.controller },
         newValue: { status: "closed", lockHolderId: w.clerk, reason: "The controller has left" },
       });
-      expect(verifyAuditChains(audit).ok).toBe(true);
+      expect(verifyAuditChains(audit, heads).ok).toBe(true);
     });
 
     it("makes the old holder's request stale; the new holder approves a fresh one", async () => {
@@ -240,13 +240,88 @@ if (!DATABASE_URL) {
       const end = await state(o);
       expect(end.status).toBe("open");
       expect(end.s.reopenRequest(r1)!.state).toBe("waiting");
-      expect(verifyAuditChains(await o.store.loadAuditEntries()).ok).toBe(true);
+      const log = await o.store.loadAuditChains();
+      expect(verifyAuditChains(log.entries, log.heads).ok).toBe(true);
     });
 
     it("refuses while the period isn't closed", async () => {
       const o = await newOrg(db.pool);
       const w = await withClosers(o);
       expect(codes(await w.as(o.ids.michael!, take(w, w.clerk)))).toEqual(["PERIOD_NOT_CLOSED"]);
+    });
+
+    // ---- Follow-ups from the review of #89 (#98) ----
+    it("answers IDEMPOTENCY_CONFLICT when a takeover's key comes back with another reason or another new holder", async () => {
+      const o = await newOrg(db.pool);
+      const w = await withClosers(o);
+      expect((await w.as(o.ids.controller!, w.close())).status).toBe("done");
+      const once = (command: SetupCommand) => o.commands.execute({ key: "take-once", principalId: o.ids.michael!, command });
+      expect((await once(take(w, w.clerk))).status).toBe("done");
+      expect(codes(await once(take(w, w.clerk, "Another reason")))).toEqual(["IDEMPOTENCY_CONFLICT"]);
+      expect(codes(await once(take(w, o.ids.michael!)))).toEqual(["IDEMPOTENCY_CONFLICT"]);
+      expect((await state(o)).holder).toBe(w.clerk);
+      expect((await o.store.loadAuditChains()).entries.filter((a) => a.command === "period.reassignLock")).toHaveLength(1);
+    });
+
+    it("keeps the reason trimmed, and refuses one with no visible characters", async () => {
+      const o = await newOrg(db.pool);
+      const w = await withClosers(o);
+      expect((await w.as(o.ids.controller!, w.close())).status).toBe("done");
+      for (const reason of ["\u200b", " \u200b\u200d\ufeff ", "\u2060\u00ad", "\u3164"]) expect(codes(await w.as(o.ids.michael!, take(w, w.clerk, reason)))).toEqual(["REASON_REQUIRED"]);
+      expect((await state(o)).holder).toBe(o.ids.controller);
+      expect((await w.as(o.ids.michael!, take(w, w.clerk, "  The controller has left \n"))).status).toBe("done");
+      const entry = (await o.store.loadAuditChains()).entries.find((a) => a.command === "period.reassignLock")!;
+      expect(entry.newValue).toEqual({ status: "closed", lockHolderId: w.clerk, reason: "The controller has left" });
+    });
+
+    it("refuses an admin that is an app, an API client, a rule, a system job or an AI agent, and new holders that can't hold the lock", async () => {
+      const o = await newOrg(db.pool);
+      const w = await withClosers(o);
+      const make = async (kind: "app" | "api_client" | "rule" | "system_job" | "ai_agent" | "person", roles: string[]) => {
+        const id = randomUUID();
+        const principal = { id, kind, name: `A ${kind}`, roles, ownerPrincipalId: kind === "ai_agent" ? o.ids.michael! : undefined };
+        expect((await w.as(o.ids.michael!, { type: "principal.create", principal })).status).toBe("done");
+        return id;
+      };
+      expect((await w.as(o.ids.controller!, w.close())).status).toBe("done");
+      for (const kind of ["app", "api_client", "rule", "system_job"] as const) {
+        expect([kind, codes(await w.as(await make(kind, ["admin", "close_periods"]), take(w, w.clerk)))]).toEqual([kind, ["NOT_AUTHORIZED"]]);
+      }
+      expect(codes(await w.as(await make("ai_agent", ["admin"]), take(w, w.clerk)))).toEqual(["AI_PROPOSE_ONLY"]);
+      // As the new holder: a person without close_periods or admin; an app and an agent, which exist but can't hold a lock; nobody.
+      expect(codes(await w.as(o.ids.michael!, take(w, await make("person", []))))).toEqual(["NOT_AUTHORIZED"]);
+      const app = await make("app", ["close_periods", "admin"]);
+      for (const holder of [app, o.ids.bot!]) expect(codes(await w.as(o.ids.michael!, take(w, holder)))).toEqual(["LOCK_HOLDER_NOT_PERSON"]);
+      expect(codes(await w.as(o.ids.michael!, take(w, randomUUID())))).toEqual(["PRINCIPAL_UNKNOWN"]);
+      expect(await state(o)).toMatchObject({ status: "closed", holder: o.ids.controller });
+      // A close that names one is told the same.
+      expect(codes(await w.as(o.ids.controller!, { type: "period.setStatus", ...w.target, periodId: o.ids.adj!, status: "closed", lockHolderId: app }))).toEqual(["LOCK_HOLDER_NOT_PERSON"]);
+      expect((await o.store.loadAuditChains()).entries.filter((a) => a.command === "period.reassignLock")).toEqual([]);
+    });
+
+    it("leaves every other module, entity and layer as it was: status, holder and epoch", async () => {
+      const o = await newOrg(db.pool);
+      const w = await withClosers(o);
+      const tax = randomUUID();
+      expect((await w.as(o.ids.michael!, { type: "layer.create", layer: { id: tax, code: "TAX", kind: "adjustment" } })).status).toBe("done");
+      // Receivables closes first, under its own holder; the UK's ledger and the US tax layer close under theirs.
+      for (const target of [{ ...w.target, module: "receivables" }, { ...w.target, entityId: o.ids.uk! }, { ...w.target, layerId: tax }]) {
+        expect((await w.as(w.clerk, { type: "period.setStatus", ...target, status: "open" })).status).toBe("done");
+        expect((await w.as(w.clerk, { type: "period.setStatus", ...target, status: "closed" })).status).toBe("done");
+      }
+      expect((await w.as(o.ids.controller!, w.close())).status).toBe("done");
+      const base = (await o.store.setup()).baseLayerId();
+      const others = [[o.ids.us!, "receivables", base], [o.ids.uk!, "gl", base], [o.ids.us!, "gl", tax], [o.ids.uk!, "receivables", base], [o.ids.us!, "payables", base]] as const;
+      const all = async () => {
+        const s = await o.store.setup();
+        return others.map(([e, m, l]) => [e, m, l, s.periodStatus(e, o.ids.dec!, m, l), s.periodLockHolder(e, o.ids.dec!, m, l), s.periodLockEpoch(e, o.ids.dec!, m, l)]);
+      };
+      const before = await all();
+      expect(before.slice(0, 3).map((x) => [x[3], x[4]])).toEqual([["closed", w.clerk], ["closed", w.clerk], ["closed", w.clerk]]);
+      const epoch = (await state(o)).epoch;
+      expect((await w.as(o.ids.michael!, take(w, o.ids.michael!))).status).toBe("done");
+      expect(await all()).toEqual(before);
+      expect(await state(o)).toMatchObject({ status: "closed", holder: o.ids.michael, epoch: epoch + 1 });
     });
 
     it("a takeover that lands inside a decision's commit window makes the decision stale", async () => {
@@ -277,12 +352,33 @@ if (!DATABASE_URL) {
       expect(await state(o)).toMatchObject({ status: "open", holder: undefined });
     });
 
+    /**
+     * Holds each store's commit until both commands are past their first checks, then lets `first`
+     * take its locks while `second` starts its commit and waits on them (#98): every round is decided
+     * under the locks, and the order is known.
+     */
+    function gate(first: PgLedgerStore, second: PgLedgerStore) {
+      let arrived = 0;
+      let bothHere!: () => void, firstLocked!: () => void;
+      const both = new Promise<void>((resolve) => { bothHere = resolve; });
+      const locked = new Promise<void>((resolve) => { firstLocked = resolve; });
+      for (const [store, leads] of [[first, true], [second, false]] as const) {
+        const commit = store.commit.bind(store);
+        store.commit = async (plan, work) => {
+          if (++arrived === 2) bothHere();
+          await both;
+          if (!leads) await locked;
+          return commit(plan, (tx) => { if (leads) firstLocked(); return work(tx); });
+        };
+      }
+    }
+
     it("races a takeover against a reopen decision: exactly one wins, every time", async () => {
       const o = await newOrg(db.pool);
       const w = await withClosers(o);
       const asker = randomUUID();
       expect((await w.as(o.ids.michael!, { type: "principal.create", principal: { id: asker, kind: "person", name: "Asker", roles: ["close_periods"] } })).status).toBe("done");
-      const outcomes = new Set<string>();
+      const outcomes: string[] = [];
       for (let round = 0; round < 6; round++) {
         // Each round starts closed and held by the controller, with a live request.
         const start = await state(o);
@@ -291,9 +387,12 @@ if (!DATABASE_URL) {
         const requestId = randomUUID();
         expect((await w.as(asker, ask(w, requestId))).status).toBe("done");
         const before = await state(o);
-        // Two stores, so each command has its own connection and takes the locks for itself.
-        const a = new CommandEngine(new PgLedgerStore(db.pool, o.orgId));
-        const b = new CommandEngine(new PgLedgerStore(db.pool, o.orgId));
+        // Two stores, so each command has its own connection and takes the locks for itself. Both pass their
+        // first checks before either commits; the takeover takes the locks first in even rounds, the decision in odd ones.
+        const [sa, sb] = [new PgLedgerStore(db.pool, o.orgId), new PgLedgerStore(db.pool, o.orgId)];
+        if (round % 2 === 0) gate(sa, sb); else gate(sb, sa);
+        const a = new CommandEngine(sa);
+        const b = new CommandEngine(sb);
         const [took, decided] = await Promise.all([
           a.execute({ key: `race-take-${round}`, principalId: o.ids.michael!, command: take(w, w.clerk) }),
           b.execute({ key: `race-decide-${round}`, principalId: o.ids.controller!, command: decide(requestId) }),
@@ -304,18 +403,20 @@ if (!DATABASE_URL) {
           expect(codes(decided)).toEqual(["REOPEN_REQUEST_STALE"]);
           expect(after).toMatchObject({ status: "closed", holder: w.clerk, epoch: before.epoch + 1 });
           expect(after.s.reopenRequest(requestId)!.state).toBe("waiting");
-          outcomes.add("takeover");
+          outcomes.push("takeover");
         } else {
           // The decision won: the period is open, so there is no lock to take.
           expect(decided.status).toBe("done");
           expect(codes(took)).toEqual(["PERIOD_NOT_CLOSED"]);
           expect(after).toMatchObject({ status: "open", holder: undefined, epoch: before.epoch + 1 });
           expect(after.s.reopenRequest(requestId)!.state).toBe("approved");
-          outcomes.add("decision");
+          outcomes.push("decision");
         }
       }
-      expect(outcomes.size).toBeGreaterThan(0);
-      expect(verifyAuditChains(await o.store.loadAuditEntries()).ok).toBe(true);
+      // Whoever took the locks first won, and the other was refused under them, in every round.
+      expect(outcomes).toEqual(["takeover", "decision", "takeover", "decision", "takeover", "decision"]);
+      const log = await o.store.loadAuditChains();
+      expect(verifyAuditChains(log.entries, log.heads).ok).toBe(true);
     });
   });
 

@@ -49,9 +49,9 @@ if (!DATABASE_URL) {
         "select code, valid_to::text from account_code_history where account_id = $1 order by code", [travel]);
       expect(rows).toEqual([{ code: "6400", valid_to: "2026-12-14" }, { code: "6410", valid_to: null }]);
 
-      const entries = await o.store.loadAuditEntries();
+      const { entries, heads } = await o.store.loadAuditChains();
       expect(entries.filter((e) => e.targetId === travel).map((e) => e.command)).toEqual(["account.create", "account.changeCode"]);
-      expect(verifyAuditChains(entries).ok).toBe(true);
+      expect(verifyAuditChains(entries, heads).ok).toBe(true);
     });
 
     it("closes the general ledger last, on the entity's own audit chain", async () => {
@@ -64,12 +64,12 @@ if (!DATABASE_URL) {
       expect((await set("p4", "gl", "closed")).status).toBe("done");
       expect(codes(await set("p5", "ap", "open"))).toEqual(["MODULE_UNDER_CLOSED_GL"]);
       expect(codes(await post(o, "k1", simple(o)))).toEqual(["PERIOD_CLOSED"]);
-      const entries = await o.store.loadAuditEntries();
+      const { entries, heads } = await o.store.loadAuditChains();
       const mine = entries.filter((e) => ["p1", "p3", "p4"].includes(e.key));
       expect(mine.every((e) => e.scopeEntityId === o.ids.us)).toBe(true);
       const [a, b, c] = mine.map((e) => e.sequenceNo);
       expect([b! - a!, c! - b!]).toEqual([1, 1]); // consecutive on the entity's chain; refused commands leave no entry
-      expect(verifyAuditChains(entries).ok).toBe(true);
+      expect(verifyAuditChains(entries, heads).ok).toBe(true);
     });
 
     it("lets no posting into a period after the close that shut it, under concurrency", async () => {
@@ -107,9 +107,9 @@ if (!DATABASE_URL) {
 
     it("builds the whole test organization from commands, and every audit chain verifies", async () => {
       const o = await newOrg(db.pool);
-      const entries = await o.store.loadAuditEntries();
+      const { entries, heads } = await o.store.loadAuditChains();
       expect(entries.length).toBeGreaterThan(25);
-      expect(verifyAuditChains(entries).ok).toBe(true);
+      expect(verifyAuditChains(entries, heads).ok).toBe(true);
       const { rows } = await db.owner.query(
         "select (select count(*) from fiscal_period where org_id = $1)::int as periods, (select count(*) from entity where org_id = $1)::int as entities",
         [o.orgId]);
@@ -143,7 +143,8 @@ if (!DATABASE_URL) {
       const reader = await o.store.reader();
       const windows = postingsWhileReopened(reader.allJournals(), await o.store.loadAuditEntries(), o.ids.us!, o.ids.dec!);
       expect(windows.map((w) => w.journals.map((j) => j.lines[0]!.functionalAmount))).toEqual([[4321n]]);
-      expect(verifyAuditChains(await o.store.loadAuditEntries()).ok).toBe(true);
+      const log = await o.store.loadAuditChains();
+      expect(verifyAuditChains(log.entries, log.heads).ok).toBe(true);
     });
 
     it("stores a 4-4-5 calendar with a 53-week year", async () => {

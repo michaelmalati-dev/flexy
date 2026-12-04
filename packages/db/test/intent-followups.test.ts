@@ -147,7 +147,8 @@ if (!DATABASE_URL) {
         scopeEntityId: undefined, principalId: o.ids.michael, command: "proposal.return", targetType: "proposal", targetId: p.proposalId,
         oldValue: { status: "waiting", proposedBy: o.ids.bot }, newValue: { status: "returned", postingId: posting },
       });
-      expect(verifyAuditChains(await o.store.loadAuditEntries())).toMatchObject({ ok: true });
+      const log = await o.store.loadAuditChains();
+      expect(verifyAuditChains(log.entries, log.heads)).toMatchObject({ ok: true });
       const late = await o.engine.approve(p.proposalId, o.ids.controller!);
       expect(late.status === "refused" && late.errors.map((e) => e.code)).toEqual(["PROPOSAL_NOT_WAITING"]);
       expect(saved(await w.service.correct(mine)).record).toEqual(r.record);
@@ -198,7 +199,8 @@ if (!DATABASE_URL) {
       if (agent?.status !== "proposed") throw new Error(JSON.stringify(agent));
       expect((await db.owner.query("select status from proposal where id = $1", [agent.proposalId])).rows[0]!.status).toBe("returned");
       expect(await o.store.loadCommand("natural", `proposal.return:doc:${w.id}:1:correct`)).toMatchObject({ targetId: agent.proposalId, principalId: o.ids.michael });
-      expect(verifyAuditChains(await o.store.loadAuditEntries())).toMatchObject({ ok: true });
+      const log = await o.store.loadAuditChains();
+      expect(verifyAuditChains(log.entries, log.heads)).toMatchObject({ ok: true });
     });
 
     it("an agent proposes approving a draft that is then edited: a person approves the new version, and the proposal goes back", async () => {

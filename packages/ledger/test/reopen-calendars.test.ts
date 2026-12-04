@@ -44,7 +44,7 @@ describe("lock holders (CLS-1, CLS-2)", () => {
     const { store, cmd } = withCommands();
     expect((await cmd(close(CONTROLLER), MICHAEL)).status).toBe("done");
     expect(store.periodLockHolder(US, DEC, "gl", "layer-base")).toBe(CONTROLLER);
-    expect(codes(await cmd(close("p-bot"), CONTROLLER))).toEqual(["PRINCIPAL_UNKNOWN"]); // an AI agent can't hold a lock
+    expect(codes(await cmd(close("p-bot"), CONTROLLER))).toEqual(["LOCK_HOLDER_NOT_PERSON"]); // an AI agent can't hold a lock (#98)
   });
 
   it("refuses a re-close by anyone but the lock holder, so the lock can't be taken over (#24)", async () => {
@@ -93,7 +93,7 @@ describe("reopen requests (CLS-2)", () => {
     expect(windows).toHaveLength(1);
     expect(windows[0]!.closedAgainAt).toBeDefined();
     expect(windows[0]!.journals.map((j) => j.lines[0]!.functionalAmount)).toEqual([250n]);
-    expect(verifyAuditChains(store.allAuditEntries()).ok).toBe(true);
+    expect(verifyAuditChains(store.allAuditEntries(), store.auditChainHeads()).ok).toBe(true);
   });
 
   it("keeps the period closed when the lock holder rejects", async () => {

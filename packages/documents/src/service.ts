@@ -3,7 +3,7 @@
 // its value came from. Approval, posting and open items arrive in slice 2.
 
 import {
-  AMOUNT_MAX, hashOf, parseDecimal, pow10, reversalDraft, roundDiv, uuidv7, withinAmountCap,
+  AMOUNT_MAX, EMPLOYEE_CLAIMS_SUBLEDGER, hashOf, parseDecimal, pow10, reversalDraft, roundDiv, uuidv7, withinAmountCap,
   type DraftLine, type Id, type LedgerError, type LedgerSetup, type OpenItem, type Party, type PartyRole,
   type PostingEngine, type PostingRequest, type PostingResult, type Settlement, type SettlementDraft, type TaxEntry, type TaxEntryDraft,
 } from "@flexy/ledger";
@@ -19,6 +19,7 @@ import { activeSettlements, firstOpenDay, releaseAll } from "./release";
 import { canonicalDecimal, formatMinor, toMinor } from "./payments";
 import { derivedUuid } from "./ids";
 import { resolveAddresses, type PriorVersion } from "./addresses";
+import { isReceiptReference, priceMileage, staleMileage, tripsAhead } from "./mileage";
 
 export { derivedUuid };
 
@@ -181,6 +182,11 @@ export class DocumentService {
     const s = await this.store.setup();
     const type = DOCUMENT_TYPES[r.kind][r.direction]!;
 
+    // A mileage line is approved once its trip has happened, at the rate in force now on its trip date (DOC-15).
+    // Today is this service's clock in UTC. The command engine dates rates in force by its own clock: the same
+    // system clock in production, so a rate that can still be replaced has priced no approved trip.
+    const mileage = [...tripsAhead(v.lines, this.now().slice(0, 10)), ...staleMileage(s, r.entityId, v, r.status)];
+    if (mileage.length) return { status: "refused", errors: mileage };
     const plan = postingPlan(s, r, v);
     if ("errors" in plan) return { status: "refused", errors: plan.errors };
 
@@ -256,6 +262,9 @@ export class DocumentService {
   }
 
   private async reverseNow(documentId: Id, version: number, principalId: Id, to: "draft" | "voided", event: string): Promise<DocumentResult> {
+    // Who asks comes first, as in every other command (CTL-6): an unknown principal is told so, not about the document's periods or settlements.
+    const s = await this.store.setup();
+    if (!s.principal(principalId)) return refused({ code: "PRINCIPAL_UNKNOWN", message: "Unknown principal" });
     const r = await this.store.loadDocument(documentId);
     if (!r) return refused({ code: "DOCUMENT_UNKNOWN", message: "No such document" });
     if (r.status !== "approved") return refused({ code: "NOT_APPROVED", message: `Only an approved document can be ${event === "void" ? "voided" : "unapproved"}; this one is ${r.status}` });
@@ -267,7 +276,7 @@ export class DocumentService {
     }
     const journals = [];
     const taxEntries: TaxEntryDraft[] = [];
-    const prior = await withFunctionalBases(this.store, await this.store.setup(), await this.store.taxEntriesFor(r.id));
+    const prior = await withFunctionalBases(this.store, s, await this.store.taxEntriesFor(r.id));
     for (const id of r.journalIds) {
       const j = await this.store.loadJournal(id);
       if (!j) continue;
@@ -287,7 +296,6 @@ export class DocumentService {
       for (const { item } of await this.store.openItemsFor(documentId)) {
         for (const st of activeSettlements(await this.store.settlementsFor(item.id))) active.set(st.id, st);
       }
-      const s = await this.store.setup();
       const poster = s.principal(principalId);
       const on = new Map<Id, string>();
       for (const st of active.values()) {
@@ -420,6 +428,16 @@ export function postingPlan(s: LedgerSetup, r: DocumentRecord, v: DocumentVersio
   if (errors.length || !party || !role) return { errors };
 
   const control = s.account(role.controlAccountId)!;
+  // A claim is owed on the employee claims account, and nothing else posts there (DOC-15). Party setup holds
+  // to this; a role saved before it did is refused here rather than posted to the wrong account.
+  if ((r.kind === "expense_claim") !== (control.controlSubledger === EMPLOYEE_CLAIMS_SUBLEDGER)) {
+    return { errors: [{
+      code: "CONTROL_ACCOUNT_INVALID", field: "partyId",
+      message: r.kind === "expense_claim"
+        ? `${party.name}'s employee role posts to ${control.name}, which isn't an employee claims account; set one on the role`
+        : `${party.name}'s ${wanted} role posts to ${control.name}, which is for employee claims; set its own control account on the role`,
+    }] };
+  }
   // Receivable-side documents debit the control account; payable-side ones credit it.
   const debitsControl = (r.kind === "invoice" && r.direction === "sales") || (r.kind === "credit_note" && r.direction === "purchase");
   const sign = debitsControl ? 1n : -1n;
@@ -552,7 +570,7 @@ export function correctionIntent(req: SaveDraftRequest): string {
     ...req,
     header: { ...req.header, taxMode: req.header.taxMode ?? "exclusive", amount: number(req.header.amount), toAmount: number(req.header.toAmount) },
     lines: req.lines.map((l) => ({
-      ...l, accountId: blank(l.accountId), description: blank(l.description), taxCode: blank(l.taxCode),
+      ...l, accountId: blank(l.accountId), description: blank(l.description), taxCode: blank(l.taxCode), receipt: blank(l.receipt),
       quantity: number(l.quantity) ?? "1", unitPrice: number(l.unitPrice), dimensions: l.dimensions ?? {},
     })),
   };
@@ -583,7 +601,13 @@ export function formatNumber(prefix: string, n: number): string {
 // Building a version: defaults first, then exact amounts
 // ---------------------------------------------------------------------------
 
-export function build(s: LedgerSetup, req: SaveDraftRequest, prior?: PriorVersion): { header: DocumentHeader; lines: DocumentLine[]; errors: DocumentError[] } {
+/**
+ * `keepRatesOf` is the approved version a correction starts from: its mileage
+ * lines' rates stay for the same trip date and unit (DOC-15).
+ */
+export function build(
+  s: LedgerSetup, req: SaveDraftRequest, prior?: PriorVersion, keepRatesOf?: DocumentVersion,
+): { header: DocumentHeader; lines: DocumentLine[]; errors: DocumentError[] } {
   const errors: DocumentError[] = [];
   const fail = (e: DocumentError) => errors.push(e);
   const h = req.header;
@@ -658,11 +682,23 @@ export function build(s: LedgerSetup, req: SaveDraftRequest, prior?: PriorVersio
     if (input.itemId && !item) lf("ITEM_UNKNOWN", "Unknown item", "itemId");
     if (item?.archived) lf("ITEM_ARCHIVED", `Item ${item.code} is archived`, "itemId");
     const sales = req.direction === "sales";
+    const claim = req.kind === "expense_claim";
+
+    // An expense claim's lines carry receipts and mileage (DOC-15). A blank receipt is none.
+    const receipt = input.receipt === undefined || input.receipt === "" ? undefined : input.receipt;
+    if (receipt !== undefined && (!claim || !isReceiptReference(receipt))) {
+      lf("RECEIPT_INVALID", claim ? "A receipt is a reference to its attachment: at most 500 characters, with no control characters" : "Only an expense claim's lines carry a receipt", "receipt");
+    }
+    if (input.mileage !== undefined && !claim) lf("MILEAGE_INVALID", "Only an expense claim has mileage lines", "mileage");
+    // A mileage line's unit price is the rate in force on its trip date, and its quantity is the distance.
+    const priced = input.mileage !== undefined && claim
+      ? priceMileage(s, h.entityId, currency, input, keepRatesOf, isDate, (code, message, field) => lf(code, message, field)) : undefined;
+    if (priced) sources.unitPrice = "mileage_rate";
 
     const accountId = pick("accountId", input.accountId,
       ["item", sales ? item?.incomeAccountId : item?.expenseAccountId], ["party", role?.defaultAccountId]);
     const description = pick("description", input.description, ["item", item?.name]) ?? "";
-    const unitPrice = pick("unitPrice", input.unitPrice, ["item", sales ? item?.salePrice : item?.purchasePrice]) ?? "0";
+    const unitPrice = priced?.rate ?? pick("unitPrice", input.unitPrice, ["item", sales ? item?.salePrice : item?.purchasePrice]) ?? "0";
     const taxCode = pick("taxCode", input.taxCode, ["item", sales ? item?.salesTaxCode : item?.purchaseTaxCode], ["party", role?.defaultTaxCode]);
     const quantity = input.quantity && input.quantity !== "" ? input.quantity : "1";
     const dimensions: Record<Id, Id> = { ...(input.dimensions ?? {}) };
@@ -695,6 +731,7 @@ export function build(s: LedgerSetup, req: SaveDraftRequest, prior?: PriorVersio
     if (!withinAmountCap(amount)) lf("AMOUNT_TOO_LARGE", `A line can't come to more than ${cap(currency)}, either way`, "amount");
     return {
       lineNo, itemId: input.itemId, accountId, description, quantity, unitPrice, amount, taxCode, dimensions, sources,
+      ...(receipt !== undefined ? { receipt } : {}), ...(priced ? { mileage: priced.mileage } : {}),
     };
   });
   if (lines.every((l) => withinAmountCap(l.amount)) && !withinAmountCap(lines.reduce((t, l) => t + l.amount, 0n))) {

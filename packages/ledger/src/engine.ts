@@ -11,8 +11,11 @@ import type {
   AuditEntry, DraftJournal, DraftLine, Id, ItemBalance, JournalType, LedgerError, ErrorCode, OpenItem, SettlementDraft, TaxEntryDraft, TaxReturn, PostedJournal, PostedLine, PostingRequest,
   PostingResult, Principal, Proposal, Rate, Snapshot, SnapshotJournal, SnapshotLine, TaxReturnEvent,
 } from "./model";
+import { EMPLOYEE_CLAIMS_SUBLEDGER } from "./model";
 import { AMOUNT_MAX, QUANTITY_MAX_SCALE, RATE_MAX_SCALE, abs, convert, isFraction, normalizeDecimal, parseDecimal, pow10, rateProblem, ratio, roundDiv, sum, withinAmountCap } from "./money";
-import { dimensionSetId, isActiveOn } from "./setup";
+import { checkRevaluation, mayRevalue, revaluationJournalProblems, revaluationRequestProblems, revaluationScope, REVALUATION_JOBS, REVALUATION_ROLES } from "./revaluation";
+import { dimensionSetId, isActiveOn, isIsoDate } from "./setup";
+import { isStorableText } from "./text";
 import type { CommitPlan, CommitTx, LedgerSetup, LedgerStore, TaxEntryScope } from "./store";
 
 export const OUT_OF_SCOPE = "OUT_OF_SCOPE";
@@ -53,6 +56,9 @@ interface RequestFacts {
   settlements: readonly SettlementDraft[];
   taxEntries: readonly TaxEntryDraft[];
   taxReturn?: TaxReturnEvent | undefined;
+  revaluation?: PostingRequest["revaluation"];
+  /** What else the request carries, by field name, which a revaluation posting may not. */
+  carries: readonly string[];
 }
 
 export class PostingEngine {
@@ -92,6 +98,9 @@ export class PostingEngine {
 
     // ---- 6. Authorize ----------------------------------------------------
     errors.push(...authorize(principal));
+    // Whoever posts directly approves what they post: never an entry on their own records (CTL-4, DOC-15). An AI
+    // agent's posting is a proposal, which someone else releases. The commit checks again, by each item's own party.
+    if (request.mode !== "propose" && principal.kind !== "ai_agent") errors.push(...ownRecordProblems(setup, request, [principal]));
     // A request that outranks a waiting proposal is told its own errors, not that the key is taken.
     if (errors.length > 0) return (await this.replayBeforeRefusal(request, keyScope, requestHash, outranked)) ?? { status: "refused", errors };
 
@@ -293,7 +302,12 @@ export class PostingEngine {
         ? [request.taxReturn.taxReturn.id, ...(request.taxReturn.taxReturn.carriedReturnIds ?? [])]
         : [request.taxReturn.returnId, ...(request.taxReturn.carriedReturnIds ?? [])],
       ...(lockAudit ? { auditScopes: [null], commandKey: returnKeyOf(keyScope, request.key) } : {}),
+      ...(snapshot.revaluation ? { revaluation: snapshot.revaluation } : {}),
     };
+    // A revaluation run reads its entity's ledger under the entity's lock, even when it posts nothing (LED-9).
+    if (snapshot.revaluation && !plan.entityIds.includes(snapshot.revaluation.entityId)) {
+      plan.entityIds = [...plan.entityIds, snapshot.revaluation.entityId].sort();
+    }
     // A return locks its entity's tax, so it takes the entity's chain lock even when nothing posts.
     const returnEntity = request.taxReturn?.action === "file" ? request.taxReturn.taxReturn.entityId : request.taxReturn?.entityId;
     // So does any posting that writes tax entries: a return being filed counts them under that lock.
@@ -327,8 +341,9 @@ export class PostingEngine {
 
         // Repeat every state-dependent check under the locks.
         const recheck = recheckUnderLock(tx, snapshot, postedBy);
-        // Approvers as of now, by the same check as at approval time (AI-6, CTL-4).
-        if (proposal) for (const id of approvedBy) recheck.push(...approverProblems(tx, proposal, id));
+        // Approvers as of now, by the same check as at approval time (AI-6, CTL-4), with each item's own party.
+        const itemOf = (id: Id) => newItems.find((i) => i.id === id) ?? tx.openItem(id);
+        if (proposal) for (const id of approvedBy) recheck.push(...approverProblems(tx, proposal, id, itemOf));
         // The document must still be where the request found it (invariant 12).
         const doc = ev ? tx.documentState(ev.documentId) : undefined;
         if (ev && (!doc || doc.status !== ev.expect.status || doc.version !== ev.expect.version || doc.eventCount !== ev.expect.eventCount
@@ -350,8 +365,13 @@ export class PostingEngine {
             recheck.push({ code: "SUBLEDGER_RECORD_MISSING", message: "The line names an item that doesn't exist", journal: ji, line: l.lineNo });
           } else if (item.subledger !== l.subledgerKind || item.controlAccountId !== l.accountId || item.entityId !== j.entityId) {
             recheck.push({ code: "SUBLEDGER_MISMATCH", message: "The line's item belongs to another control account or entity", journal: ji, line: l.lineNo });
+          } else if (l.partyId !== item.partyId) {
+            // The line carries its item's party, so no item is paid or settled under another party's name (DOC-15).
+            recheck.push({ code: "SUBLEDGER_MISMATCH", message: "A line on a control account carries its item's party", journal: ji, line: l.lineNo, field: "partyId" });
           }
         }));
+        // A direct post is its poster's own approval: never of an entry on their own records, by each item's own party.
+        if (!proposal && poster) recheck.push(...ownRecordProblems(tx, request, [poster], itemOf));
         recheck.push(...checkOwnedJournalReversals(tx, snapshot, settlements));
         recheck.push(...checkSettlements(tx, snapshot, settlements, opened));
         recheck.push(...checkSettlementValues(tx, snapshot, settlements, opened));
@@ -421,6 +441,8 @@ export class PostingEngine {
             }
           }
         }
+        // What a revaluation run read is still what the ledger holds, and the run still stands (LED-9).
+        recheck.push(...checkRevaluation(tx, snapshot, request));
         if (recheck.length > 0) {
           // A proposed filing that no longer matches the ledger can never be approved as it is: it
           // returns to its proposer, which frees its request key so the return can be prepared and filed again.
@@ -442,7 +464,7 @@ export class PostingEngine {
           const unhashed: Omit<PostedJournal, "hash"> = {
             id, postingId, entityId: sj.entityId, layerId: sj.layerId, sequenceNo: head.sequenceNo + 1,
             effectiveDate: sj.effectiveDate, periodId: sj.periodId, recordedAt, type: sj.type, module: sj.module,
-            source: snapshot.source, postingGroupId, reversesJournalId: sj.reversesJournalId,
+            source: journalSource(snapshot.source), postingGroupId, reversesJournalId: sj.reversesJournalId,
             correctionId: snapshot.correctionId, postedBy, approvedBy,
             functionalCurrency: sj.functionalCurrency, reportingCurrency: sj.reportingCurrency,
             descriptionDigest: sj.description ? storeText(tx, sj.description) : undefined,
@@ -461,6 +483,14 @@ export class PostingEngine {
         }
         // Open items go in before the settlements that pair them.
         for (const item of newItems) tx.addOpenItem(item);
+        // A run starts as the job's next number for its entity and period, under the entity's lock (LED-9).
+        const rv = request.revaluation;
+        if (rv?.start) {
+          const runNumber = tx.revaluationRuns().reduce((n, r) => Math.max(n, r.runNumber), 0) + 1;
+          tx.addRevaluationRun({
+            ...rv.start, id: rv.runId, job: rv.job, entityId: rv.entityId, periodId: rv.periodId, runNumber, postingId, principalId: postedBy, startedAt: recordedAt,
+          });
+        }
         // The journals are appended above, so item balances already include their lines.
         if (request.taxReturn?.action === "file") tx.addTaxReturn(withReportedAuthorities(request.taxReturn.taxReturn));
         if (request.taxReturn?.action === "remit") {
@@ -527,7 +557,7 @@ export class PostingEngine {
 
 /** Fill periods, rates, amounts, tax codes and dimension sets; add engine lines. */
 function buildSnapshot(s: LedgerSetup, request: PostingRequest): { snapshot: Snapshot; errors: LedgerError[] } {
-  const errors: LedgerError[] = [];
+  const errors: LedgerError[] = requestShapeErrors(request);
   const org = s.organization();
   const module = request.module ?? "gl";
   const setupVersions: Record<string, number> = {};
@@ -542,7 +572,9 @@ function buildSnapshot(s: LedgerSetup, request: PostingRequest): { snapshot: Sna
     const reportingCurrency = org.reportingCurrency;
 
     let periodId = draft.periodId ?? "";
-    if (entity) {
+    const dated = isIsoDate(draft.effectiveDate);
+    if (!dated) at({ code: "DATE_INVALID", message: "The effective date is a calendar date written YYYY-MM-DD, such as 2026-12-03", field: "effectiveDate" });
+    if (entity && dated) {
       if (draft.periodId) {
         const p = s.period(draft.periodId);
         if (!p || p.calendarId !== entity.calendarId || draft.effectiveDate < p.start || draft.effectiveDate > p.end) {
@@ -579,8 +611,10 @@ function buildSnapshot(s: LedgerSetup, request: PostingRequest): { snapshot: Sna
       let toFunctional: ExactRate | undefined;
       let reportingConverted = false;
       const differenceOnly = type === "settlement" && line.amount === 0n && line.functionalAmount !== undefined && line.reportingAmount === undefined;
-      if ((line.functionalAmount !== undefined || line.reportingAmount !== undefined) && !STATED_AMOUNT_TYPES.includes(type) && !differenceOnly) {
-        lat({ code: "STATED_AMOUNT_NOT_ALLOWED", message: "Only opening, migration and reversal journals may state converted amounts, and settlement journals on lines with no transaction amount" });
+      // A revaluation line moves home-currency value only (LED-9).
+      const revalued = type === "revaluation" && line.amount === 0n && line.functionalAmount !== undefined && line.reportingAmount === undefined;
+      if ((line.functionalAmount !== undefined || line.reportingAmount !== undefined) && !STATED_AMOUNT_TYPES.includes(type) && !differenceOnly && !revalued) {
+        lat({ code: "STATED_AMOUNT_NOT_ALLOWED", message: "Only opening, migration and reversal journals may state converted amounts, and settlement and revaluation journals on lines with no transaction amount" });
       }
       // A stated rate must fit the rate columns exactly, or the stored
       // journal wouldn't hash as posted (LED-2). A bad rate converts nothing.
@@ -606,6 +640,10 @@ function buildSnapshot(s: LedgerSetup, request: PostingRequest): { snapshot: Sna
       }
       if (line.reportingAmount !== undefined) {
         reportingAmount = line.reportingAmount;
+      } else if (revalued) {
+        // Revaluation moves the functional amount; translation (consolidation) moves reporting amounts.
+        // Where the reporting currency is the entity's own, the two are one amount.
+        reportingAmount = reportingCurrency === functionalCurrency ? rescale(functionalAmount, functionalScale, reportingScale) : 0n;
       } else if ((differenceOnly || line.rate !== undefined) && reportingCurrency !== functionalCurrency && txCurrency !== reportingCurrency) {
         // A currency difference has no transaction amount, and a stated rate fixes the
         // home-currency value; either way, convert the home-currency value.
@@ -687,10 +725,15 @@ function buildSnapshot(s: LedgerSetup, request: PostingRequest): { snapshot: Sna
     return journal;
   });
 
+  // A revaluation run's scope, read again under the commit's locks (LED-9).
+  const scoped = request.revaluation ? revaluationScope(s, request.revaluation) : undefined;
+  if (scoped) errors.push(...scoped.errors);
+
   return {
     snapshot: {
-      source: request.source, module, ...(request.otherModules?.length ? { otherModules: [...request.otherModules] } : {}),
+      source: isRecord(request.source) ? request.source : { type: "" }, module, ...(request.otherModules?.length ? { otherModules: [...request.otherModules] } : {}),
       correctionId: request.correctionId, journals, setupVersions,
+      ...(scoped?.scope ? { revaluation: scoped.scope } : {}),
     },
     errors,
   };
@@ -860,8 +903,16 @@ function validate(s: LedgerSetup, snapshot: Snapshot, principal: Principal, reve
   const errors: LedgerError[] = [];
   const balancingDims = s.dimensions().filter((d) => d.balancing && d.balancingFrom);
 
+  // A reversal or correction carries its original's stored source, which
+  // already reads back as it was hashed: it isn't held to today's checks, so
+  // a journal posted before them can still be reversed (review of #108).
+  const stored = snapshot.journals.some((j) => j.reversesJournalId !== undefined && sameSource(reversals.get(j.reversesJournalId)?.original?.source, snapshot.source));
+  if (!stored) errors.push(...sourceErrors(snapshot.source));
+
   snapshot.journals.forEach((j, ji) => {
     const at = (e: Omit<LedgerError, "journal">) => errors.push({ ...e, journal: ji });
+    // A date that isn't one was refused as the snapshot was built; nothing is compared with it.
+    const dated = isIsoDate(j.effectiveDate);
     const entity = s.entity(j.entityId);
     if (!entity) { at({ code: "ENTITY_UNKNOWN", message: "Unknown entity", field: "entityId" }); return; }
     if (!s.layer(j.layerId)) at({ code: "LAYER_UNKNOWN", message: "Unknown book layer", field: "layerId" });
@@ -894,6 +945,9 @@ function validate(s: LedgerSetup, snapshot: Snapshot, principal: Principal, reve
     if (j.type === "settlement") {
       for (const m of settlementJournalProblems(s, j, ji, request.settlements)) typeRefused(m);
     }
+    if (j.type === "revaluation") {
+      for (const m of revaluationJournalProblems(principal, snapshot, j, request.revaluation)) typeRefused(m);
+    }
 
     // Migration journals are exempt by name. So is a reversal: it mirrors a
     // posted journal exactly (checked below), so it restores the funds to
@@ -904,6 +958,16 @@ function validate(s: LedgerSetup, snapshot: Snapshot, principal: Principal, reve
       const fact = reversals.get(j.reversesJournalId);
       if (!fact?.exists) at({ code: "JOURNAL_UNKNOWN", message: "The journal to reverse doesn't exist" });
       else if (fact.reversed) at({ code: "JOURNAL_ALREADY_REVERSED", message: "That journal has already been reversed" });
+      // What a revaluation run posted is undone only by a later run of its job for the same entity and
+      // period, which reverses all of it as it starts (LED-9; review of #103, S1).
+      const job = fact?.original?.source.type;
+      if (job !== undefined && REVALUATION_JOBS.includes(job as never)) {
+        const rv = request.revaluation;
+        if (!rv?.start || rv.job !== job || rv.entityId !== j.entityId) {
+          typeRefused("A revaluation journal is reversed only by a later run of its job for the same entity and period, which reverses the whole run");
+        }
+        if (!mayRevalue(principal)) typeRefused(`Only ${REVALUATION_ROLES.join(" or ")} can reverse a revaluation journal, and never an AI agent`);
+      }
       if (fact?.original) {
         for (const m of reversalMismatches(fact.original, j)) {
           at({ code: "REVERSAL_MISMATCH", message: `A reversal mirrors its original exactly: ${m.problem}`, line: m.lineNo, field: m.field });
@@ -915,9 +979,9 @@ function validate(s: LedgerSetup, snapshot: Snapshot, principal: Principal, reve
       const lat = (e: Omit<LedgerError, "journal" | "line">) => at({ ...e, line: l.lineNo });
       const a = s.account(l.accountId);
       if (!a) { lat({ code: "ACCOUNT_UNKNOWN", message: "Unknown account", field: "accountId" }); return; }
-      if (!isActiveOn(j.effectiveDate, a.activeFrom, a.activeTo)) lat({ code: "ACCOUNT_INACTIVE", message: `Account ${a.code} is inactive on ${j.effectiveDate}`, field: "accountId" });
+      if (dated && !isActiveOn(j.effectiveDate, a.activeFrom, a.activeTo)) lat({ code: "ACCOUNT_INACTIVE", message: `Account ${a.code} is inactive on ${j.effectiveDate}`, field: "accountId" });
       if (s.accountHasChildren(a.id)) lat({ code: "ACCOUNT_IS_PARENT", message: `Account ${a.code} has children and takes no postings`, field: "accountId" });
-      if (a.lockedFrom && j.effectiveDate >= a.lockedFrom) lat({ code: "ACCOUNT_LOCKED", message: `Account ${a.code} is locked from ${a.lockedFrom}`, field: "accountId" });
+      if (dated && a.lockedFrom && j.effectiveDate >= a.lockedFrom) lat({ code: "ACCOUNT_LOCKED", message: `Account ${a.code} is locked from ${a.lockedFrom}`, field: "accountId" });
       if (a.entityIds && !a.entityIds.includes(j.entityId)) lat({ code: "ACCOUNT_NOT_ALLOWED_FOR_ENTITY", message: `Account ${a.code} is closed to this entity`, field: "accountId" });
       if (a.controlSubledger && MANUAL_SOURCES.includes(snapshot.source.type) && entity.kind !== "elimination") {
         lat({ code: "CONTROL_ACCOUNT", message: `Account ${a.code} belongs to the ${a.controlSubledger} subledger; post through its documents`, field: "accountId" });
@@ -942,6 +1006,11 @@ function validate(s: LedgerSetup, snapshot: Snapshot, principal: Principal, reve
       if (l.quantityScale !== undefined && !(Number.isInteger(l.quantityScale) && l.quantityScale >= 0 && l.quantityScale <= QUANTITY_MAX_SCALE)) {
         lat({ code: "QUANTITY_INVALID", message: `A quantity has a whole number of decimals, from 0 to ${QUANTITY_MAX_SCALE}`, field: "quantity.scale" });
       }
+      // The unit is hashed: it must come back from Postgres as it was sent (LED-2). A reversal's
+      // lines mirror its stored original, or are refused, so they aren't held to this.
+      if (l.quantity !== undefined && j.reversesJournalId === undefined && !isStorableText(l.unit, UNIT_MAX)) {
+        lat({ code: "QUANTITY_INVALID", message: `A quantity's unit is plain text on one line, up to ${UNIT_MAX} characters`, field: "quantity.unit" });
+      }
       if (!s.taxCodeExists(l.taxCode)) lat({ code: "TAX_CODE_UNKNOWN", message: `Unknown tax code ${l.taxCode}`, field: "taxCode" });
 
       // Dimensions (DIM-3, DIM-7).
@@ -950,7 +1019,7 @@ function validate(s: LedgerSetup, snapshot: Snapshot, principal: Principal, reve
         const v = s.dimensionValue(valueId);
         if (!d) { lat({ code: "DIMENSION_UNKNOWN", message: "Unknown dimension", field: `dimensions.${dimId}` }); continue; }
         if (!v || v.dimensionId !== dimId) { lat({ code: "DIMENSION_VALUE_UNKNOWN", message: `Unknown value for ${d.code}`, field: `dimensions.${d.code}` }); continue; }
-        if (!isActiveOn(j.effectiveDate, v.activeFrom, v.activeTo) || !v.acceptsPostings) {
+        if ((dated && !isActiveOn(j.effectiveDate, v.activeFrom, v.activeTo)) || !v.acceptsPostings) {
           lat({ code: "DIMENSION_VALUE_INACTIVE", message: `${d.code} ${v.code} doesn't take postings on ${j.effectiveDate}`, field: `dimensions.${d.code}` });
         }
         if (a.dimensionRules[dimId] === "not_allowed") lat({ code: "DIMENSION_NOT_ALLOWED", message: `${d.code} is not allowed on account ${a.code}`, field: `dimensions.${d.code}` });
@@ -961,7 +1030,7 @@ function validate(s: LedgerSetup, snapshot: Snapshot, principal: Principal, reve
           lat({ code: "DIMENSION_REQUIRED", message: `${code} is required on account ${a.code}`, field: `dimensions.${code}` });
         }
       }
-      if (!fundExempt) {
+      if (!fundExempt && dated) {
         for (const d of balancingDims) {
           if (j.effectiveDate >= d.balancingFrom! && !(d.id in l.dimensions)) {
             lat({ code: "DIMENSION_REQUIRED", message: `${d.code} balances, so every line needs a value`, field: `dimensions.${d.code}` });
@@ -977,7 +1046,7 @@ function validate(s: LedgerSetup, snapshot: Snapshot, principal: Principal, reve
     if (currencies.size === 1 && sum(j.lines.map((l) => l.txAmount)) !== 0n) {
       at({ code: "UNBALANCED_TRANSACTION", message: "Transaction amounts don't sum to zero" });
     }
-    if (!fundExempt) {
+    if (!fundExempt && dated) {
       for (const d of balancingDims) {
         if (j.effectiveDate < d.balancingFrom!) continue;
         const byValue = new Map<Id, bigint>();
@@ -989,6 +1058,8 @@ function validate(s: LedgerSetup, snapshot: Snapshot, principal: Principal, reve
       }
     }
   });
+
+  errors.push(...revaluationRequestProblems(principal, snapshot, request.revaluation, request.carries));
 
   // Settlements and tax entries are stored in 64-bit columns too.
   request.settlements.forEach((st, i) => {
@@ -1005,17 +1076,75 @@ function validate(s: LedgerSetup, snapshot: Snapshot, principal: Principal, reve
       errors.push({ code: "RATE_INVALID", message: `A tax entry's rate is a decimal fraction with at most ${RATE_MAX_SCALE} decimals, such as 0.0625`, field: `taxEntries.${i}` });
     }
   });
-  // The other numbers a posting stores, checked here so that no store meets
-  // one its column can't hold, and every store refuses it alike (LED-9).
-  const version = snapshot.source.version;
-  if (version !== undefined && !(Number.isInteger(version) && version >= 1 && version <= SOURCE_VERSION_MAX)) {
-    errors.push({ code: "SOURCE_INVALID", message: `A source version is a whole number from 1 to ${SOURCE_VERSION_MAX}`, field: "source.version" });
-  }
   if (request.taxReturn?.action === "file" && !withinAmountCap(request.taxReturn.taxReturn.amountDue)) {
     errors.push({ code: "AMOUNT_TOO_LARGE", message: `A return's amount due can't be more than ${AMOUNT_MAX} minor units`, field: "taxReturn.amountDue" });
   }
 
   return errors;
+}
+
+/**
+ * What a posting stores beside its amounts, held to the form both stores keep
+ * (LED-2, LED-9, LED-11). Postgres keeps a source as text type and ID and an
+ * integer version, and every date as a date, so anything else would come
+ * back changed: a journal's hash would no longer match, or the memory store
+ * would keep what Postgres can't. Checked before anything else reads them.
+ */
+function requestShapeErrors(request: PostingRequest): LedgerError[] {
+  const errors: LedgerError[] = [];
+  // The source is checked in validate(), which knows the journals a request reverses.
+  // Dates outside the journals: a journal's own date is checked as its snapshot is built.
+  const dates: [string, unknown][] = [];
+  const items = (list: readonly OpenItem[] | undefined, prefix: string) => (list ?? []).forEach((item, i) => {
+    dates.push([`${prefix}.${i}.openedOn`, item.openedOn]);
+    if (item.dueDate !== undefined) dates.push([`${prefix}.${i}.dueDate`, item.dueDate]);
+  });
+  items(request.openItems, "openItems");
+  items(request.documentEvent?.openItems, "documentEvent.openItems");
+  (request.documentEvent?.dueDates ?? []).forEach((d, i) => { if (d.dueDate !== undefined) dates.push([`documentEvent.dueDates.${i}.dueDate`, d.dueDate]); });
+  (request.settlements ?? []).forEach((st, i) => dates.push([`settlements.${i}.date`, st.date]));
+  (request.taxEntries ?? []).forEach((e, i) => dates.push([`taxEntries.${i}.taxDate`, e.taxDate]));
+  if (request.taxReturn?.action === "file") {
+    const r = request.taxReturn.taxReturn;
+    dates.push(["taxReturn.from", r.from], ["taxReturn.to", r.to], ["taxReturn.filedOn", r.filedOn]);
+  }
+  for (const [field, value] of dates) {
+    if (!isIsoDate(value)) errors.push({ code: "DATE_INVALID", message: "A date is a calendar date written YYYY-MM-DD, such as 2026-12-03", field });
+  }
+  return errors;
+}
+
+/** The longest source type or ID, and quantity unit, kept (LED-2). */
+const SOURCE_TEXT_MAX = 200;
+const UNIT_MAX = 100;
+
+/**
+ * Why a source can't be kept exactly as sent: Postgres keeps its type and ID
+ * as text, which can't hold a NUL or a lone surrogate, and its version as an
+ * integer (LED-2, LED-9).
+ */
+function sourceErrors(given: unknown): LedgerError[] {
+  const errors: LedgerError[] = [];
+  const source: Record<string, unknown> = isRecord(given) ? given : {};
+  if (!isStorableText(source.type, SOURCE_TEXT_MAX)) {
+    errors.push({ code: "SOURCE_INVALID", message: `A source has a type, such as manual_journal: plain text on one line, up to ${SOURCE_TEXT_MAX} characters`, field: "source.type" });
+  }
+  if (source.id !== undefined && !isStorableText(source.id, SOURCE_TEXT_MAX)) {
+    errors.push({ code: "SOURCE_INVALID", message: `A source's ID is plain text on one line, up to ${SOURCE_TEXT_MAX} characters, or left out`, field: "source.id" });
+  }
+  const version = source.version;
+  if (version !== undefined && !(typeof version === "number" && Number.isInteger(version) && version >= 1 && version <= SOURCE_VERSION_MAX)) {
+    errors.push({ code: "SOURCE_INVALID", message: `A source version is a whole number from 1 to ${SOURCE_VERSION_MAX}`, field: "source.version" });
+  }
+  return errors;
+}
+
+function sameSource(a: PostedJournal["source"] | undefined, b: PostedJournal["source"]): boolean {
+  return a !== undefined && a.type === b.type && a.id === b.id && a.version === b.version;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 /** Step 6. Full permission scopes arrive with M3 (CTL-1 to CTL-3). */
@@ -1035,9 +1164,15 @@ function authorize(principal: Principal): LedgerError[] {
  * - APPROVER_NOT_PERSON: rules, jobs and apps don't release work either;
  * - NOT_AUTHORIZED: the person holds none of APPROVAL_ROLES;
  * - SELF_APPROVAL: they proposed it, or they own the agent that did. An
- *   agent's proposal counts as its owner's.
+ *   agent's proposal counts as its owner's. Nor does anyone release an entry
+ *   on their own records (ownRecordProblems), which the request says.
+ * - EMPLOYEE_SIGN_IN_UNKNOWN: the request moves an employee's claims, and
+ *   nobody has recorded whether that employee signs in.
+ * `itemOf` reads each item the request names; the commit passes it under the locks.
  */
-export function approverProblems(s: LedgerSetup, proposal: Pick<Proposal, "proposedBy">, approverId: Id): LedgerError[] {
+export function approverProblems(
+  s: LedgerSetup, proposal: Pick<Proposal, "proposedBy" | "request">, approverId: Id, itemOf?: ItemOf,
+): LedgerError[] {
   const approver = s.principal(approverId);
   if (!approver) return [{ code: "PRINCIPAL_UNKNOWN", message: "Unknown approver" }];
   if (approver.kind === "ai_agent") return [{ code: "AI_PROPOSE_ONLY", message: "An AI agent can never approve" }];
@@ -1049,7 +1184,94 @@ export function approverProblems(s: LedgerSetup, proposal: Pick<Proposal, "propo
   if (responsible.has(approver.id)) {
     return [{ code: "SELF_APPROVAL", message: "The proposer, or an agent's owner, can't approve their own proposal" }];
   }
-  return [];
+  return ownRecordProblems(s, proposal.request, [approver], itemOf);
+}
+
+/** An open item's party and subledger, where they can be read: under the commit's locks, every item a request names. */
+export type ItemOf = (itemId: Id) => Pick<OpenItem, "partyId" | "subledger"> | undefined;
+
+/** A party whose records a request moves, and whether it moves any of them on the employee claims subledger. */
+export interface PartyMoved {
+  partyId: Id;
+  claims: boolean;
+}
+
+const OWN_RECORDS = "Nobody posts or approves an entry on their own records as an employee, such as their own claim, its correction or payment, or the release of that payment; someone else must";
+
+/**
+ * Why these principals can't post or release a request (CTL-4, DOC-15): it
+ * moves records of a party they sign in as. See `ownPartyProblems`.
+ */
+export function ownRecordProblems(
+  s: Pick<LedgerSetup, "party" | "account">, request: Pick<PostingRequest, "journals" | "settlements" | "openItems" | "documentEvent">,
+  actors: readonly Principal[], itemOf?: ItemOf,
+): LedgerError[] {
+  return ownPartyProblems(s, partiesMoved(s, request, itemOf), actors);
+}
+
+/**
+ * Why these principals can't act on these parties' records (CTL-4, AI-6,
+ * DOC-15). A party's employee role says who signs in as that employee, and a
+ * login that person owns (an API client, an agent) counts as them: none of
+ * these may be the actor, on any control account. An employee role that
+ * doesn't say whether the employee signs in holds back only their claims: an
+ * entry that moves their records on the employee claims subledger fails
+ * closed until someone records it, and nothing else of theirs waits for it.
+ * Parties with no employee role have no sign-in.
+ */
+export function ownPartyProblems(s: Pick<LedgerSetup, "party">, moved: Iterable<PartyMoved>, actors: readonly Principal[]): LedgerError[] {
+  const onClaims = new Map<Id, boolean>();
+  for (const m of moved) onClaims.set(m.partyId, onClaims.get(m.partyId) === true || m.claims);
+  const errors: LedgerError[] = [];
+  const people = new Set<Id>();
+  for (const [id, claims] of onClaims) {
+    const party = s.party(id);
+    const role = party?.roles.find((r) => r.role === "employee");
+    if (!party || !role) continue;
+    if (role.principalId !== undefined) people.add(role.principalId);
+    else if (!role.noSignIn && claims) {
+      errors.push({
+        code: "EMPLOYEE_SIGN_IN_UNKNOWN",
+        message: `${party.name}'s employee role doesn't say whether they sign in; record their login, or that they have none, before any claim of theirs is approved, paid or changed`,
+      });
+    }
+  }
+  if (actors.some((a) => people.has(a.id) || (a.ownerPrincipalId !== undefined && people.has(a.ownerPrincipalId)))) {
+    errors.push({ code: "SELF_APPROVAL", message: OWN_RECORDS });
+  }
+  return errors;
+}
+
+/**
+ * The parties whose records a request moves: the party of every open item
+ * that a line with a transaction amount, or a settlement, moves, and whether
+ * that item is on the employee claims subledger. Each item's own party counts,
+ * as `itemOf` reads it under the locks; before them only the items the request
+ * opens are known, and a line's party stands in for the rest. A line's account
+ * is its item's control account (invariant 10). A line with no transaction
+ * amount, such as a currency difference or a revaluation, moves nothing owed,
+ * so it is nobody's own act.
+ */
+function partiesMoved(
+  s: Pick<LedgerSetup, "account">, request: Pick<PostingRequest, "journals" | "settlements" | "openItems" | "documentEvent">, itemOf?: ItemOf,
+): PartyMoved[] {
+  const opened = new Map([...(request.documentEvent?.openItems ?? []), ...(request.openItems ?? [])].map((i) => [i.id, i]));
+  const item = (id: Id) => itemOf?.(id) ?? opened.get(id);
+  const out: PartyMoved[] = [];
+  for (const j of request.journals) {
+    for (const l of j.lines) {
+      if (!l.subledgerRecordId || l.amount === 0n) continue;
+      const partyId = item(l.subledgerRecordId)?.partyId ?? l.partyId;
+      if (partyId) out.push({ partyId, claims: s.account(l.accountId)?.controlSubledger === EMPLOYEE_CLAIMS_SUBLEDGER });
+    }
+  }
+  for (const st of request.settlements ?? []) {
+    for (const id of [st.debitItemId, st.creditItemId]) {
+      const i = item(id);
+      if (i) out.push({ partyId: i.partyId, claims: i.subledger === EMPLOYEE_CLAIMS_SUBLEDGER });
+    }
+  }
+  return out;
 }
 
 /** Step 8's repeat of every check that depends on the state of the ledger. */
@@ -1625,7 +1847,9 @@ function depositBehind(tx: CommitTx, snapshot: Snapshot, opened: ReadonlyMap<Id,
 }
 
 function factsOf(request: PostingRequest): RequestFacts {
-  return { settlements: request.settlements ?? [], taxEntries: request.taxEntries ?? [], taxReturn: request.taxReturn };
+  const carries = ([["openItems", request.openItems?.length], ["settlements", request.settlements?.length], ["taxEntries", request.taxEntries?.length],
+    ["documentEvent", request.documentEvent ? 1 : 0], ["taxReturn", request.taxReturn ? 1 : 0]] as const).flatMap(([k, n]) => (n ? [k] : []));
+  return { settlements: request.settlements ?? [], taxEntries: request.taxEntries ?? [], taxReturn: request.taxReturn, revaluation: request.revaluation, carries };
 }
 
 function refused(error: LedgerError): PostingResult {
@@ -1669,6 +1893,7 @@ function duplicateError(what: string): LedgerError | undefined {
     ["return already paid", "TAX_RETURN_INVALID", "That return is already paid"],
     ["document version", "DOCUMENT_STALE", "The document changed while this was being posted; open it again"],
     ["open item", "DUPLICATE_RECORD", "That open item already exists"],
+    ["revaluation run", "DUPLICATE_RECORD", "That revaluation run already exists"],
   ];
   for (const [phrase, code, message] of known) {
     if (what.startsWith(phrase)) return { code, message };
@@ -1807,13 +2032,27 @@ export function reversalDraft(original: PostedJournal, effectiveDate?: string): 
   };
 }
 
+/** A journal's source as the hash and both stores keep it: its type, ID and version (docs/hash-spec.md). */
+function journalSource(s: PostedJournal["source"]): PostedJournal["source"] {
+  return { type: s.type, ...(s.id === undefined ? {} : { id: s.id }), ...(s.version === undefined ? {} : { version: s.version }) };
+}
+
 /**
  * The journal hash: SHA-256 over the canonical JSON of the journal's fixed
  * content, including the previous journal's hash (LED-2). See docs/hash-spec.md.
  */
 export function journalHash(j: Omit<PostedJournal, "hash">): string {
+  return sha256Hex(canonicalJson(journalHashContent(j)));
+}
+
+/**
+ * What the journal hash covers, as docs/hash-spec.md publishes it (version
+ * 1): the lines in line-number order, the source as its type, ID and version,
+ * each rate as its decimal in shortest form.
+ */
+export function journalHashContent(j: Omit<PostedJournal, "hash">): unknown {
   const rate = (r: Rate | undefined) => (r ? normalizeDecimal(r.rate) : undefined);
-  return sha256Hex(canonicalJson({
+  return {
     v: j.hashVersion,
     prevHash: j.prevHash,
     id: j.id,
@@ -1825,7 +2064,7 @@ export function journalHash(j: Omit<PostedJournal, "hash">): string {
     recordedAt: j.recordedAt,
     type: j.type,
     module: j.module,
-    source: j.source,
+    source: journalSource(j.source),
     postingGroupId: j.postingGroupId,
     reversesJournalId: j.reversesJournalId,
     correctionId: j.correctionId,
@@ -1834,7 +2073,7 @@ export function journalHash(j: Omit<PostedJournal, "hash">): string {
     functionalCurrency: j.functionalCurrency,
     reportingCurrency: j.reportingCurrency,
     descriptionDigest: j.descriptionDigest,
-    lines: j.lines.map((l) => ({
+    lines: [...j.lines].sort((a, b) => a.lineNo - b.lineNo).map((l) => ({
       lineNo: l.lineNo, accountId: l.accountId, dimensionSetId: l.dimensionSetId, partyId: l.partyId,
       txCurrency: l.txCurrency, txScale: l.txScale, txAmount: l.txAmount,
       functionalRate: rate(l.functionalRate), functionalScale: l.functionalScale, functionalAmount: l.functionalAmount,
@@ -1843,5 +2082,5 @@ export function journalHash(j: Omit<PostedJournal, "hash">): string {
       descriptionDigest: l.descriptionDigest, engineLine: l.engineLine,
       subledgerKind: l.subledgerKind, subledgerRecordId: l.subledgerRecordId,
     })),
-  }));
+  };
 }

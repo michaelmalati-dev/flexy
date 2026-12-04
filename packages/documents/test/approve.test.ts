@@ -6,7 +6,7 @@ import { describe, expect, it } from "vitest";
 import { checkInvariants, trialBalance, type PostingResult } from "@flexy/ledger";
 import { DocumentService, InMemoryDocumentStore, openItemBalances, type DocumentResult, type DocumentRecord, type DocumentVersion } from "../src";
 import { A, BOT, CLERK, CONTROLLER, MICHAEL, UK, US, journal, line, post } from "../../ledger/test/fixtures";
-import { ACME, ANN, AP, CONSULT, PAPERCO, WIDGET, world } from "./world";
+import { ACME, ANN, AP, CLAIMS, CONSULT, PAPERCO, WIDGET, world } from "./world";
 
 function codes(r: DocumentResult | PostingResult): string[] {
   return r.status === "refused" ? r.errors.map((e) => e.code) : [];
@@ -48,7 +48,7 @@ describe("approval posts, numbers and opens what is owed, in one commit", () => 
       ["BILL-000001", AP, -10000n],          // credit payables
       ["CN-000001", A.receivables, -10000n], // credit receivables
       ["SC-000001", AP, 10000n],             // debit payables
-      ["EXP-000001", AP, -10000n],           // credit the employee's claims account
+      ["EXP-000001", CLAIMS, -10000n],       // credit the employee claims account
     ]);
     expect(store.journal(claim.record.journalIds[0]!)!.lines[0]!.partyId).toBe(ANN);
     expect(checkInvariants(store)).toEqual([]);
@@ -318,7 +318,7 @@ describe("random documents: control accounts always equal their open items (CLS-
     }
     // Every control line names an item of that account, and each account's balance equals its items' open amounts.
     const items = openItemBalances(store.allOpenItems(), store.allJournals());
-    for (const accountId of [A.receivables, AP]) {
+    for (const accountId of [A.receivables, AP, CLAIMS]) {
       const row = tb(store, accountId);
       const ledger = row.debit - row.credit;
       const open = items.filter((i) => i.item.controlAccountId === accountId).reduce((t, i) => t + i.open, 0n);

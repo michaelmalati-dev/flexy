@@ -152,8 +152,8 @@ describe("command keys and the audit chain (LED-12, CTL-6)", () => {
     for (let i = 0; i < 4; i++) await cmd(`t${i}`, { type: "taxCode.create", code: `T${i}`, name: `Tax ${i}` });
     await cmd("p", { type: "period.setStatus", entityId: US, periodId: DEC, module: "gl", status: "soft_closed" });
     const entries = store.allAuditEntries();
-    expect(verifyAuditChains(entries).ok).toBe(true);
+    expect(verifyAuditChains(entries, store.auditChainHeads()).ok).toBe(true);
     const edited = entries.map((e, i) => (i === 1 ? { ...e, newValue: { code: "T9", name: "Tax 9" } } : e));
-    expect(verifyAuditChains(edited).problems).toEqual([{ entityId: "organization", sequenceNo: 2, problem: "content does not match its hash" }]);
+    expect(verifyAuditChains(edited, store.auditChainHeads()).problems).toEqual([{ entityId: "organization", sequenceNo: 2, problem: "content does not match its hash" }]);
   });
 });

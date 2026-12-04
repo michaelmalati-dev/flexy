@@ -17,6 +17,7 @@ import {
 } from "@flexy/ledger";
 import type { DocumentError, DocumentVersion } from "./model";
 import { derivedUuid } from "./ids";
+import { postedDistance } from "./mileage";
 
 const SCALE = 12;
 const ONE = pow10(SCALE);
@@ -47,6 +48,8 @@ export function taxLines(
   const lines: DraftLine[] = v.lines.map((l) => ({
     accountId: l.accountId!, amount: -sign * l.amount, currency, dimensions: l.dimensions,
     taxCode: mode === "none" ? "OUT_OF_SCOPE" : l.taxCode ?? "OUT_OF_SCOPE", description: l.description || undefined,
+    // A mileage line carries its distance as its quantity, in its unit (REP-4, DOC-15).
+    ...(l.mileage ? { quantity: postedDistance(l) } : {}),
   }));
   const taxLines: DraftLine[] = [];
   const pending: (Omit<TaxEntryDraft, "lineNo"> & { taxLine?: number | undefined })[] = [];

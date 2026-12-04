@@ -6,10 +6,12 @@ import { auditHash } from "./commands";
 import { journalHash, reversalMismatches } from "./engine";
 import type { AuditEntry, Id, PostedJournal, Settlement } from "./model";
 import { convert, sum } from "./money";
-import type { BalanceRow, LedgerSetup } from "./store";
+import type { AuditChainHead, BalanceRow, ChainHead, EntityChainHead, LedgerSetup } from "./store";
 
 export interface LedgerReader {
   allJournals(): readonly PostedJournal[];
+  /** Every entity chain's stored head, read in the same snapshot as the journals (LED-2). */
+  chainHeads(): readonly EntityChainHead[];
   balanceRows(): readonly BalanceRow[];
   dimensionSet(id: string): Readonly<Record<Id, Id>> | undefined;
   /** Every settlement and release. A reader without them skips the open-item checks. */
@@ -33,26 +35,79 @@ export interface ChainVerification {
   problems: { entityId: Id; sequenceNo: number; problem: string }[];
 }
 
+/** Adds a row to its group. Appending in place keeps grouping linear: copying the group for each row made it quadratic. */
+function appendTo<K, V>(groups: Map<K, V[]>, key: K, value: V): void {
+  const group = groups.get(key);
+  if (group) group.push(value);
+  else groups.set(key, [value]);
+}
+
+interface ChainRow {
+  id: Id;
+  sequenceNo: number;
+  prevHash: string;
+  hash: string;
+}
+
 /**
- * Recomputes every entity's hash chain from the stored journals (LED-2):
- * gapless sequence numbers, each journal linking to the one before, and each
- * stored hash matching its content.
+ * Checks one chain's rows against each other and against the chain's stored
+ * head (LED-2). The rows alone can't show a deleted tail, a deleted chain or
+ * a chain whose every hash was recomputed after an edit; the head can. A
+ * chain with no rows has its head at 0 with 64 zeros, or no head at all.
  */
-export function verifyChains(journals: readonly PostedJournal[]): ChainVerification {
+function checkChain<T extends ChainRow>(
+  rows: T[], head: ChainHead | undefined, hashOf: (row: T) => string, noun: "journal" | "entry",
+  at: (sequenceNo: number, problem: string) => void,
+): void {
+  rows.sort((a, b) => a.sequenceNo - b.sequenceNo || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  let expected = 1;
+  let prev = ZERO_HASH;
+  let last: T | undefined;
+  for (const r of rows) {
+    // A second row with a number already seen isn't part of the chain: the
+    // rows after it are checked against the first.
+    const repeat = last !== undefined && r.sequenceNo === last.sequenceNo;
+    if (repeat) {
+      at(r.sequenceNo, `repeats sequence number ${r.sequenceNo}`);
+    } else {
+      if (r.sequenceNo !== expected) at(r.sequenceNo, `sequence gap: expected ${expected}`);
+      if (r.prevHash !== prev) at(r.sequenceNo, `does not link to the previous ${noun}`);
+    }
+    if (hashOf(r) !== r.hash) at(r.sequenceNo, "content does not match its hash");
+    if (repeat) continue;
+    expected = r.sequenceNo + 1;
+    prev = r.hash;
+    last = r;
+  }
+  if (!head) {
+    if (last) at(last.sequenceNo, `no chain head is stored for these ${noun === "journal" ? "journals" : "entries"}`);
+    return;
+  }
+  if (!last) {
+    if (head.sequenceNo !== 0) at(head.sequenceNo, `the chain head is at ${head.sequenceNo}, but no ${noun} is stored`);
+    else if (head.hash !== ZERO_HASH) at(0, "does not match the chain head's hash");
+  } else if (last.sequenceNo !== head.sequenceNo) {
+    at(Math.max(head.sequenceNo, last.sequenceNo), `the chain head is at ${head.sequenceNo}, but the last ${noun} stored is ${last.sequenceNo}`);
+  } else if (last.hash !== head.hash) {
+    at(last.sequenceNo, "does not match the chain head's hash");
+  }
+}
+
+/**
+ * Recomputes every entity's hash chain from the stored journals and checks it
+ * against the stored chain heads (LED-2): gapless sequence numbers, each
+ * journal linking to the one before, each stored hash matching its content,
+ * and each chain ending exactly at its head. Read the journals and the heads
+ * in one snapshot.
+ */
+export function verifyChains(journals: readonly PostedJournal[], heads: readonly EntityChainHead[]): ChainVerification {
   const problems: ChainVerification["problems"] = [];
   const byEntity = new Map<Id, PostedJournal[]>();
-  for (const j of journals) byEntity.set(j.entityId, [...(byEntity.get(j.entityId) ?? []), j]);
-  for (const [entityId, list] of byEntity) {
-    list.sort((a, b) => a.sequenceNo - b.sequenceNo);
-    let prev = ZERO_HASH;
-    list.forEach((j, i) => {
-      const at = (problem: string) => problems.push({ entityId, sequenceNo: j.sequenceNo, problem });
-      if (j.sequenceNo !== i + 1) at(`sequence gap: expected ${i + 1}`);
-      if (j.prevHash !== prev) at("does not link to the previous journal");
-      const { hash, ...rest } = j;
-      if (journalHash(rest) !== hash) at("content does not match its hash");
-      prev = j.hash;
-    });
+  for (const j of journals) appendTo(byEntity, j.entityId, j);
+  const headOf = new Map(heads.map((h) => [h.entityId, h]));
+  for (const entityId of new Set([...byEntity.keys(), ...headOf.keys()])) {
+    checkChain(byEntity.get(entityId) ?? [], headOf.get(entityId), ({ hash: _hash, ...rest }) => journalHash(rest), "journal",
+      (sequenceNo, problem) => problems.push({ entityId, sequenceNo, problem }));
   }
   return { ok: problems.length === 0, journalsChecked: journals.length, problems };
 }
@@ -150,24 +205,27 @@ export function checkInvariants(
     }
   }
 
-  const chain = verifyChains(journals);
+  const chain = verifyChains(journals, reader.chainHeads());
   for (const p of chain.problems) failures.push(`chain ${p.entityId} #${p.sequenceNo}: ${p.problem}`);
 
-  // Cache equals the sum of lines.
+  // Cache equals the sum of lines: every total a row holds, debits and
+  // credits apart, and the quantity at the row's own scale (LED-14).
   const expected = new Map<string, bigint[]>();
+  const split = (v: bigint) => (v >= 0n ? [v, 0n] : [0n, -v]);
   for (const j of journals) {
     for (const l of j.lines) {
-      const key = [j.entityId, j.layerId, l.accountId, l.dimensionSetId, l.txCurrency, l.unit ?? "", j.periodId].join("|");
-      const e = expected.get(key) ?? [0n, 0n, 0n, 0n, 0n];
-      expected.set(key, [e[0]! + l.txAmount, e[1]! + l.functionalAmount, e[2]! + l.reportingAmount, e[3]! + (l.quantity ?? 0n), e[4]! + 1n]);
+      const key = [j.entityId, j.layerId, l.accountId, l.dimensionSetId, l.txCurrency, l.unit ?? "", l.quantityScale ?? 0, j.periodId].join("|");
+      const e = expected.get(key) ?? [0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n];
+      const add = [...split(l.txAmount), ...split(l.functionalAmount), ...split(l.reportingAmount), l.quantity ?? 0n, 1n];
+      expected.set(key, e.map((v, i) => v + add[i]!));
     }
   }
   const rows = reader.balanceRows();
   if (rows.length !== expected.size) failures.push(`cache has ${rows.length} rows, lines imply ${expected.size}`);
   for (const r of rows) {
-    const key = [r.entityId, r.layerId, r.accountId, r.dimensionSetId, r.txCurrency, r.unit, r.periodId].join("|");
+    const key = [r.entityId, r.layerId, r.accountId, r.dimensionSetId, r.txCurrency, r.unit, r.quantityScale, r.periodId].join("|");
     const e = expected.get(key);
-    const got = [r.txDebit - r.txCredit, r.functionalDebit - r.functionalCredit, r.reportingDebit - r.reportingCredit, r.quantity, BigInt(r.lineCount)];
+    const got = [r.txDebit, r.txCredit, r.functionalDebit, r.functionalCredit, r.reportingDebit, r.reportingCredit, r.quantity, BigInt(r.lineCount)];
     if (!e || e.some((v, i) => v !== got[i])) failures.push(`cache row ${key} disagrees with the lines`);
   }
   return failures;
@@ -208,24 +266,19 @@ export function trialBalance(reader: LedgerReader, q: TrialBalanceQuery = {}): T
 }
 
 /**
- * Recomputes every audit chain (the organization's and each entity's): gapless
- * numbers, each entry linking to the one before, each hash matching (CTL-6).
+ * Recomputes every audit chain (the organization's and each entity's) and
+ * checks it against the stored heads (CTL-6): gapless numbers, each entry
+ * linking to the one before, each hash matching, and each chain ending
+ * exactly at its head. Read the entries and the heads in one snapshot.
  */
-export function verifyAuditChains(entries: readonly AuditEntry[]): ChainVerification {
+export function verifyAuditChains(entries: readonly AuditEntry[], heads: readonly AuditChainHead[]): ChainVerification {
   const problems: ChainVerification["problems"] = [];
   const byScope = new Map<string, AuditEntry[]>();
-  for (const a of entries) byScope.set(a.scopeEntityId ?? "", [...(byScope.get(a.scopeEntityId ?? "") ?? []), a]);
-  for (const [scope, list] of byScope) {
-    list.sort((a, b) => a.sequenceNo - b.sequenceNo);
-    let prev = ZERO_HASH;
-    list.forEach((a, i) => {
-      const at = (problem: string) => problems.push({ entityId: scope || "organization", sequenceNo: a.sequenceNo, problem });
-      if (a.sequenceNo !== i + 1) at(`sequence gap: expected ${i + 1}`);
-      if (a.prevHash !== prev) at("does not link to the previous entry");
-      const { hash, ...rest } = a;
-      if (auditHash(rest) !== hash) at("content does not match its hash");
-      prev = a.hash;
-    });
+  for (const a of entries) appendTo(byScope, a.scopeEntityId ?? "", a);
+  const headOf = new Map(heads.map((h) => [h.scopeEntityId ?? "", h]));
+  for (const scope of new Set([...byScope.keys(), ...headOf.keys()])) {
+    checkChain(byScope.get(scope) ?? [], headOf.get(scope), ({ hash: _hash, ...rest }) => auditHash(rest), "entry",
+      (sequenceNo, problem) => problems.push({ entityId: scope || "organization", sequenceNo, problem }));
   }
   return { ok: problems.length === 0, journalsChecked: entries.length, problems };
 }

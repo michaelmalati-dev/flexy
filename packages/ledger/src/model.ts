@@ -52,6 +52,12 @@ export interface Entity {
    * currency difference.
    */
   realizedFxAccountId?: Id | undefined;
+  /**
+   * Where period-end revaluation posts its unrealized currency gains and
+   * losses (LED-9): an income or expense account. Without one, the entity
+   * can't revalue.
+   */
+  unrealizedFxAccountId?: Id | undefined;
 }
 
 export interface BookLayer {
@@ -83,6 +89,16 @@ export interface Account {
   entityIds?: readonly Id[] | undefined;
   /** Keyed by dimension ID. A dimension not listed is optional (DIM-3). */
   dimensionRules: Readonly<Record<Id, DimensionRule>>;
+  /**
+   * Whether a foreign-currency balance on the account revalues at period
+   * end (LED-9), when someone set it on purpose. Unset, the account's kind
+   * decides (isMonetary): cash and bank, receivables, payables, loans and
+   * notes, accrued liabilities, money in transit and refundable deposits are
+   * monetary; fixed assets, inventory, prepaid expenses, deferred revenue,
+   * intangibles, equity, advances and non-refundable deposits are not; an
+   * account its kind doesn't decide isn't, and runs report its balances.
+   */
+  monetary?: boolean | undefined;
   version: number;
 }
 
@@ -158,11 +174,32 @@ export interface FiscalPeriod {
   end: IsoDate;
 }
 
+/**
+ * The subledger of what the business owes its employees for their expense
+ * claims (DOC-15). The payables module owns it. An employee role posts to an
+ * account of this subledger, and no customer or supplier role may.
+ */
+export const EMPLOYEE_CLAIMS_SUBLEDGER = "employee_claims";
+
 /** A role a party plays, with what that role needs (DOC-1). */
 export interface PartyRole {
   role: "customer" | "supplier" | "employee";
-  /** Receivables, payables or employee claims. */
+  /** Receivables, payables or employee claims (EMPLOYEE_CLAIMS_SUBLEDGER). */
   controlAccountId: Id;
+  /**
+   * An employee role only: the person who signs in as this employee. Nobody
+   * posts or approves an entry on their own records (CTL-4): not a claim, its
+   * correction or reversal, a payment of it, nor a release of that payment.
+   * A login that person owns (an API client, an agent) counts as them.
+   */
+  principalId?: Id | undefined;
+  /**
+   * An employee role only: recorded on purpose when the employee has no login
+   * of their own. An employee role says one or the other, a login or none,
+   * before anything of theirs posts; until then it is unknown, and fails closed.
+   * True or left out, so both stores read back the same role.
+   */
+  noSignIn?: true | undefined;
   /** Days until due. */
   termsDays: number;
   currency?: string | undefined;
@@ -220,6 +257,29 @@ export interface Rate {
   /** Exact decimal string, e.g. "0.8350". */
   rate: string;
   source: string;
+}
+
+export type MileageUnit = "mi" | "km";
+
+/**
+ * What one mile or kilometre driven for work is repaid at, for one entity, in
+ * one currency, from a date (DOC-15). Kept per entity: each entity is a legal
+ * entity in one country, and the allowance is set by that country's rules.
+ * Nothing recorded is changed. A rate in force stays: a change is a new rate
+ * from a later date. A rate not yet in force can be replaced or withdrawn: the
+ * date's next revision, with a reason, and the highest revision stands.
+ */
+export interface MileageRate {
+  entityId: Id;
+  unit: MileageUnit;
+  currency: string;
+  /** Exact decimal amount per unit, such as "0.70". None: this revision withdraws the date's rate. */
+  rate?: string | undefined;
+  from: IsoDate;
+  /** 1 for the first rate recorded for its date; each replacement or withdrawal is the next. */
+  revision: number;
+  /** Why a later revision replaced or withdrew the rate. */
+  reason?: string | undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -556,6 +616,83 @@ export type TaxReturnEvent =
   }
   | { action: "remit"; returnId: Id; entityId?: Id | undefined; carriedReturnIds?: readonly Id[] | undefined };
 
+// ---------------------------------------------------------------------------
+// Period-end revaluation (LED-9; SPEC_REVALUATION "Revaluation")
+// ---------------------------------------------------------------------------
+
+/** The period-end revaluation jobs. Open items reverse on the next period's first day; balances don't. */
+export type RevaluationJob = "revaluation.open_items" | "revaluation.balances";
+
+/** One balance a revaluation run read, as of its period end. */
+export interface RevaluationPosition {
+  /** The open item it revalues. */
+  itemId?: Id | undefined;
+  accountId: Id;
+  partyId?: Id | undefined;
+  /** The values its lines carry: each balancing dimension's, and any other value every line shares. */
+  dimensions: Readonly<Record<Id, Id>>;
+  currency: string;
+  /** What is open as of the period end, in its own currency and in the entity's. */
+  tx: bigint;
+  functional: bigint;
+  /** The run's part that posts it, from 1; 0 when the closing rate leaves nothing to post. */
+  part: number;
+}
+
+/** What a run read and computed when it started (RevaluationEvent.start). */
+export interface RevaluationStart {
+  /** The entity's last journal sequence number when the run read the ledger. */
+  readThrough: number;
+  /** The closing rate used for each currency, to the entity's currency. */
+  rates: Readonly<Record<string, Rate>>;
+  positions: readonly RevaluationPosition[];
+  /** How many postings the run splits into. */
+  parts: number;
+}
+
+/**
+ * A run of a revaluation job for one entity and period, written once by the
+ * posting that starts it. The engine gives it the job's next run number for
+ * the entity and period, under the entity's lock.
+ */
+export interface RevaluationRun extends RevaluationStart {
+  id: Id;
+  job: RevaluationJob;
+  entityId: Id;
+  periodId: Id;
+  runNumber: number;
+  /** The posting that started it, under its caller's request key. */
+  postingId: Id;
+  principalId: Id;
+  startedAt: string;
+}
+
+/**
+ * What a posting does for a revaluation run: start it, with what it read,
+ * or post one of its parts. The engine rechecks both under the locks.
+ */
+export interface RevaluationEvent {
+  job: RevaluationJob;
+  entityId: Id;
+  periodId: Id;
+  runId: Id;
+  start?: RevaluationStart | undefined;
+  part?: number | undefined;
+}
+
+/** What a revaluation run's posting is checked against under the locks: the snapshot's view of the run's scope. */
+export interface RevaluationScope {
+  job: RevaluationJob;
+  entityId: Id;
+  periodId: Id;
+  /** The period's last day: what the run reads is as of it. */
+  asOf: IsoDate;
+  /** The accounts the run reads, in ID order. */
+  accountIds: readonly Id[];
+  /** The run the commit posts for, whose positions the store loads. */
+  runId: Id;
+}
+
 export interface DraftJournal {
   entityId: Id;
   /** Defaults to the organization's base layer. */
@@ -600,6 +737,8 @@ export interface PostingRequest {
   taxEntries?: readonly TaxEntryDraft[] | undefined;
   /** A tax return filed, or paid, in the same commit. */
   taxReturn?: TaxReturnEvent | undefined;
+  /** A revaluation run started, or one of its parts posted, in the same commit (LED-9). */
+  revaluation?: RevaluationEvent | undefined;
   /**
    * A hash of what the caller asked for, set by a service that builds the
    * posting from the ledger's state (LED-12). When present it is the request
@@ -636,6 +775,8 @@ export interface PostingRequest {
 export interface PostingResponse {
   itemIds?: readonly Id[] | undefined;
   settlementIds?: readonly Id[] | undefined;
+  /** The revaluation run a posting started. */
+  runId?: Id | undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -690,6 +831,8 @@ export interface Snapshot {
   journals: SnapshotJournal[];
   /** Versions of setup rows the snapshot relied on, rechecked at commit. */
   setupVersions: Record<string, number>;
+  /** A revaluation run's scope, which the commit reads under its locks (PostingRequest.revaluation). */
+  revaluation?: RevaluationScope | undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -765,7 +908,7 @@ export type ErrorCode =
   | "DIMENSION_UNKNOWN" | "DIMENSION_VALUE_UNKNOWN" | "DIMENSION_VALUE_INACTIVE"
   | "DIMENSION_REQUIRED" | "DIMENSION_NOT_ALLOWED" | "BALANCING_ACCOUNTS_MISSING"
   | "TAX_CODE_UNKNOWN" | "STATISTICAL_NEEDS_QUANTITY" | "STATISTICAL_HAS_AMOUNT"
-  | "AMOUNT_TOO_LARGE" | "BALANCE_TOO_LARGE" | "QUANTITY_INVALID" | "SOURCE_INVALID"
+  | "AMOUNT_TOO_LARGE" | "BALANCE_TOO_LARGE" | "QUANTITY_INVALID" | "SOURCE_INVALID" | "DATE_INVALID"
   | "STATED_AMOUNT_NOT_ALLOWED" | "UNBALANCED_FUNCTIONAL" | "UNBALANCED_REPORTING"
   | "UNBALANCED_TRANSACTION" | "UNBALANCED_DIMENSION" | "ROUNDING_WITH_BALANCING_DIMENSION"
   | "JOURNAL_UNKNOWN" | "JOURNAL_ALREADY_REVERSED" | "REVERSAL_MISMATCH" | "JOURNAL_TYPE_NOT_ALLOWED" | "STATED_AMOUNT_MISMATCH"
@@ -773,7 +916,9 @@ export type ErrorCode =
   | "SUBLEDGER_RECORD_MISSING" | "SUBLEDGER_RECORD_UNEXPECTED" | "SUBLEDGER_MISMATCH" | "DOCUMENT_STALE"
   | "SETTLEMENT_INVALID" | "SETTLEMENT_EXCEEDS_OPEN" | "SETTLEMENT_UNBALANCED" | "SETTLEMENT_RELEASE_INVALID" | "TAX_ENTRY_MISMATCH" | "SETTLEMENT_VALUE_MISMATCH" | "SETTLEMENT_DIFFERENCE_INVALID"
   | "TAX_ENTRY_FILED" | "TAX_ENTRY_REPORTED" | "TAX_ENTRY_UNKNOWN" | "TAX_RETURN_INVALID" | "TAX_RETURN_STALE" | "OPEN_ITEM_PAST_ZERO" | "DUPLICATE_RECORD"
-  | "JOURNAL_OWNED_BY_SETTLEMENT" | "REALIZED_FX_ACCOUNT_MISSING";
+  | "JOURNAL_OWNED_BY_SETTLEMENT" | "REALIZED_FX_ACCOUNT_MISSING" | "EMPLOYEE_SIGN_IN_UNKNOWN"
+  | "REVALUATION_ACCOUNT_MISSING" | "REVALUATION_ACCOUNT_INVALID" | "REVALUATION_INVALID" | "REVALUATION_STALE"
+  | "REVALUATION_SUPERSEDED" | "REVALUATION_OVERLAP" | "REVALUATION_POSITION_SPLIT" | "REVALUATION_OUT_OF_ORDER";
 
 export interface LedgerError {
   code: ErrorCode;
@@ -795,7 +940,7 @@ export type PostingResult =
 // ---------------------------------------------------------------------------
 
 export type AccountChanges = Partial<Pick<Account,
-  "name" | "parentId" | "lockedFrom" | "activeTo" | "fixedCurrency" | "entityIds" | "dimensionRules" | "detailType">>;
+  "name" | "parentId" | "lockedFrom" | "activeTo" | "fixedCurrency" | "entityIds" | "dimensionRules" | "detailType" | "monetary">>;
 
 export type SetupCommand =
   | { type: "account.create"; account: Omit<Account, "version"> }
@@ -829,13 +974,21 @@ export type SetupCommand =
   }
   /** Rates are dated and never edited: a change adds a rate from a later date (LED-15). */
   | { type: "taxCode.addRate"; code: string; componentId: Id; from: IsoDate; rate: string }
+  /**
+   * An entity's mileage rate from a date (DOC-15). It is dated after every rate
+   * of its unit and currency in force on the day it is added. On the date of
+   * one not yet in force, it replaces that rate, and says why.
+   */
+  | { type: "mileageRate.add"; rate: { entityId: Id; unit: MileageUnit; currency: string; rate: string; from: IsoDate }; reason?: string | undefined }
+  /** Withdraws a mileage rate not yet in force, such as one with a mistyped date, and says why. */
+  | { type: "mileageRate.withdraw"; entityId: Id; unit: MileageUnit; currency: string; from: IsoDate; reason: string }
   /** Monthly calendars in M1; 4-4-5 and 13-period calendars come later. */
   /** Monthly calendars take fiscalYears; week-based calendars take weekYears. */
   | { type: "calendar.create"; calendar: FiscalCalendar; fiscalYears?: readonly number[] | undefined; weekYears?: readonly WeekYear[] | undefined }
   /** Week-based years default to starting the day after the last year ends, with 52 weeks. */
   | { type: "calendar.addYear"; calendarId: Id; fiscalYear: number; start?: IsoDate | undefined; weeks?: 52 | 53 | undefined }
   | { type: "entity.create"; entity: Entity }
-  | { type: "entity.update"; entityId: Id; changes: Partial<Pick<Entity, "name" | "roundingAccountId" | "realizedFxAccountId">> }
+  | { type: "entity.update"; entityId: Id; changes: Partial<Pick<Entity, "name" | "roundingAccountId" | "realizedFxAccountId" | "unrealizedFxAccountId">> }
   | { type: "layer.create"; layer: BookLayer }
   | { type: "book.create"; book: Book }
   | { type: "principal.create"; principal: Principal }
@@ -848,6 +1001,15 @@ export type SetupCommand =
    * (VERSION_STALE) instead of dropping someone else's edit.
    */
   | { type: "party.update"; partyId: Id; expectedVersion?: number | undefined; changes: Partial<Pick<Party, "name" | "roles" | "taxId" | "email" | "parentId" | "archived" | "contacts" | "addresses" | "defaultRecipients">> }
+  /**
+   * Records whether an employee signs in (CTL-4, DOC-15): as a person of this
+   * organization (`principalId`), not at all (`noSignIn: true`), or neither,
+   * which clears it and holds back the employee's claims until it is recorded
+   * again. Needs manage_access alone, so party setup and sign-in recording
+   * can sit with different people; never done by the person named before or
+   * after, nor by a login they own.
+   */
+  | { type: "party.setSignIn"; partyId: Id; principalId?: Id | undefined; noSignIn?: true | undefined; expectedVersion?: number | undefined }
   | { type: "item.create"; item: Omit<Item, "version" | "archived"> }
   | { type: "item.update"; itemId: Id; changes: Partial<Omit<Item, "id" | "version">> };
 
@@ -867,12 +1029,13 @@ export type SetupChange =
   | { kind: "periodStatus"; entityId: Id; periodId: Id; module: string; layerId: Id; status: PeriodStatus; lockHolderId?: Id | undefined; lockEpoch: number }
   | { kind: "reopenRequest"; request: ReopenRequest }
   | { kind: "rate"; rate: Rate }
+  | { kind: "mileageRate"; rate: MileageRate }
   | { kind: "taxCode"; code: string; name: string; taxCode?: TaxCode | undefined }
   | { kind: "calendar"; calendar: FiscalCalendar }
   | { kind: "period"; period: FiscalPeriod }
   | { kind: "entity"; entity: Entity }
   /** entity.update: an existing entity's name and engine accounts, nothing else. */
-  | { kind: "entitySettings"; entityId: Id; name: string; roundingAccountId: Id; realizedFxAccountId?: Id | undefined }
+  | { kind: "entitySettings"; entityId: Id; name: string; roundingAccountId: Id; realizedFxAccountId?: Id | undefined; unrealizedFxAccountId?: Id | undefined }
   | { kind: "layer"; layer: BookLayer }
   | { kind: "book"; book: Book }
   | { kind: "principal"; principal: Principal }
@@ -910,7 +1073,8 @@ export type CommandErrorCode =
   | "LAYER_EXISTS" | "LAYER_KIND_UNSUPPORTED" | "BOOK_EXISTS" | "PRINCIPAL_EXISTS" | "PRINCIPAL_UNKNOWN_OWNER" | "LAST_ADMIN"
   | "LOCK_HOLDER_APPROVAL_REQUIRED" | "NOT_LOCK_HOLDER" | "REOPEN_REQUEST_STALE" | "PERIOD_NOT_CLOSED" | "REOPEN_REQUEST_EXISTS"
   | "REOPEN_REQUEST_UNKNOWN" | "REOPEN_NOT_WAITING" | "SELF_APPROVAL" | "CALENDAR_INVALID"
-  | "REASON_REQUIRED" | "LOCK_HOLDER_UNCHANGED"
+  | "REASON_REQUIRED" | "REASON_INVALID" | "LOCK_HOLDER_UNCHANGED" | "LOCK_HOLDER_NOT_PERSON" | "MILEAGE_RATE_INVALID" | "MILEAGE_RATE_DATE" | "MILEAGE_RATE_UNKNOWN" | "MILEAGE_RATE_IN_FORCE"
+  | "SIGN_IN_UNCHANGED"
   | "PARTY_EXISTS" | "PARTY_UNKNOWN" | "PARTY_INVALID" | "ITEM_EXISTS" | "ITEM_UNKNOWN" | "ITEM_INVALID"
   | "ID_IN_USE" | "VERSION_STALE" | "VERSION_REQUIRED" | "ENTITY_FIELD_FIXED" | "ENTITY_INVALID" | PartyDetailErrorCode;
 

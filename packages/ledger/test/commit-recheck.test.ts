@@ -198,7 +198,8 @@ describe("the approval role (CTL-4, #28 M3, #55)", () => {
     expect(codes(await engine.approve(proposalId, CONTROLLER))).toEqual(["AI_PROPOSE_ONLY"]);
     expect(store.allJournals()).toHaveLength(0);
     // The shared check, asked about someone who no longer exists.
-    const proposal = { proposedBy: BOT } as Proposal;
+    // The request is required: it says whose records the posting moves (DOC-15).
+    const proposal = { proposedBy: BOT, request: { journals: [] } } as unknown as Proposal;
     expect(approverProblems(store, proposal, "p-gone").map((e) => e.code)).toEqual(["PRINCIPAL_UNKNOWN"]);
     expect(approverProblems(store, proposal, MICHAEL).map((e) => e.code)).toEqual(["SELF_APPROVAL"]);
     expect(approverProblems(store, proposal, CLERK).map((e) => e.code)).toEqual(["NOT_AUTHORIZED"]);
