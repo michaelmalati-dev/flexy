@@ -5,7 +5,7 @@
 import {
   AMOUNT_MAX, hashOf, parseDecimal, pow10, reversalDraft, roundDiv, uuidv7, withinAmountCap,
   type DraftLine, type Id, type LedgerError, type LedgerSetup, type OpenItem, type Party, type PartyRole,
-  type PostingEngine, type PostingResult, type TaxEntry, type TaxEntryDraft,
+  type PostingEngine, type PostingRequest, type PostingResult, type TaxEntry, type TaxEntryDraft,
 } from "@flexy/ledger";
 import {
   DOCUMENT_TYPES,
@@ -15,7 +15,7 @@ import {
 import { expectedStateOf, type DocumentStore, type OpenItemBalance } from "./store";
 import { prepareCorrection, type CorrectionKind } from "./corrections";
 import { reversingEntries, taxLines, untaxedReversals, withFunctionalBases } from "./tax";
-import { formatMinor, toMinor } from "./payments";
+import { canonicalDecimal, formatMinor, toMinor } from "./payments";
 import { derivedUuid } from "./ids";
 import { resolveAddresses, type PriorVersion } from "./addresses";
 
@@ -54,26 +54,15 @@ export class DocumentService {
   private async correctNow(req: SaveDraftRequest): Promise<DocumentResult> {
     const c = await this.prepareCorrection(req);
     if ("result" in c) return c.result;
-    if (!c.request) {
-      // Words only: a new version, nothing posts.
-      try {
-        // Saved only if it is still approved at the same version and event: a void or another correction landing first wins.
-        await this.store.saveVersion({ ...c.record, currentVersion: c.next.version }, c.next, expectedStateOf(c.record));
-      } catch (e) {
-        if (e instanceof Error && e.message.startsWith("Stale version")) return refused({ code: "VERSION_STALE", message: "The document changed since you opened it" });
-        throw e;
-      }
-      const record = (await this.store.loadDocument(c.record.id))!;
-      return { status: "saved", documentId: record.id, version: record.currentVersion, record, current: c.next };
-    }
-    return this.afterPosting(c.record.id, await this.engine.submit(c.request), c.lineMap);
+    // Words only posts nothing, but it is still one keyed commit through the engine, so a retry replays it.
+    return this.afterPosting(c.record.id, await this.submitEvent(c.record, c.request), c.lineMap);
   }
 
   /** What a correction will do, in plain words, before anything is saved. Exactly what will post. */
   async previewCorrection(req: SaveDraftRequest): Promise<CorrectionPreview | { status: "refused"; errors: DocumentError[] }> {
     const c = await this.prepareCorrection(req);
     if ("result" in c) return c.result.status === "refused" ? c.result : { status: "refused", errors: [] };
-    if (!c.request) return { status: "preview", kind: c.kind, changes: [], sentences: ["Nothing posts. A new version of the document is saved."] };
+    if (c.request.journals.length === 0) return { status: "preview", kind: c.kind, changes: [], sentences: ["Nothing posts. A new version of the document is saved."] };
     const r = await this.engine.submit({ ...c.request, mode: "validate" });
     if (r.status === "refused") return { status: "refused", errors: r.errors.map((e) => ({ code: e.code, message: e.message, field: e.field })) };
     if (r.status !== "valid") return { status: "refused", errors: [] };
@@ -194,8 +183,9 @@ export class DocumentService {
     const plan = postingPlan(s, r, v);
     if ("errors" in plan) return { status: "refused", errors: plan.errors };
 
-    const result = await this.engine.submit({
-      mode: "post", key: `doc:${documentId}:${r.eventCount}:approve`, keyScope: "natural", principalId,
+    // A person's approval returns an AI agent's proposal waiting under the key (Michael, Dec 3): the person wins.
+    const result = await this.submitEvent(r, {
+      mode: "post", key: `doc:${documentId}:${r.eventCount}:approve`, keyScope: "natural", returnAgentProposal: true, principalId,
       intentHash: eventIntent("approve", documentId, version, principalId),
       source: { type: `document.${r.kind}.${r.direction}`, id: documentId, version },
       module: r.kind === "cash" || r.kind === "transfer" ? "bank" : r.direction === "sales" ? "receivables" : "payables",
@@ -285,8 +275,9 @@ export class DocumentService {
       journals.push(reversalDraft(j));
     }
     taxEntries.push(...untaxedReversals(prior, `${r.id}:${r.eventCount}:${event}`));
-    const result = await this.engine.submit({
-      mode: "post", key: `doc:${documentId}:${r.eventCount}:${event}`, keyScope: "natural", principalId,
+    // A person's unapprove or void returns an AI agent's proposal waiting under the key: the person wins.
+    const result = await this.submitEvent(r, {
+      mode: "post", key: `doc:${documentId}:${r.eventCount}:${event}`, keyScope: "natural", returnAgentProposal: true, principalId,
       intentHash: eventIntent(event, documentId, version, principalId),
       source: { type: `document.${r.kind}.${r.direction}`, id: documentId, version },
       module: r.kind === "cash" || r.kind === "transfer" ? "bank" : r.direction === "sales" ? "receivables" : "payables",
@@ -294,6 +285,26 @@ export class DocumentService {
       documentEvent: { documentId, expect: { status: "approved", version, eventCount: r.eventCount }, status: to },
     });
     return this.afterPosting(documentId, result, (n) => n);
+  }
+
+  /**
+   * Posts a document event built on `built`, the record as this request read
+   * it. Its key counts the document's events, so when another tab or person
+   * lands a different event on the same document first, the engine refuses:
+   * the key is taken by other content, the document moved under the lock, or
+   * its journal is already reversed. Whatever the engine said, if the
+   * document has moved the person is told that: the document changed
+   * (LED-12). A refusal while the document has not moved (a closed period, a
+   * payment that landed first, a proposal waiting under the key) stays the
+   * engine's own.
+   */
+  private async submitEvent(built: DocumentRecord, request: PostingRequest): Promise<PostingResult | Refusal> {
+    const result = await this.engine.submit(request);
+    if (result.status !== "refused" || !result.errors.length) return result;
+    const stale: Refusal = { status: "refused", errors: [{ code: "VERSION_STALE", message: "The document changed since you opened it" }] };
+    const now = await this.store.loadDocument(built.id);
+    const moved = !now || now.eventCount !== built.eventCount || now.currentVersion !== built.currentVersion || now.status !== built.status;
+    return moved ? stale : result;
   }
 
   /** Whether any item the document opened still has a settlement that hasn't been released. */
@@ -307,12 +318,12 @@ export class DocumentService {
   }
 
   /** @internal */
-  async afterPosting(documentId: Id, result: PostingResult, lineMap: (journalLine: number) => number | undefined): Promise<DocumentResult> {
+  async afterPosting(documentId: Id, result: PostingResult | Refusal, lineMap: (journalLine: number) => number | undefined): Promise<DocumentResult> {
     if (result.status === "refused") {
       return {
         status: "refused",
         // A rule broken by several journals of one posting, such as a closed period, is said once.
-        errors: result.errors.map((e: LedgerError) => ({
+        errors: result.errors.map((e: LedgerError | DocumentError) => ({
           code: e.code, message: e.message, field: e.field,
           line: e.line === undefined ? undefined : lineMap(e.line),
         })).filter((e, i, all) => all.findIndex((x) => x.code === e.code && x.message === e.message && x.line === e.line && x.field === e.field) === i),
@@ -475,9 +486,25 @@ function eventIntent(event: string, documentId: Id, version: number, principalId
   return hashOf({ event: `document.${event}`, documentId, version, principalId });
 }
 
-/** What a person asked for in a correction: the whole edit, as sent. */
+/**
+ * What a person asked for in a correction: the whole edit, in one canonical
+ * form, so a retry that means the same thing is the same intent (LED-12).
+ * Numbers take their shortest form ("400.00" is "400"), and the defaults
+ * `build` fills without reading setup are filled here too: quantity 1, tax
+ * mode exclusive, no dimensions, and a blank field as one left out.
+ */
 export function correctionIntent(req: SaveDraftRequest): string {
-  return hashOf({ event: "document.correct", req });
+  const blank = <T>(v: T | undefined): T | undefined => (v === "" ? undefined : v);
+  const number = (v: string | undefined) => (blank(v) === undefined ? undefined : canonicalDecimal(v!));
+  const canonical = {
+    ...req,
+    header: { ...req.header, taxMode: req.header.taxMode ?? "exclusive", amount: number(req.header.amount), toAmount: number(req.header.toAmount) },
+    lines: req.lines.map((l) => ({
+      ...l, accountId: blank(l.accountId), description: blank(l.description), taxCode: blank(l.taxCode),
+      quantity: number(l.quantity) ?? "1", unitPrice: number(l.unitPrice), dimensions: l.dimensions ?? {},
+    })),
+  };
+  return hashOf({ event: "document.correct", req: canonical });
 }
 
 /** A refusal from the service's own reading of the document, which a twin that committed first can cause. */
@@ -623,6 +650,8 @@ export function build(s: LedgerSetup, req: SaveDraftRequest, prior?: PriorVersio
 
   return { header, lines, errors };
 }
+
+type Refusal = Extract<DocumentResult, { status: "refused" }>;
 
 function refused(e: DocumentError): DocumentResult {
   return { status: "refused", errors: [e] };

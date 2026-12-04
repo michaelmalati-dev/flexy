@@ -215,7 +215,13 @@ if (!DATABASE_URL) {
       expect(stale(await service.saveDraft({ documentId: d.documentId, expectedVersion: 1, kind: "invoice", direction: "sales", principalId: me, header, lines: lines("4") }))).toEqual(["VERSION_STALE"]);
       expect(await docs.loadDocument(d.documentId)).toMatchObject({ status: "approved", number: "INV-000001", currentVersion: 1, eventCount: 1 });
 
-      docs.before = () => service.void(d.documentId, 1, me);
+      // A words-only correction is an engine commit: the void lands inside it, before it takes its locks.
+      const commit = o.store.commit.bind(o.store);
+      let raced = false;
+      o.store.commit = async (plan, work) => {
+        if (!raced) { raced = true; expect((await service.void(d.documentId, 1, me)).status).toBe("saved"); }
+        return commit(plan, work);
+      };
       expect(stale(await service.correct({ documentId: d.documentId, expectedVersion: 1, kind: "invoice", direction: "sales", principalId: me, header: { ...header, memo: "Per call" }, lines: lines("3") }))).toEqual(["VERSION_STALE"]);
       expect(await docs.loadDocument(d.documentId)).toMatchObject({ status: "voided", number: "INV-000001", currentVersion: 1, eventCount: 2 });
       const { rows } = await db.pool.query("select count(*)::int as n from document_version where org_id = $1 and document_id = $2", [o.orgId, d.documentId]);
