@@ -2,6 +2,7 @@
 // version; numbers wait for approval; every field the system fills says where
 // its value came from. Approval, posting and open items arrive in slice 2.
 
+import { formatMinor } from "./payments";
 import {
   parseDecimal, pow10, reversalDraft, roundDiv, sha256Hex, uuidv7,
   type DraftLine, type Id, type LedgerError, type LedgerSetup, type OpenItem, type Party, type PartyRole,
@@ -15,7 +16,7 @@ import {
 import type { DocumentStore, OpenItemBalance } from "./store";
 import { prepareCorrection, type CorrectionKind } from "./corrections";
 import { reversingEntries, taxLines } from "./tax";
-import { formatMinor, toMinor } from "./payments";
+import { toMinor } from "./payments";
 
 /** A stored tax entry as a draft again, for reversing it. */
 export function asDraft(e: TaxEntry): TaxEntryDraft {
