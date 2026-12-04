@@ -185,7 +185,14 @@ if (DATABASE_URL) {
         expect((await pool.query("select count(*)::int as n from account_dimension_rule")).rows[0]!.n).toBe(4);
       } finally {
         await pool.end();
-        await admin.query(`drop database if exists ${name} with (force)`);
+        // Wait for the pool's connections to finish closing: a forced drop
+        // would kill them mid-close and surface as an unhandled error.
+        for (let attempt = 0; attempt < 50; attempt++) {
+          const { rows: open } = await admin.query("select count(*)::int as n from pg_stat_activity where datname = $1", [name]);
+          if (open[0]!.n === 0) break;
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+        await admin.query(`drop database if exists ${name}`);
         await admin.end();
       }
     });
