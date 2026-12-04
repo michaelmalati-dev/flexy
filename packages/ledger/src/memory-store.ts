@@ -343,8 +343,15 @@ export class InMemoryLedgerStore implements LedgerStore {
         need(listed.entities.has(entityId), `entity chain ${entityId}`);
         return staged.heads.get(entityId) ?? store.chainHead(entityId);
       },
+      settlementsOwning(journalId: Id) {
+        // As the Postgres store reads it: for the journals the commit reverses, and the journals those reverse in turn.
+        need(listed.journals.has(journalId) || [...listed.journals].some((j) => store.journal(j)?.reversesJournalId === journalId), `journal ${journalId}`);
+        return store.settlementsOwning(journalId);
+      },
       isReversed(id: Id) {
-        need(listed.journals.has(id) || staged.reversed.has(id), `journal ${id}`);
+        // As the Postgres store reads it: the journals the commit reverses, and those its released settlements own.
+        const owned = [...listed.settlements].some((s) => [store.settlement(s)?.differenceJournalId, store.settlement(s)?.taxJournalId].includes(id));
+        need(listed.journals.has(id) || staged.reversed.has(id) || owned, `journal ${id}`);
         return staged.reversed.has(id) || store.isReversed(id);
       },
       journal(id: Id) {
