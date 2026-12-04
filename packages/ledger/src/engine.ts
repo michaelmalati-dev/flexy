@@ -98,7 +98,18 @@ export class PostingEngine {
     // ---- 9. Publish: change feed, webhooks and outbox arrive with M5/M7. ---
   }
 
-  /** Releases a waiting proposal. Approvers sign its snapshot hash (CTL-4, AI-6). */
+  /**
+   * Releases a waiting proposal. Approvers sign its snapshot hash (CTL-4, AI-6).
+   *
+   * Unlike submit(), a refusal here never turns into a replay. approve() takes
+   * no request key from its caller: it is one person's decision about one
+   * proposal, not a retryable request. If a second approver loses a race to
+   * the first, telling them "posted" would record a release they didn't make
+   * (approvedBy names only the winner). Their refusal is safe to act on: a
+   * retry finds the proposal released and gets PROPOSAL_NOT_WAITING. Under
+   * the commit lock, the posting key check still returns the committed
+   * posting rather than posting twice.
+   */
   async approve(proposalId: Id, approverId: Id): Promise<PostingResult> {
     const setup = await this.store.setup();
     const proposal = await this.store.loadProposal(proposalId);
