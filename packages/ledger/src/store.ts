@@ -1,6 +1,6 @@
 import type {
   Account, AuditEntry, Book, DocumentState, ItemBalance, ItemDueDate, OpenItem, Settlement, TaxCode, TaxEntry, TaxReturn, BookLayer, Currency, Dimension, DimensionValue, Entity, FiscalCalendar, FiscalPeriod, Id, IsoDate,
-  Item, Organization, Party, PeriodStatus, PostedJournal, PostingRecord, Principal, Proposal, Rate, ReopenRequest, SetupChange,
+  Item, Organization, Party, PeriodStatus, PostedJournal, PostingRecord, Principal, Proposal, Rate, ReopenRequest, RevaluationJob, RevaluationRun, RevaluationScope, SetupChange,
 } from "./model";
 
 /**
@@ -21,6 +21,8 @@ export interface LedgerSetup {
   book(id: Id): Book | undefined;
   books(): readonly Book[];
   account(id: Id): Account | undefined;
+  /** Every account of the chart. */
+  allAccounts(): readonly Account[];
   accountHasChildren(id: Id): boolean;
   dimension(id: Id): Dimension | undefined;
   dimensions(): readonly Dimension[];
@@ -42,9 +44,13 @@ export interface LedgerSetup {
   items(): readonly Item[];
   /** The latest rate on or before the date. */
   rate(from: string, to: string, date: IsoDate): Rate | undefined;
+  /** Every rate from one currency to another, of every type and date. */
+  ratesBetween(from: string, to: string): readonly Rate[];
   taxCodeExists(code: string): boolean;
   /** A tax code with its components and dated rates. */
   taxCode(code: string): TaxCode | undefined;
+  /** Every tax code. */
+  allTaxCodes(): readonly TaxCode[];
   /** The account that holds or ever held this code (LED-13); codes are never reused. */
   codeOwner(code: string): Id | undefined;
   /** Every module status recorded for one entity, period and layer. */
@@ -75,6 +81,30 @@ export interface BalanceRow {
   reportingCredit: bigint;
   quantity: bigint;
   lineCount: number;
+}
+
+/**
+ * What a revaluation run reads (LED-9), as of the period end, in the base
+ * book layer. Lines and settlements dated later are left out, and so are the
+ * journals of the job's own runs for the same entity and period (and their
+ * reversals, which carry the same source), so a run reads the same however
+ * far an earlier run of the period got.
+ *
+ * For open items: the items on its accounts, in a currency other than the
+ * entity's, with something still open in their own currency, and what names
+ * each. For balances: each account's lines in a currency other than the
+ * entity's, with anything left in either currency.
+ */
+export interface RevaluationRead {
+  /** The entity's last journal sequence number in the same snapshot. */
+  readThrough: number;
+  items: readonly OpenItem[];
+  /** Per item and dimension set: the lines' totals, and whether any of them moved the item's own currency. */
+  lines: readonly { itemId: Id; dimensions: Readonly<Record<Id, Id>>; tx: bigint; functional: bigint; moves: boolean }[];
+  /** Per item: what its settlements took off it (debit side) or put on it (credit side), net. */
+  settlements: readonly { itemId: Id; tx: bigint; functional: bigint }[];
+  /** Per account, transaction currency and dimension set: the lines' totals, and whether any moved the currency. */
+  balances: readonly { accountId: Id; currency: string; dimensions: Readonly<Record<Id, Id>>; tx: bigint; functional: bigint; moves: boolean }[];
 }
 
 export interface ChainHead {
@@ -140,6 +170,13 @@ export interface CommitPlan {
   depositItemIds?: readonly Id[] | undefined;
   /** Number sequences the commit may draw from, per locked document's entity. */
   numberKeys?: readonly string[] | undefined;
+  /**
+   * A revaluation run the commit starts or posts for (LED-9). Under the
+   * locks the store loads the job's runs for the entity and period (the
+   * named run in full), which of their journals still stand, and what the
+   * run reads as of the period end.
+   */
+  revaluation?: RevaluationScope | undefined;
 }
 
 /**
@@ -220,6 +257,22 @@ export interface CommitTx extends LedgerSetup {
   /** Files a return. Each reported entry is recorded for the authorities the return reports it to: all of its own unless it lists fewer. */
   addTaxReturn(r: TaxReturn): void;
   markTaxReturnPaid(id: Id, postingId: Id): void;
+  /** The plan's revaluation scope: every run of its job, entity and period, oldest first, without positions. */
+  revaluationRuns(): readonly { id: Id; runNumber: number }[];
+  /** The plan's revaluation run, with its positions, or one this commit added. */
+  revaluationRun(id: Id): RevaluationRun | undefined;
+  /** The plan's revaluation scope: journals of its runs (type revaluation) that no journal reverses. */
+  standingRevaluationJournals(): readonly { journalId: Id; runId: Id }[];
+  /** The plan's revaluation scope, read as committed (see RevaluationRead). */
+  revaluationRead(): RevaluationRead;
+  /**
+   * For a balances run's scope: the latest run of the job for the entity in
+   * each other period, with that period's end, and how many of its parts
+   * have posted. Balances carry forward, so their runs go in period order
+   * (LED-9). Empty for the open-items job, whose periods stand alone.
+   */
+  revaluationRunsElsewhere(): readonly { periodId: Id; periodEnd: IsoDate; runNumber: number; parts: number; postedParts: number }[];
+  addRevaluationRun(run: RevaluationRun): void;
 }
 
 export interface LedgerStore {
@@ -232,6 +285,17 @@ export interface LedgerStore {
   loadJournal(id: Id): Promise<PostedJournal | undefined>;
   loadIsReversed(journalId: Id): Promise<boolean>;
   loadCommand(keyScope: string, key: string): Promise<AuditEntry | undefined>;
+  /** A job's revaluation runs for an entity and period, oldest first. */
+  loadRevaluationRuns(job: RevaluationJob, entityId: Id, periodId: Id): Promise<RevaluationRun[]>;
+  loadRevaluationRun(id: Id): Promise<RevaluationRun | undefined>;
+  /** What a revaluation run reads, in one snapshot (RevaluationRead). `runId` isn't used. */
+  loadRevaluationRead(scope: RevaluationScope): Promise<RevaluationRead>;
+  /**
+   * Balances in a currency other than the entity's on the date, per account,
+   * book layer and currency, for these accounts: what a revaluation run
+   * reports it left alone (LED-9). Balances at nil in both currencies are left out.
+   */
+  loadForeignBalances(entityId: Id, accountIds: readonly Id[], asOf: IsoDate): Promise<{ accountId: Id; layerId: Id; currency: string; tx: bigint; functional: bigint }[]>;
   /**
    * Runs `work` as one transaction: the organization lock in shared mode,
    * then every entity chain in the plan, held to the end (LED-14). If `work`
@@ -247,7 +311,7 @@ export interface LedgerStore {
    * refuse by name: "request key", "journal already reversed", "settlement
    * already released", "settlement", "tax entry already filed", "tax entry
    * already reported", "tax entry", "tax return", "return already paid",
-   * "document version", "open item", "command key". These words are the
+   * "document version", "open item", "command key", "revaluation run". These words are the
    * whole contract. A violation of anything else (a chain sequence number,
    * a journal hash, a document number) means the store's own promises were
    * broken, not that the caller sent a duplicate: the store throws that
