@@ -126,6 +126,25 @@ describe("docs/hash-spec.md and journalHash() agree (#28 L2, LED-2)", () => {
     expect(covered.sort()).toEqual([...lineFields!].sort());
   });
 
+  it("the hashed JSON uses exactly the names in the tables", () => {
+    const content = journalHashContent(fullJournal()) as Record<string, unknown> & { lines: Record<string, unknown>[] };
+    expect(Object.keys(content).sort()).toEqual([...journalFields!].sort());
+    expect(Object.keys(content.lines[0]!).sort()).toEqual([...lineFields!].sort());
+  });
+
+  it("hashes a rate as its decimal alone: its type, source and date aren't hashed", () => {
+    const j = fullJournal();
+    const other = { ...j, lines: j.lines.map((l) => ({ ...l, functionalRate: { ...l.functionalRate!, type: "contract" as const, source: "transaction", date: "2026-11-30" } })) };
+    expect(hashOf(other)).toBe(hashOf(j));
+  });
+
+  it("derives a dimension set's ID as the spec says", () => {
+    const text = section("## Content (version 1)");
+    expect(text).toContain("`dimensionId=valueId` pairs sorted by dimension ID and joined with `;`");
+    expect(dimensionSetId({})).toBe(sha256Hex(""));
+    expect(dimensionSetId({ "dim-b": "value-2", "dim-a": "value-1" })).toBe(sha256Hex("dim-a=value-1;dim-b=value-2"));
+  });
+
   it("hashes lines in line-number order, whatever order a reader returns them in", () => {
     const j = fullJournal();
     expect(hashOf({ ...j, lines: [...j.lines].reverse() })).toBe(hashOf(j));

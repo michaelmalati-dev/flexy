@@ -95,6 +95,18 @@ export function buildWeekCalendar(calendarId: Id, kind: Exclude<CalendarKind, "m
   return periods;
 }
 
+/**
+ * Whether a value is a real calendar date written YYYY-MM-DD, from 0001 to
+ * 9999: exactly what Postgres's date type writes back (LED-11). Postgres reads
+ * "2026-12-3" or "2026-12-03T10:00:00Z" as 2026-12-03, so a date in any other
+ * form would come back changed.
+ */
+export function isIsoDate(value: unknown): value is IsoDate {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value) || value.startsWith("0000")) return false;
+  const d = new Date(`${value}T00:00:00Z`);
+  return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === value;
+}
+
 function shift(date: IsoDate, days: number): IsoDate {
   const d = new Date(`${date}T00:00:00Z`);
   d.setUTCDate(d.getUTCDate() + days);

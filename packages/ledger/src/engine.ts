@@ -12,7 +12,7 @@ import type {
   PostingResult, Principal, Proposal, Rate, Snapshot, SnapshotJournal, SnapshotLine, TaxReturnEvent,
 } from "./model";
 import { AMOUNT_MAX, QUANTITY_MAX_SCALE, RATE_MAX_SCALE, abs, convert, isFraction, normalizeDecimal, parseDecimal, pow10, rateProblem, ratio, roundDiv, sum, withinAmountCap } from "./money";
-import { dimensionSetId, isActiveOn } from "./setup";
+import { dimensionSetId, isActiveOn, isIsoDate } from "./setup";
 import type { CommitPlan, CommitTx, LedgerSetup, LedgerStore, TaxEntryScope } from "./store";
 
 export const OUT_OF_SCOPE = "OUT_OF_SCOPE";
@@ -527,7 +527,7 @@ export class PostingEngine {
 
 /** Fill periods, rates, amounts, tax codes and dimension sets; add engine lines. */
 function buildSnapshot(s: LedgerSetup, request: PostingRequest): { snapshot: Snapshot; errors: LedgerError[] } {
-  const errors: LedgerError[] = [];
+  const errors: LedgerError[] = requestShapeErrors(request);
   const org = s.organization();
   const module = request.module ?? "gl";
   const setupVersions: Record<string, number> = {};
@@ -542,7 +542,9 @@ function buildSnapshot(s: LedgerSetup, request: PostingRequest): { snapshot: Sna
     const reportingCurrency = org.reportingCurrency;
 
     let periodId = draft.periodId ?? "";
-    if (entity) {
+    const dated = isIsoDate(draft.effectiveDate);
+    if (!dated) at({ code: "DATE_INVALID", message: "The effective date is a calendar date written YYYY-MM-DD, such as 2026-12-03", field: "effectiveDate" });
+    if (entity && dated) {
       if (draft.periodId) {
         const p = s.period(draft.periodId);
         if (!p || p.calendarId !== entity.calendarId || draft.effectiveDate < p.start || draft.effectiveDate > p.end) {
@@ -689,7 +691,7 @@ function buildSnapshot(s: LedgerSetup, request: PostingRequest): { snapshot: Sna
 
   return {
     snapshot: {
-      source: request.source, module, ...(request.otherModules?.length ? { otherModules: [...request.otherModules] } : {}),
+      source: isRecord(request.source) ? request.source : { type: "" }, module, ...(request.otherModules?.length ? { otherModules: [...request.otherModules] } : {}),
       correctionId: request.correctionId, journals, setupVersions,
     },
     errors,
@@ -1005,17 +1007,58 @@ function validate(s: LedgerSetup, snapshot: Snapshot, principal: Principal, reve
       errors.push({ code: "RATE_INVALID", message: `A tax entry's rate is a decimal fraction with at most ${RATE_MAX_SCALE} decimals, such as 0.0625`, field: `taxEntries.${i}` });
     }
   });
-  // The other numbers a posting stores, checked here so that no store meets
-  // one its column can't hold, and every store refuses it alike (LED-9).
-  const version = snapshot.source.version;
-  if (version !== undefined && !(Number.isInteger(version) && version >= 1 && version <= SOURCE_VERSION_MAX)) {
-    errors.push({ code: "SOURCE_INVALID", message: `A source version is a whole number from 1 to ${SOURCE_VERSION_MAX}`, field: "source.version" });
-  }
   if (request.taxReturn?.action === "file" && !withinAmountCap(request.taxReturn.taxReturn.amountDue)) {
     errors.push({ code: "AMOUNT_TOO_LARGE", message: `A return's amount due can't be more than ${AMOUNT_MAX} minor units`, field: "taxReturn.amountDue" });
   }
 
   return errors;
+}
+
+/**
+ * What a posting stores beside its amounts, held to the form both stores keep
+ * (LED-2, LED-9, LED-11). Postgres keeps a source as text type and ID and an
+ * integer version, and every date as a date, so anything else would come
+ * back changed: a journal's hash would no longer match, or the memory store
+ * would keep what Postgres can't. Checked before anything else reads them.
+ */
+function requestShapeErrors(request: PostingRequest): LedgerError[] {
+  const errors: LedgerError[] = [];
+  const source: Record<string, unknown> = isRecord(request.source) ? request.source : {};
+  if (typeof source.type !== "string" || source.type === "") {
+    errors.push({ code: "SOURCE_INVALID", message: "A source has a type, such as manual_journal", field: "source.type" });
+  }
+  if (source.id !== undefined && (typeof source.id !== "string" || source.id === "")) {
+    errors.push({ code: "SOURCE_INVALID", message: "A source's ID is text, or left out", field: "source.id" });
+  }
+  // The other numbers a posting stores are checked in validate(), so that no
+  // store meets one its column can't hold (LED-9).
+  const version = source.version;
+  if (version !== undefined && !(typeof version === "number" && Number.isInteger(version) && version >= 1 && version <= SOURCE_VERSION_MAX)) {
+    errors.push({ code: "SOURCE_INVALID", message: `A source version is a whole number from 1 to ${SOURCE_VERSION_MAX}`, field: "source.version" });
+  }
+  // Dates outside the journals: a journal's own date is checked as its snapshot is built.
+  const dates: [string, unknown][] = [];
+  const items = (list: readonly OpenItem[] | undefined, prefix: string) => (list ?? []).forEach((item, i) => {
+    dates.push([`${prefix}.${i}.openedOn`, item.openedOn]);
+    if (item.dueDate !== undefined) dates.push([`${prefix}.${i}.dueDate`, item.dueDate]);
+  });
+  items(request.openItems, "openItems");
+  items(request.documentEvent?.openItems, "documentEvent.openItems");
+  (request.documentEvent?.dueDates ?? []).forEach((d, i) => { if (d.dueDate !== undefined) dates.push([`documentEvent.dueDates.${i}.dueDate`, d.dueDate]); });
+  (request.settlements ?? []).forEach((st, i) => dates.push([`settlements.${i}.date`, st.date]));
+  (request.taxEntries ?? []).forEach((e, i) => dates.push([`taxEntries.${i}.taxDate`, e.taxDate]));
+  if (request.taxReturn?.action === "file") {
+    const r = request.taxReturn.taxReturn;
+    dates.push(["taxReturn.from", r.from], ["taxReturn.to", r.to], ["taxReturn.filedOn", r.filedOn]);
+  }
+  for (const [field, value] of dates) {
+    if (!isIsoDate(value)) errors.push({ code: "DATE_INVALID", message: "A date is a calendar date written YYYY-MM-DD, such as 2026-12-03", field });
+  }
+  return errors;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 /** Step 6. Full permission scopes arrive with M3 (CTL-1 to CTL-3). */
