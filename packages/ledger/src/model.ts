@@ -499,6 +499,11 @@ export interface PostingRequest {
   token?: string | undefined;
   source: { type: string; id?: string | undefined; version?: number | undefined };
   module?: string | undefined;
+  /**
+   * Other close modules this posting touches, whose periods must be open
+   * too: a netting posts to receivables and payables at once (CLS-1).
+   */
+  otherModules?: readonly string[] | undefined;
   journals: readonly DraftJournal[];
   /** Set by the engine for corrections: the reversal and replacement share it. */
   correctionId?: Id | undefined;
@@ -576,6 +581,8 @@ export interface SnapshotJournal {
 export interface Snapshot {
   source: PostingRequest["source"];
   module: string;
+  /** Other modules whose periods the posting needs open (PostingRequest.otherModules). */
+  otherModules?: readonly string[] | undefined;
   correctionId?: Id | undefined;
   journals: SnapshotJournal[];
   /** Versions of setup rows the snapshot relied on, rechecked at commit. */

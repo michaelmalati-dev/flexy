@@ -5,7 +5,7 @@
 import { describe, expect, it } from "vitest";
 import { checkInvariants, trialBalance } from "@flexy/ledger";
 import type { DocumentResult, MoneyResult } from "../src";
-import { A, BOT, MICHAEL, UK, US } from "../../ledger/test/fixtures";
+import { A, BOT, DEC, MICHAEL, UK, US } from "../../ledger/test/fixtures";
 import { ACME, AP, BOTH, FEES, FX, RECEIPTS_TRANSIT, world } from "./world";
 
 type World = Awaited<ReturnType<typeof world>>;
@@ -116,6 +116,42 @@ describe("netting (DOC-2)", () => {
     expect([(await w.service.settlementState(bill.id))!.state, (await w.service.settlementState(inv.id))!.state]).toEqual(["paid", "part_paid"]);
     expect(w.store.itemBalance(inv.item).tx).toBe(30000n);
     expect(w.store.allSettlements().filter((x) => x.type === "netting")).toHaveLength(2);
+    tiesOut(w);
+  });
+
+  it("needs both receivables and payables open: it posts to both control accounts (#36 L2, CLS-1)", async () => {
+    const net = (w: World, inv: { item: string }, bill: { item: string }, key: string, principalId = MICHAEL) => w.payments.netting({
+      key, principalId, entityId: US, partyId: BOTH, date: "2026-12-10",
+      receivables: [{ itemId: inv.item, amount: "500.00" }], payables: [{ itemId: bill.item, amount: "500.00" }],
+    });
+    for (const module of ["payables", "receivables"]) {
+      const w = await world();
+      const { inv, bill } = await both(w);
+      const count = w.store.allJournals().length;
+      // Soft-closed: only someone with the soft-close role may post, never an AI agent.
+      expect((await w.cmd({ type: "period.setStatus", entityId: US, periodId: DEC, module, status: "soft_closed" })).status).toBe("done");
+      expect([module, codes(await net(w, inv, bill, "bot", BOT))]).toEqual([module, ["PERIOD_SOFT_CLOSED"]]);
+      expect((await w.cmd({ type: "period.setStatus", entityId: US, periodId: DEC, module, status: "closed" })).status).toBe("done");
+      expect([module, codes(await net(w, inv, bill, "closed"))]).toEqual([module, ["PERIOD_CLOSED"]]);
+      expect(w.store.allJournals()).toHaveLength(count);
+      expect(w.store.allSettlements()).toHaveLength(0);
+    }
+  });
+
+  it("can't be undone into a closed payables period: reversing its journal needs both modules open too (review of #85)", async () => {
+    const w = await world();
+    const { inv, bill } = await both(w);
+    const r = posted(await w.payments.netting({
+      key: "net", principalId: MICHAEL, entityId: US, partyId: BOTH, date: "2026-12-10",
+      receivables: [{ itemId: inv.item, amount: "500.00" }], payables: [{ itemId: bill.item, amount: "500.00" }],
+    }));
+    expect((await w.cmd({ type: "period.setStatus", entityId: US, periodId: DEC, module: "payables", status: "closed" })).status).toBe("done");
+    // A plain release posts nothing, so it is dated and kept; the netting's own items stay standing.
+    for (const [i, id] of r.settlementIds.entries()) posted(await w.payments.release({ key: `rel-${i}`, principalId: MICHAEL, settlementId: id, date: "2026-12-11" }));
+    const count = w.store.allJournals().length;
+    const undo = await w.engine.reverse({ journalId: r.journalIds[0]!, key: "undo", principalId: MICHAEL, effectiveDate: "2026-12-11" });
+    expect(undo.status === "refused" ? undo.errors.map((e) => e.code) : [undo.status]).toEqual(["PERIOD_CLOSED"]);
+    expect(w.store.allJournals()).toHaveLength(count);
     tiesOut(w);
   });
 

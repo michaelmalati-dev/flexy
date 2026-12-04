@@ -329,7 +329,9 @@ export class PaymentService {
       const a = toMinor(app.amount, currency.minorScale);
       if (a === undefined || a <= 0n) return refusedOne("AMOUNT_INVALID", "Enter a positive amount to apply", `applications.${i}.amount`);
       const openBefore = target.tx;
-      const r = pair(s, target, money, a, "cash", req.date, `${moneyItem.id}:${i}`, journals);
+      // The later of the two items' dates, as in apply(): money can't settle an invoice before the invoice exists (DOC-13).
+      const settledOn = laterOf(req.date, target.item.openedOn);
+      const r = pair(s, target, money, a, "cash", settledOn, `${moneyItem.id}:${i}`, journals);
       if ("error" in r) return { status: "refused", errors: [{ ...r.error, field: `applications.${i}` }] };
       r.settlement.taxJournal = await moveTaxDue(this.store, s, target, a, openBefore, "cash", r.settlement.date, r.settlement.id, journals, taxEntries);
       settlements.push(r.settlement);
@@ -337,7 +339,7 @@ export class PaymentService {
         const d = toMinor(app.discount, currency.minorScale);
         if (d === undefined || d <= 0n) return refusedOne("AMOUNT_INVALID", "Enter a positive discount", `applications.${i}.discount`);
         if (!req.discountAccountId || !s.account(req.discountAccountId)) return refusedOne("ACCOUNT_REQUIRED", "Choose the discounts account", "discountAccountId");
-        const adj = adjustment(s, target, d, req.discountAccountId, "discount", req.date, `${moneyItem.id}:${i}:discount`, journals);
+        const adj = adjustment(s, target, d, req.discountAccountId, "discount", settledOn, `${moneyItem.id}:${i}:discount`, journals);
         if ("error" in adj) return { status: "refused", errors: [{ ...adj.error, field: `applications.${i}.discount` }] };
         items.push(adj.item);
         settlements.push(adj.settlement);
@@ -692,6 +694,7 @@ export class PaymentService {
    * Nets one party's receivables against its payables (DOC-2). Equal totals
    * in one currency; posts a debit to payables and a credit to receivables,
    * and settles every item listed. Routes for approval like a payment.
+   * Needs both receivables and payables open for the date.
    */
   private async nettingNow(req: NettingRequest): Promise<MoneyResult> {
     const s = await this.store.setup();
@@ -747,7 +750,9 @@ export class PaymentService {
       settlements.push(p.settlement);
     }
     return this.submit(intentOf("netting", req), {
-      mode: "post", key: req.key, principalId: req.principalId, source: { type: "netting", id: arItem.id }, module: "receivables",
+      mode: "post", key: req.key, principalId: req.principalId, source: { type: "netting", id: arItem.id },
+      // It posts to both control accounts, so both modules' periods must be open (CLS-1).
+      module: "receivables", otherModules: ["payables"],
       journals, openItems: [arItem, apItem], settlements, taxEntries,
     }, [arItem.id, apItem.id], settlements.map((x) => x.id));
   }
