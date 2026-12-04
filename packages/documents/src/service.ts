@@ -12,7 +12,7 @@ import {
   type DocumentError, type DocumentHeader, type DocumentLine, type DocumentRecord, type DocumentResult,
   type DocumentVersion, type FieldSource, type SaveDraftRequest, type SettlementState,
 } from "./model";
-import type { DocumentStore, OpenItemBalance } from "./store";
+import { expectedStateOf, type DocumentStore, type OpenItemBalance } from "./store";
 import { prepareCorrection, type CorrectionKind } from "./corrections";
 import { reversingEntries, taxLines } from "./tax";
 import { toMinor } from "./payments";
@@ -48,7 +48,8 @@ export class DocumentService {
     if (!c.request) {
       // Words only: a new version, nothing posts.
       try {
-        await this.store.saveVersion({ ...c.record, currentVersion: c.next.version }, c.next, c.record.currentVersion);
+        // Saved only if it is still approved at the same version and event: a void or another correction landing first wins.
+        await this.store.saveVersion({ ...c.record, currentVersion: c.next.version }, c.next, expectedStateOf(c.record));
       } catch (e) {
         if (e instanceof Error && e.message.startsWith("Stale version")) return refused({ code: "VERSION_STALE", message: "The document changed since you opened it" });
         throw e;
@@ -128,7 +129,8 @@ export class DocumentService {
       subtotal: built.lines.reduce((t, l) => t + l.amount, 0n), savedBy: req.principalId, savedAt: at,
     };
     try {
-      await this.store.saveVersion(record, version, existing?.currentVersion ?? null);
+      // Saved only if the draft is still a draft at the same version and event: an approval landing first wins.
+      await this.store.saveVersion(record, version, existing ? expectedStateOf(existing) : null);
     } catch (e) {
       if (e instanceof Error && e.message.startsWith("Stale version")) {
         return refused({ code: "VERSION_STALE", message: "Someone saved this document at the same moment; reopen it to see their changes" });
