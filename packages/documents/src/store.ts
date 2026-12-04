@@ -46,6 +46,8 @@ export interface DocumentStore {
   loadJournal(id: Id): Promise<PostedJournal | undefined>;
   /** The journals one posting wrote, in the order it wrote them. */
   postingJournals(postingId: Id): Promise<PostedJournal[]>;
+  /** Every journal with a line that names an open item, oldest first. */
+  journalsNaming(itemId: Id): Promise<PostedJournal[]>;
   /** The open items a document opened, with their balances. */
   openItemsFor(documentId: Id): Promise<OpenItemBalance[]>;
   /** Open items with their balances, in the order they were opened. */
@@ -131,6 +133,7 @@ export class InMemoryDocumentStore implements DocumentStore {
 
   async loadJournal(id: Id) { return this.ledger.journal(id); }
   async postingJournals(postingId: Id) { return this.ledger.allJournals().filter((j) => j.postingId === postingId); }
+  async journalsNaming(itemId: Id) { return this.ledger.allJournals().filter((j) => j.lines.some((l) => l.subledgerRecordId === itemId)); }
 
   async openItemsFor(documentId: Id): Promise<OpenItemBalance[]> { return this.openItems({ documentId }); }
 
