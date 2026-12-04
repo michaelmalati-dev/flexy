@@ -43,6 +43,29 @@ describe("soft close rechecked under the locks (CLS-1, #28 M2)", () => {
   });
 });
 
+describe("a posting that touches a second module needs it open too (CLS-1, #36 L2)", () => {
+  const both = (key: string) => post(key, [simple()], { principalId: CLERK, module: "receivables", otherModules: ["payables"] });
+
+  it("refuses when the other module is closed or soft-closed, and posts when it is open", async () => {
+    const { store, engine } = setup();
+    store.setPeriodStatus(US, DEC, "closed", "payables");
+    expect(codes(await engine.submit(both("closed")))).toEqual(["PERIOD_CLOSED"]);
+    // Without naming it, payables' status doesn't apply to a receivables posting.
+    expect((await engine.submit(post("ar-only", [simple()], { principalId: CLERK, module: "receivables" }))).status).toBe("posted");
+    store.setPeriodStatus(US, DEC, "soft_closed", "payables");
+    expect(codes(await engine.submit(both("soft")))).toEqual(["PERIOD_SOFT_CLOSED"]);
+    store.setPeriodStatus(US, DEC, "open", "payables");
+    expect((await engine.submit(both("open"))).status).toBe("posted");
+  });
+
+  it("refuses when the other module closes after validation", async () => {
+    const { store, engine } = setup();
+    interleave(store, () => store.setPeriodStatus(US, DEC, "closed", "payables"));
+    expect(codes(await engine.submit(both("k")))).toEqual(["PERIOD_CLOSED"]);
+    expect(store.allJournals()).toHaveLength(0);
+  });
+});
+
 describe("who releases a proposal (CTL-4, AI-6, #28 M3)", () => {
   it("refuses an approver that isn't a person", async () => {
     const { store, engine } = setup();

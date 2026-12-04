@@ -552,7 +552,10 @@ function buildSnapshot(s: LedgerSetup, request: PostingRequest): { snapshot: Sna
   });
 
   return {
-    snapshot: { source: request.source, module, correctionId: request.correctionId, journals, setupVersions },
+    snapshot: {
+      source: request.source, module, ...(request.otherModules?.length ? { otherModules: [...request.otherModules] } : {}),
+      correctionId: request.correctionId, journals, setupVersions,
+    },
     errors,
   };
 }
@@ -632,9 +635,9 @@ function validate(s: LedgerSetup, snapshot: Snapshot, principal: Principal, reve
     if (!s.layer(j.layerId)) at({ code: "LAYER_UNKNOWN", message: "Unknown book layer", field: "layerId" });
     if (j.lines.length === 0) at({ code: "JOURNAL_EMPTY", message: "A journal needs at least one line" });
 
-    // Period: the module's own status and the general ledger's (CLS-1).
+    // Period: the module's own status and the general ledger's, and any other module the posting touches (CLS-1).
     if (j.periodId) {
-      for (const module of new Set([j.module, "gl"])) {
+      for (const module of new Set([j.module, ...(snapshot.otherModules ?? []), "gl"])) {
         const status = moduleStatus(s, j.entityId, j.periodId, module, j.layerId);
         if (status === "closed") at({ code: "PERIOD_CLOSED", message: `The ${module} period is closed`, field: "effectiveDate" });
         else if (status === "not_yet_open") at({ code: "PERIOD_NOT_OPEN", message: `The ${module} period is not yet open`, field: "effectiveDate" });
@@ -770,7 +773,7 @@ function recheckUnderLock(tx: CommitTx, snapshot: Snapshot, principalId: Id): Le
     }
   }
   snapshot.journals.forEach((j, ji) => {
-    for (const module of new Set([j.module, "gl"])) {
+    for (const module of new Set([j.module, ...(snapshot.otherModules ?? []), "gl"])) {
       const status = moduleStatus(tx, j.entityId, j.periodId, module, j.layerId);
       if (status === "closed" || status === "not_yet_open") {
         errors.push({ code: "PERIOD_CLOSED", message: `The ${module} period closed while posting`, journal: ji });
