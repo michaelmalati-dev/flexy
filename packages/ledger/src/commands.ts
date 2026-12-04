@@ -860,7 +860,9 @@ function decide(s: LedgerSetup, c: SetupCommand, actorId: Id, today: IsoDate): D
         if (REGISTRATION_CHANGEABLE.includes(k)) continue;
         fail("TAX_REGISTRATION_INVALID", k === "dueOn"
           ? "A registration's basis is fixed: end it, and register again from the day tax falls due the other way"
-          : `A registration's ${k} is fixed; only its number, dates, filing frequency and not-yet-due account change`, k);
+          // Tax already waiting is moved out of the account it waits in, and revaluation leaves alone the accounts registrations name (LED-9).
+          : k === "notYetDueAccountId" ? "A registration's not-yet-due account is fixed: tax waiting in it is moved out of it when paid. End it, and register again with another account"
+          : `A registration's ${k} is fixed; only its number, dates and filing frequency change`, k);
       }
       if (!keys.length) fail("TAX_REGISTRATION_INVALID", "Name what to change", "changes");
       if ("filingFrequency" in changes && !FILING_FREQUENCIES.includes(changes.filingFrequency as FilingFrequency)) {
@@ -868,7 +870,7 @@ function decide(s: LedgerSetup, c: SetupCommand, actorId: Id, today: IsoDate): D
       }
       if (errors.length) return { errors };
       const next: Record<string, unknown> = { ...old, version: old.version + 1 };
-      // Left undefined or null, a number, an end date or a not-yet-due account is removed.
+      // Left undefined or null, a number or an end date is removed.
       for (const k of keys) next[k] = changes[k] ?? undefined;
       const registration = compact(next as unknown as TaxRegistration);
       const problems = registrationProblems(s, registration);
@@ -888,7 +890,7 @@ const TAX_LEVELS: readonly TaxAuthorityLevel[] = ["country", "state", "county", 
 const FILING_FREQUENCIES: readonly FilingFrequency[] = ["monthly", "quarterly", "semiannual", "annual"];
 /** What taxAuthority.update and taxRegistration.update may change. */
 const AUTHORITY_CHANGEABLE = ["name", "level", "parent", "currency"];
-const REGISTRATION_CHANGEABLE = ["number", "validFrom", "validTo", "filingFrequency", "notYetDueAccountId"];
+const REGISTRATION_CHANGEABLE = ["number", "validFrom", "validTo", "filingFrequency"];
 
 /**
  * What a registration must be, made or changed (LED-15): whole dates, an end

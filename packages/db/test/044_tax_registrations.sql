@@ -29,7 +29,8 @@ insert into fiscal_calendar (id, org_id, name, kind) values (:cal, :org, 'Calend
 insert into entity (id, org_id, code, name, functional_currency, fiscal_calendar_id)
   values (:ent, :org, 'US', 'US Co', 'USD', :cal), (:ent3, :org, 'UK', 'UK Ltd', 'GBP', :cal), (:ent2, :org2, 'US', 'Other Co', 'USD', :cal2);
 insert into account (id, org_id, code, name, account_type)
-  values (:pend, :org, '2201', 'Tax not yet due', 'liability'), (:pend2, :org2, '2201', 'Tax not yet due', 'liability');
+  values (:pend, :org, '2201', 'Tax not yet due', 'liability'), (:pend2, :org2, '2201', 'Tax not yet due', 'liability'),
+         ('00000000-0000-0000-0000-0000000044f3', :org, '2202', 'Other tax not yet due', 'liability');
 insert into principal (id, org_id, kind, name) values (:who, :org, 'person', 'Filer');
 insert into posting (id, org_id, key_scope, request_key, request_hash, principal_id, result)
   values (:post, :org, 'natural', 'remit', 'h', :who, '{"journalIds": []}');
@@ -70,6 +71,7 @@ begin
       ('one stretched over the next', 'update tax_registration set valid_to = ''2026-07-15'' where id = ''00000000-0000-0000-0000-0000000044b1''', 'P0001'),
       ('a withdrawn one brought back over another', 'update tax_registration set valid_to = null where id = ''00000000-0000-0000-0000-0000000044b3''', 'P0001'),
       ('a change of basis', 'update tax_registration set due_on = ''invoice'', not_yet_due_account_id = null where id = ''00000000-0000-0000-0000-0000000044b2''', 'P0001'),
+      ('a change of the account tax waits in', 'update tax_registration set not_yet_due_account_id = ''00000000-0000-0000-0000-0000000044f3'' where id = ''00000000-0000-0000-0000-0000000044b2''', 'P0001'),
       ('a move to another entity', format('update tax_registration set entity_id = %L where id = ''00000000-0000-0000-0000-0000000044b1''', ent3), 'P0001'),
       ('a move to another authority', 'update tax_registration set authority = ''AUSTIN'' where id = ''00000000-0000-0000-0000-0000000044b1''', 'P0001'),
       ('removing a registration', 'delete from tax_registration where id = ''00000000-0000-0000-0000-0000000044b1''', 'P0001'),
@@ -175,6 +177,7 @@ begin
   foreach stmt in array array[
     'insert into tax_registration (id, org_id, entity_id, authority, valid_from, due_on) values (gen_random_uuid(), ''00000000-0000-0000-0000-0000000044a1'', ''00000000-0000-0000-0000-0000000044e1'', ''AUSTIN'', ''2030-01-01'', ''invoice'')',
     'update tax_registration set due_on = ''payment''',
+    'update tax_registration set not_yet_due_account_id = null',
     'update tax_registration set entity_id = entity_id',
     'update tax_authority set code = code',
     'delete from tax_registration',

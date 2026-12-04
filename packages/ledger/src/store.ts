@@ -304,6 +304,8 @@ export interface LedgerStore {
   loadProposal(id: Id): Promise<Proposal | undefined>;
   loadJournal(id: Id): Promise<PostedJournal | undefined>;
   loadIsReversed(journalId: Id): Promise<boolean>;
+  /** A document's stored tax entries. Stored entries are never changed or removed, so what one read finds still holds at commit. */
+  loadTaxEntriesFor(documentId: Id): Promise<TaxEntry[]>;
   loadCommand(keyScope: string, key: string): Promise<AuditEntry | undefined>;
   /** A job's revaluation runs for an entity and period, oldest first. */
   loadRevaluationRuns(job: RevaluationJob, entityId: Id, periodId: Id): Promise<RevaluationRun[]>;

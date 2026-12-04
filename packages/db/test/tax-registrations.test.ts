@@ -10,7 +10,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, describe, expect, it } from "vitest";
-import { CommandEngine, checkInvariants, verifyAuditChains, type CommandResult, type PostingResult, type SetupCommand, type TaxRegistration } from "@flexy/ledger";
+import { CommandEngine, PostingEngine, checkInvariants, verifyAuditChains, type CommandResult, type PostingResult, type SetupCommand, type TaxRegistration } from "@flexy/ledger";
 import { DocumentService, PaymentService, TaxReturnService, type DocumentResult } from "@flexy/documents";
 import { PgDocumentStore } from "../src";
 import { DATABASE_URL, newOrg, scratchDatabase, taxSetup, type Org, type ScratchDatabase } from "./support";
@@ -126,13 +126,93 @@ if (!DATABASE_URL) {
       expect((await t.docs.loadTaxReturn(p.id))!.registrationId).toBe(t.reg);
       expect((await db.owner.query("select registration_id from tax_return where id = $1", [p.id])).rows).toEqual([{ registration_id: t.reg }]);
       const periods = await t.returns.periods(t.reg, "2026-12-31");
-      expect(periods).toEqual([{ from: "2026-12-01", to: "2026-12-31", status: "filed", returnId: p.id }]);
+      expect(periods).toEqual([{ from: "2026-12-01", to: "2026-12-31", status: "filed", returnIds: [p.id] }]);
+    });
+  });
+
+  describe("Postgres: review of #125 (LED-15, LED-16)", () => {
+    const pay = (o: Org, t: Awaited<ReturnType<typeof texas>>, key: string, itemId: string, date: string, amount: string) => t.payments.record({
+      key, principalId: o.ids.michael!, entityId: o.ids.us!, partyId: t.acme, role: "customer", direction: "in", date, currency: "USD", amount,
+      via: { accountId: o.ids.cash! }, applications: [{ itemId, amount }] });
+    const balances = async (o: Org, t: Awaited<ReturnType<typeof texas>>) =>
+      [await t.docs.accountBalance(o.ids.us!, t.tax), await t.docs.accountBalance(o.ids.us!, t.pending), await t.docs.accountBalance(o.ids.us!, o.ids.receivables!)];
+
+    it("makes a paid invoice's tax due when a correction finds it waiting after the basis was fixed (B1), and moves tax waiting after Austin leaves Texas (B2)", async () => {
+      const o = await newOrg(db.pool);
+      const t = await texas(o, db.pool);
+      await t.register({ validFrom: "2026-12-01" });
+      const inv = saved(await t.sell("2026-12-03", "1000.00"));
+      const item = (await t.docs.openItemsFor(inv.documentId))[0]!.item.id;
+      expect((await pay(o, t, "p1", item, "2026-12-10", "1082.50")).status).toBe("posted");
+      await t.must({ type: "taxRegistration.update", registrationId: t.reg, changes: { validTo: "2026-11-30" } });
+      const cash = randomUUID();
+      await t.must({ type: "taxRegistration.create", registration: {
+        id: cash, entityId: o.ids.us!, authority: "TX", validFrom: "2026-12-01", filingFrequency: "monthly", dueOn: "payment", notYetDueAccountId: t.pending } });
+      const v = (await t.docs.loadVersion(inv.documentId, 1))!;
+      saved(await t.service.correct({ documentId: inv.documentId, expectedVersion: 1, kind: "invoice", direction: "sales", principalId: o.ids.michael!,
+        header: v.header, lines: [{ accountId: o.ids.supplies!, description: "Goods", quantity: "1", unitPrice: "1000.00", taxCode: "TXAUS" }] }));
+      expect(await balances(o, t)).toEqual([-8250n, 0n, 0n]);
+      // B2: an invoice's tax waits; Austin moves out from under Texas; the payment still makes it due.
+      const later = saved(await t.sell("2026-12-12", "1000.00"));
+      await t.must({ type: "taxAuthority.update", code: "AUSTIN", changes: { parent: null } });
+      expect((await pay(o, t, "p2", (await t.docs.openItemsFor(later.documentId))[0]!.item.id, "2026-12-15", "1082.50")).status).toBe("posted");
+      expect(await balances(o, t)).toEqual([-16500n, 0n, 0n]);
+      expect(codes(await t.sell("2026-12-16", "100.00"))).toEqual(["TAX_NOT_REGISTERED"]);
+      expect(checkInvariants(await o.store.reader())).toEqual([]);
+    });
+
+    it("keeps a registration's not-yet-due account (B3), lets purchase tax nobody recovers through, and holds a return to its registration's days", async () => {
+      const o = await newOrg(db.pool);
+      const t = await texas(o, db.pool);
+      await t.register({ validFrom: "2026-12-01", validTo: "2026-12-20", dueOn: "payment", notYetDueAccountId: t.pending });
+      const r = await t.run({ type: "taxRegistration.update", registrationId: t.reg, changes: { notYetDueAccountId: t.tax } });
+      expect(r.status === "refused" && r.errors.map((e) => [e.code, e.field])).toEqual([["TAX_REGISTRATION_INVALID", "notYetDueAccountId"]]);
+      // Nor can the table be changed underneath: the app may not write the column, and the owner is stopped by the trigger.
+      const c = await db.owner.connect();
+      try {
+        await expect(c.query("update tax_registration set not_yet_due_account_id = $2 where id = $1", [t.reg, t.tax])).rejects.toThrow(/TAX_REGISTRATION_INVALID/);
+      } finally {
+        c.release();
+      }
+      await t.must({ type: "taxCode.create", code: "HOTEL", name: "Hotel tax", kind: "taxable", components: [
+        { id: "hotel", name: "Hotel", authority: "AUSTIN", accountId: t.tax, recoverable: "0", rates: [{ from: "2026-01-01", rate: "0.06" }] }] });
+      const vendor = randomUUID(), ap = randomUUID();
+      await t.must({ type: "account.create", account: { id: ap, code: "2000", name: "Accounts payable", type: "liability", statistical: false, activeFrom: "2020-01-01", dimensionRules: {}, controlSubledger: "payables" } });
+      await t.must({ type: "party.create", party: { id: vendor, name: "Hotel", roles: [{ role: "supplier", controlAccountId: ap, termsDays: 30 }] } });
+      const bill = saved(await t.service.saveDraft({ kind: "invoice", direction: "purchase", principalId: o.ids.michael!, header: { entityId: o.ids.uk!, partyId: vendor, documentDate: "2026-12-03" },
+        lines: [{ accountId: o.ids.software!, description: "Room", quantity: "1", unitPrice: "100.00", taxCode: "HOTEL" }] }));
+      expect((await t.service.approve(bill.documentId, 1, o.ids.michael!)).status).toBe("saved");
+      expect((await t.docs.taxEntriesFor(bill.documentId)).map((e) => [e.direction, e.authority, e.tax])).toEqual([["purchase", "AUSTIN", 0n]]);
+      const late = await t.returns.prepare({ registrationId: t.reg, from: "2026-12-01", to: "2026-12-31" });
+      expect(late.status === "refused" && late.errors.map((e) => [e.code, e.field])).toEqual([["TAX_RETURN_INVALID", "to"]]);
+      const unregistered = await t.returns.prepare({ entityId: o.ids.uk!, authorities: ["TX"], from: "2026-12-01", to: "2026-12-20" });
+      expect(unregistered.status === "refused" && unregistered.errors.map((e) => [e.code, e.field])).toEqual([["TAX_RETURN_INVALID", "authorities"]]);
+    });
+
+    it("checks the registration again under the commit's locks", async () => {
+      const o = await newOrg(db.pool);
+      const t = await texas(o, db.pool);
+      await t.register({ validFrom: "2026-12-01" });
+      let cut = false;
+      const gated = new Proxy(o.store, { get: (target, p) => {
+        if (p !== "commit") { const v = Reflect.get(target, p); return typeof v === "function" ? v.bind(target) : v; }
+        return async (plan: never, work: never) => {
+          if (!cut) { cut = true; await t.must({ type: "taxRegistration.update", registrationId: t.reg, changes: { validTo: "2026-12-05" } }); }
+          return target.commit(plan, work);
+        };
+      } });
+      const service = new DocumentService(t.docs, new PostingEngine(gated));
+      const d = saved(await service.saveDraft({ kind: "invoice", direction: "sales", principalId: o.ids.michael!, header: { entityId: o.ids.us!, partyId: t.acme, documentDate: "2026-12-10" },
+        lines: [{ accountId: o.ids.software!, description: "Goods", quantity: "1", unitPrice: "1000.00", taxCode: "TXAUS" }] }));
+      const r = await service.approve(d.documentId, 1, o.ids.michael!);
+      expect(codes(r)).toEqual(["SNAPSHOT_STALE", "SNAPSHOT_STALE"]);
+      expect((await t.docs.taxEntriesFor(d.documentId))).toEqual([]);
     });
   });
 
   // Its own database: it takes the schema back to before 0044 and runs 0044 again.
   describe("migration 0044 on a setup written before it", () => {
-    it("registers each entity with each authority its codes charge, on the basis its components said, and nothing posted changes", async () => {
+    it("registers each entity with each authority it posted tax for, on the basis its components said, reports a mixed basis, and nothing posted changes", async () => {
       const old = await scratchDatabase();
       try {
         const o = await newOrg(old.pool);
@@ -166,7 +246,11 @@ if (!DATABASE_URL) {
             lines: [{ accountId: o.ids.software!, description: "Goods", quantity: "1", unitPrice: "1000.00", taxCode }] }));
           return saved(await service.approve(d.documentId, 1, o.ids.michael!));
         };
+        // Cash's tax fell due on payment: registered so, to post as it did then.
+        await must({ type: "taxRegistration.create", registration: {
+          id: randomUUID(), entityId: o.ids.us!, authority: "Cash", validFrom: "2020-01-01", filingFrequency: "monthly", dueOn: "payment", notYetDueAccountId: ids.pending } });
         await sell("SALES");
+        await sell("CASH", "2026-12-02");
         const p = await returns.prepare({ entityId: o.ids.us!, authorities: ["State", "City"], from: "2026-12-01", to: "2026-12-10" });
         if (p.status !== "prepared") throw new Error(show(p));
         expect((await returns.file({ prepared: p, principalId: o.ids.michael!, filedOn: "2026-12-11" })).status).toBe("filed");
@@ -193,21 +277,30 @@ if (!DATABASE_URL) {
           c.release();
         }
 
-        await old.owner.query(readFileSync(join(migrations, "0044_tax_registrations.sql"), "utf8"));
+        const notices: string[] = [];
+        const m = await old.owner.connect();
+        try {
+          (m as unknown as { on(event: "notice", f: (n: { message?: string }) => void): void }).on("notice", (n) => notices.push(n.message ?? ""));
+          await m.query(readFileSync(join(migrations, "0044_tax_registrations.sql"), "utf8"));
+        } finally {
+          m.release();
+        }
+        // State's components disagreed: it is carried over on the invoice basis, and the migration says so.
+        expect(notices).toEqual([`0044: organization ${o.orgId}: State is carried over with its tax due on the invoice, though STATE_CASH said on payment; register it again on payment if that is right`]);
 
         // Every authority a component or entry names, by its code, with nothing yet known of its level, parent or currency.
         // (HMRC, which taxSetup made but no code or entry names, isn't one.)
         const s = await o.store.setup();
         expect(s.taxAuthorities()).toEqual(["Cash", "City", "State", "Use"].map((code) => ({ code, name: code, version: 1 })));
-        // Each entity with each authority a taxable code charges, from its calendar's first day: State on the invoice, as not all its components said payment.
+        // Each entity with each authority it posted sales or recovered purchase tax for, from its calendar's first day:
+        // State on the invoice, as not all its components said payment. The UK entity posted none, so it has none.
         const regs = (entityId: string) => s.taxRegistrations(entityId).map((r) => [r.authority, r.validFrom, r.validTo, r.filingFrequency, r.dueOn, r.notYetDueAccountId]);
-        for (const entityId of [o.ids.us!, o.ids.uk!]) {
-          expect(regs(entityId)).toEqual([
-            ["Cash", "2026-01-01", undefined, undefined, "payment", ids.pending],
-            ["City", "2026-01-01", undefined, undefined, "invoice", undefined],
-            ["State", "2026-01-01", undefined, undefined, "invoice", undefined],
-          ]);
-        }
+        expect(regs(o.ids.us!)).toEqual([
+          ["Cash", "2026-01-01", undefined, undefined, "payment", ids.pending],
+          ["City", "2026-01-01", undefined, undefined, "invoice", undefined],
+          ["State", "2026-01-01", undefined, undefined, "invoice", undefined],
+        ]);
+        expect(regs(o.ids.uk!)).toEqual([]);
         // Components read without the flag, and keep their own not-yet-due accounts.
         expect(s.taxCode("CASH")!.components[0]).toEqual({ id: "cash", name: "Cash", authority: "Cash", accountId: ids.tax, notYetDueAccountId: ids.pending, rates: [{ from: "2026-01-01", rate: "0.1" }] });
         // Nothing posted changed, and the filed return stands, with no registration and the ID it had.
@@ -219,10 +312,14 @@ if (!DATABASE_URL) {
         // It keeps posting: Cash's tax falls due on payment by its registration; State's now on the invoice, under either code.
         await sell("CASH");
         await sell("STATE_CASH");
-        expect([await docs.accountBalance(o.ids.us!, ids.pending), await docs.accountBalance(o.ids.us!, ids.tax)]).toEqual([-10000n, -(8250n + 6250n)]);
+        expect([await docs.accountBalance(o.ids.us!, ids.pending), await docs.accountBalance(o.ids.us!, ids.tax)]).toEqual([-20000n, -(8250n + 6250n)]);
         expect(checkInvariants(await o.store.reader())).toEqual([]);
+        // An authority the entity never charged needs a registration first.
+        const uk = saved(await service.saveDraft({ kind: "invoice", direction: "sales", principalId: o.ids.michael!, header: { entityId: o.ids.uk!, partyId: ids.acme, documentDate: "2026-12-03" },
+          lines: [{ accountId: o.ids.software!, description: "Goods", quantity: "1", unitPrice: "1000.00", taxCode: "SALES" }] }));
+        expect(codes(await service.approve(uk.documentId, 1, o.ids.michael!))).toEqual(["TAX_NOT_REGISTERED", "TAX_NOT_REGISTERED"]);
         // And its registrations are ordinary setup: one is ended, and a new one takes over from the next day.
-        const cash = s.taxRegistrations(o.ids.uk!).find((r) => r.authority === "Cash")!;
+        const cash = s.taxRegistrations(o.ids.us!).find((r) => r.authority === "Cash")!;
         const commands = new CommandEngine(o.store);
         expect((await commands.execute({ key: "end", principalId: o.ids.michael!, command: { type: "taxRegistration.update", registrationId: cash.id, changes: { validTo: "2025-12-31", filingFrequency: "monthly" } } })).status).toBe("done");
       } finally {

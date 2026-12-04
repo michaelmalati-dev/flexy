@@ -155,11 +155,74 @@ describe("due on payment comes from the registration (LED-15)", () => {
     await w.register({ id: "reg-us-tx-accrual", validFrom: "2026-12-16", dueOn: "invoice" });
     saved(await sell(w, "2026-12-16", "100.00"));
     expect([net(w, PENDING), net(w, TAX)]).toEqual([-8250n, -825n]);
-    // The earlier invoice still waits for its payment, which may come after the change; and the account it waits in can change.
-    await w.run({ type: "taxRegistration.update", registrationId: "reg-us-tx", changes: { notYetDueAccountId: OWN_PENDING } });
+    // The earlier invoice still waits for its payment, which may come after the change. The account it waits in
+    // is fixed, so every account that holds tax waiting stays named by a registration (review of #125, B3).
+    const moved = await w.cmd({ type: "taxRegistration.update", registrationId: "reg-us-tx", changes: { notYetDueAccountId: OWN_PENDING } });
+    expect(refusals(moved)).toEqual([["TAX_REGISTRATION_INVALID", undefined, "notYetDueAccountId"]]);
     await pay(w, "p1", cash.documentId, "2026-12-20", "1082.50");
     expect([net(w, PENDING), net(w, OWN_PENDING), net(w, TAX)]).toEqual([0n, 0n, -9075n]);
     expect(checkInvariants(w.store)).toEqual([]);
+  });
+
+  it("makes a paid invoice's tax due when a correction finds it waiting, after the basis was fixed by registering again (review of #125, B1)", async () => {
+    const w = await texasWorld();
+    await w.register({ validFrom: "2026-12-01" });
+    const inv = saved(await sell(w, "2026-12-03", "1000.00"));
+    await pay(w, "p1", inv.documentId, "2026-12-10", "1082.50");
+    // Registered on the invoice basis by mistake: withdrawn, and registered again on payment from the same day.
+    await w.run({ type: "taxRegistration.update", registrationId: "reg-us-tx", changes: { validTo: "2026-11-30" } });
+    await w.register({ id: "reg-us-tx-cash", validFrom: "2026-12-01", dueOn: "payment", notYetDueAccountId: PENDING });
+    const v = (await w.docs.loadVersion(inv.documentId, 1))!;
+    saved(await w.service.correct({
+      documentId: inv.documentId, expectedVersion: 1, kind: "invoice", direction: "sales", principalId: MICHAEL,
+      header: v.header, lines: [{ accountId: A.sales, description: "Goods", quantity: "1", unitPrice: "1000.00", taxCode: "TXAUS" }],
+    }));
+    // The replacement's tax waits for payment, and the invoice is paid: the payment, applied again, makes it all due.
+    expect([net(w, TAX), net(w, PENDING), net(w, A.receivables)]).toEqual([-8250n, 0n, 0n]);
+    expect(checkInvariants(w.store)).toEqual([]);
+  });
+
+  it("lets a payment make due the tax an invoice left waiting after its city moved out from under the state (review of #125, B2)", async () => {
+    const w = await texasWorld();
+    await w.register({ dueOn: "payment", notYetDueAccountId: PENDING });
+    const inv = saved(await sell(w, "2026-12-03", "1000.00"));
+    // Austin turns out to be a home-rule city, which collects its own tax.
+    await w.run({ type: "taxAuthority.update", code: "AUSTIN", changes: { parent: null } });
+    await pay(w, "p1", inv.documentId, "2026-12-10", "1082.50");
+    expect([net(w, PENDING), net(w, TAX)]).toEqual([0n, -8250n]);
+    // A new invoice can't charge Austin's tax until the entity registers with Austin.
+    expect(refusals(await sell(w, "2026-12-11", "100.00"))).toEqual([["TAX_NOT_REGISTERED", 1, "taxCode"]]);
+    expect(checkInvariants(w.store)).toEqual([]);
+  });
+});
+
+describe("which tax needs a registration (review of #125)", () => {
+  it("needs none for purchase tax nobody recovers: it is cost, and goes on no return", async () => {
+    const w = await texasWorld();
+    await w.run({ type: "taxCode.create", code: "HOTEL", name: "Texas hotel tax", kind: "taxable", components: [
+      { id: "tx", name: "Texas", authority: "TX", accountId: TAX, recoverable: "0", rates: [{ from: "2026-01-01", rate: "0.06" }] }] });
+    await w.run({ type: "taxCode.create", code: "HALF", name: "Texas tax, half recovered", kind: "taxable", components: [
+      { id: "tx", name: "Texas", authority: "TX", accountId: TAX, recoverable: "0.5", rates: [{ from: "2026-01-01", rate: "0.06" }] }] });
+    saved(await buy(w, "2026-12-03", "100.00", "HOTEL"));
+    expect(w.store.allTaxEntries().map((e) => [e.direction, e.authority, e.tax])).toEqual([["purchase", "TX", 0n]]);
+    expect(net(w, A.supplies)).toBe(10600n);
+    // Recovered in part, it goes on a return: the entity must be registered.
+    expect(refusals(await buy(w, "2026-12-03", "100.00", "HALF"))).toEqual([["TAX_NOT_REGISTERED", 1, "taxCode"]]);
+    // A sale charging it needs one too.
+    expect(refusals(await sell(w, "2026-12-03", "100.00", "HOTEL"))).toEqual([["TAX_NOT_REGISTERED", 1, "taxCode"]]);
+  });
+
+  it("says when the registration covering it starts or ended, as for a year added before it began", async () => {
+    const w = await texasWorld();
+    await w.register({ validFrom: "2026-12-05", validTo: "2026-12-20" });
+    const early = await sell(w, "2026-12-04", "1000.00");
+    expect(early.status === "refused" && early.errors.map((e) => e.message)).toEqual([
+      "US Co isn't registered with Texas Comptroller on 2026-12-04, so Texas and Austin sales tax can't charge its tax; the registration covering it starts on 2026-12-05",
+      "US Co isn't registered with City of Austin on 2026-12-04, so Texas and Austin sales tax can't charge its tax; the registration covering it starts on 2026-12-05",
+    ]);
+    const late = await sell(w, "2026-12-21", "1000.00");
+    expect(late.status === "refused" && late.errors[0]!.message)
+      .toBe("US Co isn't registered with Texas Comptroller on 2026-12-21, so Texas and Austin sales tax can't charge its tax; the registration covering it ended on 2026-12-20");
   });
 });
 
@@ -216,6 +279,13 @@ describe("a return is prepared for a registration (LED-16)", () => {
     expect(await codesOf({ registrationId: "reg-us-tx", entityId: UK, from: "2026-12-05", to: "2026-12-31" })).toEqual(["TAX_RETURN_INVALID"]);
     expect(await codesOf({ registrationId: "reg-us-tx", authorities: ["TX"], from: "2026-12-05", to: "2026-12-31" })).toEqual(["TAX_RETURN_INVALID"]);
     expect(await codesOf({ from: "2026-12-05", to: "2026-12-31" })).toEqual(["TAX_RETURN_INVALID"]);
+    // It ends on its last day (review of #125).
+    await w.run({ type: "taxRegistration.update", registrationId: "reg-us-tx", changes: { validTo: "2026-12-20" } });
+    expect(refusals(await w.returns.prepare({ registrationId: "reg-us-tx", from: "2026-12-05", to: "2026-12-31" }))).toEqual([["TAX_RETURN_INVALID", undefined, "to"]]);
+    expect((await w.returns.prepare({ registrationId: "reg-us-tx", from: "2026-12-05", to: "2026-12-20" })).status).toBe("prepared");
+    // Named by entity and authorities, only for authorities the entity holds or held a registration covering (review of #125).
+    expect(refusals(await w.returns.prepare({ entityId: UK, authorities: ["TX"], from: "2026-12-05", to: "2026-12-20" }))).toEqual([["TAX_RETURN_INVALID", undefined, "authorities"]]);
+    expect((await w.returns.prepare({ entityId: US, authorities: ["AUSTIN"], from: "2026-12-05", to: "2026-12-20" })).status).toBe("prepared");
     await w.run({ type: "taxRegistration.update", registrationId: "reg-us-tx", changes: { validTo: "2026-12-04" } });
     expect(await codesOf({ registrationId: "reg-us-tx", from: "2026-12-05", to: "2026-12-31" })).toEqual(["TAX_RETURN_INVALID"]);
   });
@@ -225,15 +295,19 @@ describe("a return is prepared for a registration (LED-16)", () => {
     await w.register();
     await w.register({ id: "reg-uk-tx", entityId: UK });
     let n = 0;
-    const raw = (registrationId: string, authorities: string[]) => w.engine.submit({
+    const raw = (registrationId: string, authorities: string[], from = "2026-12-01", to = "2026-12-31") => w.engine.submit({
       mode: "post", key: `raw-${n}`, principalId: MICHAEL, source: { type: "tax.return.file" }, journals: [],
-      taxReturn: { action: "file", taxReturn: { id: `00000000-0000-8000-8000-00000000040${n++}`, entityId: US, registrationId, authorities, from: "2026-12-01", to: "2026-12-31",
+      taxReturn: { action: "file", taxReturn: { id: `00000000-0000-8000-8000-00000000040${n++}`, entityId: US, registrationId, authorities, from, to,
         status: "filed", entryIds: [], amountDue: 0n, figures: {}, filedBy: MICHAEL, filedOn: "2027-01-20" } },
     });
     expect(refusals(await raw("reg-uk-tx", ["TX"])).map((x) => (x as unknown[])[0])).toEqual(["TAX_RETURN_INVALID"]);
     expect(refusals(await raw("reg-us-tx", ["HMRC"])).map((x) => (x as unknown[])[0])).toEqual(["TAX_RETURN_INVALID"]);
     expect(refusals(await raw("nope", ["TX"])).map((x) => (x as unknown[])[0])).toEqual(["TAX_RETURN_INVALID"]);
-    expect(refusals(await raw("reg-us-tx", ["TX", "AUSTIN"]))).toEqual(["posted"]);
+    // Nor a period outside the registration's days (review of #125).
+    expect(refusals(await raw("reg-us-tx", ["TX", "AUSTIN"], "2026-11-01", "2026-11-30")).map((x) => (x as unknown[])[0])).toEqual(["TAX_RETURN_INVALID"]);
+    await w.run({ type: "taxRegistration.update", registrationId: "reg-us-tx", changes: { validTo: "2026-12-20" } });
+    expect(refusals(await raw("reg-us-tx", ["TX", "AUSTIN"])).map((x) => (x as unknown[])[0])).toEqual(["TAX_RETURN_INVALID"]);
+    expect(refusals(await raw("reg-us-tx", ["TX", "AUSTIN"], "2026-12-01", "2026-12-20"))).toEqual(["posted"]);
   });
 
   it("lists the registration's return periods by its filing frequency, each open, filed or paid", async () => {
@@ -250,11 +324,11 @@ describe("a return is prepared for a registration (LED-16)", () => {
     if (p.status !== "prepared") throw new Error(show(p));
     expect((await w.returns.file({ prepared: p, principalId: MICHAEL, filedOn: "2027-01-20" })).status).toBe("filed");
     expect(await periods(w, "2027-01-01")).toEqual([
-      { from: "2026-11-15", to: "2026-12-31", status: "filed", returnId: p.id },
+      { from: "2026-11-15", to: "2026-12-31", status: "filed", returnIds: [p.id] },
       { from: "2027-01-01", to: "2027-03-31", status: "open" },
     ]);
     expect((await w.returns.remit({ key: "remit", principalId: MICHAEL, returnId: p.id, date: "2026-12-31", viaAccountId: A.cash })).status).toBe("posted");
-    expect(await periods(w, "2026-12-31")).toEqual([{ from: "2026-11-15", to: "2026-12-31", status: "paid", returnId: p.id }]);
+    expect(await periods(w, "2026-12-31")).toEqual([{ from: "2026-11-15", to: "2026-12-31", status: "paid", returnIds: [p.id] }]);
     // Monthly, half-yearly and yearly, and ended: the last period stops on its last day.
     await w.run({ type: "taxRegistration.update", registrationId: "reg-us-tx", changes: { filingFrequency: "monthly", validTo: "2027-02-10" } });
     expect((await periods(w, "2027-12-31")).map((x) => [x.from, x.to])).toEqual([
@@ -264,5 +338,28 @@ describe("a return is prepared for a registration (LED-16)", () => {
     expect((await periods(w, "2027-07-01")).map((x) => [x.from, x.to])).toEqual([["2026-11-15", "2026-12-31"], ["2027-01-01", "2027-06-30"], ["2027-07-01", "2027-12-31"]]);
     await w.run({ type: "taxRegistration.update", registrationId: "reg-us-tx", changes: { filingFrequency: "annual" } });
     expect((await periods(w, "2027-07-01")).map((x) => [x.from, x.to])).toEqual([["2026-11-15", "2026-12-31"], ["2027-01-01", "2027-12-31"]]);
+  });
+
+  it("counts a period filed by any return of its entity for the registration's authority that spans it, whatever its scope (review of #125)", async () => {
+    const w = await texasWorld();
+    await w.register({ validFrom: "2026-11-01" });
+    await w.register({ id: "reg-us-austin", authority: "AUSTIN", number: "A-1", validFrom: "2026-11-01" });
+    saved(await sell(w, "2026-12-03", "1000.00"));
+    // Texas and Austin together, the old way, for two months; then January's Texas return, part filed.
+    const both = await w.returns.prepare({ entityId: US, authorities: ["TX", "TRAVIS", "AUSTIN"], from: "2026-11-01", to: "2026-12-31" });
+    if (both.status !== "prepared") throw new Error(show(both));
+    expect((await w.returns.file({ prepared: both, principalId: MICHAEL, filedOn: "2027-01-20" })).status).toBe("filed");
+    const part = await w.returns.prepare({ registrationId: "reg-us-tx", from: "2027-01-01", to: "2027-01-15" });
+    if (part.status !== "prepared") throw new Error(show(part));
+    expect((await w.returns.file({ prepared: part, principalId: MICHAEL, filedOn: "2027-01-20" })).status).toBe("filed");
+    expect(await periods(w, "2027-01-31")).toEqual([
+      { from: "2026-11-01", to: "2026-11-30", status: "filed", returnIds: [both.id] },
+      { from: "2026-12-01", to: "2026-12-31", status: "filed", returnIds: [both.id] },
+      { from: "2027-01-01", to: "2027-01-31", status: "open", returnIds: [part.id] },
+    ]);
+    expect(await w.returns.periods("reg-us-austin", "2026-12-31")).toEqual([
+      { from: "2026-11-01", to: "2026-11-30", status: "filed", returnIds: [both.id] },
+      { from: "2026-12-01", to: "2026-12-31", status: "filed", returnIds: [both.id] },
+    ]);
   });
 });

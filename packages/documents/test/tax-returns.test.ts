@@ -1181,6 +1181,34 @@ describe("review follow-ups for returns (#63, #61)", () => {
     expect([both.figures["sales.base.taxable"], both.figures["sales.base.taxable.State"], both.figures["sales.base.taxable.City"]]).toEqual(["100000", "100000", "100000"]);
   });
 
+  it("shows an authority whose code taxed it both on the invoice and on payment, in rows written before registrations, its base once (S1)", async () => {
+    // Before registrations, each component said when its tax fell due: databases from then hold such rows (review of #125).
+    const w = await setup();
+    await dueOnPayment(w, "State", PENDING);
+    await dueOnPayment(w, "City", PENDING);
+    expect((await w.cmd({ type: "taxCode.create", code: "SPLIT", name: "State in two parts, one due on payment", kind: "taxable", components: [
+      { id: "state", name: "State", authority: "State", accountId: TAX, rates: [{ from: "2026-01-01", rate: "0.05" }] },
+      { id: "state2", name: "State, on payment", authority: "State", accountId: TAX, rates: [{ from: "2026-01-01", rate: "0.05" }] },
+      { id: "city", name: "City", authority: "City", accountId: TAX, rates: [{ from: "2026-01-01", rate: "0.1" }] },
+    ] })).status).toBe("done");
+    // The invoice posts as it did then: its first State part due on the invoice, in the tax account.
+    const submit = w.engine.submit.bind(w.engine);
+    vi.spyOn(w.engine, "submit").mockImplementationOnce((r: PostingRequest) => {
+      const at = r.taxEntries!.find((e) => e.componentId === "state")!;
+      return submit({
+        ...r, journals: r.journals.map((j, ji) => (ji !== at.journal ? j : { ...j, lines: j.lines.map((l, li) => (li + 1 === at.lineNo ? { ...l, accountId: TAX } : l)) })),
+        taxEntries: r.taxEntries!.map((e) => (e === at ? { ...e, notYetDue: undefined } : e)),
+      });
+    });
+    const inv = await sell(w, "invoice", "2026-12-02", "1000.00", "SPLIT");
+    expect(w.store.allTaxEntries().map((e) => [e.componentId, e.notYetDue])).toEqual([["state", undefined], ["state2", true], ["city", true]]);
+    expect(taxBalance(w)).toBe(-5000n);
+    await pay(w, "p1", inv.documentId, "2026-12-05", "1200.00");
+    const both = await prep(w, ["State", "City"], "2026-12-01", "2026-12-10");
+    expect([both.figures["sales.base.taxable"], both.figures["sales.base.taxable.State"], both.figures["sales.base.taxable.City"]]).toEqual(["100000", "100000", "100000"]);
+    expect(both.problems).toEqual([]);
+  });
+
   it("refuses an entry reported twice to one authority, and authorities named for an entry the return doesn't report (S4)", async () => {
     const w = await setup();
     const zero = await sell(w, "invoice", "2026-12-03", "400.00", "ZERO");
