@@ -436,6 +436,28 @@ export interface TaxEntryDraft {
   currency: string;
   /** The base taxed, in the document's currency. Signed like the base lines. */
   base: bigint;
+  /**
+   * The base in the entity's own currency, which returns add up (LED-16).
+   * The engine works it out when the entry is written: at the rate of the
+   * entry's tax line, or of the first rated line in that currency among the
+   * posting's journals (a replacement's own lines; reversal lines carry no
+   * rate), or the day's rate. It converts the entry's whole base once, so it
+   * can differ by rounding from the sum of the lines converted one by one.
+   *
+   * An entry that undoes earlier ones (`reverses`) gets the negation of what
+   * those stored, read under the lock, so the two cancel exactly whatever
+   * the rate is now. A caller states this field only when an entry it undoes
+   * was stored before functional bases were (migration 0024) and so has none:
+   * then the caller works out what that entry stood at and states its negation.
+   */
+  functionalBase?: bigint | undefined;
+  /**
+   * The stored entries this one undoes: one for a reversal of a tax line, or
+   * every entry of a document's standing zero-rated or exempt group. The
+   * engine checks they belong to the same entity, code and currency and that
+   * their bases sum to the negation of this one.
+   */
+  reverses?: readonly Id[] | undefined;
   /** Tax posted to the tax account, in the document's currency, signed as posted. */
   tax: bigint;
   /** Tax that couldn't be recovered and joined the cost of the lines. */
@@ -457,7 +479,8 @@ export interface TaxEntryDraft {
   baseGroup?: string | undefined;
 }
 
-export interface TaxEntry extends Omit<TaxEntryDraft, "journal"> {
+/** `functionalBase` is missing only on rows written before it was stored; a return then works it out. */
+export interface TaxEntry extends Omit<TaxEntryDraft, "journal" | "reverses"> {
   postingId: Id;
   journalId?: Id | undefined;
 }
@@ -483,8 +506,19 @@ export interface TaxReturn {
    * reported them, so later returns for that authority leave them out.
    */
   reportedEntryIds?: readonly Id[] | undefined;
-  /** The figures as filed, in the entity's currency: tax owed less tax recoverable. */
+  /**
+   * The figures as filed, in the entity's currency: tax owed less tax
+   * recoverable, less any credit carried from earlier returns. Negative
+   * means the authority owes the business: a receivable until its refund is
+   * received or a later return carries it.
+   */
   amountDue: bigint;
+  /**
+   * Earlier returns for the same authorities that were owed back and whose
+   * credit this return carried (LED-16). A credit is carried once. Settling
+   * this return settles them with it.
+   */
+  carriedReturnIds?: readonly Id[] | undefined;
   figures: Readonly<Record<string, string>>;
   filedBy: Id;
   filedOn: IsoDate;
@@ -492,10 +526,17 @@ export interface TaxReturn {
   remittancePostingId?: Id | undefined;
 }
 
-/** File a return, or record that its remittance was released, in a posting's commit. */
+/**
+ * File a return, or record that it was settled, in a posting's commit. A
+ * return is settled by its remittance, by the authority's refund when it was
+ * owed back, or with nothing to pay when it came to nil. Settling it settles
+ * every return whose credit it carried, directly or through another: the
+ * request names them all (`carriedReturnIds`) so they are locked with it,
+ * and the engine checks the list against what was filed.
+ */
 export type TaxReturnEvent =
   | { action: "file"; taxReturn: TaxReturn }
-  | { action: "remit"; returnId: Id };
+  | { action: "remit"; returnId: Id; entityId?: Id | undefined; carriedReturnIds?: readonly Id[] | undefined };
 
 export interface DraftJournal {
   entityId: Id;

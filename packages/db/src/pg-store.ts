@@ -241,7 +241,9 @@ export class PgLedgerStore implements LedgerStore {
       const existingEntries = new Set<Id>();
       const entryEntity = new Map<Id, Id>();
       const reportedTo = new Map<Id, Set<string>>();
+      const storedEntries = new Map<Id, TaxEntry>();
       if (plan.taxEntryIds?.length) {
+        for (const e of await loadTaxEntries(client, this.orgId, "and id = any($2::uuid[])", [plan.taxEntryIds])) storedEntries.set(e.id, e);
         const { rows } = await client.query(
           `select e.id, e.entity_id, r.return_id from tax_entry e left join tax_return_entry r on r.entry_id = e.id
             where e.org_id = $1 and e.id = any($2::uuid[])`, [this.orgId, plan.taxEntryIds]);
@@ -255,6 +257,13 @@ export class PgLedgerStore implements LedgerStore {
         for (const r of reported) reportedTo.set(str(r.entry_id), (reportedTo.get(str(r.entry_id)) ?? new Set<string>()).add(str(r.authority)));
       }
       const returns = new Map((await loadTaxReturns(client, this.orgId, "and id = any($2::uuid[]) for update", [plan.taxReturnIds ?? []])).map((r) => [r.id, r]));
+      // Which return carried each of those returns' credit, read after their rows are locked.
+      const carriedInto = new Map<Id, Id>();
+      if (plan.taxReturnIds?.length) {
+        const { rows } = await client.query(
+          "select carried_return_id, return_id from tax_return_carried where org_id = $1 and carried_return_id = any($2::uuid[])", [this.orgId, plan.taxReturnIds]);
+        for (const r of rows) carriedInto.set(str(r.carried_return_id), str(r.return_id));
+      }
       const commands = new Map<string, AuditEntry>();
       if (plan.commandKey) {
         const [prior] = await loadAudit(client, this.orgId, "and key_scope = $2 and request_key = $3",
@@ -371,10 +380,16 @@ export class PgLedgerStore implements LedgerStore {
         filedIn: (entryId: Id) => filedEntries.get(entryId),
         reportedTo: (entryId: Id) => reportedTo.get(entryId) ?? new Set<string>(),
         taxEntryExists: (entryId: Id) => existingEntries.has(entryId),
+        taxEntry: (entryId: Id) => storedEntries.get(entryId) ?? writes.taxEntries.find((e) => e.id === entryId),
         taxEntryEntity: (entryId: Id) => entryEntity.get(entryId),
         taxReturn: (id: Id) => returns.get(id),
+        carriedInto: (returnId: Id) => carriedInto.get(returnId),
         addTaxReturn: (r: TaxReturn) => {
           if (returns.has(r.id)) throw new Error("Unique violation: tax return already filed");
+          for (const c of r.carriedReturnIds ?? []) {
+            if (carriedInto.has(c)) throw new Error("Unique violation: that return's credit is already carried");
+            carriedInto.set(c, r.id);
+          }
           for (const e of r.entryIds) {
             if (filedEntries.has(e)) throw new Error("Unique violation: tax entry already filed");
             filedEntries.set(e, r.id);
@@ -431,11 +446,12 @@ export class PgLedgerStore implements LedgerStore {
       for (const e of writes.taxEntries) {
         await client.query(
           `insert into tax_entry (id, org_id, entity_id, document_id, posting_id, journal_id, line_no, tax_code, component_id, authority,
-                                  direction, kind, rate, currency, base, tax, non_recoverable, tax_date, boxes, not_yet_due, base_group)
-           values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19::jsonb, $20, $21)`,
+                                  direction, kind, rate, currency, base, tax, non_recoverable, tax_date, boxes, not_yet_due, base_group, functional_base)
+           values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19::jsonb, $20, $21, $22)`,
           [e.id, this.orgId, e.entityId, e.documentId ?? null, e.postingId, e.journalId ?? null, e.journalId ? e.lineNo ?? null : null, e.taxCode,
            e.componentId ?? null, e.authority ?? null, e.direction, e.kind, e.rate ?? null, e.currency, String(e.base), String(e.tax),
-           e.nonRecoverable === undefined ? null : String(e.nonRecoverable), e.taxDate, e.boxes ? toJson(e.boxes) : null, e.notYetDue === true, e.baseGroup ?? null]);
+           e.nonRecoverable === undefined ? null : String(e.nonRecoverable), e.taxDate, e.boxes ? toJson(e.boxes) : null, e.notYetDue === true, e.baseGroup ?? null,
+           e.functionalBase === undefined ? null : String(e.functionalBase)]);
       }
       for (const r of writes.returns) {
         await client.query(
@@ -444,6 +460,9 @@ export class PgLedgerStore implements LedgerStore {
           [r.id, this.orgId, r.entityId, [...r.authorities], r.from, r.to, String(r.amountDue), JSON.stringify(r.figures), r.filedBy, r.filedOn, r.reference ?? null]);
         for (const e of r.entryIds) {
           await client.query("insert into tax_return_entry (entry_id, return_id, org_id) values ($1, $2, $3)", [e, r.id, this.orgId]);
+        }
+        for (const c of r.carriedReturnIds ?? []) {
+          await client.query("insert into tax_return_carried (carried_return_id, return_id, org_id) values ($1, $2, $3)", [c, r.id, this.orgId]);
         }
 
       }
@@ -875,7 +894,7 @@ export async function loadItemOpenings(c: SqlClient, orgId: Id, ids: readonly Id
 export async function loadTaxEntries(c: SqlClient, orgId: Id, where: string, params: unknown[]): Promise<TaxEntry[]> {
   const { rows } = await c.query(
     `select id, entity_id, document_id, posting_id, journal_id, line_no, tax_code, component_id, authority, direction, kind,
-            rate::text as rate, currency, base, tax, non_recoverable, tax_date::text, boxes::text as boxes, not_yet_due, base_group
+            rate::text as rate, currency, base, tax, non_recoverable, tax_date::text, boxes::text as boxes, not_yet_due, base_group, functional_base
        from tax_entry where org_id = $1 ${where} order by tax_date, id`, [orgId, ...params]);
   return rows.map((r): TaxEntry => ({
     id: str(r.id), entityId: str(r.entity_id), documentId: opt(r.document_id), postingId: str(r.posting_id), journalId: opt(r.journal_id),
@@ -883,7 +902,7 @@ export async function loadTaxEntries(c: SqlClient, orgId: Id, where: string, par
     direction: r.direction as TaxEntry["direction"], kind: r.kind as TaxEntry["kind"], rate: r.rate === null ? undefined : normalizeDecimal(str(r.rate)),
     currency: str(r.currency).trim(), base: big(r.base), tax: big(r.tax), nonRecoverable: r.non_recoverable === null ? undefined : big(r.non_recoverable),
     taxDate: str(r.tax_date), boxes: r.boxes === null ? undefined : fromJson(str(r.boxes)), notYetDue: r.not_yet_due === true ? true : undefined,
-    baseGroup: opt(r.base_group),
+    baseGroup: opt(r.base_group), functionalBase: r.functional_base === null ? undefined : big(r.functional_base),
   }));
 }
 
@@ -892,13 +911,15 @@ export async function loadTaxReturns(c: SqlClient, orgId: Id, where: string, par
     `select id, entity_id, to_json(authorities) as authorities, period_from::text, period_to::text, status, amount_due, figures::text as figures,
             filed_by, filed_on::text, reference, remittance_posting_id,
             (select to_json(coalesce(array_agg(entry_id order by entry_id), '{}')) from tax_return_entry e where e.return_id = tax_return.id) as entry_ids,
-            (select to_json(coalesce(array_agg(distinct entry_id order by entry_id), '{}')) from tax_return_reported e where e.return_id = tax_return.id) as reported_ids
+            (select to_json(coalesce(array_agg(distinct entry_id order by entry_id), '{}')) from tax_return_reported e where e.return_id = tax_return.id) as reported_ids,
+            (select to_json(coalesce(array_agg(carried_return_id order by carried_return_id), '{}')) from tax_return_carried e where e.return_id = tax_return.id) as carried_ids
        from tax_return where org_id = $1 ${where}`, [orgId, ...params]);
   return rows.map((r): TaxReturn => ({
     id: str(r.id), entityId: str(r.entity_id), authorities: r.authorities as string[], from: str(r.period_from), to: str(r.period_to),
     status: r.status as TaxReturn["status"], entryIds: r.entry_ids as string[],
     reportedEntryIds: (r.reported_ids as string[]).length ? (r.reported_ids as string[]) : undefined, amountDue: big(r.amount_due), figures: fromJson(str(r.figures)),
     filedBy: str(r.filed_by), filedOn: str(r.filed_on), reference: opt(r.reference), remittancePostingId: opt(r.remittance_posting_id),
+    carriedReturnIds: (r.carried_ids as string[]).length ? (r.carried_ids as string[]) : undefined,
   }));
 }
 
