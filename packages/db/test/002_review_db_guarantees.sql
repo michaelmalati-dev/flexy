@@ -108,6 +108,84 @@ begin
 end;
 $$;
 
+-- R1b (#20). The same append is refused for the application role, and inside a savepoint.
+grant flexy_app to current_user;
+do $$
+begin
+  set local role flexy_app;
+  perform set_config('app.org_id', '00000000-0000-0000-0000-000000000002', true);
+  begin
+    perform pg_temp.add_line('00000000-0000-0000-0000-000000000401', 3, '00000000-0000-0000-0000-0000000002e1', 1);
+    raise exception 'FAILED R1b: the app role appended a line to a posted journal';
+  exception when others then
+    if sqlerrm not like 'JOURNAL_SEALED%' then raise exception 'FAILED R1b: %', sqlerrm; end if;
+  end;
+  reset role;
+end;
+$$;
+
+-- R2b (#20, #23 M2). Period, layer and scale mismatches, another org's party, and a
+-- header naming another org's entity are refused.
+do $$
+declare
+  j uuid;
+  other_period uuid := '00000000-0000-0000-0000-0000000002f9';
+  other_layer uuid := '00000000-0000-0000-0000-0000000002b9';
+  other_party uuid := '00000000-0000-0000-0000-0000000002a9';
+  other_entity uuid := '00000000-0000-0000-0000-0000000002e9';
+  t text;
+begin
+  insert into fiscal_period (id, org_id, calendar_id, fiscal_year, period_number, kind, start_date, end_date)
+    values (other_period, '00000000-0000-0000-0000-000000000002', '00000000-0000-0000-0000-0000000002c1', 2026, 11, 'normal', '2026-11-01', '2026-11-30');
+  insert into book_layer (id, org_id, code, kind) values (other_layer, '00000000-0000-0000-0000-000000000002', 'ADJ', 'adjustment');
+  insert into fiscal_calendar (id, org_id, name, kind) values ('00000000-0000-0000-0000-0000000003c1', '00000000-0000-0000-0000-000000000003', 'Cal', 'monthly');
+  insert into entity (id, org_id, code, name, functional_currency, fiscal_calendar_id)
+    values (other_entity, '00000000-0000-0000-0000-000000000003', 'X', 'Other org entity', 'USD', '00000000-0000-0000-0000-0000000003c1');
+  insert into party (id, org_id, kind, name) values (other_party, '00000000-0000-0000-0000-000000000003', 'customer', 'Not ours');
+
+  foreach t in array array['period', 'layer', 'functional scale', 'party'] loop
+    begin
+      j := gen_random_uuid();
+      perform pg_temp.add_journal(j, 903);
+      insert into journal_line (id, journal_id, line_no, org_id, entity_id, book_layer_id, period_id, effective_date, account_id,
+                                dimension_set_id, party_id, tx_currency, tx_scale, tx_amount, functional_scale, functional_amount,
+                                reporting_scale, reporting_amount, tax_code)
+      values (gen_random_uuid(), j, 1, '00000000-0000-0000-0000-000000000002', '00000000-0000-0000-0000-0000000002e1',
+              case t when 'layer' then other_layer else '00000000-0000-0000-0000-0000000002b1'::uuid end,
+              case t when 'period' then other_period else '00000000-0000-0000-0000-0000000002f1'::uuid end,
+              '2026-12-03', '00000000-0000-0000-0000-000000000301', encode(sha256('org2'::bytea), 'hex'),
+              case t when 'party' then other_party end,
+              'USD', 2, 5, case t when 'functional scale' then 3 else 2 end, 5, 2, 5, 'OUT_OF_SCOPE');
+      raise exception 'FAILED R2b: a line with the wrong % was accepted', t;
+    exception when others then
+      if sqlerrm not like (case t when 'functional scale' then 'LINE_SCALE_MISMATCH%' when 'party' then 'LINE_FOREIGN_REFERENCE%'
+                           else 'LINE_HEADER_MISMATCH%' end) then
+        raise exception 'FAILED R2b (%): %', t, sqlerrm;
+      end if;
+    end;
+  end loop;
+
+  begin
+    perform pg_temp.add_journal(gen_random_uuid(), 1, other_entity);
+    raise exception 'FAILED R2b: a journal naming another org''s entity was accepted';
+  exception when others then
+    if sqlerrm not like 'JOURNAL_FOREIGN_REFERENCE%' then raise exception 'FAILED R2b (header): %', sqlerrm; end if;
+  end;
+  raise exception 'ROLLBACK OK';
+exception when others then
+  if sqlerrm <> 'ROLLBACK OK' then raise; end if;
+end;
+$$;
+
+-- R2c (#20). A journal written inside a savepoint takes its lines in the same transaction.
+begin;
+savepoint s;
+select pg_temp.add_journal('00000000-0000-0000-0000-000000000403', 5);
+select pg_temp.add_line('00000000-0000-0000-0000-000000000403', 1, '00000000-0000-0000-0000-0000000002e1', 300);
+release savepoint s;
+select pg_temp.add_line('00000000-0000-0000-0000-000000000403', 2, '00000000-0000-0000-0000-0000000002e1', -300);
+commit;
+
 -- R3 (#21). A journal must have at least two lines and balance in functional and
 -- reporting amounts, and in transaction amounts when it uses one currency. Checked at commit.
 do $$
@@ -156,4 +234,4 @@ values (gen_random_uuid(), '00000000-0000-0000-0000-000000000402', 2, '00000000-
         '2026-12-03', '00000000-0000-0000-0000-000000000302', encode(sha256('org2'::bytea), 'hex'), 'EUR', 2, -650, 2, -700, 2, -700, 'OUT_OF_SCOPE');
 commit;
 
-\echo 'review guarantees: all 4 checks passed'
+\echo 'review guarantees: all 7 checks passed'
