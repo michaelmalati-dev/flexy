@@ -5,9 +5,9 @@
 // for the other's uncommitted row and Postgres aborts one with 40P01.
 
 import { afterAll, describe, expect, it } from "vitest";
-import { checkInvariants, verifyChains, type PostingResult } from "@flexy/ledger";
+import { randomUUID } from "node:crypto";
+import { checkInvariants, PostingEngine, verifyChains, type PostingResult } from "@flexy/ledger";
 import { PgLedgerStore, type SqlClient, type SqlPool } from "../src";
-import { PostingEngine } from "@flexy/ledger";
 import { DATABASE_URL, newOrg, scratchDatabase, type Org } from "./support";
 
 /**
@@ -87,13 +87,13 @@ if (!DATABASE_URL) {
       expect(verifyChains(reader.allJournals()).ok).toBe(true);
     });
 
-    it("one posting whose journals name the sets in opposite orders still races cleanly with another", async () => {
+    it("round after round of brand-new sets, taken in opposite orders, all post", async () => {
       const o = await newOrg(db.pool);
       const engine = new PostingEngine(new PgLedgerStore(meetAfterFirstSetInsert(db.pool, 2), o.orgId));
-      // Several rounds, each with two brand-new sets: new department values each time.
+      // Each round makes two new department values, so both sets are new every time.
       for (let round = 0; round < 3; round++) {
-        const a = crypto.randomUUID();
-        const b = crypto.randomUUID();
+        const a = randomUUID();
+        const b = randomUUID();
         for (const [id, code] of [[a, `A${round}`], [b, `B${round}`]] as const) {
           const r = await o.commands.execute({
             key: `value-${code}`, principalId: o.ids.michael!,
