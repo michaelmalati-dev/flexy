@@ -527,6 +527,15 @@ export interface PostingRequest {
    * exactly the same. Service-only: see `intentHash`.
    */
   response?: PostingResponse | undefined;
+  /**
+   * A person's posting under a key that an AI agent's proposal is waiting on
+   * for something else returns that proposal to the agent, in the same
+   * commit, and goes ahead: the person wins, and the agent proposes again on
+   * what the person left. Without it the key is taken (IDEMPOTENCY_CONFLICT).
+   * Never applies to a person's proposal or to a posting by an agent.
+   * Service-only: see `intentHash`.
+   */
+  returnAgentProposal?: boolean | undefined;
 }
 
 /** A service's answer to a posting, stored with it for replays. */

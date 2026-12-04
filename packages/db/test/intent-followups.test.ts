@@ -90,6 +90,67 @@ if (!DATABASE_URL) {
       expect((await w.docs.openItemsFor(w.id))[0]!.open).toBe(9000n);
     });
 
+    // Two different events that each reverse the document's journal (review of #67, B1).
+    for (const [winner, loser] of [["void", "unapprove"], ["unapprove", "void"], ["void", "amount"], ["amount", "void"], ["amount", "unapprove"], ["unapprove", "amount"]] as const) {
+      it(`${winner} lands inside ${loser} by someone else: the loser is told the document changed`, async () => {
+        const o = await newOrg(db.pool);
+        const w = await world(o, db.pool);
+        const run = (event: "void" | "unapprove" | "amount", who: string) =>
+          event === "void" ? w.service.void(w.id, 1, who)
+            : event === "unapprove" ? w.service.unapprove(w.id, 1, who)
+              : w.service.correct(w.edit({ principalId: who, lines: [w.line(who === o.ids.michael ? "90.00" : "80.00")] }));
+        w.interleave(() => run(winner, o.ids.michael!));
+        expect(refusal(await run(loser, o.ids.controller!))).toEqual([["VERSION_STALE", "The document changed since you opened it"]]);
+        expect((await w.docs.loadDocument(w.id))!.eventCount).toBe(2);
+        const { rows } = await db.pool.query("select count(*)::int as n from journal where org_id = $1 and reverses_journal_id is not null", [o.orgId]);
+        expect(rows[0]!.n).toBe(1);
+      });
+    }
+
+    it("the same words-only correction sent four times at once: four answers alike, one new version", async () => {
+      const o = await newOrg(db.pool);
+      const w = await world(o, db.pool);
+      const words = w.edit({ header: { ...w.header, memo: "Thanks" } });
+      const all = await Promise.all([1, 2, 3, 4].map(() => w.service.correct(words)));
+      const records = all.map((r) => saved(r).record);
+      for (const r of records) expect(r).toEqual(records[0]);
+      expect(records[0]).toMatchObject({ currentVersion: 2, eventCount: 2 });
+      const { rows } = await db.pool.query("select count(*)::int as n from document_version where org_id = $1 and document_id = $2", [o.orgId, w.id]);
+      expect(rows[0]!.n).toBe(2);
+    });
+
+    it("an AI agent's words-only correction is proposed, and saves when a person approves it", async () => {
+      const o = await newOrg(db.pool);
+      const w = await world(o, db.pool);
+      const p = await w.service.correct(w.edit({ principalId: o.ids.bot!, header: { ...w.header, memo: "Agent memo" } }));
+      if (p.status !== "proposed") throw new Error(JSON.stringify(p));
+      expect(await w.docs.loadDocument(w.id)).toMatchObject({ currentVersion: 1, eventCount: 1 });
+      expect((await o.engine.approve(p.proposalId, o.ids.controller!)).status).toBe("posted");
+      expect(await w.docs.loadDocument(w.id)).toMatchObject({ status: "approved", currentVersion: 2, eventCount: 2 });
+      expect(await w.docs.loadVersion(w.id, 2)).toMatchObject({ subtotal: 50000n, header: { memo: "Agent memo" } });
+    });
+
+    it("a person's correction goes ahead over an agent's waiting proposal, which goes back to the agent", async () => {
+      const o = await newOrg(db.pool);
+      const w = await world(o, db.pool);
+      const agent = (version: number) => w.service.correct(w.edit({ principalId: o.ids.bot!, expectedVersion: version, header: { ...w.header, memo: "Agent memo" } }));
+      const p = await agent(1);
+      if (p.status !== "proposed") throw new Error(JSON.stringify(p));
+      const mine = w.edit({ header: { ...w.header, memo: "Michael's memo" } });
+      const r = saved(await w.service.correct(mine));
+      expect(r.record).toMatchObject({ currentVersion: 2, eventCount: 2 });
+      const status = async (id: string) => (await db.pool.query("select status from proposal where id = $1", [id])).rows[0]!.status;
+      expect(await status(p.proposalId)).toBe("returned");
+      const late = await o.engine.approve(p.proposalId, o.ids.controller!);
+      expect(late.status === "refused" && late.errors.map((e) => e.code)).toEqual(["PROPOSAL_NOT_WAITING"]);
+      expect(saved(await w.service.correct(mine)).record).toEqual(r.record);
+      // The agent proposes again on the new version, and a person approves it.
+      const again = await agent(2);
+      if (again.status !== "proposed") throw new Error(JSON.stringify(again));
+      expect((await o.engine.approve(again.proposalId, o.ids.controller!)).status).toBe("posted");
+      expect((await w.docs.loadVersion(w.id, 3))!.header.memo).toBe("Agent memo");
+    });
+
     it("two people voiding at once, raced: one reversal, and the second person is told", async () => {
       const o = await newOrg(db.pool);
       const w = await world(o, db.pool);

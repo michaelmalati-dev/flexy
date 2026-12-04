@@ -289,18 +289,18 @@ export class DocumentService {
   /**
    * Posts a document event built on `built`, the record as this request read
    * it. Its key counts the document's events, so when another tab or person
-   * lands a different event on the same document first, the engine finds the
-   * key taken by other content, or the document moved under the lock. Either
-   * way the person is told what happened: the document changed (LED-12). A
-   * key held while the document has not moved (a proposal waiting for
-   * approval) stays the engine's own conflict.
+   * lands a different event on the same document first, the engine refuses:
+   * the key is taken by other content, the document moved under the lock, or
+   * its journal is already reversed. Whatever the engine said, if the
+   * document has moved the person is told that: the document changed
+   * (LED-12). A refusal while the document has not moved (a closed period, a
+   * payment that landed first, a proposal waiting under the key) stays the
+   * engine's own.
    */
   private async submitEvent(built: DocumentRecord, request: PostingRequest): Promise<PostingResult | Refusal> {
     const result = await this.engine.submit(request);
     if (result.status !== "refused" || !result.errors.length) return result;
     const stale: Refusal = { status: "refused", errors: [{ code: "VERSION_STALE", message: "The document changed since you opened it" }] };
-    if (result.errors.every((e) => e.code === "DOCUMENT_STALE")) return stale;
-    if (!result.errors.every((e) => e.code === "IDEMPOTENCY_CONFLICT")) return result;
     const now = await this.store.loadDocument(built.id);
     const moved = !now || now.eventCount !== built.eventCount || now.currentVersion !== built.currentVersion || now.status !== built.status;
     return moved ? stale : result;

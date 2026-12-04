@@ -74,7 +74,7 @@ export async function prepareCorrection(
     return {
       record, next, kind: "words", lineMap: () => undefined, releaseSentences: [],
       request: {
-        mode: "post", key: `doc:${record.id}:${record.eventCount}:correct`, keyScope: "natural", principalId: req.principalId,
+        mode: "post", key: `doc:${record.id}:${record.eventCount}:correct`, keyScope: "natural", returnAgentProposal: true, principalId: req.principalId,
         source: { type: `document.${record.kind}.${record.direction}`, id: record.id, version: next.version },
         module: moduleOf(record), intentHash: correctionIntent(req), journals: [],
         documentEvent: {
@@ -220,7 +220,7 @@ export async function prepareCorrection(
 
   const type = DOCUMENT_TYPES[record.kind][record.direction]!;
   const request: PostingRequest = {
-    mode: "post", key: `doc:${record.id}:${record.eventCount}:correct`, keyScope: "natural", principalId: req.principalId,
+    mode: "post", key: `doc:${record.id}:${record.eventCount}:correct`, keyScope: "natural", returnAgentProposal: true, principalId: req.principalId,
     source: { type: `document.${record.kind}.${record.direction}`, id: record.id, version: next.version },
     module: record.direction === "sales" ? "receivables" : "payables",
     correctionId: derivedUuid(`correction:${record.id}:${record.eventCount}`), intentHash: correctionIntent(req),
@@ -261,7 +261,7 @@ async function cashCorrection(
   return {
     record, next, kind, lineMap: plan.lineMap, releaseSentences: [],
     request: {
-      mode: "post", key: `doc:${record.id}:${record.eventCount}:correct`, keyScope: "natural", principalId,
+      mode: "post", key: `doc:${record.id}:${record.eventCount}:correct`, keyScope: "natural", returnAgentProposal: true, principalId,
       source: { type: `document.${record.kind}.${record.direction}`, id: record.id, version: next.version },
       module: "bank", correctionId: derivedUuid(`correction:${record.id}:${record.eventCount}`), intentHash: intent, journals, taxEntries,
       documentEvent: {
