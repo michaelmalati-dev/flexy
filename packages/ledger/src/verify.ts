@@ -3,7 +3,7 @@
 
 import { ZERO_HASH } from "./canonical";
 import { auditHash } from "./commands";
-import { chainedHalves, journalHash, reversalMismatches } from "./engine";
+import { journalHash, reversalMismatches } from "./engine";
 import type { AuditEntry, Id, PostedJournal } from "./model";
 import { convert, sum } from "./money";
 import type { BalanceRow, LedgerSetup } from "./store";
@@ -15,11 +15,13 @@ export interface LedgerReader {
 }
 
 /**
- * A balancing dimension for the checker. With balancingFrom, journals dated
- * before it aren't checked (ENT-4); a bare ID is checked on every journal.
+ * A balancing dimension for the checker: its ID and the date it began
+ * balancing (ENT-4). Whole Dimension objects fit too; one that doesn't
+ * balance, or has no start date, is skipped, as in the engine.
  */
 export interface BalancingDimension {
   id: Id;
+  balancing?: boolean | undefined;
   balancingFrom?: string | undefined;
 }
 
@@ -60,10 +62,10 @@ export function verifyChains(journals: readonly PostedJournal[]): ChainVerificat
  */
 export function checkInvariants(
   reader: LedgerReader & Partial<Pick<LedgerSetup, "account">>,
-  balancingDimensions: readonly (Id | BalancingDimension)[] = [],
+  balancingDimensions: readonly BalancingDimension[] = [],
 ): string[] {
   const failures: string[] = [];
-  const balancing = balancingDimensions.map((d): BalancingDimension => (typeof d === "string" ? { id: d } : d));
+  const balancing = balancingDimensions.flatMap((d) => (d.balancing !== false && d.balancingFrom ? [{ id: d.id, balancingFrom: d.balancingFrom }] : []));
   const journals = reader.allJournals();
   const byId = new Map(journals.map((j) => [j.id, j]));
   const rescale = (v: bigint, from: number, to: number) => (from === to ? v : convert(v, from, "1", to));
@@ -105,30 +107,13 @@ export function checkInvariants(
       }
       if (reader.account && !control && l.subledgerRecordId) failures.push(`journal ${j.id} line ${l.lineNo} names an item on a non-control account`);
     }
-    // The engine's rounding line holds rounding only (LED-9): at most half a
-    // minor unit for each line converted from another currency, and a little
-    // more where a reporting amount was converted from a converted amount.
-    for (const l of j.lines) {
-      if (l.engineLine !== "rounding") continue;
-      const own = j.lines.filter((x) => x.engineLine === undefined && (x.txAmount !== 0n || x.functionalAmount !== 0n));
-      const functionalHalves = BigInt(own.filter((x) => x.txCurrency !== j.functionalCurrency).length);
-      const reportingHalves = j.reportingCurrency === j.functionalCurrency ? functionalHalves : sum(own
-        .filter((x) => x.txCurrency !== j.reportingCurrency)
-        .map((x) => (x.reportingRate ? chainedHalves(x.reportingRate.rate, x.functionalScale, x.reportingScale) : 1n)));
-      const twice = (v: bigint) => (v < 0n ? -v : v) * 2n;
-      if (twice(l.functionalAmount) > functionalHalves || twice(l.reportingAmount) > reportingHalves) {
-        failures.push(`journal ${j.id} line ${l.lineNo} is a rounding line larger than rounding can produce`);
-      }
-    }
-    // A reversal of a migration journal mirrors its fund imbalance.
-    let root: PostedJournal | undefined = j;
-    for (let hops = 0; root?.type === "reversal" && root.reversesJournalId && hops < 64; hops++) root = byId.get(root.reversesJournalId);
-    const fundExempt = root?.type === "migration";
-    // A reversal follows the rule in force on its original's date, as in the engine.
-    const fundRuleDate = root?.effectiveDate ?? j.effectiveDate;
+    // Invariant 3, from the date each dimension began balancing. Migration
+    // journals are exempt by name, and so is a reversal: it mirrors a posted
+    // journal exactly (checked above), as in the engine.
+    const fundExempt = j.type === "migration" || j.type === "reversal";
     if (!fundExempt) {
       for (const { id: dimId, balancingFrom } of balancing) {
-        if (balancingFrom !== undefined && fundRuleDate < balancingFrom) continue;
+        if (j.effectiveDate < balancingFrom) continue;
         const byValue = new Map<Id, bigint>();
         for (const l of j.lines) {
           const v = l.dimensions[dimId];

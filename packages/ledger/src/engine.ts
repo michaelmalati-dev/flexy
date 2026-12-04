@@ -40,9 +40,6 @@ interface ReversalFact {
   exists: boolean;
   reversed: boolean;
   original?: PostedJournal | undefined;
-  migrationRoot?: boolean | undefined;
-  /** The date of the journal a chain of reversals started from: its fund rule is the reversal's (ENT-4). */
-  rootDate?: string | undefined;
 }
 
 /** What validation needs to know about the request beyond its journals. */
@@ -237,15 +234,10 @@ export class PostingEngine {
     for (const j of snapshot.journals) {
       if (!j.reversesJournalId || facts.has(j.reversesJournalId)) continue;
       const target = await this.store.loadJournal(j.reversesJournalId);
-      // Walk a chain of reversals up to the journal it started from.
-      let root = target;
-      for (let hops = 0; root?.type === "reversal" && root.reversesJournalId && hops < 64; hops++) root = await this.store.loadJournal(root.reversesJournalId);
       facts.set(j.reversesJournalId, {
         exists: target !== undefined,
         reversed: target ? await this.store.loadIsReversed(target.id) : false,
         original: target,
-        migrationRoot: root?.type === "migration",
-        rootDate: root?.effectiveDate,
       });
     }
     return facts;
@@ -414,7 +406,7 @@ function buildSnapshot(s: LedgerSetup, request: PostingRequest): { snapshot: Sna
   const setupVersions: Record<string, number> = {};
 
   const journals = request.journals.map((draft, ji): SnapshotJournal => {
-    const converted: ConvertedLines = new Map();
+    const conversions: LineConversions = new Map();
     const at = (e: Omit<LedgerError, "journal">) => errors.push({ ...e, journal: ji });
     const entity = s.entity(draft.entityId);
     const type = draft.type ?? (draft.reversesJournalId ? "reversal" : "standard");
@@ -456,9 +448,9 @@ function buildSnapshot(s: LedgerSetup, request: PostingRequest): { snapshot: Sna
       let reportingRate: Rate | undefined;
       let functionalAmount: bigint;
       let reportingAmount: bigint;
-      // How each amount was converted, if it was: the rounding line needs it (addRoundingLine).
-      let fromTx: Conversion | undefined;
-      let reportingFrom: Conversion | undefined;
+      // How the amounts were converted, if they were: the rounding line needs it (addRoundingLine).
+      let toFunctional: ExactRate | undefined;
+      let reportingConverted = false;
       const differenceOnly = type === "settlement" && line.amount === 0n && line.functionalAmount !== undefined && line.reportingAmount === undefined;
       if ((line.functionalAmount !== undefined || line.reportingAmount !== undefined) && !STATED_AMOUNT_TYPES.includes(type) && !differenceOnly) {
         lat({ code: "STATED_AMOUNT_NOT_ALLOWED", message: "Only opening, migration and reversal journals may state converted amounts, and settlement journals on lines with no transaction amount" });
@@ -476,14 +468,14 @@ function buildSnapshot(s: LedgerSetup, request: PostingRequest): { snapshot: Sna
       } else if (line.rate !== undefined && txCurrency !== functionalCurrency) {
         functionalRate = { from: txCurrency, to: functionalCurrency, date: draft.effectiveDate, type: "contract", rate: normalizeDecimal(line.rate), source: "transaction" };
         functionalAmount = convert(line.amount, txScale, functionalRate.rate, functionalScale);
-        fromTx = conversion(txCurrency, line.amount, txScale, functionalRate.rate, functionalScale);
+        toFunctional = exactRate(functionalRate.rate, txScale);
       } else if (txCurrency === functionalCurrency) {
         functionalAmount = rescale(line.amount, txScale, functionalScale);
       } else {
         functionalRate = s.rate(txCurrency, functionalCurrency, draft.effectiveDate);
         if (!functionalRate) lat({ code: "RATE_MISSING", message: `No ${txCurrency}→${functionalCurrency} rate on or before ${draft.effectiveDate}`, field: "currency" });
         functionalAmount = functionalRate ? convert(line.amount, txScale, functionalRate.rate, functionalScale) : 0n;
-        if (functionalRate) fromTx = conversion(txCurrency, line.amount, txScale, functionalRate.rate, functionalScale);
+        if (functionalRate) toFunctional = exactRate(functionalRate.rate, txScale);
       }
       if (line.reportingAmount !== undefined) {
         reportingAmount = line.reportingAmount;
@@ -493,22 +485,17 @@ function buildSnapshot(s: LedgerSetup, request: PostingRequest): { snapshot: Sna
         reportingRate = s.rate(functionalCurrency, reportingCurrency, draft.effectiveDate);
         if (!reportingRate) lat({ code: "RATE_MISSING", message: `No ${functionalCurrency}→${reportingCurrency} rate on or before ${draft.effectiveDate}`, field: "currency" });
         reportingAmount = reportingRate ? convert(functionalAmount, functionalScale, reportingRate.rate, reportingScale) : 0n;
-        if (reportingRate) {
-          reportingFrom = fromTx
-            ? chain(fromTx, functionalScale, reportingRate.rate, reportingScale)
-            : conversion(functionalCurrency, functionalAmount, functionalScale, reportingRate.rate, reportingScale);
-        }
+        reportingConverted = reportingRate !== undefined;
       } else if (reportingCurrency === functionalCurrency) {
         reportingAmount = rescale(functionalAmount, functionalScale, reportingScale);
         reportingRate = functionalRate;
-        reportingFrom = fromTx && chain(fromTx, functionalScale, "1", reportingScale);
       } else if (txCurrency === reportingCurrency) {
         reportingAmount = rescale(line.amount, txScale, reportingScale);
       } else {
         reportingRate = s.rate(txCurrency, reportingCurrency, draft.effectiveDate);
         if (!reportingRate) lat({ code: "RATE_MISSING", message: `No ${txCurrency}→${reportingCurrency} rate on or before ${draft.effectiveDate}`, field: "currency" });
         reportingAmount = reportingRate ? convert(line.amount, txScale, reportingRate.rate, reportingScale) : 0n;
-        if (reportingRate) reportingFrom = conversion(txCurrency, line.amount, txScale, reportingRate.rate, reportingScale);
+        reportingConverted = reportingRate !== undefined;
       }
 
       // A stated amount in a currency the line already has is that amount:
@@ -555,7 +542,7 @@ function buildSnapshot(s: LedgerSetup, request: PostingRequest): { snapshot: Sna
         subledgerKind: line.subledgerRecordId ? account?.controlSubledger : undefined,
         subledgerRecordId: line.subledgerRecordId,
       };
-      converted.set(snapshotLine, { functional: line.functionalAmount === undefined ? fromTx : undefined, reporting: reportingFrom });
+      conversions.set(snapshotLine, { toFunctional, reportingConverted });
       return snapshotLine;
     });
 
@@ -568,7 +555,7 @@ function buildSnapshot(s: LedgerSetup, request: PostingRequest): { snapshot: Sna
     // included, so it balances exactly as the original did (or is refused).
     if (entity && errors.length === 0 && type !== "reversal") {
       addBalancingLines(s, journal, (e) => at(e));
-      addRoundingLine(s, journal, converted, entity.roundingAccountId, (e) => at(e));
+      addRoundingLine(s, journal, conversions, entity.roundingAccountId, (e) => at(e));
     }
     return journal;
   });
@@ -579,9 +566,17 @@ function buildSnapshot(s: LedgerSetup, request: PostingRequest): { snapshot: Sna
   };
 }
 
-/** Step 4: each value of a balancing dimension sums to zero (ENT-4). */
+/**
+ * Step 4: each value of a balancing dimension sums to zero (ENT-4).
+ *
+ * Due-to/due-from lines only move value between the funds of a journal that
+ * already balances as a whole. They never make up a difference: a journal
+ * that is out overall gets no balancing lines and is refused at step 5, or
+ * goes to the rounding step if the difference is rounding.
+ */
 function addBalancingLines(s: LedgerSetup, j: SnapshotJournal, err: (e: Omit<LedgerError, "journal">) => void): void {
   if (j.type === "migration") return; // the importer reports imbalance instead
+  if (sum(j.lines.map((l) => l.functionalAmount)) !== 0n || sum(j.lines.map((l) => l.reportingAmount)) !== 0n) return;
   for (const dim of s.dimensions()) {
     if (!dim.balancing || !dim.balancingFrom || j.effectiveDate < dim.balancingFrom) continue;
     const fn = new Map<Id, bigint>();
@@ -614,87 +609,88 @@ function addBalancingLines(s: LedgerSetup, j: SnapshotJournal, err: (e: Omit<Led
   }
 }
 
-/** How one amount was converted: lines with the same key were converted the same way. */
-interface Conversion {
-  /** Source currency and scale, then every rate applied. */
-  key: string;
-  /** The amount converted, in the source currency. */
-  source: bigint;
-  /** The same conversion applied to another amount of the source currency. */
-  apply(amount: bigint): bigint;
-  /** The most this conversion can round one line by, in half minor units. */
-  halves: bigint;
+/** A rate as an exact fraction: one minor unit of the source is digits / 10^exp major units of the target. */
+interface ExactRate {
+  digits: bigint;
+  exp: number;
 }
-type ConvertedLines = Map<SnapshotLine, { functional: Conversion | undefined; reporting: Conversion | undefined }>;
+/** How the engine converted each drafted line. Engine lines aren't in the map. */
+type LineConversions = Map<SnapshotLine, { toFunctional: ExactRate | undefined; reportingConverted: boolean }>;
 
-function conversion(currency: string, source: bigint, fromScale: number, rate: string, toScale: number): Conversion {
-  const exact = normalizeDecimal(rate);
-  return { key: `${currency}/${fromScale}@${exact}/${toScale}`, source, apply: (amount) => convert(amount, fromScale, exact, toScale), halves: 1n };
-}
-
-/** A second conversion on top of a first: the reporting value of a home-currency value that was itself converted. */
-function chain(first: Conversion, fromScale: number, rate: string, toScale: number): Conversion {
-  const exact = normalizeDecimal(rate);
-  return {
-    key: `${first.key}@${exact}/${toScale}`, source: first.source,
-    apply: (amount) => convert(first.apply(amount), fromScale, exact, toScale),
-    halves: chainedHalves(exact, fromScale, toScale),
-  };
-}
-
-/**
- * Two conversions round twice: the first half unit is scaled by the second
- * rate, then the second adds its own, and the whole set rounds the same way
- * once more. A generous cap; the real test is that the journal balances
- * without rounding. Shared with the checker.
- */
-export function chainedHalves(rate: string, fromScale: number, toScale: number): bigint {
+function exactRate(rate: string, fromScale: number): ExactRate {
   const { digits, scale } = parseDecimal(rate);
-  const up = pow10(fromScale + scale);
-  return 2n * (1n + (digits * pow10(toScale) + up - 1n) / up);
+  return { digits, exp: fromScale + scale };
 }
 
 /**
- * What the lines come to once rounding is taken out, and the most rounding
- * the converted lines could have produced, in half minor units. Lines converted the same way (one currency, one rate) are
- * added up in their own currency and converted as a whole; every other
- * amount counts as it stands. If this is zero, whatever the lines themselves
- * sum to is rounding and nothing else.
+ * Whether the journal balances in home currency once rounding is set aside
+ * (LED-9). Worked in exact fractions, never by converting again.
+ *
+ * Each converted line has an exact home value: its amount times its rate,
+ * unrounded. The other lines (home-currency lines, and stated home amounts)
+ * are exact as they stand.
+ *   - With a home-currency amount in the journal, that amount must be the
+ *     converted lines' exact total, rounded once. One minor unit either way
+ *     is a real difference.
+ *   - With none (two foreign currencies facing each other), the exact total
+ *     must be within half a minor unit of one of the currencies involved:
+ *     one side was worked out from the other and rounded to its own unit.
+ * Zero lines and unconverted lines give no allowance.
  */
-function withoutRounding(j: SnapshotJournal, converted: ConvertedLines, which: "functional" | "reporting"): { total: bigint; halves: bigint } {
-  const groups = new Map<string, { sum: bigint; apply: (amount: bigint) => bigint }>();
-  let total = 0n;
-  let halves = 0n;
+function balancesBeforeRounding(j: SnapshotJournal, conversions: LineConversions): boolean {
+  let stated = 0n;
+  // Converted lines, grouped by currency and rate: each group's net amount and the exact home value of one of its minor units.
+  const groups = new Map<string, { net: bigint; rate: ExactRate }>();
   for (const l of j.lines) {
-    const c = converted.get(l)?.[which];
-    if (!c) { total += which === "functional" ? l.functionalAmount : l.reportingAmount; continue; }
-    // A zero converts to zero: it can't round.
-    if (c.source !== 0n) halves += c.halves;
-    const g = groups.get(c.key);
-    if (g) g.sum += c.source;
-    else groups.set(c.key, { sum: c.source, apply: c.apply });
+    const rate = conversions.get(l)?.toFunctional;
+    if (!rate) { stated += l.functionalAmount; continue; }
+    const key = `${l.txCurrency}@${rate.digits}/${rate.exp}`;
+    const g = groups.get(key);
+    if (g) g.net += l.txAmount;
+    else groups.set(key, { net: l.txAmount, rate });
   }
-  for (const g of groups.values()) total += g.apply(g.sum);
-  return { total, halves };
+  // One common denominator: 10^exp major units of home currency.
+  const exp = [...groups.values()].reduce((m, g) => Math.max(m, g.rate.exp), 0);
+  const scale = j.lines[0]?.functionalScale ?? 2;
+  const unit = (g: { rate: ExactRate }) => g.rate.digits * pow10(exp - g.rate.exp) * pow10(scale);
+  const total = sum([...groups.values()].map((g) => g.net * unit(g)));
+  if (stated !== 0n) return stated + roundDiv(total, pow10(exp)) === 0n;
+  // A group that nets to zero is worth exactly zero, so it wasn't the side that was rounded.
+  const coarsest = [...groups.values()].reduce((m, g) => (g.net !== 0n && unit(g) > m ? unit(g) : m), 0n);
+  return abs(total) * 2n <= coarsest;
 }
 
 /**
  * Step 4: one rounding line, for rounding only (LED-9). Converting line by
- * line can leave a residual of at most half a minor unit per converted line.
- * The residual is rounding when the journal balances with each set of lines
- * converted at one rate taken as a whole; anything else is a real imbalance,
- * left for step 5 to refuse. So a line that wasn't converted, or a zero line,
- * allows nothing, and a single converted line allows nothing either.
+ * line can leave a journal slightly out in home or reporting currency.
+ *
+ * Home currency. If the lines already sum to zero as converted, home
+ * currency needs nothing. Otherwise the residual is rounding only when the
+ * journal balances before rounding (see balancesBeforeRounding); anything
+ * else is a real imbalance, left for step 5 to refuse.
+ *
+ * Reporting currency. Reporting amounts translate a journal that balances
+ * in home currency. Home amounts are already rounded, and the rates to
+ * reporting currency need not agree exactly with the rates to home
+ * currency, so there is no exact reporting total to test. The reporting
+ * residual is held to the spec's bound instead: half a minor unit for each
+ * line converted for either currency.
  */
-function addRoundingLine(s: LedgerSetup, j: SnapshotJournal, converted: ConvertedLines, roundingAccountId: Id, err: (e: Omit<LedgerError, "journal">) => void): void {
+function addRoundingLine(s: LedgerSetup, j: SnapshotJournal, conversions: LineConversions, roundingAccountId: Id, err: (e: Omit<LedgerError, "journal">) => void): void {
   const f = sum(j.lines.map((l) => l.functionalAmount));
   const r = sum(j.lines.map((l) => l.reportingAmount));
   if (f === 0n && r === 0n) return;
-  const fn = withoutRounding(j, converted, "functional");
-  const rp = withoutRounding(j, converted, "reporting");
-  if (fn.total !== 0n || rp.total !== 0n) return; // a real imbalance: step 5 refuses it
-  if (abs(f) * 2n > fn.halves || abs(r) * 2n > rp.halves) return; // more than rounding can produce
-  if (s.dimensions().some((d) => d.balancing && j.lines.some((l) => d.id in l.dimensions))) {
+  const moved = j.lines.filter((l) => l.txAmount !== 0n || l.functionalAmount !== 0n);
+  const forHome = BigInt(moved.filter((l) => conversions.get(l)?.toFunctional).length);
+  const forEither = BigInt(moved.filter((l) => conversions.get(l)?.toFunctional || conversions.get(l)?.reportingConverted).length);
+  if (f !== 0n) {
+    if (!balancesBeforeRounding(j, conversions)) return; // a real imbalance: step 5 refuses it
+    // A backstop: once the test above holds, the residual can't be larger than this.
+    if (abs(f) * 2n > forHome) return;
+  }
+  if (j.reportingCurrency === j.functionalCurrency ? r !== f : abs(r) * 2n > forEither) return;
+  // From its start date, a balancing dimension needs a rounding line per value. Before it, it is an ordinary dimension.
+  if (s.dimensions().some((d) => d.balancing && d.balancingFrom && j.effectiveDate >= d.balancingFrom && j.lines.some((l) => d.id in l.dimensions))) {
     err({ code: "ROUNDING_WITH_BALANCING_DIMENSION", message: "Rounding per fund value is not built yet (M1 follow-up)" });
     return;
   }
@@ -752,11 +748,10 @@ function validate(s: LedgerSetup, snapshot: Snapshot, principal: Principal, reve
       for (const m of settlementJournalProblems(s, j, ji, request.settlements)) typeRefused(m);
     }
 
-    // A reversal of a migration journal undoes it exactly, fund imbalance included.
-    const fundExempt = j.type === "migration" || (j.type === "reversal" && j.reversesJournalId !== undefined && reversals.get(j.reversesJournalId)?.migrationRoot === true);
-    // A dimension balances from its balancingFrom date. A reversal mirrors its
-    // original, so it follows the rule in force on the original's date, not its own.
-    const fundRuleDate = (j.reversesJournalId !== undefined ? reversals.get(j.reversesJournalId)?.rootDate : undefined) ?? j.effectiveDate;
+    // Migration journals are exempt by name. So is a reversal: it mirrors a
+    // posted journal exactly (checked below), so it restores the funds to
+    // where they stood before its original, whatever rule is in force now.
+    const fundExempt = j.type === "migration" || j.type === "reversal";
 
     if (j.reversesJournalId) {
       const fact = reversals.get(j.reversesJournalId);
@@ -813,7 +808,7 @@ function validate(s: LedgerSetup, snapshot: Snapshot, principal: Principal, reve
       }
       if (!fundExempt) {
         for (const d of balancingDims) {
-          if (fundRuleDate >= d.balancingFrom! && !(d.id in l.dimensions)) {
+          if (j.effectiveDate >= d.balancingFrom! && !(d.id in l.dimensions)) {
             lat({ code: "DIMENSION_REQUIRED", message: `${d.code} balances, so every line needs a value`, field: `dimensions.${d.code}` });
           }
         }
@@ -829,7 +824,7 @@ function validate(s: LedgerSetup, snapshot: Snapshot, principal: Principal, reve
     }
     if (!fundExempt) {
       for (const d of balancingDims) {
-        if (fundRuleDate < d.balancingFrom!) continue;
+        if (j.effectiveDate < d.balancingFrom!) continue;
         const byValue = new Map<Id, bigint>();
         for (const l of j.lines) {
           const v = l.dimensions[d.id];
