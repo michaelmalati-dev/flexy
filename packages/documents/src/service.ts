@@ -225,8 +225,9 @@ export class DocumentService {
     if (!r) return refused({ code: "DOCUMENT_UNKNOWN", message: "No such document" });
     if (r.status !== "approved") return refused({ code: "NOT_APPROVED", message: `Only an approved document can be ${event === "void" ? "voided" : "unapproved"}; this one is ${r.status}` });
     if (r.currentVersion !== version) return refused({ code: "VERSION_STALE", message: "The document changed since you opened it" });
-    const items = await this.store.openItemsFor(documentId);
-    if (event === "unapprove" && items.some((i) => i.open !== i.original)) {
+    // Settled means a settlement still applied to any item the document opened. Comparing what is open
+    // with what was first opened misreads corrections and earlier unapprovals (DOC-3).
+    if (event === "unapprove" && await this.hasActiveSettlement(documentId)) {
       return refused({ code: "SETTLED", message: "Something is settled against this document; release it first, or void the document" });
     }
     const journals = [];
@@ -246,6 +247,16 @@ export class DocumentService {
       documentEvent: { documentId, expect: { status: "approved", version, eventCount: r.eventCount }, status: to },
     });
     return this.afterPosting(documentId, result, (n) => n);
+  }
+
+  /** Whether any item the document opened still has a settlement that hasn't been released. */
+  private async hasActiveSettlement(documentId: Id): Promise<boolean> {
+    for (const { item } of await this.store.openItemsFor(documentId)) {
+      const all = await this.store.settlementsFor(item.id);
+      const released = new Set(all.flatMap((x) => (x.releasesSettlementId ? [x.releasesSettlementId] : [])));
+      if (all.some((x) => !x.releasesSettlementId && !released.has(x.id))) return true;
+    }
+    return false;
   }
 
   /** @internal */
