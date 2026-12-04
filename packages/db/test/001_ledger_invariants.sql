@@ -86,8 +86,12 @@ begin
 end;
 $$;
 
--- 3. Sequence numbers are unique per entity (LED-2).
+-- 3. Sequence numbers are unique per entity (LED-2). The unique key answers
+-- as the row is written; the chain trigger (0022) runs only after that, so
+-- this fails if the key is gone.
 do $$
+declare
+  key text;
 begin
   insert into journal (id, org_id, posting_id, entity_id, book_layer_id, sequence_no, effective_date,
                        period_id, recorded_at, journal_type, module, source_type, posted_by,
@@ -97,11 +101,11 @@ begin
             '00000000-0000-0000-0000-0000000000f1', now(), 'standard', 'gl', 'manual_journal',
             '00000000-0000-0000-0000-0000000000a1', 'USD', 'USD', repeat('1', 64), repeat('2', 64));
   raise exception 'FAILED: duplicate sequence number allowed';
-exception
-  when unique_violation then null;
-  -- Since 0022 the chain trigger answers first: sequence 1 is not the next number.
-  when others then
-    if sqlerrm not like 'CHAIN_BROKEN%' then raise; end if;
+exception when unique_violation then
+  get stacked diagnostics key = constraint_name;
+  if key is distinct from 'journal_entity_id_sequence_no_key' then
+    raise exception 'FAILED: a duplicate sequence number met % instead of the unique key on (entity_id, sequence_no)', key;
+  end if;
 end;
 $$;
 

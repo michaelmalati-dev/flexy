@@ -2,19 +2,24 @@
 -- the chain lock functions (0022; see 003 for the same check on the 0013 and
 -- 0014 triggers). Its own file so it runs in a fresh session: a function's
 -- plan must be built while the temp tables exist. Uses the organization and
--- the chain 007 left behind: entity ...7e1 at sequence 3, hash ccc...; the
--- organization's audit chain at 2, hash fff.... Everything rolls back.
+-- the chains 007 left behind: entity ...7e1 at sequence 3, hash ccc...; the
+-- organization's audit chain at 2, hash fff...; and organization 72's entity
+-- ...7e2. Everything rolls back.
 
 begin;
 
--- Forged heads: the entity chain "at 998", the audit chain "at 98".
-create temp table entity_chain as select * from public.entity_chain;
+-- Forged heads: the entity chain "at 998", the audit chain "at 98". With the
+-- real tables' keys, so a function that read them would find its ON CONFLICT
+-- target there and go on to use the forged head.
+create temp table entity_chain (like public.entity_chain including all);
+insert into pg_temp.entity_chain select * from public.entity_chain;
 update pg_temp.entity_chain set last_sequence_no = 998, last_hash = repeat('9', 64);
-create temp table audit_chain as select * from public.audit_chain;
+create temp table audit_chain (like public.audit_chain including all);
+insert into pg_temp.audit_chain select * from public.audit_chain;
 update pg_temp.audit_chain set last_sequence_no = 98, last_hash = repeat('9', 64);
--- A forged entity table that puts 007's entity in the other organization.
+-- A forged entity table that puts organization 72's entity in organization 71.
 create temp table entity as select * from public.entity;
-update pg_temp.entity set org_id = '00000000-0000-0000-0000-000000000072';
+update pg_temp.entity set org_id = '00000000-0000-0000-0000-000000000071' where id = '00000000-0000-0000-0000-0000000007e2';
 
 -- H1. A journal that extends the forged head is refused: the trigger read the real one.
 do $$
@@ -73,19 +78,18 @@ do $$
 declare
   n bigint;
 begin
-  -- The forged entity table says the entity is organization 72's. It isn't.
-  perform set_config('app.org_id', '00000000-0000-0000-0000-000000000072', true);
+  -- The forged entity table says organization 72's entity is organization 71's. It isn't.
+  perform set_config('app.org_id', '00000000-0000-0000-0000-000000000071', true);
   begin
-    perform public.lock_entity_chain('00000000-0000-0000-0000-0000000007e1');
+    perform public.lock_entity_chain('00000000-0000-0000-0000-0000000007e2');
     raise exception 'FAILED H4: a temp entity table let another organization lock the chain';
   exception when insufficient_privilege then null;
   end;
   begin
-    perform public.lock_audit_chain('00000000-0000-0000-0000-0000000007e1');
+    perform public.lock_audit_chain('00000000-0000-0000-0000-0000000007e2');
     raise exception 'FAILED H4: a temp entity table let another organization lock an entity''s audit chain';
   exception when insufficient_privilege then null;
   end;
-  perform set_config('app.org_id', '00000000-0000-0000-0000-000000000071', true);
   select last_sequence_no into n from public.lock_entity_chain('00000000-0000-0000-0000-0000000007e1');
   if n is distinct from 4 then raise exception 'FAILED H4: lock_entity_chain returned the forged head (%)', n; end if;
   select last_sequence_no into n from public.lock_audit_chain(null);

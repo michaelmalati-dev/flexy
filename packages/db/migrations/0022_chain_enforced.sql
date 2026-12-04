@@ -7,11 +7,15 @@
 -- role could insert journal 999 with any prev_hash, or set a chain head to
 -- anything.
 --
--- 1. A BEFORE INSERT trigger on journal locks the entity's entity_chain row,
+-- 1. An AFTER INSERT trigger on journal locks the entity's entity_chain row
+--    (creating it at sequence 0 and a hash of 64 zeros for a first journal),
 --    requires sequence_no = last_sequence_no + 1 and prev_hash = last_hash,
---    then moves the head to the new journal. A first journal creates the
---    head row (sequence 0, hash of 64 zeros). audit_log does the same
---    against audit_chain, per organization and scope.
+--    then moves the head to the new journal. audit_log does the same against
+--    audit_chain, per organization and scope.
+--    AFTER, not BEFORE: Postgres runs BEFORE row triggers before it checks
+--    for a conflict, so INSERT ... ON CONFLICT DO NOTHING would move a head
+--    for a row it then skips. AFTER row triggers run only for rows actually
+--    written, and after 0013's checks on the journal header.
 -- 2. flexy_app loses INSERT and UPDATE on entity_chain and audit_chain. Only
 --    the triggers move a head. They run as the tables' owner (SECURITY
 --    DEFINER) with a fixed search path, temp schema last.
@@ -21,13 +25,21 @@
 --    if it is missing, lock it, and return it. Both work only inside the
 --    organization named by app.org_id, and change nothing in an existing row.
 --
+-- A refusal says nothing about a chain the caller's organization can't see.
+-- The journal trigger checks the entity is the journal's own organization's
+-- before it reads or creates a head, and every refusal has one message,
+-- with no positions or hashes in it: telling a wrong sequence from a wrong
+-- hash would let a caller find another chain's position by trying numbers.
+--
 -- The trigger checks what the database can check: position and linkage. It
 -- doesn't recompute a hash from the row's content; the verifier does that
 -- (docs/hash-spec.md).
 --
 -- Existing heads are checked first. If a head disagrees with its entity's
 -- last journal (or a scope's last audit entry), this migration stops: that
--- chain needs a person to look at it. A missing head row is created.
+-- chain needs a person to look at it. A missing head row is created. Only the
+-- last journal is compared, so a gap earlier in a chain passes here; the
+-- verifier reads the whole chain.
 --
 -- A restore marker that accounts for a gap (invariant 5) isn't built yet.
 -- When it is, it needs its own owner-run path through this trigger.
@@ -85,25 +97,25 @@ create function journal_extends_chain() returns trigger language plpgsql securit
 declare
   head record;
 begin
+  -- Nothing about another organization's chain is read, created or told.
+  if not exists (select 1 from public.entity e where e.id = new.entity_id and e.org_id = new.org_id) then
+    raise exception 'CHAIN_BROKEN: journal % is not the next in its entity''s chain', new.id using errcode = 'P0001';
+  end if;
   insert into public.entity_chain (entity_id, org_id) values (new.entity_id, new.org_id)
     on conflict (entity_id) do nothing;
-  select last_sequence_no, last_hash into head from public.entity_chain where entity_id = new.entity_id for update;
-  if new.sequence_no is distinct from head.last_sequence_no + 1 then
-    raise exception 'CHAIN_BROKEN: journal % has sequence %, but entity % is at %; the next is %',
-      new.id, new.sequence_no, new.entity_id, head.last_sequence_no, head.last_sequence_no + 1
-      using errcode = 'P0001';
-  end if;
-  if new.prev_hash is distinct from head.last_hash then
-    raise exception 'CHAIN_BROKEN: journal % doesn''t carry the hash of the journal before it in entity %',
-      new.id, new.entity_id using errcode = 'P0001';
+  select last_sequence_no, last_hash into head from public.entity_chain
+   where entity_id = new.entity_id and org_id = new.org_id for update;
+  if not found or new.sequence_no is distinct from head.last_sequence_no + 1
+     or new.prev_hash is distinct from head.last_hash then
+    raise exception 'CHAIN_BROKEN: journal % is not the next in its entity''s chain', new.id using errcode = 'P0001';
   end if;
   update public.entity_chain set last_sequence_no = new.sequence_no, last_hash = new.hash
    where entity_id = new.entity_id;
-  return new;
+  return null;
 end;
 $$;
 
-create trigger journal_extends_chain before insert on journal
+create trigger journal_extends_chain after insert on journal
   for each row execute function journal_extends_chain();
 
 create function audit_log_extends_chain() returns trigger language plpgsql security definer
@@ -115,22 +127,16 @@ begin
     on conflict (org_id, scope_entity_id) do nothing;
   select last_sequence_no, last_hash into head from public.audit_chain
    where org_id = new.org_id and scope_entity_id is not distinct from new.scope_entity_id for update;
-  if new.sequence_no is distinct from head.last_sequence_no + 1 then
-    raise exception 'CHAIN_BROKEN: audit entry % has sequence %, but its chain is at %; the next is %',
-      new.id, new.sequence_no, head.last_sequence_no, head.last_sequence_no + 1
-      using errcode = 'P0001';
-  end if;
-  if new.prev_hash is distinct from head.last_hash then
-    raise exception 'CHAIN_BROKEN: audit entry % doesn''t carry the hash of the entry before it', new.id
-      using errcode = 'P0001';
+  if new.sequence_no is distinct from head.last_sequence_no + 1 or new.prev_hash is distinct from head.last_hash then
+    raise exception 'CHAIN_BROKEN: audit entry % is not the next in its chain', new.id using errcode = 'P0001';
   end if;
   update public.audit_chain set last_sequence_no = new.sequence_no, last_hash = new.hash
    where org_id = new.org_id and scope_entity_id is not distinct from new.scope_entity_id;
-  return new;
+  return null;
 end;
 $$;
 
-create trigger audit_log_extends_chain before insert on audit_log
+create trigger audit_log_extends_chain after insert on audit_log
   for each row execute function audit_log_extends_chain();
 
 -- ---------------------------------------------------------------------------
