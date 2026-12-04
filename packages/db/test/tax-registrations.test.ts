@@ -130,7 +130,7 @@ if (!DATABASE_URL) {
     });
   });
 
-  // Its own database: it takes the schema back to before 0044 and runs 0044 again.
+  // Its own database: it takes the schema back to before 0044 and runs 0044 and the migrations after it again.
   describe("migration 0044 on a setup written before it", () => {
     it("registers each entity with each authority its codes charge, on the basis its components said, and nothing posted changes", async () => {
       const old = await scratchDatabase();
@@ -174,9 +174,14 @@ if (!DATABASE_URL) {
         const entriesBefore = (await old.owner.query("select count(*)::int as n from tax_entry where org_id = $1", [o.orgId])).rows[0];
 
         // The schema as it was before 0044, with the components as they were written then: each said whether its tax fell due on payment.
+        // 0045, which builds on 0044, goes first.
         const c = await old.owner.connect();
         try {
           await c.query("begin");
+          await c.query("alter table account drop column default_tax_code");
+          await c.query("alter table tax_entry drop column exemption_id");
+          await c.query("drop table tax_exemption");
+          await c.query("drop function tax_exemption_guard()");
           await c.query("alter table tax_return drop constraint tax_return_registration_fk");
           await c.query("drop trigger tax_return_registration_guard on tax_return");
           await c.query("drop function tax_return_registration_guard()");
@@ -193,7 +198,8 @@ if (!DATABASE_URL) {
           c.release();
         }
 
-        await old.owner.query(readFileSync(join(migrations, "0044_tax_registrations.sql"), "utf8"));
+        // 0044 runs again, and 0045 after it, as the migration runner would.
+        for (const file of ["0044_tax_registrations.sql", "0045_tax_exemptions.sql"]) await old.owner.query(readFileSync(join(migrations, file), "utf8"));
 
         // Every authority a component or entry names, by its code, with nothing yet known of its level, parent or currency.
         // (HMRC, which taxSetup made but no code or entry names, isn't one.)
