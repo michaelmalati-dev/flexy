@@ -17,8 +17,11 @@
 import { isStorableText, parseDecimal, uuidv7, type Id, type LedgerSetup } from "@flexy/ledger";
 import { DOCUMENT_TYPES, type Direction, type DocumentKind, type DocumentLine, type DocumentRecord, type DocumentVersion, type FieldSource } from "./model";
 
-/** What filled a suggested value: one of the design's sources, or a rule or template that counts as entered. */
-export type SuggestionSource = "item" | "party" | "account" | "user" | "history" | "ai" | "rule" | "template";
+/**
+ * What filled a suggested value: one of the design's sources, a rule or
+ * template that counts as entered, or a captured bill's extraction (BNK-5).
+ */
+export type SuggestionSource = "item" | "party" | "account" | "user" | "history" | "ai" | "rule" | "template" | "capture";
 
 /** A value the system put in a field, and what stands behind it. */
 export interface FieldSuggestion {
@@ -39,6 +42,8 @@ export interface FieldSuggestion {
   sourceText?: string | undefined;
   /** History: how many of the party's most recent documents in a row agree. */
   agreeing?: number | undefined;
+  /** A capture: where in the attachment the text was read, for the screen to highlight (BNK-5). */
+  location?: string | undefined;
 }
 
 /** An AI suggestion for one field of a line (AI-2). */
@@ -55,6 +60,24 @@ export interface LineOrigin {
   kind: "rule" | "template";
   id: Id;
   version?: number | undefined;
+}
+
+/** Where a captured field was read: the text, its place in the attachment, and the model, when not the capture's own. */
+export interface ReadFrom {
+  sourceText?: string | undefined;
+  location?: string | undefined;
+  modelVersion?: string | undefined;
+}
+
+/**
+ * A captured line's origin (BNK-5): its values are what the capture read,
+ * each with where it read it. Only the capture service sets it, so nobody can
+ * claim a capture's accuracy for values they typed.
+ */
+export interface CaptureOrigin {
+  kind: "capture";
+  modelVersion: string;
+  fields: Readonly<Record<string, ReadFrom>>;
 }
 
 const REASON_MAX = 500;
@@ -119,7 +142,7 @@ export class LineSources {
   readonly sources: Record<string, FieldSource> = {};
   readonly suggestions: Record<string, FieldSuggestion> = {};
 
-  constructor(private readonly prior: DocumentLine | undefined, private readonly origin: LineOrigin | undefined) {}
+  constructor(private readonly prior: DocumentLine | undefined, private readonly origin: LineOrigin | CaptureOrigin | undefined) {}
 
   /** A field's value: what was given, else the first source with an answer. Records where it came from. */
   pick(field: string, given: string | undefined, candidates: readonly (Candidate | undefined)[]): string | undefined {
@@ -130,6 +153,16 @@ export class LineSources {
         // The suggested value, sent back as it was: still the suggestion's.
         this.sources[field] = priorSource ?? "entered";
         this.suggestions[field] = before;
+      } else if (this.origin?.kind === "capture") {
+        // What a capture read, with where it read it (BNK-5). Only the fields it read are its.
+        const read = this.origin.fields[field];
+        this.sources[field] = read ? "capture" : "entered";
+        if (read) {
+          this.suggestions[field] = {
+            id: uuidv7(), source: "capture", value: given, modelVersion: read.modelVersion ?? this.origin.modelVersion,
+            ...(read.sourceText !== undefined ? { sourceText: read.sourceText } : {}), ...(read.location !== undefined ? { location: read.location } : {}),
+          };
+        }
       } else if (this.origin) {
         // A bank rule's or a template's value counts as entered, with the rule or template named.
         this.sources[field] = "entered";
@@ -272,6 +305,7 @@ export function fieldLabel(kind: DocumentKind, direction: Direction, line: Pick<
     case "account": return "Account default";
     case "user": return "Your default";
     case "mileage_rate": return "Mileage rate";
+    case "capture": return s?.sourceText !== undefined ? `Read from the bill: "${s.sourceText}"` : "Read from the bill";
     case "history": {
       const n = s?.agreeing ?? 1;
       const label = (DOCUMENT_TYPES[kind][direction]?.label ?? "document").toLowerCase();
@@ -321,6 +355,18 @@ export function outcomesAt(
   record: DocumentRecord, version: DocumentVersion, approval: { key: string; hash: string; at: string },
 ): SuggestionOutcome[] {
   const out: SuggestionOutcome[] = [];
+  // A captured header's fields count as line 0, named header.<field>.
+  for (const [field, s] of Object.entries(version.header.suggestions ?? {})) {
+    const value = (version.header as unknown as Record<string, unknown>)[field];
+    const approved = typeof value === "string" && value !== "" ? value : undefined;
+    out.push({
+      suggestionId: s.id, documentId: record.id, entityId: record.entityId, partyId: version.header.partyId,
+      kind: record.kind, direction: record.direction, approvalKey: approval.key, approvalHash: approval.hash,
+      eventCount: record.eventCount, version: version.version, lineNo: 0, field: `header.${field}`, source: s.source,
+      ruleId: s.ruleId, templateId: s.templateId, modelVersion: s.modelVersion,
+      suggested: s.value, approved, outcome: approved === s.value ? "kept" : "changed", recordedAt: approval.at,
+    });
+  }
   for (const line of version.lines) {
     for (const [field, s] of Object.entries(line.suggestions ?? {})) {
       const approved = lineValue(line, field);

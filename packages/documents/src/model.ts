@@ -5,6 +5,7 @@
 import type { Id, IsoDate, MileageUnit, PostalAddress } from "@flexy/ledger";
 import type { AddressInputs } from "./addresses";
 import type { AiSuggestion, FieldSuggestion, LineOrigin } from "./field-sources";
+import type { CapturedFrom } from "./capture-checks";
 
 export type DocumentKind = "invoice" | "credit_note" | "quote" | "order" | "expense_claim" | "cash" | "transfer";
 /** Sales goes out to a customer; purchase comes in from a supplier or employee. */
@@ -32,7 +33,7 @@ export const DOCUMENT_TYPES: Readonly<Record<DocumentKind, Partial<Record<Direct
  * unit price is its mileage rate. Bank rules and templates count as entered;
  * the line's suggestion record names them (field-sources.ts).
  */
-export type FieldSource = "entered" | "item" | "party" | "mileage_rate" | "account" | "user" | "history" | "ai";
+export type FieldSource = "entered" | "item" | "party" | "mileage_rate" | "account" | "user" | "history" | "ai" | "capture";
 
 export interface DocumentHeader {
   entityId: Id;
@@ -63,8 +64,12 @@ export interface DocumentHeader {
   supplierAddress?: PostalAddress | null | undefined;
   /** The customer's shipping address the ship-to was copied from, when one was chosen. The copy is what counts. */
   shipToAddressId?: Id | undefined;
-  /** Where each filled header field came from, as lines record theirs. Only addresses so far. */
+  /** Where each filled header field came from, as lines record theirs: addresses, and what a capture read. */
   sources?: Readonly<Record<string, FieldSource>> | undefined;
+  /** What a captured bill's header fields were read as, judged at approval like a line's (BNK-5, AI-1). */
+  suggestions?: Readonly<Record<string, FieldSuggestion>> | undefined;
+  /** What a captured bill was made from, and the checks a person cleared (BNK-5). Set by the capture service only. */
+  capture?: CapturedFrom | undefined;
 }
 
 export interface DocumentLine {
@@ -128,7 +133,11 @@ export interface DocumentRecord {
   journalIds: readonly Id[];
   /** How many posting events the document has had; part of each posting's request key. */
   eventCount: number;
-  flags: { sent: boolean; disputed: boolean; onHold: boolean };
+  /**
+   * `onHold` holds payment: a captured bill whose bank details differ from its
+   * supplier's record (BNK-5). `holdReleased` says who released it and why.
+   */
+  flags: { sent: boolean; disputed: boolean; onHold: boolean; holdReleased?: { by: Id; at: string; reason: string } | undefined };
   createdBy: Id;
   createdAt: string;
 }
@@ -167,7 +176,7 @@ export interface SaveDraftRequest {
   kind: DocumentKind;
   direction: Direction;
   principalId: Id;
-  header: Omit<DocumentHeader, "currency" | "taxMode" | "billTo" | "shipTo" | "supplierAddress" | "shipToAddressId" | "sources">
+  header: Omit<DocumentHeader, "currency" | "taxMode" | "billTo" | "shipTo" | "supplierAddress" | "shipToAddressId" | "sources" | "suggestions" | "capture">
     & { currency?: string | undefined; taxMode?: DocumentHeader["taxMode"] | undefined } & AddressInputs;
   lines: readonly DraftLineInput[];
 }
@@ -181,7 +190,8 @@ export type DocumentErrorCode =
   | "POSTING_REFUSED" | "TOTAL_CHANGES_SIDE" | "TOTAL_WRONG_SIGN" | "AMOUNT_TOO_LARGE"
   | "ADDRESS_INVALID" | "ADDRESS_UNKNOWN" | "ADDRESS_NOT_APPLICABLE" | "COUNTRY_UNKNOWN"
   | "MILEAGE_INVALID" | "MILEAGE_RATE_MISSING" | "MILEAGE_RATE_CHANGED" | "MILEAGE_TRIP_AHEAD" | "RECEIPT_INVALID" | "CONTROL_ACCOUNT_INVALID"
-  | "LINE_UNKNOWN" | "SUGGESTION_INVALID";
+  | "LINE_UNKNOWN" | "SUGGESTION_INVALID" | "CAPTURE_INVALID" | "CAPTURE_CHECK_FAILED" | "FLAGGED_ONE_AT_A_TIME" | "NOT_A_PERSON"
+  | "CHECK_NOT_FAILING" | "PAYMENT_HOLD";
 
 export interface DocumentError {
   /** A document code, or the posting engine's own code where the engine refused. */

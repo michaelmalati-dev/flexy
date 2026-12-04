@@ -22,8 +22,22 @@ import { resolveAddresses, type PriorVersion } from "./addresses";
 import { isReceiptReference, priceMileage, staleMileage, tripsAhead } from "./mileage";
 import {
   HISTORY_DEPTH, LineSources, NO_HISTORY, aiCandidate, outcomesAt, partyHistoryOf, priorLineFor, suggestionInputProblems, taxCodeCandidates, usableValue,
-  type Candidate, type PartyHistory,
+  type Candidate, type CaptureOrigin, type FieldSuggestion, type PartyHistory,
 } from "./field-sources";
+import { captureChecks, type CapturedFrom } from "./capture-checks";
+
+/**
+ * What only this package's own services set on a save, never a client: a
+ * captured bill's ID (so a retried capture names the same draft), what it was
+ * made from, and which of its fields the capture read (BNK-5). A client that
+ * could set these could claim a capture's accuracy for values it typed.
+ */
+export interface SaveInternals {
+  id?: Id | undefined;
+  capture?: CapturedFrom | undefined;
+  headerSuggestions?: Readonly<Record<string, FieldSuggestion>> | undefined;
+  lineOrigins?: readonly (CaptureOrigin | undefined)[] | undefined;
+}
 
 export { derivedUuid };
 
@@ -94,8 +108,8 @@ export class DocumentService {
     return prepareCorrection(this.store, req, this.now());
   }
 
-  /** Creates a draft, or saves a new version of one. */
-  async saveDraft(req: SaveDraftRequest): Promise<DocumentResult> {
+  /** Creates a draft, or saves a new version of one. `internals` is for this package's own services (SaveInternals). */
+  async saveDraft(req: SaveDraftRequest, internals: SaveInternals = {}): Promise<DocumentResult> {
     const s = await this.store.setup();
     if (!s.principal(req.principalId)) return refused({ code: "PRINCIPAL_UNKNOWN", message: "Unknown principal" });
     const type = DOCUMENT_TYPES[req.kind]?.[req.direction];
@@ -123,10 +137,12 @@ export class DocumentService {
     const history = partyId && s.party(partyId) && s.entity(req.header.entityId)
       ? partyHistoryOf(await this.store.partyHistory({ entityId: req.header.entityId, partyId, kind: req.kind, direction: req.direction, limit: HISTORY_DEPTH }))
       : NO_HISTORY;
-    const built = build(s, req, last ? { version: last, issued: existing!.number !== undefined } : undefined, undefined, { history });
+    const built = build(s, req, last ? { version: last, issued: existing!.number !== undefined } : undefined, undefined, {
+      history, capture: internals.capture, headerSuggestions: internals.headerSuggestions, lineOrigins: internals.lineOrigins,
+    });
     if (built.errors.length) return { status: "refused", errors: built.errors };
 
-    const id = existing?.id ?? uuidv7();
+    const id = existing?.id ?? internals.id ?? uuidv7();
     const at = this.now();
     const record: DocumentRecord = existing
       ? { ...existing, currentVersion: existing.currentVersion + 1 }
@@ -198,6 +214,14 @@ export class DocumentService {
     if (mileage.length) return { status: "refused", errors: mileage };
     const plan = postingPlan(s, r, v);
     if ("errors" in plan) return { status: "refused", errors: plan.errors };
+    // A captured bill's checks 1, 2 and 4 block approval until fixed or cleared by a person; a failed check 3 holds its
+    // payment instead, and doesn't block (BNK-5).
+    const checks = await captureChecks(this.store, s, r, v);
+    const blocking = checks.filter((c) => c.blocks);
+    if (blocking.length) {
+      return { status: "refused", errors: blocking.map((c) => ({ code: "CAPTURE_CHECK_FAILED", field: `check${c.check}`, message: `${c.message}. Fix it, or have a person clear the check with a reason` })) };
+    }
+    if (checks.some((c) => c.check === 3 && c.outcome === "fail") && !r.flags.onHold) await this.store.setFlags(r.id, { ...r.flags, onHold: true });
 
     // A person's approval returns an AI agent's proposal waiting under the key (Michael, Dec 3): the person wins.
     const request: PostingRequest = {
@@ -622,7 +646,8 @@ export function formatNumber(prefix: string, n: number): string {
  * lines' rates stay for the same trip date and unit (DOC-15).
  */
 export function build(
-  s: LedgerSetup, req: SaveDraftRequest, prior?: PriorVersion, keepRatesOf?: DocumentVersion, context: { history?: PartyHistory } = {},
+  s: LedgerSetup, req: SaveDraftRequest, prior?: PriorVersion, keepRatesOf?: DocumentVersion,
+  context: { history?: PartyHistory | undefined } & Pick<SaveInternals, "capture" | "headerSuggestions" | "lineOrigins"> = {},
 ): { header: DocumentHeader; lines: DocumentLine[]; errors: DocumentError[] } {
   const errors: DocumentError[] = [];
   const fail = (e: DocumentError) => errors.push(e);
@@ -659,6 +684,19 @@ export function build(
     bankAccountId: h.bankAccountId, toBankAccountId: h.toBankAccountId, amount: h.amount, toAmount: h.toAmount,
     ...resolveAddresses(party, req, prior, fail),
   };
+  // A captured bill keeps what it was made from, and what its header fields were read as (BNK-5). A field
+  // still as it was read shows its source as the capture; one a person changed shows as entered.
+  const capture = context.capture ?? prior?.version.header.capture;
+  const headerSuggestions = context.headerSuggestions ?? prior?.version.header.suggestions;
+  if (capture) header.capture = capture;
+  if (headerSuggestions && Object.keys(headerSuggestions).length) {
+    header.suggestions = headerSuggestions;
+    const now = header as unknown as Record<string, unknown>;
+    header.sources = {
+      ...(header.sources ?? {}),
+      ...Object.fromEntries(Object.entries(headerSuggestions).map(([f, x]) => [f, now[f] === x.value ? "capture" as const : "entered" as const])),
+    };
+  }
   if (req.kind === "cash" || req.kind === "transfer") {
     const bank = (id: Id | undefined, field: string, what: string) => {
       const a = id ? s.account(id) : undefined;
@@ -694,7 +732,7 @@ export function build(
     if (priorLine === null || (input.lineId !== undefined && lineIds.has(input.lineId))) lf("LINE_UNKNOWN", "That line isn't on the version you started from, or is listed twice", "lineId");
     if (input.lineId !== undefined) lineIds.add(input.lineId);
     for (const p of suggestionInputProblems(input)) lf("SUGGESTION_INVALID", p.message, p.field);
-    const fill = new LineSources(priorLine ?? undefined, priorLine ? undefined : input.origin);
+    const fill = new LineSources(priorLine ?? undefined, priorLine ? undefined : (context.lineOrigins?.[i] ?? input.origin));
     const sources = fill.sources;
     // History and AI offer values that are checked before use; an AI suggestion fills only what nothing else does.
     const fromHistory = (field: string): Candidate | undefined => {

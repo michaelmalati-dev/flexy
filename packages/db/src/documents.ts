@@ -9,6 +9,7 @@ import type {
   SuggestionOutcome,
 } from "@flexy/documents";
 import { loadOutcomes, partyHistory, saveOutcomes } from "./field-sources";
+import { partyDocuments } from "./capture";
 import { beginAppTransaction } from "./app-role";
 import { fromJson, toJson } from "./json";
 import {
@@ -90,6 +91,17 @@ export class PgDocumentStore implements DocumentStore {
 
   outcomes(filter: { entityId?: Id; partyId?: Id }): Promise<SuggestionOutcome[]> {
     return this.tx((c) => loadOutcomes(c, this.orgId, filter), true);
+  }
+
+  partyDocuments(filter: { entityId: Id; partyId: Id; kind: DocumentKind; direction: Direction }): Promise<{ record: DocumentRecord; version: DocumentVersion }[]> {
+    return this.tx((c) => partyDocuments(c, this.orgId, filter), true);
+  }
+
+  setFlags(id: Id, flags: DocumentRecord["flags"]): Promise<void> {
+    return this.tx(async (c) => {
+      const { rowCount } = await c.query("update document set flags = $3::jsonb where org_id = $1 and id = $2", [this.orgId, id, JSON.stringify(flags)]);
+      if (rowCount !== 1) throw new Error(`No document ${id}`);
+    });
   }
 
   setStatus(id: Id, from: DocumentStatus, to: DocumentStatus, version: number): Promise<void> {
