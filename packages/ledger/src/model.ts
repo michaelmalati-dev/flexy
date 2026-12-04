@@ -480,6 +480,22 @@ export interface PostingRequest {
   taxEntries?: readonly TaxEntryDraft[] | undefined;
   /** A tax return filed, or paid, in the same commit. */
   taxReturn?: TaxReturnEvent | undefined;
+  /**
+   * A hash of what the caller asked for, set by a service that builds the
+   * posting from the ledger's state (LED-12). When present it is the request
+   * hash: a retry with the same intent replays even though the state it
+   * would be built from has moved, and the same key with another intent is
+   * IDEMPOTENCY_CONFLICT.
+   */
+  intentHash?: string | undefined;
+  /** What the service answered, kept with the posting so a replay answers exactly the same. */
+  response?: PostingResponse | undefined;
+}
+
+/** A service's answer to a posting, stored with it for replays. */
+export interface PostingResponse {
+  itemIds?: readonly Id[] | undefined;
+  settlementIds?: readonly Id[] | undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -577,6 +593,8 @@ export interface PostingRecord {
   principalId: Id;
   journalIds: readonly Id[];
   committedAt: string;
+  /** The service's answer, when the request carried one. */
+  response?: PostingResponse | undefined;
 }
 
 export interface Proposal {
@@ -624,7 +642,7 @@ export interface LedgerError {
 export type PostingResult =
   | { status: "valid"; snapshot: Snapshot; token: string }
   | { status: "proposed"; proposalId: Id; token: string; replay: boolean }
-  | { status: "posted"; postingId: Id; journalIds: readonly Id[]; token: string; replay: boolean; number?: string | undefined }
+  | { status: "posted"; postingId: Id; journalIds: readonly Id[]; token: string; replay: boolean; number?: string | undefined; response?: PostingResponse | undefined }
   | { status: "refused"; errors: LedgerError[] };
 
 // ---------------------------------------------------------------------------
