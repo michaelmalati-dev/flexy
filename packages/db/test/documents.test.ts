@@ -529,14 +529,14 @@ if (!DATABASE_URL) {
       const p = await hmrc();
       expect([p.figures, p.amountDue, p.problems]).toEqual([
         { "box.1": "36666", "box.6": "183330", "sales.base.taxable": "183330", "sales.base.zero_rated": "41665", "sales.tax.HMRC.vat": "36666" }, 36666n, []]);
-      const stored = async () => (await db.pool.query("select currency, base::text, functional_base::text from tax_entry where org_id = $1 order by currency desc, base", [o.orgId])).rows.map((r) => [String(r.currency), r.base, r.functional_base]);
+      const stored = async () => (await db.owner.query("select currency, base::text, functional_base::text from tax_entry where org_id = $1 order by currency desc, base", [o.orgId])).rows.map((r) => [String(r.currency), r.base, r.functional_base]);
       expect(await stored()).toEqual([["GBP", "-100000", "-100000"], ["EUR", "-100000", "-83330"], ["EUR", "-50000", "-41665"]]);
       // Voiding undoes exactly what was stored.
       expect((await service.void(zero, 1, o.ids.michael!)).status).toBe("saved");
       expect((await hmrc()).figures["sales.base.zero_rated"]).toBe("0");
       expect((await stored()).at(-1)).toEqual(["EUR", "50000", "41665"]);
       // The database refuses a new entry with no functional base, and one in pounds that isn't its base.
-      const insert = (currency: string, functional: string | null) => db.pool.query(
+      const insert = (currency: string, functional: string | null) => db.owner.query(
         `insert into tax_entry (id, org_id, entity_id, posting_id, tax_code, direction, kind, currency, base, tax, tax_date, functional_base)
          select gen_random_uuid(), org_id, entity_id, posting_id, tax_code, direction, kind, $2, base, 0, tax_date, $3::bigint from tax_entry where org_id = $1 limit 1`, [o.orgId, currency, functional]);
       await expect(insert("EUR", null)).rejects.toThrow(/tax_entry_functional_base_stated/);
@@ -580,8 +580,8 @@ if (!DATABASE_URL) {
       const fresh = await figures();
       expect(fresh).toEqual([{ "box.1": "-11667", "box.6": "41665", "purchases.base.taxable": "49999", "purchases.tax.HMRC.vat": "-10000", "sales.base.taxable": "-8334", "sales.base.zero_rated": "25050", "sales.tax.HMRC.vat": "-1667" }, []]);
       // Make them rows from before 0024: no functional base. Only the migration's own role can do this.
-      const stored = (await db.pool.query("select id, functional_base::text as fb from tax_entry where org_id = $1", [o.orgId])).rows;
-      const c = await db.pool.connect();
+      const stored = (await db.owner.query("select id, functional_base::text as fb from tax_entry where org_id = $1", [o.orgId])).rows;
+      const c = await db.owner.connect();
       try {
         await c.query("begin");
         await c.query("alter table tax_entry drop constraint tax_entry_functional_base_stated");
@@ -603,7 +603,7 @@ if (!DATABASE_URL) {
         header: { ...v.header, documentDate: "2026-12-15" }, lines: [{ accountId: o.ids.software!, description: "Goods", quantity: "1", unitPrice: "300.00", taxCode: "ZERO" }] }));
       expect((await figures())[0]).toEqual({ "box.1": "0", "box.6": "0", "purchases.base.taxable": "0", "purchases.tax.HMRC.vat": "0", "sales.base.taxable": "0", "sales.base.zero_rated": "24999", "sales.tax.HMRC.vat": "0" });
       const old = new Map(stored.map((r) => [String(r.id), BigInt(String(r.fb))]));
-      const now = (await db.pool.query("select id, functional_base::text as fb from tax_entry where org_id = $1", [o.orgId])).rows;
+      const now = (await db.owner.query("select id, functional_base::text as fb from tax_entry where org_id = $1", [o.orgId])).rows;
       expect(now.filter((r) => !old.has(String(r.id))).every((r) => r.fb !== null)).toBe(true);
       // Old rows at what they stood at, plus the new rows: only the corrected zero-rated sale is left, at Dec 15's rate.
       expect(now.reduce((t, r) => t + (r.fb === null ? old.get(String(r.id))! : BigInt(String(r.fb))), 0n)).toBe(-24999n);
@@ -646,7 +646,7 @@ if (!DATABASE_URL) {
       const [a, b] = [await prep("2026-12-06", "2026-12-10"), await prep("2026-12-06", "2026-12-15")];
       expect([a.carried, a.amountDue, b.amountDue]).toEqual([[{ returnId: credit.id, credit: 825n }], 7425n, 15675n]);
       expect((await Promise.all([file(a), file(b)])).sort()).toEqual(["filed", "refused"]);
-      const { rows } = await db.pool.query("select carried_return_id, return_id from tax_return_carried where org_id = $1", [o.orgId]);
+      const { rows } = await db.owner.query("select carried_return_id, return_id from tax_return_carried where org_id = $1", [o.orgId]);
       expect(rows.length).toBe(1);
       const winner = String(rows[0]!.return_id) === a.id ? a : b;
       expect([(await docs.loadTaxReturn(winner.id))!.carriedReturnIds, (await prep("2026-12-16", "2026-12-31")).carried]).toEqual([[credit.id], []]);
@@ -713,7 +713,7 @@ if (!DATABASE_URL) {
       expect(again.reported.map((l) => [l.entry.base, l.authorities])).toEqual(won === combined ? [] : [[-10000n, ["State"]]]);
       expect(await file(again)).toBe("filed");
       // Each sale reached each authority exactly once.
-      const { rows } = await db.pool.query(
+      const { rows } = await db.owner.query(
         `select e.base::text as base, r.authority, count(*)::int as n from tax_return_reported r join tax_entry e on e.id = r.entry_id
           where r.org_id = $1 group by 1, 2 order by 1, 2`, [o.orgId]);
       expect(rows.map((r) => [r.base, r.authority, r.n])).toEqual([["-10000", "City", 1], ["-10000", "State", 1], ["-40000", "City", 1], ["-40000", "State", 1]]);
@@ -765,7 +765,7 @@ if (!DATABASE_URL) {
       expect([a.lines.length, a.carried, a.amountDue, b.carried, b.amountDue]).toEqual([0, [{ returnId: credit.id, credit: 825n }], -825n, [{ returnId: credit.id, credit: 825n }], 7425n]);
       const both = await Promise.all([a, b].map((p) => together.file({ prepared: p, principalId: o.ids.michael!, filedOn: "2026-12-16" })));
       expect(both.map(codes).sort()).toEqual(["TAX_RETURN_INVALID", "filed"]);
-      const { rows } = await db.pool.query("select return_id from tax_return_carried where org_id = $1 and carried_return_id = $2", [o.orgId, credit.id]);
+      const { rows } = await db.owner.query("select return_id from tax_return_carried where org_id = $1 and carried_return_id = $2", [o.orgId, credit.id]);
       expect(rows.length).toBe(1);
 
       // In the engine itself: carrying the credit again, and settling it alone, are refused before anything is written.
@@ -774,7 +774,7 @@ if (!DATABASE_URL) {
         id: randomUUID(), entityId: o.ids.us!, authorities: ["State"], from: "2027-01-01", to: "2027-01-31", status: "filed", entryIds: [], carriedReturnIds: [credit.id],
         amountDue: -825n, figures: {}, filedBy: o.ids.michael!, filedOn: "2027-01-31" } } }))).toBe("TAX_RETURN_INVALID");
       expect(codes(await raw("settle-alone", { source: { type: "tax.return.remit" }, taxReturn: { action: "remit", returnId: credit.id, entityId: o.ids.us! } }))).toBe("TAX_RETURN_INVALID");
-      expect([(await docs.loadTaxReturn(credit.id))!.status, (await db.pool.query("select 1 from tax_return_carried where org_id = $1", [o.orgId])).rows.length]).toEqual(["filed", 1]);
+      expect([(await docs.loadTaxReturn(credit.id))!.status, (await db.owner.query("select 1 from tax_return_carried where org_id = $1", [o.orgId])).rows.length]).toEqual(["filed", 1]);
     });
 
     it("keeps base groups and reported zero-rated sales on Postgres: State and City file separately, each counting a base once", async () => {
@@ -833,7 +833,7 @@ if (!DATABASE_URL) {
       if (late.status !== "saved") throw new Error(JSON.stringify(late));
       expect((await service.approve(late.documentId, 1, o.ids.michael!)).status).toBe("saved");
       expect(codes(await o.engine.approve(proposal.proposalId, o.ids.controller!))).toEqual(["TAX_RETURN_STALE"]);
-      expect((await db.pool.query("select status from proposal where id = $1", [proposal.proposalId])).rows[0]!.status).toBe("returned");
+      expect((await db.owner.query("select status from proposal where id = $1", [proposal.proposalId])).rows[0]!.status).toBe("returned");
       expect(await docs.loadTaxReturn(next.id)).toBeUndefined();
       const fresh = await prep(["State"], "2026-12-11", "2026-12-20");
       const refiled = await returns.file({ prepared: fresh, principalId: o.ids.michael!, filedOn: "2026-12-21" });
@@ -877,7 +877,7 @@ if (!DATABASE_URL) {
       other.before = async () => { expect((await returns.file({ ...req, prepared: p2, filedOn: "2026-12-21" })).status).toBe("filed"); };
       const late = await new TaxReturnService(other, o.engine).file({ ...req, prepared: p2, filedOn: "2026-12-21", reference: "ST-2" });
       expect(late.status === "refused" && late.errors.map((e) => e.code)).toEqual(["TAX_RETURN_FILED"]);
-      const { rows } = await db.pool.query("select count(*)::int as n from tax_return where org_id = $1", [o.orgId]);
+      const { rows } = await db.owner.query("select count(*)::int as n from tax_return where org_id = $1", [o.orgId]);
       expect(rows[0]!.n).toBe(2);
     });
 
@@ -929,7 +929,7 @@ if (!DATABASE_URL) {
       const second = await propose(await prep("2026-12-11", "2026-12-20"));
       await sell("2026-12-06", "10.00");
       expect(codes(await o.engine.approve(second, o.ids.controller!))).toEqual(["TAX_RETURN_STALE"]);
-      expect((await db.pool.query("select status from proposal where id = $1", [second])).rows[0]!.status).toBe("returned");
+      expect((await db.owner.query("select status from proposal where id = $1", [second])).rows[0]!.status).toBe("returned");
     });
 
     it("makes tax due on payment on Postgres, and moves it back when the payment is released", async () => {
