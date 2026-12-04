@@ -205,6 +205,19 @@ describe("void releases by the same path as a release, on dates that are open (r
     tiesOut(w);
   });
 
+  it("a January closed for receivables alone: the release still moves to the first open day", async () => {
+    const w = await world();
+    for (const p of ["cal:2027:1", "cal:2027:2"]) w.store.setPeriodStatus(US, p, "open");
+    const inv = await invoice(w, "100.00");
+    posted(await w.payments.record({
+      key: "jan", principalId: MICHAEL, entityId: US, partyId: ACME, role: "customer", direction: "in", date: "2027-01-05", currency: "USD", amount: "100.00",
+      via: { accountId: A.cash }, applications: [{ itemId: inv.item, amount: "100.00" }],
+    }));
+    w.store.setPeriodStatus(US, "cal:2027:1", "closed", "receivables");
+    saved(await w.service.void(inv.id, 1, MICHAEL));
+    expect(w.store.allSettlements().filter((x) => x.releasesSettlementId).map((x) => x.date)).toEqual(["2027-02-01"]);
+  });
+
   it("a euro payment whose difference is in a January closed since: the release and its undo move to the first open day", async () => {
     const w = await world();
     for (const p of ["cal:2027:1", "cal:2027:2"]) w.store.setPeriodStatus(UK, p, "open");
