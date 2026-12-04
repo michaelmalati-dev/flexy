@@ -132,6 +132,12 @@ export interface ReopenRequest {
   reason: string;
   requestedBy: Id;
   lockHolderId: Id;
+  /**
+   * The period's lock epoch when the request was made. The epoch rises on
+   * every change of the period's status or lock holder, so a request decides
+   * only the lock it was made against (CLS-2).
+   */
+  lockEpoch: number;
   state: "waiting" | "approved" | "rejected";
   decidedBy?: Id | undefined;
 }
@@ -732,7 +738,7 @@ export type SetupChange =
   | { kind: "accountCode"; code: string; accountId: Id; validFrom: IsoDate; validTo?: IsoDate | undefined }
   | { kind: "dimension"; dimension: Dimension }
   | { kind: "dimensionValue"; value: DimensionValue }
-  | { kind: "periodStatus"; entityId: Id; periodId: Id; module: string; layerId: Id; status: PeriodStatus; lockHolderId?: Id | undefined }
+  | { kind: "periodStatus"; entityId: Id; periodId: Id; module: string; layerId: Id; status: PeriodStatus; lockHolderId?: Id | undefined; lockEpoch: number }
   | { kind: "reopenRequest"; request: ReopenRequest }
   | { kind: "rate"; rate: Rate }
   | { kind: "taxCode"; code: string; name: string; taxCode?: TaxCode | undefined }
