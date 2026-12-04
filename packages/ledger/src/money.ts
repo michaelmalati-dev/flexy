@@ -59,6 +59,28 @@ export function abs(v: bigint): bigint {
 }
 
 /**
+ * The most one stored amount or quantity may be, either way: 10^15 minor
+ * units (LED-9). The database holds amounts and their running totals in
+ * 64-bit columns, so the engine refuses anything larger rather than let a
+ * commit fail on overflow.
+ */
+export const AMOUNT_MAX = 10n ** 15n;
+/** The most a balance-cache total may reach: what a 64-bit column holds (LED-14). */
+export const BALANCE_MAX = 2n ** 63n - 1n;
+/** The least a balance-cache total may reach. Only the quantity total, a net figure, goes below zero. */
+export const BALANCE_MIN = -(2n ** 63n);
+/**
+ * The most decimals a quantity may have (LED-9). The scale lives in a
+ * smallint column, and a quantity is capped like an amount, so at 12 decimals
+ * it is already at most 1,000 units.
+ */
+export const QUANTITY_MAX_SCALE = 12;
+
+export function withinAmountCap(v: bigint): boolean {
+  return v <= AMOUNT_MAX && v >= -AMOUNT_MAX;
+}
+
+/**
  * The shortest form of an exact decimal: no trailing fractional zeros and no
  * bare point. "0.835000000000" and "0.8350" both become "0.835", so a rate
  * read back from a numeric column hashes the same as the rate that was used.
@@ -95,4 +117,16 @@ export function rateProblem(text: string): string | undefined {
   const integerDigits = (digits / pow10(scale)).toString().length;
   if (digits >= pow10(scale) && integerDigits > RATE_MAX_INTEGER_DIGITS) return `A rate has at most ${RATE_MAX_INTEGER_DIGITS} digits before the point`;
   return undefined;
+}
+
+/**
+ * A decimal fraction from 0 to 1, such as "0.0625": digits only, no
+ * whitespace, and at most RATE_MAX_SCALE decimals once trailing zeros go, the
+ * same limit as exchange rates. Tax codes' rates and recoverable shares are held
+ * to it, and so is the rate a tax entry records.
+ */
+export function isFraction(text: string): boolean {
+  if (!/^\d+(\.\d+)?$/.test(text)) return false;
+  const d = parseDecimal(normalizeDecimal(text));
+  return d.scale <= RATE_MAX_SCALE && d.digits <= pow10(d.scale);
 }

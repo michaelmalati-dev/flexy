@@ -77,8 +77,8 @@ async function seed(): Promise<void> {
   engine = new PostingEngine(store);
   commands = new CommandEngine(store);
   docs = new InMemoryDocumentStore(store);
-  documents = new DocumentService(docs, engine, { realizedFxAccountId: "a-7900" });
-  payments = new PaymentService(docs, engine, { realizedFxAccountId: "a-7900" });
+  documents = new DocumentService(docs, engine);
+  payments = new PaymentService(docs, engine);
   proposals = [];
   reopenIds = [];
 
@@ -94,8 +94,8 @@ async function seed(): Promise<void> {
     await run({ type: "account.create", account: { id, code, name, type, statistical: false, activeFrom: "2020-01-01", dimensionRules: {}, ...extra } });
   }
   await run({ type: "account.update", accountId: "a-6100", changes: { dimensionRules: { [DEPT]: "required" } } });
-  await run({ type: "entity.create", entity: { id: US, code: "US", name: "Flexy Demo Co (US)", kind: "legal", functionalCurrency: "USD", calendarId: CAL, roundingAccountId: "a-7999" } });
-  await run({ type: "entity.create", entity: { id: UK, code: "UK", name: "Flexy Demo Ltd (UK)", kind: "legal", functionalCurrency: "GBP", calendarId: CAL, roundingAccountId: "a-7999" } });
+  await run({ type: "entity.create", entity: { id: US, code: "US", name: "Flexy Demo Co (US)", kind: "legal", functionalCurrency: "USD", calendarId: CAL, roundingAccountId: "a-7999", realizedFxAccountId: "a-7900" } });
+  await run({ type: "entity.create", entity: { id: UK, code: "UK", name: "Flexy Demo Ltd (UK)", kind: "legal", functionalCurrency: "GBP", calendarId: CAL, roundingAccountId: "a-7999", realizedFxAccountId: "a-7900" } });
   await run({ type: "taxCode.create", code: "OUT_OF_SCOPE", name: "Out of scope" });
   for (const [from, to, rate] of [["EUR", "GBP", "0.8350"], ["EUR", "USD", "1.0599"], ["GBP", "USD", "1.2700"]] as const) {
     await run({ type: "rate.add", rate: { from, to, date: "2026-10-01", type: "daily", rate, source: "Sample rates" } });

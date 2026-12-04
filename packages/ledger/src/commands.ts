@@ -6,10 +6,10 @@
 
 import { canonicalJson, hashOf, sha256Hex, uuidv7 } from "./canonical";
 import type {
-  Account, AuditEntry, Party, FiscalCalendar, FiscalPeriod, ReopenRequest, CommandError, CommandRequest, CommandResult, Id, PeriodStatus, Principal,
+  Account, AuditEntry, Entity, Party, FiscalCalendar, FiscalPeriod, ReopenRequest, CommandError, CommandRequest, CommandResult, Id, IsoDate, PeriodStatus, Principal,
   SetupChange, SetupCommand, TaxCode, TaxComponent,
 } from "./model";
-import { normalizeDecimal, parseDecimal, pow10, RATE_MAX_SCALE, rateProblem } from "./money";
+import { isFraction, normalizeDecimal, parseDecimal, RATE_MAX_SCALE, rateProblem } from "./money";
 import { checkPartyDetails } from "./party-contacts";
 import { buildMonthlyCalendar, buildWeekCalendar } from "./setup";
 import type { CommitPlan, CommitTx, LedgerSetup, LedgerStore } from "./store";
@@ -32,6 +32,7 @@ const ROLE_FOR: Record<SetupCommand["type"], string | null> = {
   "calendar.create": "manage_organization",
   "calendar.addYear": "manage_organization",
   "entity.create": "manage_organization",
+  "entity.update": "manage_organization",
   "layer.create": "manage_organization",
   "book.create": "manage_organization",
   "principal.create": "manage_access",
@@ -429,9 +430,38 @@ function decide(s: LedgerSetup, c: SetupCommand, actorId: Id): Decision | { erro
       if (s.entity(e.id) || s.entities().some((x) => x.code === e.code)) fail("ENTITY_EXISTS", `Entity ${e.code} exists`, "code");
       if (!s.currency(e.functionalCurrency)) fail("CURRENCY_UNKNOWN", `Unknown currency ${e.functionalCurrency}`, "functionalCurrency");
       if (!s.calendar(e.calendarId)) fail("CALENDAR_UNKNOWN", "No such calendar", "calendarId");
-      if (!s.account(e.roundingAccountId)) fail("ACCOUNT_UNKNOWN", "The rounding account doesn't exist", "roundingAccountId");
+      checkEngineAccount(s, e, e.roundingAccountId, "roundingAccountId", fail);
+      checkEngineAccount(s, e, e.realizedFxAccountId, "realizedFxAccountId", fail);
       if (errors.length) return { errors };
       return { changes: [{ kind: "entity", entity: e }], targetType: "entity", targetId: e.id, newValue: e };
+    }
+
+    case "entity.update": {
+      const old = s.entity(c.entityId);
+      if (!old) return { errors: [{ code: "ENTITY_UNKNOWN", message: "No such entity", field: "entityId" }] };
+      // Only these change; code, kind, home currency and calendar are fixed when the entity is created.
+      const keys = Object.keys(c.changes);
+      const fixed = keys.filter((k) => !ENTITY_CHANGES.includes(k as never));
+      if (fixed.length) fail("ENTITY_FIELD_FIXED", `An entity's ${fixed.join(", ")} can't be changed; only its name, rounding account and realized currency account can`, fixed[0]);
+      if (!keys.length) fail("ENTITY_INVALID", "Name what to change", "changes");
+      const { name, roundingAccountId, realizedFxAccountId } = c.changes;
+      if ("name" in c.changes && (typeof name !== "string" || !name.trim())) fail("ENTITY_INVALID", "An entity needs a name", "name");
+      if ("roundingAccountId" in c.changes) {
+        if (roundingAccountId === undefined) fail("ACCOUNT_UNKNOWN", "An entity needs a rounding account", "roundingAccountId");
+        else checkEngineAccount(s, old, roundingAccountId, "roundingAccountId", fail);
+      }
+      if ("realizedFxAccountId" in c.changes) checkEngineAccount(s, old, realizedFxAccountId, "realizedFxAccountId", fail);
+      if (errors.length) return { errors };
+      const entity: Entity = {
+        ...old,
+        ...("name" in c.changes ? { name: name! } : {}),
+        ...("roundingAccountId" in c.changes ? { roundingAccountId: roundingAccountId! } : {}),
+        ...("realizedFxAccountId" in c.changes ? { realizedFxAccountId } : {}),
+      };
+      return {
+        changes: [{ kind: "entitySettings", entityId: old.id, name: entity.name, roundingAccountId: entity.roundingAccountId, realizedFxAccountId: entity.realizedFxAccountId }],
+        targetType: "entity", targetId: old.id, oldValue: pick(old, keys), newValue: pick(entity, keys),
+      };
     }
 
     case "layer.create": {
@@ -669,17 +699,6 @@ function rank(s: PeriodStatus): number {
 }
 
 /**
- * A decimal fraction from 0 to 1, such as "0.0625": digits only, no
- * whitespace, and at most RATE_MAX_SCALE decimals once trailing zeros go, the
- * same limit as exchange rates.
- */
-function isFraction(text: string): boolean {
-  if (!/^\d+(\.\d+)?$/.test(text)) return false;
-  const d = parseDecimal(normalizeDecimal(text));
-  return d.scale <= RATE_MAX_SCALE && d.digits <= pow10(d.scale);
-}
-
-/**
  * Tax-code components with their rates and recoverable shares in normalized
  * text ("0.06250" becomes "0.0625"), so every store holds the same strings
  * (LED-9). The commands store them this way, and a store applies it again
@@ -724,6 +743,43 @@ function checkComponents(s: LedgerSetup, kind: TaxCode["kind"], components: read
     }
   }
   return errors;
+}
+
+/** What entity.update may change. */
+const ENTITY_CHANGES = ["name", "roundingAccountId", "realizedFxAccountId"] as const;
+
+/**
+ * An account the engine posts an entity's own lines to: its conversion
+ * rounding, or its realized currency differences (LED-9). Those lines carry
+ * the entity's currency and no dimensions, so the account must take exactly
+ * that, or every posting that needs it is refused for a reason that names
+ * something else: an income or expense account that holds money, open to the
+ * entity, not a parent, not retired or locked, needing no dimension, and in
+ * the entity's currency if it is fixed to one. At setup any retirement or lock
+ * date is refused, since the account must serve every day; at use (`on`, the
+ * posting's date) only one that has taken effect.
+ */
+export function engineAccountProblem(s: LedgerSetup, entity: Pick<Entity, "id" | "functionalCurrency">, a: Account, on?: IsoDate): string | undefined {
+  return a.controlSubledger || a.statistical || (a.type !== "revenue" && a.type !== "expense") ? "must be an income or expense account that holds money"
+    : s.accountHasChildren(a.id) ? "can't be a parent account"
+    : a.entityIds && !a.entityIds.includes(entity.id) ? "must be open to this entity"
+    : a.activeTo !== undefined && (on === undefined || on > a.activeTo) ? "can't be an account that is retired or set to retire"
+    : a.lockedFrom !== undefined && (on === undefined || on >= a.lockedFrom) ? "can't be a locked account"
+    : Object.values(a.dimensionRules).includes("required") ? "can't require a dimension: the engine's line carries none"
+    : a.fixedCurrency !== undefined && a.fixedCurrency !== entity.functionalCurrency ? `must take ${entity.functionalCurrency}, the entity's currency`
+    : undefined;
+}
+
+function checkEngineAccount(
+  s: LedgerSetup, entity: Pick<Entity, "id" | "functionalCurrency">, accountId: Id | undefined, field: "roundingAccountId" | "realizedFxAccountId",
+  fail: (code: CommandError["code"], message: string, field?: string) => void,
+): void {
+  if (accountId === undefined) return;
+  const what = field === "roundingAccountId" ? "rounding" : "realized currency gain and loss";
+  const a = s.account(accountId);
+  if (!a) return fail("ACCOUNT_UNKNOWN", `The ${what} account doesn't exist`, field);
+  const problem = engineAccountProblem(s, entity, a);
+  if (problem) fail("ACCOUNT_INVALID", `The ${what} account ${problem}`, field);
 }
 
 function pick<T extends object>(o: T, keys: string[]): Partial<T> {

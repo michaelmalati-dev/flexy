@@ -73,7 +73,7 @@ export async function newOrg(pool: SqlPool): Promise<Org> {
   const ids: Record<string, string> = {
     org: orgId, michael: created.ownerId, base: created.baseLayerId,
     controller: id(), bot: id(), cal: id(), us: id(), uk: id(),
-    cash: id(), eurBank: id(), receivables: id(), supplies: id(), software: id(), rent: id(), rounding: id(), locked: id(),
+    cash: id(), eurBank: id(), receivables: id(), supplies: id(), software: id(), rent: id(), rounding: id(), fx: id(), locked: id(),
     dept: id(), sales: id(), ops: id(),
   };
   let n = 0;
@@ -100,9 +100,10 @@ export async function newOrg(pool: SqlPool): Promise<Org> {
   await run(account(ids.software!, "6300", "Software", "expense"));
   await run(account(ids.rent!, "6100", "Rent", "expense", { dimensionRules: { [ids.dept!]: "required" } }));
   await run(account(ids.rounding!, "7999", "Currency rounding", "expense"));
+  await run(account(ids.fx!, "7900", "Realized currency gains and losses", "expense"));
   await run(account(ids.locked!, "8100", "Locked", "expense", { lockedFrom: "2026-12-01" }));
-  await run({ type: "entity.create", entity: { id: ids.us!, code: "US", name: "US Co", kind: "legal", functionalCurrency: "USD", calendarId: ids.cal!, roundingAccountId: ids.rounding! } });
-  await run({ type: "entity.create", entity: { id: ids.uk!, code: "UK", name: "UK Ltd", kind: "legal", functionalCurrency: "GBP", calendarId: ids.cal!, roundingAccountId: ids.rounding! } });
+  await run({ type: "entity.create", entity: { id: ids.us!, code: "US", name: "US Co", kind: "legal", functionalCurrency: "USD", calendarId: ids.cal!, roundingAccountId: ids.rounding!, realizedFxAccountId: ids.fx! } });
+  await run({ type: "entity.create", entity: { id: ids.uk!, code: "UK", name: "UK Ltd", kind: "legal", functionalCurrency: "GBP", calendarId: ids.cal!, roundingAccountId: ids.rounding!, realizedFxAccountId: ids.fx! } });
 
   const setup = await store.setup();
   const period = (n: number) => setup.periods(ids.cal!).find((p) => p.fiscalYear === 2026 && p.number === n)!.id;

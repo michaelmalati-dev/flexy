@@ -1,5 +1,6 @@
 import { ZERO_HASH } from "./canonical";
 import { normalizeTaxComponents } from "./commands";
+import { BALANCE_MAX, BALANCE_MIN, withinAmountCap } from "./money";
 import type {
   Account, AuditEntry, Book, DocumentState, ItemBalance, OpenItem, Settlement, TaxCode, TaxEntry, TaxReturn, BookLayer, Currency, Dimension, DimensionValue, Entity, FiscalCalendar, FiscalPeriod, Id, IsoDate,
   Item, Organization, Party, PeriodStatus, PostedJournal, PostingRecord, Principal, Proposal, Rate, ReopenRequest, SetupChange,
@@ -264,6 +265,17 @@ export class InMemoryLedgerStore implements LedgerStore {
   itemOpening(id: Id): bigint { return this.itemOpenings.get(id) ?? 0n; }
   settlement(id: Id): Settlement | undefined { return this.settlementMap.get(id); }
   isReleased(id: Id): boolean { return this.releasedSet.has(id); }
+  settlementsOwning(journalId: Id): readonly Settlement[] {
+    return this.allSettlements().filter((x) => x.differenceJournalId === journalId || x.taxJournalId === journalId);
+  }
+  openingJournal(itemId: Id): PostedJournal | undefined {
+    return this.allJournals().find((j) => j.lines.some((l) => l.subledgerRecordId === itemId));
+  }
+  documentAccounts(itemId: Id): readonly Id[] {
+    const documentId = this.openItemMap.get(itemId)?.documentId;
+    const journalIds = documentId ? this.docStates.get(documentId)?.journalIds ?? [] : [];
+    return [...new Set(journalIds.flatMap((id) => this.journal(id)?.lines.map((l) => l.accountId) ?? []))];
+  }
   allSettlements(): readonly Settlement[] { return this.settlementOrder.map((id) => this.settlementMap.get(id)!); }
   allOpenItems(): readonly OpenItem[] { return [...this.openItemMap.values()]; }
   text(digest: string): { salt: string; body: string } | undefined { return this.texts.get(digest); }
@@ -327,10 +339,15 @@ export class InMemoryLedgerStore implements LedgerStore {
       settlements: new Set(plan.settlementIds ?? []),
       taxEntries: new Set(plan.taxEntryIds ?? []),
       taxReturns: new Set(plan.taxReturnIds ?? []),
+      depositItems: new Set(plan.depositItemIds ?? []),
     };
     const need = (ok: boolean, what: string): void => {
       if (store.strict && !ok) throw new Error(`Not in the commit plan: ${what}`);
     };
+    // The items named by the journals that opened the plan's deposit items, which the Postgres store loads with them.
+    let named: Set<Id> | undefined;
+    const openingNamed = (): Set<Id> => (named ??= new Set([...listed.depositItems].flatMap((id) =>
+      store.openingJournal(id)?.lines.flatMap((l) => (l.subledgerRecordId ? [l.subledgerRecordId] : [])) ?? [])));
     const tx: CommitTx = Object.assign(Object.create(this) as InMemoryLedgerStore, {
       findPosting(keyScope: string, key: string) {
         need(listed.keys.has(`${keyScope}\u0000${key}`), `request key ${key}`);
@@ -340,8 +357,15 @@ export class InMemoryLedgerStore implements LedgerStore {
         need(listed.entities.has(entityId), `entity chain ${entityId}`);
         return staged.heads.get(entityId) ?? store.chainHead(entityId);
       },
+      settlementsOwning(journalId: Id) {
+        // As the Postgres store reads it: for the journals the commit reverses, and the journals those reverse in turn.
+        need(listed.journals.has(journalId) || [...listed.journals].some((j) => store.journal(j)?.reversesJournalId === journalId), `journal ${journalId}`);
+        return store.settlementsOwning(journalId);
+      },
       isReversed(id: Id) {
-        need(listed.journals.has(id) || staged.reversed.has(id), `journal ${id}`);
+        // As the Postgres store reads it: the journals the commit reverses, and those its released settlements own.
+        const owned = [...listed.settlements].some((s) => [store.settlement(s)?.differenceJournalId, store.settlement(s)?.taxJournalId].includes(id));
+        need(listed.journals.has(id) || staged.reversed.has(id) || owned, `journal ${id}`);
         return staged.reversed.has(id) || store.isReversed(id);
       },
       journal(id: Id) {
@@ -365,6 +389,9 @@ export class InMemoryLedgerStore implements LedgerStore {
         const head = this.chainHead(j.entityId);
         if (j.sequenceNo !== head.sequenceNo + 1 || j.prevHash !== head.hash) {
           throw new Error("Chain violation: journal does not extend the entity's chain");
+        }
+        if (j.lines.some((l) => ![l.txAmount, l.functionalAmount, l.reportingAmount, l.quantity ?? 0n].every(withinAmountCap))) {
+          throw new Error("Amount out of range: a line is above the amount cap");
         }
         if (j.reversesJournalId) {
           if (this.isReversed(j.reversesJournalId)) throw new Error("Unique violation: journal already reversed");
@@ -482,7 +509,7 @@ export class InMemoryLedgerStore implements LedgerStore {
       },
       openItem(id: Id) {
         const own = staged.openItems.get(id);
-        need(own !== undefined || listed.openItems.has(id), `open item ${id}`);
+        need(own !== undefined || listed.openItems.has(id) || openingNamed().has(id), `open item ${id}`);
         return own ?? store.openItemMap.get(id);
       },
       addOpenItem(item: OpenItem) {
@@ -495,8 +522,16 @@ export class InMemoryLedgerStore implements LedgerStore {
         return { ...(staged.totals.get(id) ?? store.itemBalance(id)) };
       },
       itemOpening(id: Id) {
-        need(listed.openItems.has(id), `open item ${id}`);
+        need(listed.openItems.has(id) || openingNamed().has(id), `open item ${id}`);
         return staged.openings.get(id) ?? store.itemOpening(id);
+      },
+      documentAccounts(itemId: Id) {
+        need(listed.depositItems.has(itemId), `deposit item ${itemId}`);
+        return store.documentAccounts(itemId);
+      },
+      openingJournal(itemId: Id) {
+        need(listed.depositItems.has(itemId), `deposit item ${itemId}`);
+        return store.openingJournal(itemId);
       },
       settlement(id: Id) {
         const own = staged.settlements.find((x) => x.id === id);
@@ -518,6 +553,29 @@ export class InMemoryLedgerStore implements LedgerStore {
     });
 
     const result = work(tx);
+
+    // The balance cache's totals must fit 64-bit columns, as in Postgres,
+    // where the commit would fail on overflow (LED-14). Postgres adds each
+    // row's sum of this commit's lines to the stored total as one bigint, so
+    // that sum must fit as well as the new total: a net quantity can come
+    // back in range when the sum alone doesn't. Checked before anything is
+    // applied, so a refused commit writes nothing.
+    const own = new Map<string, BalanceRow>();
+    const after = new Map<string, BalanceRow>();
+    for (const j of staged.journals) {
+      for (const l of j.lines) {
+        const key = cacheKey(j, l);
+        const stored = after.has(key) ? undefined : this.cache.get(key);
+        if (stored) after.set(key, stored);
+        addToCache(own, j, l);
+        addToCache(after, j, l);
+      }
+    }
+    for (const r of [...own.values(), ...after.values()]) {
+      if ([r.txDebit, r.txCredit, r.functionalDebit, r.functionalCredit, r.reportingDebit, r.reportingCredit, r.quantity].some((v) => v > BALANCE_MAX || v < BALANCE_MIN)) {
+        throw new Error("Balance out of range: a balance total would be past what a 64-bit column holds");
+      }
+    }
 
     // Apply atomically.
     for (const [k, v] of staged.postings) this.postings.set(k, v);
@@ -569,6 +627,13 @@ export class InMemoryLedgerStore implements LedgerStore {
       case "calendar": this.addCalendar(c.calendar); break;
       case "period": this.addPeriods([c.period]); break;
       case "entity": this.addEntity(c.entity); break;
+      case "entitySettings": {
+        // An update never creates an entity.
+        const e = this.entityMap.get(c.entityId);
+        if (!e) throw new Error(`Entity ${c.entityId} doesn't exist`);
+        this.addEntity({ ...e, name: c.name, roundingAccountId: c.roundingAccountId, realizedFxAccountId: c.realizedFxAccountId });
+        break;
+      }
       case "layer": this.addLayer(c.layer); break;
       case "book": this.addBook(c.book); break;
       case "principal": this.addPrincipal(c.principal); break;
@@ -578,9 +643,13 @@ export class InMemoryLedgerStore implements LedgerStore {
   }
 }
 
+function cacheKey(j: PostedJournal, l: PostedJournal["lines"][number]): string {
+  return [j.entityId, j.layerId, l.accountId, l.dimensionSetId, l.txCurrency, l.unit ?? "", j.periodId].join("|");
+}
+
 function addToCache(cache: Map<string, BalanceRow>, j: PostedJournal, l: PostedJournal["lines"][number]): void {
   const unit = l.unit ?? "";
-  const key = [j.entityId, j.layerId, l.accountId, l.dimensionSetId, l.txCurrency, unit, j.periodId].join("|");
+  const key = cacheKey(j, l);
   const row = cache.get(key) ?? {
     entityId: j.entityId, layerId: j.layerId, accountId: l.accountId, dimensionSetId: l.dimensionSetId,
     txCurrency: l.txCurrency, unit, periodId: j.periodId,

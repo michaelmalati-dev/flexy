@@ -38,9 +38,19 @@ describe("the request hash is canonical over defaults (#28 L1)", () => {
       post("k", [simple(10000n, { layerId: BASE })]),
       post("k", [journal([line(A.supplies, 10000n, { currency: "USD" }), line(A.cash, -10000n)])]),
       post("k", [journal([line(A.supplies, 10000n, { taxCode: "OUT_OF_SCOPE" }), line(A.cash, -10000n)])]),
+      post("k", [simple()], { otherModules: [] }),
       { ...post("k", [simple()]), mode: "propose", token: "t" },
     ];
     for (const v of variants) expect(requestHashOf(v, s)).toBe(base);
+  });
+
+  it("an empty otherModules is none: a retry that leaves it out replays (review of #85)", async () => {
+    const { store, engine } = setup();
+    expect((await engine.submit(post("k", [simple()], { otherModules: [] }))).status).toBe("posted");
+    expect(await engine.submit(post("k", [simple()]))).toMatchObject({ status: "posted", replay: true });
+    expect(store.allJournals()).toHaveLength(1);
+    // A module named is another request.
+    expect(codes(await engine.submit(post("k", [simple()], { otherModules: ["payables"] })))).toEqual(["IDEMPOTENCY_CONFLICT"]);
   });
 
   it("a stated rate hashes the same however it is spelled", async () => {
@@ -69,6 +79,7 @@ describe("the request hash is canonical over defaults (#28 L1)", () => {
     const different: PostingRequest[] = [
       post("k", [simple()], { keyScope: "natural" }),
       post("k", [simple()], { module: "ap" }),
+      post("k", [simple()], { otherModules: ["payables"] }),
       post("k", [simple(10000n, { layerId: TAXADJ })]),
       post("k", [journal([line(A.supplies, 10000n, { currency: "EUR" }), line(A.cash, -10000n)])]),
       post("k", [journal([line(A.supplies, 10000n, { taxCode: "EXEMPT" }), line(A.cash, -10000n)])]),

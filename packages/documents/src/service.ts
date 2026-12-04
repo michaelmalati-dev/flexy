@@ -3,7 +3,7 @@
 // its value came from. Approval, posting and open items arrive in slice 2.
 
 import {
-  hashOf, parseDecimal, pow10, reversalDraft, roundDiv, uuidv7,
+  AMOUNT_MAX, hashOf, parseDecimal, pow10, reversalDraft, roundDiv, uuidv7, withinAmountCap,
   type DraftLine, type Id, type LedgerError, type LedgerSetup, type OpenItem, type Party, type PartyRole,
   type PostingEngine, type PostingResult, type TaxEntry, type TaxEntryDraft,
 } from "@flexy/ledger";
@@ -29,8 +29,6 @@ export function asDraft(e: TaxEntry): TaxEntryDraft {
 
 export interface DocumentServiceOptions {
   now?: () => string;
-  /** Where currency differences post when a correction applies settlements again. */
-  realizedFxAccountId?: Id | undefined;
 }
 
 export class DocumentService {
@@ -98,7 +96,7 @@ export class DocumentService {
   }
 
   private async prepareCorrection(req: SaveDraftRequest) {
-    return prepareCorrection(this.store, req, this.now(), this.options.realizedFxAccountId);
+    return prepareCorrection(this.store, req, this.now());
   }
 
   /** Creates a draft, or saves a new version of one. */
@@ -532,6 +530,9 @@ export function build(s: LedgerSetup, req: SaveDraftRequest, prior?: PriorVersio
   const currency = h.currency ?? role?.currency ?? entity?.functionalCurrency ?? "";
   const scale = s.currency(currency)?.minorScale;
   if (scale === undefined) fail({ code: "CURRENCY_UNKNOWN", message: `Unknown currency ${currency}`, field: "currency" });
+  // Every amount a document keeps is capped like the amounts it posts, so a
+  // draft that could never be approved is refused when it is saved (LED-9).
+  const cap = (cur: string) => `${formatMinor(AMOUNT_MAX, s.currency(cur)?.minorScale ?? 2)} ${cur}`;
   const dueDate = h.dueDate ?? (role && isDate(h.documentDate) ? addDays(h.documentDate, role.termsDays) : undefined);
   const header: DocumentHeader = {
     entityId: h.entityId, partyId: h.partyId, documentDate: h.documentDate, dueDate, currency,
@@ -554,8 +555,12 @@ export function build(s: LedgerSetup, req: SaveDraftRequest, prior?: PriorVersio
       if (req.lines.length) fail({ code: "TRANSFER_LINES", message: "A transfer has no lines; give the amount", field: "lines" });
       const toCurrency = to?.fixedCurrency ?? entity?.functionalCurrency;
       if (!h.amount || !isPositiveAmount(h.amount, scale ?? 2)) fail({ code: "AMOUNT_INVALID", message: "Enter how much leaves", field: "amount" });
-      if (toCurrency !== currency && (!h.toAmount || !isPositiveAmount(h.toAmount, s.currency(toCurrency ?? "")?.minorScale ?? 2))) {
+      else if (!withinAmountCap(toMinor(h.amount, scale ?? 2)!)) fail({ code: "AMOUNT_TOO_LARGE", message: `A transfer can't be more than ${cap(currency)}`, field: "amount" });
+      const toScale = s.currency(toCurrency ?? "")?.minorScale ?? 2;
+      if (toCurrency !== currency && (!h.toAmount || !isPositiveAmount(h.toAmount, toScale))) {
         fail({ code: "AMOUNT_INVALID", message: `Enter how much ${toCurrency} arrives`, field: "toAmount" });
+      } else if (h.toAmount && isPositiveAmount(h.toAmount, toScale) && !withinAmountCap(toMinor(h.toAmount, toScale)!)) {
+        fail({ code: "AMOUNT_TOO_LARGE", message: `A transfer can't be more than ${cap(toCurrency ?? currency)}`, field: "toAmount" });
       }
     }
   }
@@ -607,10 +612,14 @@ export function build(s: LedgerSetup, req: SaveDraftRequest, prior?: PriorVersio
     } catch {
       lf("NUMBER_INVALID", "Quantity and unit price are numbers, such as 3 or 125.00", "quantity");
     }
+    if (!withinAmountCap(amount)) lf("AMOUNT_TOO_LARGE", `A line can't come to more than ${cap(currency)}, either way`, "amount");
     return {
       lineNo, itemId: input.itemId, accountId, description, quantity, unitPrice, amount, taxCode, dimensions, sources,
     };
   });
+  if (lines.every((l) => withinAmountCap(l.amount)) && !withinAmountCap(lines.reduce((t, l) => t + l.amount, 0n))) {
+    fail({ code: "AMOUNT_TOO_LARGE", message: `The lines can't come to more than ${cap(currency)} together, either way`, field: "subtotal" });
+  }
 
   return { header, lines, errors };
 }
