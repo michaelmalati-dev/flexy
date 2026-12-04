@@ -214,13 +214,13 @@ if (!DATABASE_URL) {
       expect(await state(o)).toMatchObject({ status: "closed", holder: o.ids.controller, epoch: before.epoch });
       expect((await w.as(o.ids.michael!, take(w, w.clerk))).status).toBe("done");
       expect(await state(o)).toMatchObject({ status: "closed", holder: w.clerk, epoch: before.epoch + 1 });
-      const audit = await o.store.loadAuditEntries();
+      const { entries: audit, heads } = await o.store.loadAuditChains();
       expect(audit.find((a) => a.command === "period.reassignLock")).toMatchObject({
         principalId: o.ids.michael, scopeEntityId: o.ids.us,
         oldValue: { status: "closed", lockHolderId: o.ids.controller },
         newValue: { status: "closed", lockHolderId: w.clerk, reason: "The controller has left" },
       });
-      expect(verifyAuditChains(audit).ok).toBe(true);
+      expect(verifyAuditChains(audit, heads).ok).toBe(true);
     });
 
     it("makes the old holder's request stale; the new holder approves a fresh one", async () => {
@@ -240,7 +240,8 @@ if (!DATABASE_URL) {
       const end = await state(o);
       expect(end.status).toBe("open");
       expect(end.s.reopenRequest(r1)!.state).toBe("waiting");
-      expect(verifyAuditChains(await o.store.loadAuditEntries()).ok).toBe(true);
+      const log = await o.store.loadAuditChains();
+      expect(verifyAuditChains(log.entries, log.heads).ok).toBe(true);
     });
 
     it("refuses while the period isn't closed", async () => {
@@ -315,7 +316,8 @@ if (!DATABASE_URL) {
         }
       }
       expect(outcomes.size).toBeGreaterThan(0);
-      expect(verifyAuditChains(await o.store.loadAuditEntries()).ok).toBe(true);
+      const log = await o.store.loadAuditChains();
+      expect(verifyAuditChains(log.entries, log.heads).ok).toBe(true);
     });
   });
 

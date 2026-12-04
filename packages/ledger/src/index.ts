@@ -10,5 +10,13 @@ export { InMemoryLedgerStore } from "./memory-store";
 export { checkInvariants, postingsWhileReopened, trialBalance, verifyAuditChains, verifyChains } from "./verify";
 export type { ReopenWindow } from "./verify";
 export { CommandEngine, auditHash, engineAccountProblem, normalizeTaxComponents } from "./commands";
+export {
+  BANK_DETAIL_TYPES, CLOSING_RATE_TYPES, MAX_PART_POSITIONS, MONETARY_DETAIL_TYPES, MONETARY_SUBLEDGERS, NON_MONETARY_DETAIL_TYPES, NON_MONETARY_SUBLEDGERS,
+  REVALUATION_JOBS, REVALUATION_ROLES, closingRate, detailKind, isMonetary, mayRevalue, monetaryByKind, nextPeriod, revaluationAccounts, revaluationJournals,
+  revaluationModule, revaluationPartKey, revaluationPositions, unclassified, unclassifiedAccounts,
+} from "./revaluation";
+export type { LeftAlone } from "./revaluation";
+export { RevaluationService } from "./revaluation-service";
+export type { RevaluationRequest, RevaluationResult, RevaluationServiceOptions } from "./revaluation-service";
 export type { CommandEngineOptions } from "./commands";
 export type { BalancingDimension, ChainVerification, LedgerReader, TrialBalanceQuery, TrialBalanceRow } from "./verify";

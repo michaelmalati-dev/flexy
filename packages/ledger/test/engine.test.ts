@@ -365,7 +365,7 @@ describe("hash chain (LED-2, invariant 5)", () => {
     const all = store.allJournals();
     expect(all.filter((j) => j.entityId === US).map((j) => j.sequenceNo)).toEqual([1, 2, 3, 4, 5]);
     expect(all.filter((j) => j.entityId === UK).map((j) => j.sequenceNo)).toEqual([1, 2, 3]);
-    expect(verifyChains(all)).toEqual({ ok: true, journalsChecked: 8, problems: [] });
+    expect(verifyChains(all, store.chainHeads())).toEqual({ ok: true, journalsChecked: 8, problems: [] });
   });
 
   it("detects an amount changed behind the engine's back", async () => {
@@ -373,7 +373,7 @@ describe("hash chain (LED-2, invariant 5)", () => {
     const ids: string[] = [];
     for (let i = 0; i < 3; i++) ids.push(posted(await engine.submit(post(`k${i}`, [simple()]))).journalIds[0]!);
     store.tamperForTest(ids[1]!, (j) => ({ ...j, lines: j.lines.map((l, i) => ({ ...l, functionalAmount: i === 0 ? 1n : -1n })) }));
-    const v = verifyChains(store.allJournals());
+    const v = verifyChains(store.allJournals(), store.chainHeads());
     expect(v.ok).toBe(false);
     expect(v.problems).toEqual([{ entityId: US, sequenceNo: 2, problem: "content does not match its hash" }]);
   });
@@ -388,7 +388,7 @@ describe("hash chain (LED-2, invariant 5)", () => {
       const { hash: _h, ...rest } = edited;
       return { ...edited, hash: journalHash(rest) };
     });
-    const v = verifyChains(store.allJournals());
+    const v = verifyChains(store.allJournals(), store.chainHeads());
     expect(v.problems).toEqual([{ entityId: US, sequenceNo: 3, problem: "does not link to the previous journal" }]);
   });
 
