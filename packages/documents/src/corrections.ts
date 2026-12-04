@@ -80,6 +80,25 @@ export async function prepareCorrection(
     documentId: record.id, version: record.currentVersion + 1, header: built.header, lines: built.lines,
     subtotal: built.lines.reduce((t, l) => t + l.amount, 0n), savedBy: req.principalId, savedAt: at,
   };
+  // A correction keeps the document on its side: an invoice corrected below zero is a credit note.
+  const changesSide = () => {
+    // The remedy is the opposite document in the same direction; expense claims have none.
+    const opposite = record.kind === "credit_note" ? "invoice" : record.kind === "invoice" ? "credit_note" : undefined;
+    const remedy = opposite ? DOCUMENT_TYPES[opposite][record.direction]?.label : undefined;
+    const label = DOCUMENT_TYPES[record.kind][record.direction]?.label.toLowerCase() ?? "document";
+    return refused({
+      code: "TOTAL_CHANGES_SIDE",
+      message: remedy
+        ? `A correction can't take this ${label}'s total past zero; issue a ${remedy.toLowerCase()} for the difference instead`
+        : `A correction can't take this ${label}'s total past zero; void it and enter the right document instead`,
+      field: "lines",
+    });
+  };
+  // A quote or purchase order posts nothing, but its total keeps the side approval holds it to (DOC-3, DOC-10, #97).
+  if (record.kind === "quote" || record.kind === "order") {
+    const plan = postingPlan(s, record, next);
+    if ("errors" in plan && plan.errors.length > 0 && plan.errors.every((e) => e.code === "TOTAL_WRONG_SIGN")) return changesSide();
+  }
   let kind = classify(old, next);
   const nothingPosts = kind === "words" || record.kind === "quote" || record.kind === "order";
   // A new due date re-ages the item: it reaches the open item in the same commit as the version.
@@ -105,24 +124,14 @@ export async function prepareCorrection(
     };
   }
 
-  // A correction keeps the document on its side: an invoice corrected below zero is a credit note.
-  const changesSide = () => {
-    // The remedy is the opposite document in the same direction; expense claims have none.
-    const opposite = record.kind === "credit_note" ? "invoice" : record.kind === "invoice" ? "credit_note" : undefined;
-    const remedy = opposite ? DOCUMENT_TYPES[opposite][record.direction]?.label : undefined;
-    const label = DOCUMENT_TYPES[record.kind][record.direction]?.label.toLowerCase() ?? "document";
-    return refused({
-      code: "TOTAL_CHANGES_SIDE",
-      message: remedy
-        ? `A correction can't take this ${label}'s total past zero; issue a ${remedy.toLowerCase()} for the difference instead`
-        : `A correction can't take this ${label}'s total past zero; void it and enter the right document instead`,
-      field: "lines",
-    });
-  };
   const plan = postingPlan(s, record, next);
   // The approved version was on the right side, so a new total on the wrong side has crossed zero.
   if ("errors" in plan && plan.errors.length > 0 && plan.errors.every((e) => e.code === "TOTAL_WRONG_SIGN")) return changesSide();
-  if ("errors" in plan) return { result: { status: "refused", errors: plan.errors } };
+  // Lines that come to nothing are refused as at approval, but told what the correction did (#97).
+  const label = DOCUMENT_TYPES[record.kind][record.direction]?.label.toLowerCase() ?? "document";
+  const toZero = (e: DocumentError): DocumentError => (e.code === "DOCUMENT_EMPTY" && next.lines.length > 0
+    ? { code: "DOCUMENT_EMPTY", message: `The corrected total comes to zero; to cancel this ${label}, void it instead`, field: "lines" } : e);
+  if ("errors" in plan) return { result: { status: "refused", errors: plan.errors.map(toZero) } };
   // The total is what the control account takes, tax included: a change of tax code or tax mode can
   // move it with the subtotal unchanged, and then settlements must give way as for any amount change.
   const newControl = plan.lines.filter((l) => l.subledgerRecordId).reduce((t, l) => t + l.amount, 0n);
@@ -179,9 +188,10 @@ export async function prepareCorrection(
   const reapply: { st: Settlement; amount: bigint }[] = [];
   if (kind === "party") {
     toRelease = active;
-  } else if (kind === "date" || ((kind === "amount" || kind === "coding") && priorEntries.some((e) => e.notYetDue))
+  } else if (kind === "date" || ((kind === "amount" || kind === "coding") && [...priorEntries, ...plan.taxEntries].some((e) => e.notYetDue))
     || (oldItem.currency !== entity.functionalCurrency && (kind === "amount" || (kind === "coding" && controlFunctional !== oldFunctional)))) {
-    // A date change re-applies at the new rate; with tax due on payment, any change re-applies so the tax moves follow the new document.
+    // A date change re-applies at the new rate; with tax due on payment, before or after (as when a registration was made
+    // again on the other basis), any change re-applies so the tax moves follow the new document (LED-15).
     // A foreign amount change re-applies too: each currency difference was a share of the old amount's value, and
     // kept as it was it could leave rounding on an item the new amount closes (#64, CLS-11). So does a foreign
     // coding change whose replacement converts to another value, as when a rate was added for an earlier day.

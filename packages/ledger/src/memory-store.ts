@@ -259,6 +259,7 @@ export class InMemoryLedgerStore implements LedgerStore {
   async loadProposal(id: Id) { return this.proposal(id); }
   async loadJournal(id: Id) { return this.journal(id); }
   async loadIsReversed(journalId: Id) { return this.isReversed(journalId); }
+  async loadTaxEntriesFor(documentId: Id) { return this.taxEntryList.filter((e) => e.documentId === documentId); }
   async loadCommand(keyScope: string, key: string) { return this.findCommand(keyScope, key); }
   async loadRevaluationRuns(job: RevaluationJob, entityId: Id, periodId: Id) { return structuredClone(this.runsOf({ job, entityId, periodId })); }
   async loadRevaluationRun(id: Id) { const r = this.runs.find((x) => x.id === id); return r && structuredClone(r); }

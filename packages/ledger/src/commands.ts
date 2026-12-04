@@ -319,8 +319,10 @@ function decide(s: LedgerSetup, c: SetupCommand, actorId: Id, today: IsoDate): D
       const lockHolderId = c.status === "closed" ? (c.lockHolderId ?? actorId) : undefined;
       // A holder that is given but empty is refused too: a closed period always has a holder.
       const named = lockHolderId !== undefined ? s.principal(lockHolderId) : undefined;
-      if (lockHolderId !== undefined && named?.kind !== "person") {
-        fail("PRINCIPAL_UNKNOWN", "The lock holder must be a person", "lockHolderId");
+      if (lockHolderId !== undefined && !named) {
+        fail("PRINCIPAL_UNKNOWN", "No one with that ID can hold the lock: the lock holder must be a person", "lockHolderId");
+      } else if (named && named.kind !== "person") {
+        fail("LOCK_HOLDER_NOT_PERSON", LOCK_HOLDER_NOT_PERSON, "lockHolderId");
       } else if (named && !CAN_HOLD_LOCK.some((role) => named.roles.includes(role))) {
         // A holder who can't reopen or decide requests would lock the period for good.
         fail("NOT_AUTHORIZED", "The lock holder needs the close_periods role, to reopen the period or decide requests", "lockHolderId");
@@ -394,15 +396,17 @@ function decide(s: LedgerSetup, c: SetupCommand, actorId: Id, today: IsoDate): D
       if (!period || period.calendarId !== entity.calendarId) {
         return { errors: [{ code: "PERIOD_NOT_FOUND", message: "That period isn't on this entity's calendar", field: "periodId" }] };
       }
-      if (typeof c.reason !== "string" || !c.reason.trim()) fail("REASON_REQUIRED", "Say why the lock is being reassigned; the reason is kept in the audit log", "reason");
+      if (typeof c.reason !== "string" || !hasVisibleText(c.reason)) fail("REASON_REQUIRED", "Say why the lock is being reassigned; the reason is kept in the audit log", "reason");
       // Only the holder changes. A period that isn't closed has no lock to move.
       if (s.periodStatus(c.entityId, c.periodId, c.module, layerId) !== "closed") {
         fail("PERIOD_NOT_CLOSED", "Only a closed period has a lock to reassign", "periodId");
       }
       const holder = s.periodLockHolder(c.entityId, c.periodId, c.module, layerId);
       const named = s.principal(c.lockHolderId);
-      if (named?.kind !== "person") {
-        fail("PRINCIPAL_UNKNOWN", "The lock holder must be a person", "lockHolderId");
+      if (!named) {
+        fail("PRINCIPAL_UNKNOWN", "No one with that ID can hold the lock: the lock holder must be a person", "lockHolderId");
+      } else if (named.kind !== "person") {
+        fail("LOCK_HOLDER_NOT_PERSON", LOCK_HOLDER_NOT_PERSON, "lockHolderId");
       } else if (!CAN_HOLD_LOCK.some((role) => named.roles.includes(role))) {
         fail("NOT_AUTHORIZED", "The lock holder needs the close_periods or admin role, to reopen the period or decide requests", "lockHolderId");
       } else if (named.id === holder) {
@@ -859,7 +863,9 @@ function decide(s: LedgerSetup, c: SetupCommand, actorId: Id, today: IsoDate): D
         if (REGISTRATION_CHANGEABLE.includes(k)) continue;
         fail("TAX_REGISTRATION_INVALID", k === "dueOn"
           ? "A registration's basis is fixed: end it, and register again from the day tax falls due the other way"
-          : `A registration's ${k} is fixed; only its number, dates, filing frequency and not-yet-due account change`, k);
+          // Tax already waiting is moved out of the account it waits in, and revaluation leaves alone the accounts registrations name (LED-9).
+          : k === "notYetDueAccountId" ? "A registration's not-yet-due account is fixed: tax waiting in it is moved out of it when paid. End it, and register again with another account"
+          : `A registration's ${k} is fixed; only its number, dates and filing frequency change`, k);
       }
       if (!keys.length) fail("TAX_REGISTRATION_INVALID", "Name what to change", "changes");
       if ("filingFrequency" in changes && !FILING_FREQUENCIES.includes(changes.filingFrequency as FilingFrequency)) {
@@ -867,7 +873,7 @@ function decide(s: LedgerSetup, c: SetupCommand, actorId: Id, today: IsoDate): D
       }
       if (errors.length) return { errors };
       const next: Record<string, unknown> = { ...old, version: old.version + 1 };
-      // Left undefined or null, a number, an end date or a not-yet-due account is removed.
+      // Left undefined or null, a number or an end date is removed.
       for (const k of keys) next[k] = changes[k] ?? undefined;
       const registration = compact(next as unknown as TaxRegistration);
       const problems = registrationProblems(s, registration);
@@ -953,7 +959,7 @@ const TAX_LEVELS: readonly TaxAuthorityLevel[] = ["country", "state", "county", 
 const FILING_FREQUENCIES: readonly FilingFrequency[] = ["monthly", "quarterly", "semiannual", "annual"];
 /** What taxAuthority.update and taxRegistration.update may change. */
 const AUTHORITY_CHANGEABLE = ["name", "level", "parent", "currency"];
-const REGISTRATION_CHANGEABLE = ["number", "validFrom", "validTo", "filingFrequency", "notYetDueAccountId"];
+const REGISTRATION_CHANGEABLE = ["number", "validFrom", "validTo", "filingFrequency"];
 
 /**
  * What a registration must be, made or changed (LED-15): whole dates, an end
@@ -1165,6 +1171,18 @@ function isIsoDate(d: unknown): d is IsoDate {
 
 /** Who can be named a period's lock holder: they must be able to reopen it (CLS-2). */
 const CAN_HOLD_LOCK: readonly string[] = ["close_periods", "admin"];
+
+/** An app, API client, rule, system job or AI agent exists, but only a person can hold a period's lock (CLS-2, #98). */
+const LOCK_HOLDER_NOT_PERSON = "Only a person can hold a period's lock, not an app, API client, rule, system job or AI agent";
+
+/**
+ * Whether text has a character that shows: not only white space, control and
+ * format characters, or others that are drawn as nothing, such as a zero-width
+ * space or a Hangul filler (#98).
+ */
+function hasVisibleText(text: string): boolean {
+  return text.replace(/[\s\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}]/gu, "") !== "";
+}
 
 const RANK: Record<PeriodStatus, number> = { not_yet_open: 0, open: 1, soft_closed: 2, closed: 3 };
 function rank(s: PeriodStatus): number {

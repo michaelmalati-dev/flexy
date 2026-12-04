@@ -15,7 +15,7 @@
 //                        reports the base to that authority as exempt (DOC-22)
 
 import {
-  convert, exemptionFor, parseDecimal, pow10, ratio, registrationFor, roundDiv,
+  convert, exemptionFor, parseDecimal, pow10, ratio, registrationFor, registrationGap, roundDiv,
   type DraftLine, type Id, type IsoDate, type LedgerSetup, type PostedJournal, type TaxCode, type TaxComponent, type TaxEntry, type TaxEntryDraft, type TaxExemption,
 } from "@flexy/ledger";
 import type { DocumentError, DocumentVersion } from "./model";
@@ -104,15 +104,18 @@ export function taxLines(
     // A code charges only an authority the entity is registered with on the tax date, unless it is
     // self-assessed; and the registration says whether its tax falls due on the invoice or on payment.
     // Due on payment, the tax waits in the component's own not-yet-due account, or the registration's (LED-15).
+    // Purchase tax nobody recovers joins the cost and goes on no return: it needs no registration.
     const waitsIn = new Map<Id, Id>();
     if (tc.kind === "taxable") {
       let registered = true;
       for (const c of tc.components) {
+        if (direction === "purchase" && scaled(c.recoverable ?? "1") === 0n) continue;
         const at = { line: v.lines[idx[0]!]!.lineNo, field: "taxCode" };
         const reg = registrationFor(s, v.header.entityId, c.authority, date);
         if (!reg) {
           registered = false;
-          errors.push({ code: "TAX_NOT_REGISTERED", message: `${s.entity(v.header.entityId)?.name ?? "The entity"} isn't registered with ${s.taxAuthority(c.authority)?.name ?? c.authority} on ${date}, so ${tc.name} can't charge its tax`, ...at });
+          const gap = registrationGap(s, v.header.entityId, c.authority, date);
+          errors.push({ code: "TAX_NOT_REGISTERED", message: `${s.entity(v.header.entityId)?.name ?? "The entity"} isn't registered with ${s.taxAuthority(c.authority)?.name ?? c.authority} on ${date}, so ${tc.name} can't charge its tax${gap ? `; ${gap}` : ""}`, ...at });
         } else if (reg.dueOn === "payment") {
           const account = c.notYetDueAccountId ?? reg.notYetDueAccountId;
           if (account === undefined) {

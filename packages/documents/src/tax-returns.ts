@@ -18,7 +18,7 @@
 // amount due is less by it, and settling that return settles both.
 
 import {
-  authoritiesFiledBy, hashOf, inTaxEntryScope, withdrawn,
+  authoritiesFiledBy, hashOf, heldRegistration, inTaxEntryScope, withdrawn,
   type DraftLine, type Id, type IsoDate, type LedgerSetup, type OpenItem, type PostingEngine, type PostingResult, type TaxEntry, type TaxReturn,
 } from "@flexy/ledger";
 import type { DocumentError } from "./model";
@@ -54,12 +54,18 @@ export interface ReturnScope {
   to: IsoDate;
 }
 
-/** One of a registration's return periods, and whether a return filed it. */
+/**
+ * One of a registration's return periods, and whether returns filed it: open
+ * until filed returns of its entity for the registration's authority cover
+ * each of its days, whatever way they were prepared. A prepared return isn't
+ * kept, so "prepared" isn't a state here: prepare() runs its checks each time.
+ */
 export interface ReturnPeriod {
   from: IsoDate;
   to: IsoDate;
   status: "open" | TaxReturn["status"];
-  returnId?: Id | undefined;
+  /** The filed returns for the registration's authority that cover any of its days, earliest first. */
+  returnIds?: readonly Id[] | undefined;
 }
 
 export interface ReturnLine {
@@ -286,9 +292,9 @@ export class TaxReturnService {
    * A registration's return periods through the one holding `through` (LED-16;
    * documents design, "Return periods"): calendar months, quarters, half years
    * or years by its filing frequency, the first from the day it starts and the
-   * last to the day it ends. Each is open, or filed or paid by the return of its
-   * scope. A return can still be prepared for any period the registration
-   * covers; this is the calendar a screen offers.
+   * last to the day it ends. Each is open, or filed or paid by the returns
+   * that cover it (ReturnPeriod). A return can still be prepared for any
+   * period the registration covers; this is the calendar a screen offers.
    */
   async periods(registrationId: Id, through: IsoDate): Promise<ReturnPeriod[] | { status: "refused"; errors: DocumentError[] }> {
     const s = await this.store.setup();
@@ -296,14 +302,20 @@ export class TaxReturnService {
     if (!reg) return refused("TAX_RETURN_INVALID", "No such registration", "registrationId");
     const months = reg.filingFrequency === undefined ? undefined : PERIOD_MONTHS[reg.filingFrequency];
     if (months === undefined) return refused("TAX_RETURN_INVALID", "Record how often this registration files first", "registrationId");
-    const filed = new Map((await this.store.taxReturnsForEntity(reg.entityId)).map((r) => [r.id, r]));
+    // Every filed return of the entity for the registration's authority counts, whatever way it was prepared.
+    const filed = (await this.store.taxReturnsForEntity(reg.entityId)).filter((r) => r.authorities.includes(reg.authority))
+      .sort((a, b) => (a.from < b.from ? -1 : a.from > b.from ? 1 : a.to < b.to ? -1 : a.to > b.to ? 1 : 0));
     const last = reg.validTo !== undefined && reg.validTo < through ? reg.validTo : through;
     const out: ReturnPeriod[] = [];
     for (let from = reg.validFrom; from <= last && !withdrawn(reg);) {
       const end = periodEnd(from, months);
       const to = reg.validTo !== undefined && reg.validTo < end ? reg.validTo : end;
-      const r = filed.get(returnIdOf({ entityId: reg.entityId, authorities: authoritiesFiledBy(s, reg, from, to), from, to }));
-      out.push(r ? { from, to, status: r.status, returnId: r.id } : { from, to, status: "open" });
+      const overlapping = filed.filter((r) => r.from <= to && r.to >= from);
+      // Filed when the returns that overlap it leave none of its days out; paid when each of them is.
+      let day = from;
+      for (const r of overlapping) if (r.from <= day && r.to >= day) day = nextDay(r.to);
+      const status = day <= to ? "open" : overlapping.every((r) => r.status === "paid") ? "paid" : "filed";
+      out.push({ from, to, status, ...(overlapping.length ? { returnIds: overlapping.map((r) => r.id) } : {}) });
       from = nextDay(to);
     }
     return out;
@@ -568,6 +580,7 @@ function scopeOf(s: LedgerSetup, req: PrepareRequest): ReturnScope | DocumentErr
     if (!reg) return invalid("No such registration", "registrationId");
     if (withdrawn(reg)) return invalid("That registration was withdrawn: it was never in force", "registrationId");
     if (req.from < reg.validFrom) return invalid(`The registration starts on ${reg.validFrom}; its returns start on or after that day`, "from");
+    if (reg.validTo !== undefined && req.to > reg.validTo) return invalid(`The registration ended on ${reg.validTo}; its returns end on or before that day`, "to");
     const authorities = authoritiesFiledBy(s, reg, req.from, req.to);
     if (req.entityId !== undefined && req.entityId !== reg.entityId) return invalid("That registration belongs to another entity", "entityId");
     if (req.authorities !== undefined && !sameAuthorities([...new Set(req.authorities)], authorities)) {
@@ -577,6 +590,9 @@ function scopeOf(s: LedgerSetup, req: PrepareRequest): ReturnScope | DocumentErr
   }
   if (req.entityId === undefined) return invalid("Name the registration this return is for", "registrationId");
   if (!req.authorities?.length) return invalid("Name the authorities this return covers", "authorities");
+  // Named this way while screens move to registrations: only for authorities the entity holds or held a registration covering.
+  const unheld = req.authorities.filter((a) => !heldRegistration(s, req.entityId!, a));
+  if (unheld.length) return invalid(`${s.entity(req.entityId)?.name ?? "The entity"} holds no registration covering ${unheld.join(", ")}`, "authorities");
   return { entityId: req.entityId, authorities: [...new Set(req.authorities)], from: req.from, to: req.to };
 }
 

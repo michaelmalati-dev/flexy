@@ -684,6 +684,8 @@ if (!DATABASE_URL) {
     it("reports a zero-rated sale once to each authority on Postgres when a combined return and a single one are filed at the same moment (#63)", async () => {
       const o = await newOrg(db.pool);
       await withParties(o);
+      // A return names only authorities the entity holds a registration covering (LED-16).
+      await taxSetup(o);
       const run = async (key: string, command: SetupCommand) => {
         const r = await o.commands.execute({ key, principalId: o.ids.michael!, command });
         if (r.status !== "done") throw new Error(JSON.stringify(r));

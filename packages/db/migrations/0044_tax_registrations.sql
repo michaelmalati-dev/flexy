@@ -10,28 +10,35 @@
 --    number, the days it is in force, how often it files, and whether its tax
 --    falls due on the invoice or on payment (and, on payment, the account the
 --    tax waits in until it is paid). One registration of an entity with an
---    authority is in force on any day, and its entity, authority and basis
---    never change (trigger). One that ends the day before it starts was
+--    authority is in force on any day, and its entity, authority, basis and
+--    not-yet-due account never change (trigger): tax already waiting is moved
+--    out of that account when paid. One that ends the day before it starts was
 --    withdrawn: it was never in force. A registration is never removed.
 -- 3. tax_return.registration_id: the registration a return was filed for, of
 --    the return's own entity. It never changes.
 --
 -- The application now refuses a code that charges an authority the entity
--- isn't registered with on the tax date, unless it is self-assessed, and
--- takes due on payment from the registration, not the component.
+-- isn't registered with on the tax date, on a sale or as purchase tax it
+-- recovers, and takes due on payment from the registration, not the
+-- component.
 --
 -- Existing setups keep working, and nothing posted changes:
 --   - every authority a component or a tax entry names becomes a row, named
 --     by its code, with no level, parent or currency yet. With no currency,
 --     its tax stays in each registered entity's own currency, as all tax was;
---   - every entity is registered with every authority its organization's
---     taxable codes name, and with each one it has sales or purchase tax
---     entries for, from the first day of its calendar, with no end, number or
---     filing frequency recorded;
+--   - each entity is registered with each authority it posted tax entries
+--     for that need a registration now (sales, and purchase tax it
+--     recovered), from the first day of its calendar, with no end, number or
+--     filing frequency recorded: those tell a carried-over registration apart.
+--     Its documents still correct, void and settle. An authority it never
+--     charged needs a registration made first;
 --   - such a registration has tax due on payment when every taxable component
 --     naming its authority said so (each had its own not-yet-due account, and
 --     the registration takes the first by ID), and on the invoice otherwise.
---     A component's own flag is no longer read; its not-yet-due account is.
+--     Where its components disagreed, a notice names the organization, the
+--     authority and the codes that said payment, to register again if that
+--     was the basis meant. A component's own flag is no longer read; its
+--     not-yet-due account is.
 -- Returns filed before this name no registration and keep their IDs.
 
 begin;
@@ -78,9 +85,9 @@ create index tax_registration_entity_authority on tax_registration (org_id, enti
 create function tax_registration_guard() returns trigger language plpgsql
   set search_path = pg_catalog, public, pg_temp as $$
 begin
-  if tg_op = 'UPDATE' and (new.id, new.org_id, new.entity_id, new.authority, new.due_on)
-       is distinct from (old.id, old.org_id, old.entity_id, old.authority, old.due_on) then
-    raise exception 'TAX_REGISTRATION_INVALID: a registration''s entity, authority and basis never change; end it and register again';
+  if tg_op = 'UPDATE' and (new.id, new.org_id, new.entity_id, new.authority, new.due_on, new.not_yet_due_account_id)
+       is distinct from (old.id, old.org_id, old.entity_id, old.authority, old.due_on, old.not_yet_due_account_id) then
+    raise exception 'TAX_REGISTRATION_INVALID: a registration''s entity, authority, basis and not-yet-due account never change; end it and register again';
   end if;
   -- Two registrations of one entity with one authority are written one at a time, so neither misses the other.
   perform pg_advisory_xact_lock(hashtextextended('flexy:tax_registration:' || new.entity_id::text || ':' || new.authority, 0));
@@ -138,7 +145,7 @@ create trigger tax_return_registration_guard before update on tax_return
 
 grant select, insert on tax_authority, tax_registration to flexy_app;
 grant update (name, level, parent_code, currency, version) on tax_authority to flexy_app;
-grant update (number, valid_from, valid_to, filing_frequency, not_yet_due_account_id, version) on tax_registration to flexy_app;
+grant update (number, valid_from, valid_to, filing_frequency, version) on tax_registration to flexy_app;
 
 do $$
 declare t text;
@@ -162,30 +169,46 @@ select distinct named.org_id, named.code, named.code
         select x.org_id, x.authority from tax_entry x where x.authority is not null) named
  where named.code is not null and btrim(named.code) <> '';
 
--- Registrations for what could post before, each on the basis its components said.
-with components as (
-  select t.org_id, c.value ->> 'authority' as authority, c.value ->> 'dueOn' as due_on, c.value ->> 'notYetDueAccountId' as pending
-    from tax_code t cross join lateral jsonb_array_elements(case when jsonb_typeof(t.components) = 'array' then t.components else '[]'::jsonb end) c
-   where t.kind = 'taxable'
-),
-basis as (
+-- Each taxable component's authority, flag and not-yet-due account, as the codes say now.
+create temporary table carried_components on commit drop as
+select t.org_id, t.code, c.value ->> 'authority' as authority, c.value ->> 'dueOn' as due_on, c.value ->> 'notYetDueAccountId' as pending
+  from public.tax_code t cross join lateral jsonb_array_elements(case when jsonb_typeof(t.components) = 'array' then t.components else '[]'::jsonb end) c
+ where t.kind = 'taxable' and c.value ->> 'authority' is not null and btrim(c.value ->> 'authority') <> '';
+
+-- Registrations for what posted before, each on the basis its components said.
+with basis as (
   select org_id, authority, bool_and(due_on is not distinct from 'payment' and pending is not null) as on_payment, min(pending) as pending
-    from components
-   where authority is not null and btrim(authority) <> ''
+    from carried_components
    group by org_id, authority
 ),
 pairs as (
-  select e.org_id, e.id as entity_id, b.authority from entity e join basis b on b.org_id = e.org_id
-  union
-  select x.org_id, x.entity_id, x.authority from tax_entry x
-   where x.authority is not null and btrim(x.authority) <> '' and x.direction in ('sales', 'purchase')
+  select distinct x.org_id, x.entity_id, x.authority from public.tax_entry x
+   where x.authority is not null and btrim(x.authority) <> '' and (x.direction = 'sales' or (x.direction = 'purchase' and x.tax <> 0))
 )
 insert into tax_registration (id, org_id, entity_id, authority, valid_from, due_on, not_yet_due_account_id)
 select gen_random_uuid(), p.org_id, p.entity_id, p.authority,
-       coalesce((select min(fp.start_date) from fiscal_period fp join entity e on e.fiscal_calendar_id = fp.calendar_id where e.id = p.entity_id),
+       coalesce((select min(fp.start_date) from public.fiscal_period fp join public.entity e on e.fiscal_calendar_id = fp.calendar_id where e.id = p.entity_id),
                 date '1900-01-01'),
        case when b.on_payment then 'payment' else 'invoice' end,
        case when b.on_payment then b.pending::uuid end
   from pairs p left join basis b on b.org_id = p.org_id and b.authority = p.authority;
+
+-- Where an authority's components disagreed, it was carried over on the invoice basis: say so, with the codes that said payment.
+do $$
+declare r record;
+begin
+  for r in
+    select c.org_id, c.authority, string_agg(distinct c.code, ', ' order by c.code) filter (where c.due_on is not distinct from 'payment') as codes
+      from carried_components c
+     where exists (select 1 from public.tax_registration g where g.org_id = c.org_id and g.authority = c.authority)
+     group by c.org_id, c.authority
+    having bool_or(c.due_on is not distinct from 'payment') and not bool_and(c.due_on is not distinct from 'payment' and c.pending is not null)
+     order by c.org_id, c.authority
+  loop
+    raise notice '0044: organization %: % is carried over with its tax due on the invoice, though % said on payment; register it again on payment if that is right',
+      r.org_id, r.authority, r.codes;
+  end loop;
+end;
+$$;
 
 commit;

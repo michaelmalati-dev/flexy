@@ -69,6 +69,10 @@ export class PgLedgerStore implements LedgerStore {
     return this.withClient(async (c) => (await reversedAmong(c, this.orgId, [journalId])).has(journalId));
   }
 
+  async loadTaxEntriesFor(documentId: Id): Promise<TaxEntry[]> {
+    return this.withClient((c) => loadTaxEntries(c, this.orgId, "and document_id = $2", [documentId]));
+  }
+
   async loadCommand(keyScope: string, key: string): Promise<AuditEntry | undefined> {
     return this.withClient(async (c) => (await loadAudit(c, this.orgId, "and key_scope = $2 and request_key = $3", [keyScope, key]))[0]);
   }
@@ -1303,12 +1307,12 @@ async function applySetup(c: SqlClient, orgId: Id, change: SetupChange): Promise
     }
     case "taxRegistration": {
       const r = change.registration;
-      // Its entity, authority and basis never change, so an update sets only the rest.
+      // Its entity, authority, basis and not-yet-due account never change, so an update sets only the rest.
       await own(c, "tax registration", `insert into tax_registration (id, org_id, entity_id, authority, number, valid_from, valid_to, filing_frequency, due_on,
                                                 not_yet_due_account_id, version)
          values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
          on conflict (id) do update set number = excluded.number, valid_from = excluded.valid_from, valid_to = excluded.valid_to,
-           filing_frequency = excluded.filing_frequency, not_yet_due_account_id = excluded.not_yet_due_account_id, version = excluded.version
+           filing_frequency = excluded.filing_frequency, version = excluded.version
          where tax_registration.org_id = excluded.org_id`,
         [r.id, orgId, r.entityId, r.authority, r.number ?? null, r.validFrom, r.validTo ?? null, r.filingFrequency ?? null, r.dueOn,
          r.notYetDueAccountId ?? null, r.version]);

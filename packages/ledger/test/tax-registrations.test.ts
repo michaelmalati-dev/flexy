@@ -6,7 +6,7 @@
 
 import { describe, expect, it } from "vitest";
 import {
-  CommandEngine, authoritiesFiledBy, registrationFor, reversalDraft, verifyAuditChains,
+  CommandEngine, PostingEngine, authoritiesFiledBy, registrationFor, reversalDraft, verifyAuditChains,
   type CommandResult, type PostingResult, type SetupCommand, type TaxEntryDraft, type TaxRegistration,
 } from "../src";
 import { A, BOT, CLERK, MICHAEL, UK, US, journal, line, post, setup } from "./fixtures";
@@ -164,6 +164,11 @@ describe("tax registrations are dated setup: one in force per entity and authori
     // The withdrawn one can't come back over it.
     expect(codes(await update({ validTo: null }))).toEqual(["TAX_REGISTRATION_OVERLAP"]);
     expect(registrationFor(w.store, US, "TX", "2025-07-01")?.id).toBe("reg-us-tx-cash");
+    // Nor does the account its tax waits in: tax already waiting moves out of that account when paid, and revaluation
+    // leaves alone only accounts a registration names, so another account is another registration (review of #125, B3).
+    const moved = await w.run({ type: "taxRegistration.update", registrationId: "reg-us-tx-cash", changes: { notYetDueAccountId: TAX } });
+    expect(moved.status === "refused" && moved.errors.map((e) => [e.code, e.field])).toEqual([["TAX_REGISTRATION_INVALID", "notYetDueAccountId"]]);
+    expect(w.store.taxRegistration("reg-us-tx-cash")!.notYetDueAccountId).toBe(PENDING);
   });
 });
 
@@ -249,5 +254,62 @@ describe("the engine refuses tax for an authority the entity holds no registrati
         currency: "USD", base: 16000n, tax: 1000n, taxDate: "2026-12-03", journal: 0, lineNo: 2, reverses: ["tax-tx"] }],
     }));
     expect(codes(undo)).toEqual(["posted"]);
+  });
+
+  it("lets through tax a document's stored entries left waiting as it moves, and nothing else (review of #125, B2)", async () => {
+    const w = world();
+    await taxed(w);
+    await w.must(registration());
+    const austin = { entityId: US, taxCode: "TX8", componentId: "austin", authority: "AUSTIN", direction: "sales", kind: "taxable", rate: "0.0625", currency: "USD", journal: 0 } as const;
+    const charge = (key: string) => post(key, [journal([line(A.cash, 1000n), line(PENDING, -1000n, { taxCode: "TX8" })])], {
+      taxEntries: [{ ...austin, id: `tax-${key}`, documentId: "doc-1", base: -16000n, tax: -1000n, taxDate: "2026-12-03", notYetDue: true, lineNo: 2 }] });
+    expect(codes(await w.engine.submit(charge("charge")))).toEqual(["posted"]);
+    // Austin moves out from under Texas: the entity holds no registration covering it now.
+    await w.must({ type: "taxAuthority.update", code: "AUSTIN", changes: { parent: undefined } });
+    // A payment's move: out of not-yet-due, and due.
+    const move = (key: string, documentId: string) => post(key, [journal([line(PENDING, 1000n, { taxCode: "TX8" }), line(TAX, -1000n, { taxCode: "TX8" })], { effectiveDate: "2026-12-10" })], {
+      taxEntries: [
+        { ...austin, id: `tax-${key}-pending`, documentId, base: 16000n, tax: 1000n, taxDate: "2026-12-10", notYetDue: true, lineNo: 1 },
+        { ...austin, id: `tax-${key}-due`, documentId, base: -16000n, tax: -1000n, taxDate: "2026-12-10", lineNo: 2, baseGroup: `due:${documentId}:TX8:${key}` },
+      ] });
+    expect(codes(await w.engine.submit(move("other", "doc-2")))).toEqual(["TAX_NOT_REGISTERED", "TAX_NOT_REGISTERED"]);
+    expect(codes(await w.engine.submit(move("paid", "doc-1")))).toEqual(["posted"]);
+    // Nothing waits now: another move, or a new charge on the document, is refused.
+    expect(codes(await w.engine.submit(move("again", "doc-1")))).toEqual(["TAX_NOT_REGISTERED", "TAX_NOT_REGISTERED"]);
+    expect(codes(await w.engine.submit(charge("recharge")))).toEqual(["TAX_NOT_REGISTERED"]);
+  });
+
+  it("needs no registration for purchase tax nobody recovers (review of #125)", async () => {
+    const w = world();
+    await taxed(w);
+    // Hotel tax on a trip: all of it joins the cost, none is on the tax account.
+    const cost = await w.engine.submit(post("hotel", [journal([line(A.supplies, 1060n), line(A.cash, -1060n)])], {
+      taxEntries: [{ id: "tax-hotel", entityId: US, taxCode: "TX8", componentId: "austin", authority: "AUSTIN", direction: "purchase", kind: "taxable", rate: "0.06",
+        currency: "USD", base: 1000n, tax: 0n, nonRecoverable: 60n, taxDate: "2026-12-03" }] }));
+    expect(codes(cost)).toEqual(["posted"]);
+    expect(codes(await w.engine.submit(sale("recovered", { direction: "purchase", base: 16000n, tax: 1000n })))).toEqual(["TAX_NOT_REGISTERED"]);
+  });
+
+  it("checks again under the commit's locks that the registration a charge relied on still stands (review of #125)", async () => {
+    const w = world();
+    await taxed(w);
+    await w.must(registration());
+    // Between validation and commit, the registration is cut short to the day before the sale.
+    let cut = false;
+    const gated = new Proxy(w.store, { get: (t, p) => {
+      if (p !== "commit") { const v = Reflect.get(t, p); return typeof v === "function" ? v.bind(t) : v; }
+      return async (plan: never, work: never) => {
+        if (!cut) { cut = true; await w.must({ type: "taxRegistration.update", registrationId: "reg-us-tx", changes: { validTo: "2026-12-02" } }); }
+        return t.commit(plan, work);
+      };
+    } });
+    const raced = await new PostingEngine(gated).submit(sale("raced"));
+    expect(raced.status === "refused" && raced.errors.map((e) => [e.code, e.message])).toEqual([
+      ["SNAPSHOT_STALE", "Setup changed while posting (the registration covering AUSTIN for US Co on 2026-12-03); validate again"],
+    ]);
+    expect(w.store.allTaxEntries()).toEqual([]);
+    // In force again, and unchanged while it commits, it posts.
+    await w.must({ type: "taxRegistration.update", registrationId: "reg-us-tx", changes: { validTo: null } });
+    expect(codes(await new PostingEngine(gated).submit(sale("calm")))).toEqual(["posted"]);
   });
 });
