@@ -260,13 +260,14 @@ if (!DATABASE_URL) {
           c.release();
         }
       };
-      // A copy of that journal with lines of `amount` a side, written straight to the tables.
+      // A copy of that journal with lines of `amount` a side, written straight to the tables as
+      // the next in its entity's chain (0022 checks that).
       const copy = (amount: bigint) => {
         const id = randomUUID();
         return run(`begin;
           insert into journal select (jsonb_populate_record(j, jsonb_build_object(
-              'id', '${id}'::uuid, 'sequence_no', ${1000 + Math.floor(Math.random() * 1e6)}, 'hash', md5('${id}') || md5('${id}')))).*
-            from journal j where j.id = '${small.journalIds[0]}';
+              'id', '${id}'::uuid, 'sequence_no', c.last_sequence_no + 1, 'prev_hash', c.last_hash, 'hash', md5('${id}') || md5('${id}')))).*
+            from journal j join entity_chain c on c.entity_id = j.entity_id where j.id = '${small.journalIds[0]}';
           insert into journal_line select (jsonb_populate_record(l, jsonb_build_object(
               'id', gen_random_uuid(), 'journal_id', '${id}'::uuid, 'tx_amount', sign(l.tx_amount) * ${amount},
               'functional_amount', sign(l.functional_amount) * ${amount}, 'reporting_amount', sign(l.reporting_amount) * ${amount}))).*
