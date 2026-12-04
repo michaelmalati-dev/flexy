@@ -254,6 +254,9 @@ export class InMemoryLedgerStore implements LedgerStore {
   settlementsOwning(journalId: Id): readonly Settlement[] {
     return this.allSettlements().filter((x) => x.differenceJournalId === journalId || x.taxJournalId === journalId);
   }
+  openingJournal(itemId: Id): PostedJournal | undefined {
+    return this.allJournals().find((j) => j.lines.some((l) => l.subledgerRecordId === itemId));
+  }
   documentAccounts(itemId: Id): readonly Id[] {
     const documentId = this.openItemMap.get(itemId)?.documentId;
     const journalIds = documentId ? this.docStates.get(documentId)?.journalIds ?? [] : [];
@@ -480,6 +483,13 @@ export class InMemoryLedgerStore implements LedgerStore {
       case "calendar": this.addCalendar(c.calendar); break;
       case "period": this.addPeriods([c.period]); break;
       case "entity": this.addEntity(c.entity); break;
+      case "entitySettings": {
+        // An update never creates an entity.
+        const e = this.entityMap.get(c.entityId);
+        if (!e) throw new Error(`Entity ${c.entityId} doesn't exist`);
+        this.addEntity({ ...e, name: c.name, roundingAccountId: c.roundingAccountId, realizedFxAccountId: c.realizedFxAccountId });
+        break;
+      }
       case "layer": this.addLayer(c.layer); break;
       case "book": this.addBook(c.book); break;
       case "principal": this.addPrincipal(c.principal); break;

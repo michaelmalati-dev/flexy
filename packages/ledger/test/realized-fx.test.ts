@@ -3,7 +3,7 @@
 
 import { describe, expect, it } from "vitest";
 import { CommandEngine, type CommandResult, type OpenItem, type PostingResult, type SetupCommand, type SettlementDraft } from "../src";
-import { A, CLERK, MICHAEL, UK, journal, line, post, setup } from "./fixtures";
+import { A, CLERK, MICHAEL, UK, US, journal, line, post, setup } from "./fixtures";
 
 function codes(r: CommandResult | PostingResult): string[] {
   return r.status === "refused" ? r.errors.map((e) => e.code) : [];
@@ -74,5 +74,61 @@ describe("the entity's realized currency gain and loss account (#62, LED-9)", ()
     // These items have no document, so only the entity's account will do.
     expect(codes(await w.engine.submit(settle("dep-sales", A.sales, "deposit")))).toEqual(["SETTLEMENT_DIFFERENCE_INVALID"]);
     expect((await w.engine.submit(settle("dep-fx", A.realizedFx, "deposit"))).status).toBe("posted");
+  });
+});
+
+describe("entity.update changes only an entity's name and engine accounts (review of #83)", () => {
+  it("refuses any other field with a code, and never creates an entity", async () => {
+    const w = world();
+    const before = w.store.entity(US)!;
+    const count = w.store.entities().length;
+    const r = await w.cmd({ type: "entity.update", entityId: US, changes: { functionalCurrency: "EUR", kind: "elimination" } as never });
+    expect([codes(r), r.status === "refused" && r.errors[0]!.message]).toEqual([["ENTITY_FIELD_FIXED"], expect.stringContaining("functionalCurrency, kind")]);
+    expect(codes(await w.cmd({ type: "entity.update", entityId: US, changes: { id: "entity-new", code: "XX", name: "New" } as never }))).toEqual(["ENTITY_FIELD_FIXED"]);
+    expect([w.store.entity(US), w.store.entities().length, w.store.entity("entity-new")]).toEqual([before, count, undefined]);
+    // The same journal still posts in dollars, and a manual journal still can't touch receivables.
+    expect(codes(await w.engine.submit(post("ctl", [journal([line(A.receivables, 5000n), line(A.cash, -5000n)])])))).toContain("CONTROL_ACCOUNT");
+  });
+
+  it("refuses an empty change and an empty name, and changes the name", async () => {
+    const w = world();
+    expect(codes(await w.cmd({ type: "entity.update", entityId: US, changes: {} }))).toEqual(["ENTITY_INVALID"]);
+    expect(codes(await w.cmd({ type: "entity.update", entityId: US, changes: { name: "  " } }))).toEqual(["ENTITY_INVALID"]);
+    expect((await w.cmd({ type: "entity.update", entityId: US, changes: { name: "US Inc" } })).status).toBe("done");
+    expect(w.store.entity(US)!.name).toBe("US Inc");
+  });
+
+  it("changes the rounding account, which then takes the engine's rounding line", async () => {
+    const w = world();
+    expect(codes(await w.cmd({ type: "entity.update", entityId: UK, changes: { roundingAccountId: undefined } as never }))).toEqual(["ACCOUNT_UNKNOWN"]);
+    expect(codes(await w.cmd({ type: "entity.update", entityId: UK, changes: { roundingAccountId: A.cash } }))).toEqual(["ACCOUNT_INVALID"]);
+    expect((await w.cmd({ type: "entity.update", entityId: UK, changes: { roundingAccountId: A.realizedFx } })).status).toBe("done");
+    expect(w.store.entity(UK)).toMatchObject({ roundingAccountId: A.realizedFx, realizedFxAccountId: A.realizedFx });
+    // At 0.8350, EUR 0.02 is GBP 0.02 on each of two lines, but EUR 0.04 is GBP 0.03: a penny of rounding.
+    const r = await w.engine.submit(post("round", [journal([
+      line(A.eurBank, 2n, { currency: "EUR" }), line(A.eurBank, 2n, { currency: "EUR" }), line(A.sales, -4n, { currency: "EUR" }),
+    ], { entityId: UK })], { principalId: CLERK }));
+    if (r.status !== "posted") throw new Error(JSON.stringify(codes(r)));
+    expect(w.store.journal(r.journalIds[0]!)!.lines.filter((l) => l.engineLine === "rounding").map((l) => l.accountId)).toEqual([A.realizedFx]);
+  });
+});
+
+describe("setup refuses an engine account its line can't post to (review of #83)", () => {
+  it("for the realized currency account and the rounding account alike", async () => {
+    const w = world();
+    const make = async (id: string, extra: object) => expect((await w.cmd({ type: "account.create", account: { id, code: id.slice(-4), name: id, type: "expense", statistical: false, activeFrom: "2020-01-01", dimensionRules: {}, ...extra } })).status).toBe("done");
+    await make("acct-stat", { statistical: true });
+    await make("acct-euro", { fixedCurrency: "EUR" });
+    await make("acct-pound", { fixedCurrency: "GBP" });
+    const refused = [A.expenses, A.usOnly, A.retired, A.locked, A.rent, "acct-stat", "acct-euro", A.receivables, A.cash];
+    for (const field of ["realizedFxAccountId", "roundingAccountId"] as const) {
+      for (const id of refused) expect([field, id, codes(await w.cmd({ type: "entity.update", entityId: UK, changes: { [field]: id } }))]).toEqual([field, id, ["ACCOUNT_INVALID"]]);
+      expect((await w.cmd({ type: "entity.update", entityId: UK, changes: { [field]: "acct-pound" } })).status).toBe("done");
+    }
+    // entity.create checks both the same way.
+    const entity = { id: "entity-fr", code: "FR", name: "FR SARL", kind: "legal" as const, functionalCurrency: "EUR", calendarId: "cal", roundingAccountId: A.rounding };
+    expect(codes(await w.cmd({ type: "entity.create", entity: { ...entity, roundingAccountId: "acct-pound" } }))).toEqual(["ACCOUNT_INVALID"]);
+    expect(codes(await w.cmd({ type: "entity.create", entity: { ...entity, realizedFxAccountId: A.expenses } }))).toEqual(["ACCOUNT_INVALID"]);
+    expect((await w.cmd({ type: "entity.create", entity: { ...entity, realizedFxAccountId: "acct-euro" } })).status).toBe("done");
   });
 });

@@ -258,7 +258,7 @@ export class PostingEngine {
         ...settlements.flatMap((x) => [x.debitItemId, x.creditItemId]),
       ])].sort(),
       settlementIds: settlements.flatMap((x) => (x.releasesSettlementId ? [x.releasesSettlementId] : [])),
-      documentAccountItemIds: [...new Set(settlements.flatMap((x) => (x.type === "deposit" && x.differenceJournal !== undefined ? [x.debitItemId, x.creditItemId] : [])))].sort(),
+      depositItemIds: [...new Set(settlements.flatMap((x) => (x.type === "deposit" && x.differenceJournal !== undefined ? [x.debitItemId, x.creditItemId] : [])))].sort(),
       taxEntryIds: request.taxReturn?.action === "file" ? [...request.taxReturn.taxReturn.entryIds, ...(request.taxReturn.taxReturn.reportedEntryIds ?? [])] : [],
       taxReturnIds: request.taxReturn ? [request.taxReturn.action === "file" ? request.taxReturn.taxReturn.id : request.taxReturn.returnId] : [],
     };
@@ -301,7 +301,7 @@ export class PostingEngine {
         recheck.push(...checkOwnedJournalReversals(tx, snapshot, settlements));
         recheck.push(...checkSettlements(tx, snapshot, settlements, opened));
         recheck.push(...checkSettlementValues(tx, snapshot, settlements, opened));
-        recheck.push(...checkDifferenceAccounts(tx, snapshot, settlements));
+        recheck.push(...checkDifferenceAccounts(tx, snapshot, settlements, opened, ev));
         recheck.push(...checkItemsPastZero(tx, snapshot, settlements, opened));
         recheck.push(...checkTaxEntries(snapshot, request.taxEntries ?? []));
         const tr = request.taxReturn;
@@ -1157,12 +1157,16 @@ function checkSettlementValues(
  * Under the locks: where a settlement's currency difference posts is set up,
  * not chosen by the caller (LED-9). It posts to the entity's realized
  * currency gain and loss account; an entity without one can't settle at a
- * difference. A deposit application may instead adjust one of the target
- * document's own income or expense accounts: a deposit paid before the
- * document keeps its own rate, and the gap belongs to the document's income
- * (decision 5).
+ * difference. One exception, earned from the ledger and not from the
+ * settlement's type: a deposit or advance paid on or before the document
+ * keeps its own rate, and the gap adjusts one of the document's own income or
+ * expense accounts instead (decision 5). A deposit paid after the document is
+ * a currency difference like any payment's.
  */
-function checkDifferenceAccounts(tx: CommitTx, snapshot: Snapshot, settlements: readonly SettlementDraft[]): LedgerError[] {
+function checkDifferenceAccounts(
+  tx: CommitTx, snapshot: Snapshot, settlements: readonly SettlementDraft[], opened: ReadonlyMap<Id, OpenItem>,
+  documentEvent: PostingRequest["documentEvent"],
+): LedgerError[] {
   const errors: LedgerError[] = [];
   settlements.forEach((st, i) => {
     if (st.releasesSettlementId || st.differenceJournal === undefined) return;
@@ -1170,31 +1174,55 @@ function checkDifferenceAccounts(tx: CommitTx, snapshot: Snapshot, settlements: 
     const itemLine = own.find((l) => l.subledgerRecordId !== undefined);
     const gain = own.find((l) => l.subledgerRecordId === undefined);
     if (!itemLine || !gain) return; // not a settlement journal's shape: refused in validation
+    const bad = (code: ErrorCode, message: string) => errors.push({ code, message, field: `settlements.${i}` });
+    const targetId = itemLine.subledgerRecordId!;
+    const target = opened.get(targetId) ?? tx.openItem(targetId);
+    const deposit = st.type === "deposit" ? depositBehind(tx, snapshot, opened, targetId === st.debitItemId ? st.creditItemId : st.debitItemId) : undefined;
+    if (target && deposit && deposit.openedOn <= target.openedOn) {
+      // The document's accounts as this commit leaves them: a correction's replacement, or what is posted.
+      const accounts = documentEvent && target.documentId === documentEvent.documentId
+        ? (documentEvent.documentJournals ?? snapshot.journals.map((_, k) => k)).flatMap((k) => snapshot.journals[k]?.lines.map((l) => l.accountId) ?? [])
+        : tx.documentAccounts(targetId);
+      // Validation already holds the gain line to an income or expense account.
+      if (!accounts.includes(gain.accountId)) {
+        bad("SETTLEMENT_DIFFERENCE_INVALID", "A deposit paid before the document keeps its own rate: the gap posts to one of the document's own income or expense accounts");
+      }
+      return;
+    }
     const fx = tx.entity(st.entityId)?.realizedFxAccountId;
     if (gain.accountId === fx) return;
-    if (st.type === "deposit") {
-      const onDocument = tx.documentAccounts(itemLine.subledgerRecordId!).some((id) => {
-        const a = tx.account(id);
-        return id === gain.accountId && a !== undefined && !a.controlSubledger && (a.type === "revenue" || a.type === "expense");
-      });
-      if (onDocument) return;
-      errors.push({
-        code: "SETTLEMENT_DIFFERENCE_INVALID", field: `settlements.${i}`,
-        message: "A deposit's rate difference posts to one of the document's own income or expense accounts, or to the entity's realized currency gain and loss account",
-      });
-    } else if (fx === undefined) {
-      errors.push({
-        code: "REALIZED_FX_ACCOUNT_MISSING", field: `settlements.${i}`,
-        message: "This settlement has a currency difference, and the entity has no realized currency gain and loss account; set one on the entity",
-      });
+    if (fx === undefined) {
+      bad("REALIZED_FX_ACCOUNT_MISSING", "This settlement has a currency difference, and the entity has no realized currency gain and loss account; set one on the entity");
     } else {
-      errors.push({
-        code: "SETTLEMENT_DIFFERENCE_INVALID", field: `settlements.${i}`,
-        message: "A currency difference posts to the entity's realized currency gain and loss account",
-      });
+      bad("SETTLEMENT_DIFFERENCE_INVALID", "A currency difference posts to the entity's realized currency gain and loss account");
     }
   });
   return errors;
+}
+
+/**
+ * The deposit or advance behind a settlement's source item, if it is one. A
+ * deposit application opens the item with a journal that also closes part of
+ * an earlier item of the same party, in the same currency, on another control
+ * account: the deposit's own. Anything else, such as a receipt straight from
+ * the bank or in transit, or a netting that opens both its items, has no
+ * deposit behind it.
+ */
+function depositBehind(tx: CommitTx, snapshot: Snapshot, opened: ReadonlyMap<Id, OpenItem>, sourceId: Id): OpenItem | undefined {
+  const source = opened.get(sourceId) ?? tx.openItem(sourceId);
+  if (!source) return undefined;
+  const lines: readonly { subledgerRecordId?: Id | undefined; txAmount: bigint }[] | undefined = opened.has(sourceId)
+    ? snapshot.journals.find((j) => j.lines.some((l) => l.subledgerRecordId === sourceId))?.lines
+    : tx.openingJournal(sourceId)?.lines;
+  for (const l of lines ?? []) {
+    const id = l.subledgerRecordId;
+    if (!id || id === sourceId || opened.has(id) || l.txAmount === 0n) continue;
+    const d = tx.openItem(id);
+    const side = tx.itemOpening(id);
+    if (d && d.controlAccountId !== source.controlAccountId && d.partyId === source.partyId && d.entityId === source.entityId
+      && d.currency === source.currency && side !== 0n && (l.txAmount > 0n) !== (side > 0n)) return d;
+  }
+  return undefined;
 }
 
 function factsOf(request: PostingRequest): RequestFacts {

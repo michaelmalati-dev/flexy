@@ -4,7 +4,7 @@
 
 import { randomUUID } from "node:crypto";
 import { afterAll, describe, expect, it } from "vitest";
-import type { PostingResult, SettlementType } from "@flexy/ledger";
+import { checkInvariants, type PostingResult, type SettlementType } from "@flexy/ledger";
 import { DocumentService, PaymentService } from "@flexy/documents";
 import { PgDocumentStore } from "../src";
 import { DATABASE_URL, newOrg, scratchDatabase, type Org } from "./support";
@@ -57,6 +57,23 @@ if (!DATABASE_URL) {
       expect(r.status).toBe("done");
       expect((await o.store.setup()).entity(o.ids.uk!)).toEqual({ ...before, name: "UK Limited", realizedFxAccountId: o.ids.supplies });
       expect((await o.store.setup()).entity(o.ids.us!)!.realizedFxAccountId).toBe(o.ids.fx);
+      // The rounding account is written too.
+      const round = await o.commands.execute({ key: "round", principalId: o.ids.michael!, command: { type: "entity.update", entityId: o.ids.uk!, changes: { roundingAccountId: o.ids.software! } } });
+      expect(round.status).toBe("done");
+      expect((await o.store.setup()).entity(o.ids.uk!)!.roundingAccountId).toBe(o.ids.software);
+    });
+
+    it("changes nothing else and creates nothing: other fields are refused with a code (review of #83)", async () => {
+      const o = await newOrg(db.pool);
+      const row = async () => (await db.pool.query("select code, name, kind, functional_currency, fiscal_calendar_id from entity where org_id = $1 order by code", [o.orgId])).rows;
+      const before = await row();
+      const fixed = await o.commands.execute({ key: "fixed", principalId: o.ids.michael!, command: { type: "entity.update", entityId: o.ids.us!, changes: { functionalCurrency: "EUR", kind: "elimination" } as never } });
+      expect(codes(fixed)).toEqual(["ENTITY_FIELD_FIXED"]);
+      const twin = await o.commands.execute({ key: "twin", principalId: o.ids.michael!, command: { type: "entity.update", entityId: o.ids.us!, changes: { id: randomUUID(), code: "XX", name: "New" } as never } });
+      expect(codes(twin)).toEqual(["ENTITY_FIELD_FIXED"]);
+      expect(await row()).toEqual(before);
+      const { rows } = await db.pool.query("select count(*)::int as n from audit_log where org_id = $1 and command = 'entity.update'", [o.orgId]);
+      expect(rows[0]!.n).toBe(0);
     });
 
     it("reads an entity from before the migration as having none, and refuses its currency differences with a code", async () => {
@@ -75,7 +92,7 @@ if (!DATABASE_URL) {
       expect(codes(await settle(o, "cleared", party, undefined, o.ids.fx!))).toEqual(["REALIZED_FX_ACCOUNT_MISSING"]);
     });
 
-    it("refuses a currency difference on any other account; a deposit may use the document's own income account", async () => {
+    it("refuses a currency difference on any other account, also when the settlement only says it is a deposit", async () => {
       const o = await newOrg(db.pool);
       const party = await customer(o);
       expect(codes(await settle(o, "supplies", party, undefined, o.ids.supplies!))).toEqual(["SETTLEMENT_DIFFERENCE_INVALID"]);
@@ -89,7 +106,58 @@ if (!DATABASE_URL) {
       const item = (await docs.openItemsFor(inv.documentId))[0]!.item.id;
       expect(codes(await settle(o, "dep-supplies", party, item, o.ids.supplies!, "deposit"))).toEqual(["SETTLEMENT_DIFFERENCE_INVALID"]);
       expect(codes(await settle(o, "cash-income", party, item, o.ids.software!, "cash"))).toEqual(["SETTLEMENT_DIFFERENCE_INVALID"]);
-      expect((await settle(o, "dep-income", party, item, o.ids.software!, "deposit")).status).toBe("posted");
+      // A receipt from the bank is no deposit, whatever the settlement calls itself (review of #83).
+      expect(codes(await settle(o, "dep-income", party, item, o.ids.software!, "deposit"))).toEqual(["SETTLEMENT_DIFFERENCE_INVALID"]);
+      expect((await settle(o, "dep-fx", party, item, o.ids.fx!, "deposit")).status).toBe("posted");
+    });
+
+    it("a deposit paid first adjusts the invoice's income, and keeps doing so when a correction applies it again", async () => {
+      const o = await newOrg(db.pool);
+      const party = await customer(o);
+      const deposits = randomUUID();
+      const acct = await o.commands.execute({ key: "deposits", principalId: o.ids.michael!, command: { type: "account.create", account: { id: deposits, code: "2300", name: "Customer deposits", type: "liability", controlSubledger: "customer_deposits", statistical: false, activeFrom: "2020-01-01", dimensionRules: {} } } });
+      expect(acct.status).toBe("done");
+      const docs = new PgDocumentStore(db.pool, o.orgId);
+      const service = new DocumentService(docs, o.engine);
+      const payments = new PaymentService(docs, o.engine);
+      const dep = await payments.record({ key: "dep", principalId: o.ids.michael!, entityId: o.ids.uk!, partyId: party, role: "customer", direction: "in", date: "2026-12-02", currency: "EUR", amount: "1000.00", via: { accountId: o.ids.eurBank! }, depositAccountId: deposits });
+      if (dep.status !== "posted") throw new Error(JSON.stringify(dep));
+      const lines = (unitPrice: string) => [{ accountId: o.ids.software!, description: "Work", quantity: "1", unitPrice }];
+      const inv = await service.saveDraft({ kind: "invoice", direction: "sales", principalId: o.ids.michael!, header: { entityId: o.ids.uk!, partyId: party, documentDate: "2026-12-15", currency: "EUR" }, lines: lines("2000.00") });
+      if (inv.status !== "saved") throw new Error(JSON.stringify(inv));
+      await service.approve(inv.documentId, 1, o.ids.michael!);
+      const item = (await docs.openItemsFor(inv.documentId))[0]!.item.id;
+      const applied = await payments.applyDeposit({ key: "apply", principalId: o.ids.michael!, depositItemId: dep.itemIds[0]!, targetItemId: item, amount: "1000.00", date: "2026-12-15" });
+      expect(applied.status).toBe("posted");
+      const net = async (account: string) => (await db.pool.query("select coalesce(sum(functional_amount), 0)::text as v from journal_line where org_id = $1 and account_id = $2", [o.orgId, account])).rows[0]!.v;
+      expect([await net(o.ids.software!), await net(o.ids.fx!)]).toEqual(["-166830", "0"]);
+      // The engine finds the deposit behind the applied item in the ledger, not in the request.
+      const fixed = await service.correct({ documentId: inv.documentId, expectedVersion: 1, kind: "invoice", direction: "sales", principalId: o.ids.michael!, header: { entityId: o.ids.uk!, partyId: party, documentDate: "2026-12-15", currency: "EUR" }, lines: lines("1900.00") });
+      expect(fixed.status).toBe("saved");
+      expect([await net(o.ids.software!), await net(o.ids.fx!)]).toEqual(["-158497", "0"]);
+    });
+
+    it("charges back a euro receipt that was its settlement's target: it ends at nil and the invoice reopens (review of #83)", async () => {
+      const o = await newOrg(db.pool);
+      const party = await customer(o);
+      const transit = randomUUID();
+      const acct = await o.commands.execute({ key: "transit", principalId: o.ids.michael!, command: { type: "account.create", account: { id: transit, code: "1060", name: "Receipts in transit", type: "asset", controlSubledger: "receipts_in_transit", statistical: false, activeFrom: "2020-01-01", dimensionRules: {} } } });
+      expect(acct.status).toBe("done");
+      const docs = new PgDocumentStore(db.pool, o.orgId);
+      const service = new DocumentService(docs, o.engine);
+      const payments = new PaymentService(docs, o.engine);
+      const inv = await service.saveDraft({ kind: "invoice", direction: "sales", principalId: o.ids.michael!, header: { entityId: o.ids.uk!, partyId: party, documentDate: "2026-12-03", currency: "EUR" }, lines: [{ accountId: o.ids.software!, description: "Work", quantity: "1", unitPrice: "1000.00" }] });
+      if (inv.status !== "saved") throw new Error(JSON.stringify(inv));
+      await service.approve(inv.documentId, 1, o.ids.michael!);
+      const item = (await docs.openItemsFor(inv.documentId))[0]!.item.id;
+      const r = await payments.record({ key: "card", principalId: o.ids.michael!, entityId: o.ids.uk!, partyId: party, role: "customer", direction: "in", date: "2026-12-16", currency: "EUR", amount: "1000.00", via: { accountId: transit, amount: "833.30" } });
+      if (r.status !== "posted") throw new Error(JSON.stringify(r));
+      expect((await payments.apply({ key: "a", principalId: o.ids.michael!, targetItemId: r.itemIds[0]!, sourceItemId: item, amount: "1000.00", date: "2026-12-16" })).status).toBe("posted");
+      const cb = await payments.chargeback({ key: "cb", principalId: o.ids.michael!, receiptItemId: r.itemIds[0]!, transitAccountId: transit, date: "2026-12-20" });
+      expect(codes(cb)).toEqual([]);
+      const balance = async (id: string) => (await docs.openItems({ ids: [id] })).map((b) => [b.open, b.openFunctional])[0];
+      expect([await balance(r.itemIds[0]!), await balance(item)]).toEqual([[0n, 0n], [100000n, 83500n]]);
+      expect(checkInvariants(await o.store.reader())).toEqual([]);
     });
 
     it("pays a euro invoice through PaymentService with no account option: the loss lands on the entity's account", async () => {
