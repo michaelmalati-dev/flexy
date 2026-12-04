@@ -14,6 +14,17 @@ export interface LedgerReader {
   dimensionSet(id: string): Readonly<Record<Id, Id>> | undefined;
 }
 
+/**
+ * A balancing dimension for the checker: its ID and the date it began
+ * balancing (ENT-4). Whole Dimension objects fit too; one that doesn't
+ * balance, or has no start date, is skipped, as in the engine.
+ */
+export interface BalancingDimension {
+  id: Id;
+  balancing?: boolean | undefined;
+  balancingFrom?: string | undefined;
+}
+
 export interface ChainVerification {
   ok: boolean;
   journalsChecked: number;
@@ -49,8 +60,12 @@ export function verifyChains(journals: readonly PostedJournal[]): ChainVerificat
  * layer, date and period per journal), 3 (balancing dimensions), 4 and 5
  * (append-only, gapless, chained), 6 (integers only) and 11 (cache agrees).
  */
-export function checkInvariants(reader: LedgerReader & Partial<Pick<LedgerSetup, "account">>, balancingDimensionIds: readonly Id[] = []): string[] {
+export function checkInvariants(
+  reader: LedgerReader & Partial<Pick<LedgerSetup, "account">>,
+  balancingDimensions: readonly BalancingDimension[] = [],
+): string[] {
   const failures: string[] = [];
+  const balancing = balancingDimensions.flatMap((d) => (d.balancing !== false && d.balancingFrom ? [{ id: d.id, balancingFrom: d.balancingFrom }] : []));
   const journals = reader.allJournals();
   const byId = new Map(journals.map((j) => [j.id, j]));
   const rescale = (v: bigint, from: number, to: number) => (from === to ? v : convert(v, from, "1", to));
@@ -92,12 +107,13 @@ export function checkInvariants(reader: LedgerReader & Partial<Pick<LedgerSetup,
       }
       if (reader.account && !control && l.subledgerRecordId) failures.push(`journal ${j.id} line ${l.lineNo} names an item on a non-control account`);
     }
-    // A reversal of a migration journal mirrors its fund imbalance.
-    let root: PostedJournal | undefined = j;
-    for (let hops = 0; root?.type === "reversal" && root.reversesJournalId && hops < 64; hops++) root = byId.get(root.reversesJournalId);
-    const fundExempt = root?.type === "migration";
+    // Invariant 3, from the date each dimension began balancing. Migration
+    // journals are exempt by name, and so is a reversal: it mirrors a posted
+    // journal exactly (checked above), as in the engine.
+    const fundExempt = j.type === "migration" || j.type === "reversal";
     if (!fundExempt) {
-      for (const dimId of balancingDimensionIds) {
+      for (const { id: dimId, balancingFrom } of balancing) {
+        if (j.effectiveDate < balancingFrom) continue;
         const byValue = new Map<Id, bigint>();
         for (const l of j.lines) {
           const v = l.dimensions[dimId];

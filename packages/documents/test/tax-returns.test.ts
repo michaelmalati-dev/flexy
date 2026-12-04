@@ -331,7 +331,7 @@ describe("round-2 review of the return figures (LED-16)", () => {
     const month = await state("2026-12-01", "2026-12-31");
     if (month.status !== "prepared") throw new Error(show(month));
     expect((await w.returns.file({ prepared: month, principalId: MICHAEL, filedOn: "2026-12-31" })).status).toBe("filed");
-    w.store.addPrincipal({ id: CONTROLLER, kind: "person", name: "Controller", roles: [] });
+    w.store.addPrincipal({ id: CONTROLLER, kind: "person", name: "Controller", roles: ["approve_journals"] });
     expect(codesOf(await w.engine.approve(proposal.proposalId, CONTROLLER))).toEqual(["TAX_ENTRY_REPORTED"]);
     expect(w.store.taxReturn(early.id)).toBeUndefined();
   });
