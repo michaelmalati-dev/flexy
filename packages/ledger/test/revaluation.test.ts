@@ -646,12 +646,12 @@ describe("runs: numbers, keys, parts, retries and reruns (LED-9, LED-12)", () =>
     expect(checkInvariants(w.store, w.store.dimensions())).toEqual([]);
   });
 
-  it("two reruns at once: the one that starts second reads again and reverses the first's journals, so one run stands", async () => {
+  it("two reruns at once: the second built its start before the first finished; as it commits, the engine builds it again and it reverses the first's journals (#124)", async () => {
     const w = world();
     const inv = await openItem(w, "inv", { amount: 100000n });
     const first = done(await w.run("one"));
     let second: RevaluationResult | undefined;
-    // Run "two" starts and finishes after run "three" read what stood (run 1), before run "three" starts.
+    // Run "two" starts and finishes after run "three" built its start from what stood (run 1), before that start commits.
     interleave(w, (k) => k === "three", async () => { second = await w.run("two"); });
     const third = done(await w.run("three"));
     const two = done(second!);
@@ -660,6 +660,48 @@ describe("runs: numbers, keys, parts, retries and reruns (LED-9, LED-12)", () =>
     expect(third.reversalJournalIds.map((id) => w.store.journal(id)!.reversesJournalId)).toEqual(two.journalIds);
     expect(revaluations(w).filter((j) => !w.store.isReversed(j.id)).map((j) => j.id)).toEqual(third.journalIds);
     expect(itemBalance(w, inv, "2026-12-31").functional).toBe(84200n);
+    expect(checkInvariants(w.store, w.store.dimensions())).toEqual([]);
+  });
+
+  it("two reruns at once: one that worked out what stands before the other finished reverses the other's journals when it commits; both succeed (#124)", async () => {
+    const w = world();
+    const inv = await openItem(w, "inv", { amount: 100000n });
+    const first = done(await w.run("one"));
+    let second: RevaluationResult | undefined;
+    // The gate: run "three" has read what stands (run 1's journals) and is about to check its start. Run "two" starts and finishes first.
+    const submit = w.engine.submit.bind(w.engine);
+    let fired = false;
+    w.engine.submit = async (req: PostingRequest): Promise<PostingResult> => {
+      if (!fired && req.key === "three" && req.mode === "validate" && req.revaluation?.start) { fired = true; second = await w.run("two"); }
+      return submit(req);
+    };
+    const third = done(await w.run("three"));
+    const two = done(second!);
+    expect([two.runNumber, third.runNumber]).toEqual([2, 3]);
+    expect(two.reversalJournalIds.map((id) => w.store.journal(id)!.reversesJournalId)).toEqual(first.journalIds);
+    expect(third.reversalJournalIds.map((id) => w.store.journal(id)!.reversesJournalId)).toEqual(two.journalIds);
+    expect(revaluations(w).filter((j) => !w.store.isReversed(j.id)).map((j) => j.id)).toEqual(third.journalIds);
+    expect(itemBalance(w, inv, "2026-12-31").functional).toBe(84200n);
+    expect(checkInvariants(w.store, w.store.dimensions())).toEqual([]);
+  });
+
+  it("a rerun that finds, each time it commits, that another rerun finished first is refused with one clear reason, and keeps nothing (#124)", async () => {
+    const w = world();
+    await openItem(w, "inv", { amount: 100000n });
+    done(await w.run("one"));
+    // Each time run "late" commits its start, another rerun has just finished.
+    let others = 0;
+    const commit = w.store.commit.bind(w.store);
+    w.store.commit = async (plan, work) => {
+      if (others < 10 && plan.keys.some((k) => k.key === "late")) { others++; done(await w.run(`other-${others}`)); }
+      return commit(plan, work);
+    };
+    const r = await w.run("late");
+    expect(codes(r)).toEqual(["REVALUATION_BUSY"]);
+    expect(r.status === "refused" && r.errors[0]!.message).toMatch(/finished first.*run it again/);
+    // Its start never committed: the runs are run 1 and the others, and the last of them stands.
+    expect((await w.store.loadRevaluationRuns(JOB, UK, DEC)).map((x) => x.runNumber)).toEqual(Array.from({ length: others + 1 }, (_, i) => i + 1));
+    expect(revaluations(w).filter((j) => !w.store.isReversed(j.id))).toHaveLength(2);
     expect(checkInvariants(w.store, w.store.dimensions())).toEqual([]);
   });
 
@@ -765,7 +807,7 @@ describe("the engine holds revaluation journals to their run (LED-9)", () => {
     expect(itemBalance(w, item)).toEqual({ tx: 100000n, functional: 83500n });
   });
 
-  it("a run's start reverses exactly what earlier runs of its period left standing, reads through a journal the entity has, and splits into proper parts", async () => {
+  it("a run's start reverses what earlier runs of its period left standing, which the engine works out; reads through a journal the entity has; and splits into proper parts", async () => {
     const w = world();
     const item = await openItem(w, "inv", { amount: 100000n });
     const first = done(await w.run("dec"));
@@ -776,23 +818,28 @@ describe("the engine holds revaluation journals to their run (LED-9)", () => {
       mode: "post", key, principalId: MICHAEL, source: { type: JOB, id: `run-${key}` }, journals,
       revaluation: { job: JOB, entityId: UK, periodId, runId: `run-${key}`, start: { readThrough: run1!.readThrough, rates: run1!.rates, positions: run1!.positions, parts: run1!.parts, ...over } },
     });
-    const both = () => [reversalDraft(rev!), reversalDraft(back!)];
-    expect(codes(await w.engine.submit(start("none", [])))).toEqual(["REVALUATION_OVERLAP"]);
-    expect(codes(await w.engine.submit(start("half", [reversalDraft(back!)])))).toEqual(["REVALUATION_OVERLAP"]);
-    // November's run can't reverse December's.
-    expect(codes(await w.engine.submit(start("nov", both(), { positions: [], rates: {}, parts: 0 }, NOV)))).toEqual(["REVALUATION_OVERLAP"]);
+    // A start brings no journals of its own, not even the reversals: the engine works those out (#124).
+    for (const journals of [[reversalDraft(back!)], [reversalDraft(rev!), reversalDraft(back!)]]) {
+      const r = await w.engine.submit(start(`own-${journals.length}`, journals));
+      expect(codes(r)).toEqual(["REVALUATION_INVALID"]);
+      expect(r.status === "refused" && r.errors[0]!.field).toBe("journals");
+    }
     // Nothing a journal hasn't been posted through, and parts as the closing rate splits them (review N2).
-    expect(codes(await w.engine.submit(start("far", both(), { readThrough: run1!.readThrough + 100 })))).toEqual(["REVALUATION_INVALID"]);
-    expect(codes(await w.engine.submit(start("parts", both(), { parts: 2 })))).toEqual(["REVALUATION_INVALID"]);
-    expect(codes(await w.engine.submit(start("unparted", both(), { positions: run1!.positions.map((p) => ({ ...p, part: 0 })) })))).toEqual(["REVALUATION_INVALID"]);
+    expect(codes(await w.engine.submit(start("far", [], { readThrough: run1!.readThrough + 100 })))).toEqual(["REVALUATION_INVALID"]);
+    expect(codes(await w.engine.submit(start("parts", [], { parts: 2 })))).toEqual(["REVALUATION_INVALID"]);
+    expect(codes(await w.engine.submit(start("unparted", [], { positions: run1!.positions.map((p) => ({ ...p, part: 0 })) })))).toEqual(["REVALUATION_INVALID"]);
     // Nothing rides along on a revaluation posting (review N1).
-    expect(codes(await w.engine.submit({ ...start("extra", both()), settlements: [{ id: "st-x", entityId: UK, type: "credit_note", debitItemId: item, creditItemId: item, amount: 1n, functionalAmount: 1n, date: "2026-12-31" }] })))
+    expect(codes(await w.engine.submit({ ...start("extra", []), settlements: [{ id: "st-x", entityId: UK, type: "credit_note", debitItemId: item, creditItemId: item, amount: 1n, functionalAmount: 1n, date: "2026-12-31" }] })))
       .toContain("REVALUATION_INVALID");
     expect(await w.store.loadRevaluationRuns(JOB, UK, DEC)).toHaveLength(1);
     for (const j of [rev!, back!]) expect(w.store.isReversed(j.id)).toBe(false);
-    // Exactly what stands: it starts run 2, and run 1 is reversed in the same commit.
-    const started = posted(await w.engine.submit(start("exact", both())));
+    // November's start reverses nothing of December's.
+    expect(posted(await w.engine.submit(start("nov", [], { positions: [], rates: {}, parts: 0 }, NOV))).journalIds).toEqual([]);
+    for (const j of [rev!, back!]) expect(w.store.isReversed(j.id)).toBe(false);
+    // December's starts run 2, and run 1 is reversed in the same commit, each journal on its own date.
+    const started = posted(await w.engine.submit(start("exact", [])));
     expect(started.journalIds.map((id) => w.store.journal(id)!.reversesJournalId)).toEqual([rev!.id, back!.id]);
+    expect(started.journalIds.map((id) => w.store.journal(id)!.effectiveDate)).toEqual(["2026-12-31", "2027-01-01"]);
     expect((await w.store.loadRevaluationRuns(JOB, UK, DEC)).map((x) => x.runNumber)).toEqual([1, 2]);
     // Its parts never posted; the next run stands alone.
     expect(done(await w.run("dec-3")).reversalJournalIds).toEqual([]);

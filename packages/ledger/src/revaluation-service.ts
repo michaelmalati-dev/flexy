@@ -1,17 +1,18 @@
 // Runs period-end revaluation for one entity and period (LED-9), through the
 // posting engine. A run starts with a posting under the caller's request key
 // that records what it read; the engine numbers it. The same posting reverses
-// everything earlier runs of the period left standing, so a rerun replaces
-// the earlier run whole or, refused, leaves it as it was. The run then posts
-// its parts, each under the natural key job, entity, period, run and part.
+// everything earlier runs of the period left standing when it commits, which
+// the engine works out, so a rerun replaces the earlier run whole or, refused,
+// leaves it as it was. The run then posts its parts, each under the natural
+// key job, entity, period, run and part.
 //
 // A retry with the same request key continues the same run: everything it
 // already posted replays. A new request key is a rerun.
 
 import { hashOf, uuidv7 } from "./canonical";
 import { engineAccountProblem } from "./commands";
-import { reversalDraft, type PostingEngine } from "./engine";
-import type { Entity, FiscalPeriod, Id, LedgerError, PostedJournal, PostingRequest, PostingResult, RevaluationJob, RevaluationRun } from "./model";
+import type { PostingEngine } from "./engine";
+import type { Entity, FiscalPeriod, Id, LedgerError, PostingRequest, PostingResult, RevaluationJob, RevaluationRun } from "./model";
 import {
   REVALUATION_ROLES, assignParts, closingRates, mayRevalue, missingAccount, nextPeriod, revaluationAccounts, revaluationJournals,
   revaluationPartKey, revaluationPositions, unclassifiedAccounts, type LeftAlone,
@@ -45,7 +46,12 @@ export type RevaluationResult =
   }
   | { status: "refused"; errors: LedgerError[] };
 
-/** Refusals of a run's start that a new read answers. */
+/**
+ * Refusals of a run's start that a new read answers: what it read changed,
+ * perhaps along with what stands. The engine itself builds a start again
+ * when only what stands changed, and says REVALUATION_BUSY if that keeps
+ * happening.
+ */
 const RETRY_START: readonly string[] = ["REVALUATION_STALE", "REVALUATION_OVERLAP", "JOURNAL_ALREADY_REVERSED"];
 
 export interface RevaluationServiceOptions {
@@ -121,9 +127,9 @@ export class RevaluationService {
    * Reads the positions, works out the parts, and checks the start and each
    * part before anything posts, so a closed period, a missing rate, an
    * account that can't take the lines, or an earlier run that can't be
-   * reversed refuses the run whole. Then starts the run, reversing what
-   * earlier runs left standing in the same commit. If what it read, or what
-   * stands, changes before the start commits, it reads again.
+   * reversed refuses the run whole. Then starts the run: the engine reverses
+   * what earlier runs left standing when the start commits. If what it read
+   * changes before then, it reads again.
    */
   private async start(job: RevaluationJob, req: RevaluationRequest, intent: string, entity: Entity, period: FiscalPeriod): Promise<Started | { errors: LedgerError[] }> {
     const runId = uuidv7();
@@ -136,13 +142,9 @@ export class RevaluationService {
       const rates = closingRates(s, entity, found.positions, period.end);
       if ("error" in rates) return { errors: [rates.error] };
       const split = assignParts(s, entity, found.positions, rates.rates, this.partSize);
-      // Everything earlier runs of the period left standing, reversed on its own dates as the run starts.
-      const standing = await this.standing(job, entity.id, period.id);
-      const modules = [...new Set(standing.map((j) => j.module))].filter((m) => m !== "gl").sort();
+      // No journals of its own: the engine adds the reversals of what earlier runs left standing (#124).
       const begin: Omit<PostingRequest, "mode"> = {
-        key: req.key, principalId: req.principalId, source: { type: job, id: runId }, intentHash: intent, response: { runId },
-        ...(modules.length ? { otherModules: modules } : {}),
-        journals: standing.map((j) => reversalDraft(j)),
+        key: req.key, principalId: req.principalId, source: { type: job, id: runId }, intentHash: intent, response: { runId }, journals: [],
         revaluation: { job, entityId: entity.id, periodId: period.id, runId, start: { readThrough: read.readThrough, rates: rates.rates, positions: split.positions, parts: split.parts } },
       };
       const errors: LedgerError[] = [];
@@ -159,27 +161,10 @@ export class RevaluationService {
       if (errors.length) return { errors: unique(errors) };
       const r = await this.engine.submit({ mode: "post", ...begin });
       if (r.status === "posted") return { runId: r.response?.runId ?? runId, replay: r.replay, reversalJournalIds: [...r.journalIds], skipped: r.replay ? undefined : found.skipped };
-      // What it read, or what earlier runs left standing, changed before it started (another run may have
-      // reversed it first): nothing was kept, so read again.
+      // What it read changed before it started: nothing was kept, so read again.
       if (r.status === "refused" && r.errors.every((e) => RETRY_START.includes(e.code)) && attempt < 3) continue;
       return { errors: refusedBy(r).errors };
     }
-  }
-
-  /** The journals earlier runs of the job for the entity and period still have standing, run by run and part by part. */
-  private async standing(job: RevaluationJob, entityId: Id, periodId: Id): Promise<PostedJournal[]> {
-    const out: PostedJournal[] = [];
-    for (const run of await this.store.loadRevaluationRuns(job, entityId, periodId)) {
-      for (let k = 1; k <= run.parts; k++) {
-        const part = await this.store.loadPosting("natural", revaluationPartKey(job, entityId, periodId, run.runNumber, k));
-        for (const id of part?.journalIds ?? []) {
-          if (await this.store.loadIsReversed(id)) continue;
-          const j = await this.store.loadJournal(id);
-          if (j) out.push(j);
-        }
-      }
-    }
-    return out;
   }
 
   /**

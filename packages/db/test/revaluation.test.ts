@@ -310,18 +310,81 @@ if (!DATABASE_URL) {
       expect([count, (await w.standing()).map((j) => j.id)]).toEqual([1, first.journalIds]);
     });
 
-    it("two reruns at once: each starts by reversing what stands, so one run's journals stand, once", async () => {
+    // Two reruns at once, forced in each order that matters rather than hoped for (#124). A rerun
+    // reverses whatever stands when its start commits, so both succeed and one run's journals stand.
+    async function rerunsRacing(gate: "validate" | "commit") {
       const w = await world();
       const a = await w.openItem("a", 100000n);
-      done(await w.revalue("one"));
-      const results = await Promise.all([w.revalue("two"), w.revalue("three")]);
-      const runs = results.map((r) => done(r).runNumber).sort();
-      expect(runs).toEqual([2, 3]);
-      const winner = results.map((r) => done(r)).find((r) => r.runNumber === 3)!;
-      expect(new Set((await w.standing()).map((j) => j.source.id))).toEqual(new Set([winner.runId]));
+      const first = done(await w.revalue("one"));
+      let second: RevaluationResult | undefined;
+      let fired = false;
+      const race = async () => { fired = true; second = await w.revalue("two"); };
+      if (gate === "validate") {
+        // Run "three" has read what stands (run 1's journals) and is about to check its start.
+        const submit = w.o.engine.submit.bind(w.o.engine);
+        w.o.engine.submit = async (req) => {
+          if (!fired && req.key === "three" && req.mode === "validate" && req.revaluation?.start) await race();
+          return submit(req);
+        };
+      } else {
+        // Run "three" has built its start from what stood (run 1's journals) and is about to commit it.
+        const commit = w.o.store.commit.bind(w.o.store);
+        w.o.store.commit = async (plan, work) => {
+          if (!fired && plan.keys.some((k) => k.key === "three")) await race();
+          return commit(plan, work);
+        };
+      }
+      const third = done(await w.revalue("three"));
+      const two = done(second!);
+      expect([two.runNumber, third.runNumber]).toEqual([2, 3]);
+      const journals = (await w.o.store.reader()).allJournals();
+      const reverses = (ids: readonly string[]) => ids.map((id) => journals.find((j) => j.id === id)!.reversesJournalId);
+      expect([reverses(two.reversalJournalIds), reverses(third.reversalJournalIds)]).toEqual([first.journalIds, two.journalIds]);
+      expect((await w.standing()).map((j) => j.id)).toEqual(third.journalIds);
       expect(await w.itemBalance(a, "2026-12-31")).toEqual({ tx: 100000n, functional: 84200n });
       expect(await w.clean()).toEqual([]);
+    }
+
+    it("two reruns at once: the second read what stands before the first finished, then checks its start: it reverses the first's journals (#124)", async () => {
+      await rerunsRacing("validate");
     });
+
+    it("two reruns at once: the second built its start before the first finished, then commits it: it reverses the first's journals (#124)", async () => {
+      await rerunsRacing("commit");
+    });
+
+    it("a rerun that finds, each time it commits, that another rerun finished first is refused with one clear reason, as in memory (#124)", async () => {
+      const w = await world();
+      await w.openItem("a", 100000n);
+      done(await w.revalue("one"));
+      let others = 0;
+      const commit = w.o.store.commit.bind(w.o.store);
+      w.o.store.commit = async (plan, work) => {
+        if (others < 10 && plan.keys.some((k) => k.key === "late")) { others++; done(await w.revalue(`other-${others}`)); }
+        return commit(plan, work);
+      };
+      const r = await w.revalue("late");
+      expect(codes(r)).toEqual(["REVALUATION_BUSY"]);
+      expect(r.status === "refused" && r.errors[0]!.message).toMatch(/finished first.*run it again/);
+      const runs = Number((await direct.query("select count(*) as n from revaluation_run where org_id = $1", [w.o.orgId])).rows[0]!.n);
+      expect([runs, (await w.standing()).length]).toEqual([others + 1, 2]);
+      expect(await w.clean()).toEqual([]);
+    });
+
+    it("two reruns at once, unforced, again and again: both succeed, or the earlier is told the later replaced it; one run's journals stand (#124)", async () => {
+      for (let round = 0; round < 4; round++) {
+        const w = await world();
+        const a = await w.openItem("a", 100000n);
+        done(await w.revalue("one"));
+        const results = await Promise.all([w.revalue("two"), w.revalue("three")]);
+        for (const r of results) if (r.status === "refused") expect(codes(r)).toEqual(["REVALUATION_SUPERSEDED"]);
+        const winner = results.flatMap((r) => (r.status === "posted" ? [r] : [])).sort((x, y) => y.runNumber - x.runNumber)[0]!;
+        expect(winner.runNumber).toBe(3);
+        expect((await w.standing()).map((j) => j.id)).toEqual(winner.journalIds);
+        expect(await w.itemBalance(a, "2026-12-31")).toEqual({ tx: 100000n, functional: 84200n });
+        expect(await w.clean()).toEqual([]);
+      }
+    }, 60_000);
 
     it("the euro bill end to end: 8.40 at month end, undone on Jan 1, paid at 0.8500 with an 18.00 realized loss", async () => {
       const w = await world();

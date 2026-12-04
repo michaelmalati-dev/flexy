@@ -61,6 +61,11 @@ interface RequestFacts {
   carries: readonly string[];
 }
 
+/** Refusals of a run's start that mean another run changed what stands while it was built (LED-9, #124). */
+const STANDING_CHANGED: readonly string[] = ["JOURNAL_ALREADY_REVERSED", "REVALUATION_OVERLAP"];
+/** How many times a run's start is built again from what stands before it gives up (REVALUATION_BUSY). */
+const START_ATTEMPTS = 3;
+
 export class PostingEngine {
   private readonly now: () => string;
 
@@ -69,13 +74,42 @@ export class PostingEngine {
   }
 
   async submit(request: PostingRequest): Promise<PostingResult> {
+    if (!request.revaluation?.start) return this.submitOnce(request);
+    // A run's start reverses whatever earlier runs of its period left standing when it commits
+    // (LED-9, #124). The engine works that out as it builds the posting, and the commit checks it
+    // again under the locks. If another run changed it in between, the posting is built again from
+    // what stands then.
+    if (request.journals.length > 0) {
+      return refused({
+        code: "REVALUATION_INVALID", field: "journals",
+        message: "A run's start carries no journals: it reverses what earlier runs of its period left standing, which the engine works out",
+      });
+    }
+    for (let attempt = 1; ; attempt++) {
+      const r = await this.submitOnce(await this.withStartReversals(request), request);
+      if (r.status !== "refused" || !r.errors.every((e) => STANDING_CHANGED.includes(e.code))) return r;
+      if (attempt >= START_ATTEMPTS) {
+        return refused({
+          code: "REVALUATION_BUSY", field: "revaluation",
+          message: `Another revaluation of this entity and period finished first, each of the ${START_ATTEMPTS} times this one tried to start; run it again`,
+        });
+      }
+    }
+  }
+
+  /**
+   * One pass of the pipeline. `asked` is the request as its caller sent it,
+   * when the engine added to it (a run's start): its hash is what a replay
+   * of the request matches.
+   */
+  private async submitOnce(request: PostingRequest, asked: PostingRequest = request): Promise<PostingResult> {
     const setup = await this.store.setup();
 
     // ---- 1. Identify ------------------------------------------------------
     const principal = setup.principal(request.principalId);
     if (!principal) return refused({ code: "PRINCIPAL_UNKNOWN", message: "Unknown principal" });
     const keyScope = scopeOf(request);
-    const requestHash = requestHashOf(request, setup);
+    const requestHash = requestHashOf(asked, setup);
 
     // A person's request may outrank an AI agent's waiting proposal under the same key (see
     // `returnAgentProposal`). Each replay check judges the proposal it reads itself, so a proposal
@@ -180,6 +214,23 @@ export class PostingEngine {
       proposal.request, built.snapshot, token, proposal.keyScope, proposal.requestHash,
       proposal.proposedBy, [approver.id], proposal,
     );
+  }
+
+  /**
+   * A run's start with its journals: the reversal of every journal earlier
+   * runs of the job left standing for its entity and period, each on its own
+   * date, and the modules they posted under, which must be open too. One
+   * posting reverses all of it, or the start is refused (LED-9).
+   */
+  private async withStartReversals(request: PostingRequest): Promise<PostingRequest> {
+    const rv = request.revaluation!;
+    const setup = await this.store.setup();
+    // An unknown job, entity or period reverses nothing: validation refuses the start.
+    if (!REVALUATION_JOBS.includes(rv.job) || !setup.entity(rv.entityId) || !setup.period(rv.periodId)) return request;
+    const standing = await this.store.loadStandingRevaluationJournals(rv.job, rv.entityId, rv.periodId);
+    const own = request.module ?? "gl";
+    const modules = [...new Set([...(request.otherModules ?? []), ...standing.map((j) => j.module)])].filter((m) => m !== own).sort();
+    return { ...request, journals: standing.map((j) => reversalDraft(j)), ...(modules.length ? { otherModules: modules } : {}) };
   }
 
   /** Reverses a posted journal with a linked reversal (LED-2). */
