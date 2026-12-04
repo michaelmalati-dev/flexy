@@ -87,7 +87,9 @@ export function checkInvariants(reader: LedgerReader & Partial<Pick<LedgerSetup,
       }
       if (reader.account && !control && l.subledgerRecordId) failures.push(`journal ${j.id} line ${l.lineNo} names an item on a non-control account`);
     }
-    if (j.type !== "migration") {
+    // A reversal of a migration journal mirrors its fund imbalance.
+    const fundExempt = j.type === "migration" || (j.type === "reversal" && j.reversesJournalId !== undefined && byId.get(j.reversesJournalId)?.type === "migration");
+    if (!fundExempt) {
       for (const dimId of balancingDimensionIds) {
         const byValue = new Map<Id, bigint>();
         for (const l of j.lines) {

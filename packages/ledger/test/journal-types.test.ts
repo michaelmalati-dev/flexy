@@ -3,8 +3,8 @@
 // caller's journal type unlocks stated amounts and skips fund balancing).
 
 import { describe, expect, it } from "vitest";
-import { checkInvariants, reversalDraft, type DraftJournal, type PostingResult } from "../src";
-import { A, CLERK, FUND, GRANT, MICHAEL, OPERATING, TAXADJ, UK, journal, line, post, setup, simple } from "./fixtures";
+import { checkInvariants, reversalDraft, type DraftJournal, type OpenItem, type PostingRequest, type PostingResult, type SettlementDraft } from "../src";
+import { A, CLERK, DEPT, FUND, GRANT, MICHAEL, OPERATING, OPS_DEPT, SALES_DEPT, TAXADJ, UK, US, journal, line, post, setup, simple } from "./fixtures";
 
 function codes(r: PostingResult): string[] {
   return r.status === "refused" ? r.errors.map((e) => e.code) : [];
@@ -156,5 +156,80 @@ describe("the caller doesn't choose what a journal type unlocks (LED-9, ENT-4, #
     store.tamperForTest(r.journalIds[0]!, (j) => ({ ...j, lines: j.lines.map((l) => ({ ...l, functionalAmount: l.txAmount > 0n ? 1n : -1n, reportingAmount: l.txAmount > 0n ? 1n : -1n })) }));
     const failures = checkInvariants(store);
     expect(failures.some((f) => f.includes("functional amount differs from its transaction amount"))).toBe(true);
+  });
+});
+
+describe("review of #43: reversal edge cases", () => {
+  it("reverses a fund-imbalanced migration journal, which inherits the migration's exemption", async () => {
+    const { store, engine } = setup({ withFunds: true });
+    const m = posted(await engine.submit(post("m", [journal([
+      line(A.supplies, 100n, { dimensions: { [FUND]: GRANT } }), line(A.cash, -100n, { dimensions: { [FUND]: OPERATING } }),
+    ], { type: "migration" })], { source: { type: "migration" } })));
+    posted(await engine.reverse({ journalId: m.journalIds[0]!, key: "rev", principalId: MICHAEL }));
+    expect(checkInvariants(store, [FUND])).toEqual([]);
+  });
+
+  it("names the field that differs: party, dimension set, tax code, quantity", async () => {
+    const { store, engine } = setup();
+    const o = posted(await engine.submit(post("o", [journal([
+      line(A.supplies, 100n, { partyId: "party-1", dimensions: { [DEPT]: SALES_DEPT }, taxCode: "EXEMPT" }), line(A.cash, -100n),
+      line(A.barrels, 0n, { quantity: { value: 5n, scale: 0, unit: "bbl" } }),
+    ])])));
+    const draft = reversalDraft(store.journal(o.journalIds[0]!)!);
+    const variant = (i: number, change: object) => ({ ...draft, lines: draft.lines.map((l, k) => (k === i ? { ...l, ...change } : l)) });
+    const fields = async (key: string, d: DraftJournal) => {
+      const r = await engine.submit(post(key, [d]));
+      return r.status === "refused" ? r.errors.filter((e) => e.code === "REVERSAL_MISMATCH").map((e) => [e.line, e.field]) : [];
+    };
+    expect(await fields("party", variant(0, { partyId: "party-2" }))).toEqual([[1, "partyId"]]);
+    expect(await fields("dims", variant(0, { dimensions: { [DEPT]: OPS_DEPT } }))).toEqual([[1, "dimensionSetId"]]);
+    expect(await fields("tax", variant(0, { taxCode: "OUT_OF_SCOPE" }))).toEqual([[1, "taxCode"]]);
+    expect(await fields("qty", variant(2, { quantity: { value: -4n, scale: 0, unit: "bbl" } }))).toEqual([[3, "quantity"]]);
+    expect(await fields("unit", variant(2, { quantity: { value: -5n, scale: 0, unit: "m3" } }))).toEqual([[3, "unit"]]);
+  });
+
+  it("reports a wrong functional and a wrong reporting amount on one line as two errors", async () => {
+    const { engine } = setup();
+    // In the US entity USD is functional and reporting, so both stated amounts must equal the transaction amount.
+    const r = await engine.submit(post("both", [journal([
+      line(A.cash, 1000n, { functionalAmount: 1n, reportingAmount: 2n }), line(A.equity, -1000n, { functionalAmount: -1n, reportingAmount: -2n }),
+    ], { type: "opening" })], { source: { type: "opening_balances" } }));
+    expect(r.status === "refused" ? r.errors.map((e) => [e.line, e.field]) : []).toEqual([
+      [1, "functionalAmount"], [1, "reportingAmount"], [2, "functionalAmount"], [2, "reportingAmount"],
+    ]);
+  });
+});
+
+describe("review of #43: a settlement journal belongs to one settlement", () => {
+  const item = (id: string): OpenItem => ({
+    id, entityId: US, partyId: "party-1", controlAccountId: A.receivables, subledger: "receivables", currency: "USD", openedOn: "2026-12-01",
+  });
+  const settle: SettlementDraft = { id: "st-1", entityId: US, type: "cash", debitItemId: "item-d", creditItemId: "item-c", amount: 100n, functionalAmount: 100n, date: "2026-12-03" };
+  const items = journal([line(A.receivables, 100n, { subledgerRecordId: "item-d", partyId: "party-1" }), line(A.receivables, -100n, { subledgerRecordId: "item-c", partyId: "party-1" })]);
+  const request = (key: string, extra: DraftJournal, st: SettlementDraft[] = [settle]): PostingRequest =>
+    post(key, [items, extra], { principalId: CLERK, source: { type: "money.in" }, openItems: [item("item-d"), item("item-c")], settlements: st });
+  const revenue = journal([line(A.cash, 0n, { functionalAmount: 500000n }), line(A.sales, 0n, { functionalAmount: -500000n })], { type: "settlement" });
+
+  it("refuses an unlinked settlement journal riding along with a real settlement (the review's scenario)", async () => {
+    const { store, engine } = setup();
+    expect(codes(await engine.submit(request("ride", revenue)))).toContain("JOURNAL_TYPE_NOT_ALLOWED");
+    expect(store.allJournals()).toHaveLength(0);
+  });
+
+  it("refuses a linked settlement journal that doesn't move one of its settlement's items", async () => {
+    const { engine } = setup();
+    expect(codes(await engine.submit(request("linked", revenue, [{ ...settle, differenceJournal: 1 }])))).toContain("JOURNAL_TYPE_NOT_ALLOWED");
+  });
+
+  it("refuses a settlement journal named by two settlements", async () => {
+    const { engine } = setup();
+    const diff = journal([
+      line(A.software, 0n, { functionalAmount: 0n }), line(A.receivables, 0n, { functionalAmount: 0n, subledgerRecordId: "item-d", partyId: "party-1" }),
+    ], { type: "settlement" });
+    const twice = [{ ...settle, amount: 50n, functionalAmount: 50n, differenceJournal: 1 }, { ...settle, id: "st-2", amount: 50n, functionalAmount: 50n, differenceJournal: 1 }];
+    expect(codes(await engine.submit(request("twice", diff, twice)))).toContain("JOURNAL_TYPE_NOT_ALLOWED");
+    // Named once, the same journal posts.
+    const once = await engine.submit(request("once", diff, [{ ...settle, differenceJournal: 1 }]));
+    expect(codes(once)).toEqual([]);
   });
 });

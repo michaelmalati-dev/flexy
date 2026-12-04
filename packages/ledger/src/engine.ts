@@ -38,8 +38,8 @@ interface ReversalFacts {
 
 /** What validation needs to know about the request beyond its journals. */
 interface RequestFacts {
-  /** The request settles items, so it may carry settlement journals. */
-  settles: boolean;
+  /** The request's settlements: each settlement journal belongs to exactly one. */
+  settlements: readonly SettlementDraft[];
 }
 
 export class PostingEngine {
@@ -443,7 +443,8 @@ function buildSnapshot(s: LedgerSetup, request: PostingRequest): { snapshot: Sna
         if (line.functionalAmount !== undefined && txCurrency === functionalCurrency
           && functionalAmount !== rescale(line.amount, txScale, functionalScale)) {
           lat({ code: "STATED_AMOUNT_MISMATCH", message: `In ${txCurrency}, the functional amount is the transaction amount`, field: "functionalAmount" });
-        } else if (line.reportingAmount !== undefined && (
+        }
+        if (line.reportingAmount !== undefined && (
           (txCurrency === reportingCurrency && reportingAmount !== rescale(line.amount, txScale, reportingScale))
           || (functionalCurrency === reportingCurrency && reportingAmount !== rescale(functionalAmount, functionalScale, reportingScale)))) {
           lat({ code: "STATED_AMOUNT_MISMATCH", message: `In ${reportingCurrency}, the reporting amount is the ${txCurrency === reportingCurrency ? "transaction" : "functional"} amount`, field: "reportingAmount" });
@@ -485,7 +486,9 @@ function buildSnapshot(s: LedgerSetup, request: PostingRequest): { snapshot: Sna
       functionalCurrency, reportingCurrency, reversesJournalId: draft.reversesJournalId,
       description: draft.description, lines,
     };
-    if (entity && errors.length === 0) {
+    // A reversal adds no engine lines: it mirrors its original, engine lines
+    // included, so it balances exactly as the original did (or is refused).
+    if (entity && errors.length === 0 && type !== "reversal") {
       addBalancingLines(s, journal, (e) => at(e));
       addRoundingLine(s, journal, entity.roundingAccountId, (e) => at(e));
     }
@@ -597,14 +600,21 @@ function validate(s: LedgerSetup, snapshot: Snapshot, principal: Principal, reve
         typeRefused(`Only ${BALANCE_LOAD_ROLES.join(" or ")} can post ${j.type} journals`);
       }
     }
-    if (j.type === "settlement" && !request.settles) typeRefused("Settlement journals post only with the settlements they belong to");
+    if (j.type === "settlement") {
+      for (const m of settlementJournalProblems(j, ji, request.settlements)) typeRefused(m);
+    }
+
+    // A reversal of a migration journal undoes it exactly, fund imbalance included.
+    const fundExempt = j.type === "migration" || (j.type === "reversal" && j.reversesJournalId !== undefined && reversals.get(j.reversesJournalId)?.original?.type === "migration");
 
     if (j.reversesJournalId) {
       const fact = reversals.get(j.reversesJournalId);
       if (!fact?.exists) at({ code: "JOURNAL_UNKNOWN", message: "The journal to reverse doesn't exist" });
       else if (fact.reversed) at({ code: "JOURNAL_ALREADY_REVERSED", message: "That journal has already been reversed" });
       if (fact?.original) {
-        for (const m of reversalMismatches(fact.original, j)) at({ code: "REVERSAL_MISMATCH", message: `A reversal mirrors its original exactly: ${m.problem}`, line: m.lineNo });
+        for (const m of reversalMismatches(fact.original, j)) {
+          at({ code: "REVERSAL_MISMATCH", message: `A reversal mirrors its original exactly: ${m.problem}`, line: m.lineNo, field: m.field });
+        }
       }
     }
 
@@ -650,7 +660,7 @@ function validate(s: LedgerSetup, snapshot: Snapshot, principal: Principal, reve
           lat({ code: "DIMENSION_REQUIRED", message: `${code} is required on account ${a.code}`, field: `dimensions.${code}` });
         }
       }
-      if (j.type !== "migration") {
+      if (!fundExempt) {
         for (const d of balancingDims) {
           if (j.effectiveDate >= d.balancingFrom! && !(d.id in l.dimensions)) {
             lat({ code: "DIMENSION_REQUIRED", message: `${d.code} balances, so every line needs a value`, field: `dimensions.${d.code}` });
@@ -666,7 +676,7 @@ function validate(s: LedgerSetup, snapshot: Snapshot, principal: Principal, reve
     if (currencies.size === 1 && sum(j.lines.map((l) => l.txAmount)) !== 0n) {
       at({ code: "UNBALANCED_TRANSACTION", message: "Transaction amounts don't sum to zero" });
     }
-    if (j.type !== "migration") {
+    if (!fundExempt) {
       for (const d of balancingDims) {
         const byValue = new Map<Id, bigint>();
         for (const l of j.lines) {
@@ -820,41 +830,67 @@ type MirrorLine = Pick<SnapshotLine,
   | "lineNo" | "accountId" | "dimensionSetId" | "partyId" | "txCurrency" | "txScale" | "txAmount" | "functionalScale" | "functionalAmount"
   | "reportingScale" | "reportingAmount" | "taxCode" | "quantity" | "quantityScale" | "unit" | "subledgerRecordId">;
 
+/** A line field a reversal copies, and the amount fields it negates, in the order they are checked. */
+const MIRROR_SAME = ["accountId", "dimensionSetId", "partyId", "txCurrency", "txScale", "functionalScale", "reportingScale", "taxCode", "subledgerRecordId", "unit", "quantityScale"] as const;
+const MIRROR_NEGATED = ["txAmount", "functionalAmount", "reportingAmount", "quantity"] as const;
+
 /**
  * How a reversal differs from the journal it reverses (LED-2, invariant 4).
- * A reversal is the original line for line: same entity, layer, accounts,
- * dimensions, currencies, parties, tax codes, items and units, with every
- * amount and quantity negated. Only its date may differ. Shared by the engine
- * and the checker.
+ * A reversal is the original line for line, in the same order: same entity,
+ * layer, accounts, dimensions, currencies, parties, tax codes, items and
+ * units, with every amount and quantity negated. Only its date may differ.
+ * A hand-built reversal must therefore keep the original's line order,
+ * engine lines included, as reversalDraft() does. Each mismatch names the
+ * first field that differs on its line. Shared by the engine and the checker.
  */
 export function reversalMismatches(
   original: { entityId: Id; layerId: Id; lines: readonly MirrorLine[] },
   reversal: { entityId: Id; layerId: Id; lines: readonly MirrorLine[] },
-): { lineNo?: number | undefined; problem: string }[] {
-  const out: { lineNo?: number | undefined; problem: string }[] = [];
-  if (reversal.entityId !== original.entityId) out.push({ problem: "another entity" });
-  if (reversal.layerId !== original.layerId) out.push({ problem: "another book layer" });
+): { lineNo?: number | undefined; field?: string | undefined; problem: string }[] {
+  const out: { lineNo?: number | undefined; field?: string | undefined; problem: string }[] = [];
+  if (reversal.entityId !== original.entityId) out.push({ field: "entityId", problem: "another entity" });
+  if (reversal.layerId !== original.layerId) out.push({ field: "layerId", problem: "another book layer" });
   if (reversal.lines.length !== original.lines.length) {
-    out.push({ problem: `${reversal.lines.length} lines for the original's ${original.lines.length}` });
+    out.push({ field: "lines", problem: `${reversal.lines.length} lines for the original's ${original.lines.length}` });
     return out;
   }
-  const neg = (v: bigint | undefined) => (v === undefined ? undefined : -v);
   reversal.lines.forEach((r, i) => {
     const o = original.lines[i]!;
-    const same = r.accountId === o.accountId && r.dimensionSetId === o.dimensionSetId && r.partyId === o.partyId
-      && r.txCurrency === o.txCurrency && r.txScale === o.txScale && r.functionalScale === o.functionalScale
-      && r.reportingScale === o.reportingScale && r.taxCode === o.taxCode && r.subledgerRecordId === o.subledgerRecordId
-      && r.unit === o.unit && r.quantityScale === o.quantityScale;
-    const negated = r.txAmount === -o.txAmount && r.functionalAmount === -o.functionalAmount
-      && r.reportingAmount === -o.reportingAmount && r.quantity === neg(o.quantity);
-    if (!same) out.push({ lineNo: r.lineNo, problem: `line ${r.lineNo} isn't the original's line ${o.lineNo}` });
-    else if (!negated) out.push({ lineNo: r.lineNo, problem: `line ${r.lineNo} doesn't negate the original's amounts` });
+    const same = MIRROR_SAME.find((f) => r[f] !== o[f]);
+    const negated = MIRROR_NEGATED.find((f) => r[f] !== (o[f] === undefined ? undefined : -o[f]!));
+    if (same) out.push({ lineNo: r.lineNo, field: same, problem: `line ${r.lineNo} has another ${same} than the original's line ${o.lineNo}` });
+    else if (negated) out.push({ lineNo: r.lineNo, field: negated, problem: `line ${r.lineNo}'s ${negated} doesn't negate the original's` });
   });
   return out;
 }
 
+/**
+ * A settlement journal posts one settlement's currency difference, so it is
+ * named by exactly one settlement in the request, has no transaction amount,
+ * and moves exactly one item: that settlement's debit or credit item. Its
+ * other lines are the difference account (LED-9, CLS-11). This keeps the
+ * functional-only lines that settlement journals may state tied to a real
+ * settlement, whose items must end balanced in home currency too.
+ */
+function settlementJournalProblems(j: SnapshotJournal, ji: number, settlements: readonly SettlementDraft[]): string[] {
+  const owners = settlements.filter((st) => st.differenceJournal === ji || st.taxJournal === ji);
+  if (owners.length !== 1) {
+    return [owners.length === 0
+      ? "A settlement journal posts with the settlement that names it"
+      : "A settlement journal belongs to one settlement only"];
+  }
+  const st = owners[0]!;
+  const problems: string[] = [];
+  if (j.lines.some((l) => l.engineLine === undefined && l.txAmount !== 0n)) problems.push("A settlement journal carries only a currency difference, with no transaction amount");
+  const itemLines = j.lines.filter((l) => l.subledgerRecordId !== undefined);
+  if (itemLines.length !== 1 || (itemLines[0]!.subledgerRecordId !== st.debitItemId && itemLines[0]!.subledgerRecordId !== st.creditItemId)) {
+    problems.push("A settlement journal moves exactly one item of its settlement");
+  }
+  return problems;
+}
+
 function factsOf(request: PostingRequest): RequestFacts {
-  return { settles: (request.settlements?.length ?? 0) > 0 };
+  return { settlements: request.settlements ?? [] };
 }
 
 function refused(error: LedgerError): PostingResult {
