@@ -80,7 +80,7 @@ if (!DATABASE_URL) {
       expect(b).toMatchObject({ status: "done", replay: true });
       const p = (await o.store.setup()).party(x.acme)!;
       expect(p).toMatchObject({ version: 2, contacts: [x.jo], addresses: [x.hq, moved], defaultRecipients: { invoice: [x.jo.id] } });
-      const { rows } = await db.pool.query("select principal_id, old_value, new_value from audit_log where org_id = $1 and request_key = 'move'", [o.orgId]);
+      const { rows } = await db.owner.query("select principal_id, old_value, new_value from audit_log where org_id = $1 and request_key = 'move'", [o.orgId]);
       expect(rows).toHaveLength(1);
       expect(rows[0]!.principal_id).toBe(o.ids.michael);
       const audit = rows[0] as { principal_id: string; old_value: { contacts: PartyContact[] }; new_value: { addresses: PartyAddress[] } };
@@ -133,15 +133,15 @@ if (!DATABASE_URL) {
     it("the database itself keeps one billing address, one default shipping address, and recipients among the party's contacts", async () => {
       const o = await newOrg(db.pool);
       const x = await customer(o);
-      const address = (kind: string, isDefault: boolean) => db.pool.query(
+      const address = (kind: string, isDefault: boolean) => db.owner.query(
         "insert into party_address (party_id, id, org_id, position, kind, lines, country, is_default) values ($1, $2, $3, 9, $4, '{\"x\"}', 'US', $5)",
         [x.acme, randomUUID(), o.orgId, kind, isDefault]);
       expect(await failure(address("billing", true))).toMatch(/party_address_one_billing/);
       expect(await failure(address("shipping", true))).toMatch(/party_address_one_default_shipping/);
-      expect(await failure(db.pool.query(
+      expect(await failure(db.owner.query(
         "insert into party_default_recipient (party_id, document_type, contact_id, org_id, position) values ($1, 'quote', $2, $3, 0)", [x.acme, randomUUID(), o.orgId])))
         .toMatch(/foreign key/);
-      expect(await failure(db.pool.query("update party_address set country = 'usa' where party_id = $1", [x.acme]))).toMatch(/value too long|check constraint/);
+      expect(await failure(db.owner.query("update party_address set country = 'usa' where party_id = $1", [x.acme]))).toMatch(/value too long|check constraint/);
     });
 
     it("a document keeps the addresses it was issued with; a ship-to change on an approved invoice posts nothing", async () => {
@@ -166,7 +166,7 @@ if (!DATABASE_URL) {
       expect((await docs.loadVersion(d.documentId, 1))!.header.billTo).toEqual(postal(x.hq));
       expect((await docs.loadVersion(d.documentId, 1))!.header.shipTo).toEqual(postal(x.yard));
 
-      const journals = async () => (await db.pool.query("select count(*)::int as n from journal where org_id = $1", [o.orgId])).rows[0]!.n as number;
+      const journals = async () => (await db.owner.query("select count(*)::int as n from journal where org_id = $1", [o.orgId])).rows[0]!.n as number;
       const before = await journals();
       const typed = { lines: ["5 Elm St"], city: "Calgary", region: "AB", postalCode: "T2P 1J9", country: "CA" };
       const c = await service.correct({ documentId: d.documentId, expectedVersion: 1, kind: "invoice", direction: "sales", principalId: me, header: { ...header, shipTo: typed }, lines });
@@ -190,7 +190,7 @@ if (!DATABASE_URL) {
       expect(await codes({ addresses: [{ ...x.hq, id: "addr-1" }] })).toEqual(["ADDRESS_INVALID"]);
       expect(await codes({ addresses: [x.dock, { ...x.yard, id: x.dock.id.toUpperCase() }] })).toEqual(["ADDRESS_INVALID"]);
       expect(await codes({ id: randomUUID() })).toEqual(["PARTY_INVALID"]);
-      const { rows } = await db.pool.query("select count(*)::int as n from party where org_id = $1", [o.orgId]);
+      const { rows } = await db.owner.query("select count(*)::int as n from party where org_id = $1", [o.orgId]);
       expect(rows[0]!.n).toBe(1);
       // Capitals come back in lower case, the same as from the memory store.
       expect(await codes({ contacts: [{ ...x.jo, id: x.jo.id.toUpperCase() }], addresses: [{ ...x.hq, id: x.hq.id.toUpperCase() }], defaultRecipients: { invoice: [x.jo.id.toUpperCase()] } })).toEqual(["done"]);
@@ -251,17 +251,17 @@ if (!DATABASE_URL) {
       const a = await newOrg(db.pool);
       const x = await customer(a);
       const b = await newOrg(db.pool);
-      const count = async () => (await db.pool.query(
+      const count = async () => (await db.owner.query(
         `select (select count(*) from party_contact where party_id = $1)::int as contacts,
                 (select count(*) from party_address where party_id = $1)::int as addresses,
                 (select count(*) from party_default_recipient where party_id = $1)::int as recipients`, [x.acme])).rows[0];
       const before = await count();
       expect(before).toEqual({ contacts: 2, addresses: 3, recipients: 3 });
-      // The pool's own role owns the tables, so no policy applies here: only the SQL's org_id keeps B out.
-      const who = await db.pool.query("select current_user as u");
+      // The owner pool's role owns the tables, so no policy applies here: only the SQL's org_id keeps B out.
+      const who = await db.owner.query("select current_user as u");
       expect(who.rows[0]!.u).not.toBe("flexy_app");
       // Organization B saving a party that carries A's party ID, with empty lists, must remove nothing of A's.
-      const c = await db.pool.connect();
+      const c = await db.owner.connect();
       try {
         await savePartyDetails(c, b.orgId, { id: x.acme, name: "Not Acme", roles: [], contacts: [], addresses: [], defaultRecipients: {}, archived: false, version: 1 });
       } finally {
@@ -270,7 +270,7 @@ if (!DATABASE_URL) {
       expect(await count()).toEqual(before);
       expect((await a.store.setup()).party(x.acme)).toMatchObject({ contacts: [x.sam, x.jo], addresses: [x.hq, x.dock, x.yard] });
       // The same call under A's own organization does replace them.
-      const own = await db.pool.connect();
+      const own = await db.owner.connect();
       try {
         await savePartyDetails(own, a.orgId, { id: x.acme, name: "Acme Corp", roles: [], contacts: [], addresses: [], defaultRecipients: {}, archived: false, version: 2 });
       } finally {
