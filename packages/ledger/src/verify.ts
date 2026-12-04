@@ -3,9 +3,9 @@
 
 import { ZERO_HASH } from "./canonical";
 import { auditHash } from "./commands";
-import { journalHash } from "./engine";
+import { journalHash, reversalMismatches } from "./engine";
 import type { AuditEntry, Id, PostedJournal } from "./model";
-import { sum } from "./money";
+import { convert, sum } from "./money";
 import type { BalanceRow, LedgerSetup } from "./store";
 
 export interface LedgerReader {
@@ -52,13 +52,33 @@ export function verifyChains(journals: readonly PostedJournal[]): ChainVerificat
 export function checkInvariants(reader: LedgerReader & Partial<Pick<LedgerSetup, "account">>, balancingDimensionIds: readonly Id[] = []): string[] {
   const failures: string[] = [];
   const journals = reader.allJournals();
+  const byId = new Map(journals.map((j) => [j.id, j]));
+  const rescale = (v: bigint, from: number, to: number) => (from === to ? v : convert(v, from, "1", to));
 
   for (const j of journals) {
+    // A reversal mirrors its original (invariant 4, LED-2).
+    if (j.reversesJournalId) {
+      const original = byId.get(j.reversesJournalId);
+      if (!original) failures.push(`journal ${j.id} reverses a journal that doesn't exist`);
+      else for (const m of reversalMismatches(original, j)) failures.push(`journal ${j.id} does not mirror the journal it reverses: ${m.problem}`);
+    }
     if (sum(j.lines.map((l) => l.functionalAmount)) !== 0n) failures.push(`journal ${j.id} unbalanced in functional`);
     if (sum(j.lines.map((l) => l.reportingAmount)) !== 0n) failures.push(`journal ${j.id} unbalanced in reporting`);
     for (const l of j.lines) {
       for (const v of [l.txAmount, l.functionalAmount, l.reportingAmount]) {
         if (typeof v !== "bigint") failures.push(`journal ${j.id} line ${l.lineNo} has a non-integer amount`);
+      }
+      // An amount in a currency the line already has equals it (LED-9). Lines
+      // with no transaction amount (rounding, currency differences) carry
+      // home-currency value alone.
+      if (l.txAmount !== 0n && l.txCurrency === j.functionalCurrency && rescale(l.txAmount, l.txScale, l.functionalScale) !== l.functionalAmount) {
+        failures.push(`journal ${j.id} line ${l.lineNo} functional amount differs from its transaction amount in ${l.txCurrency}`);
+      }
+      if (l.txAmount !== 0n && l.txCurrency === j.reportingCurrency && rescale(l.txAmount, l.txScale, l.reportingScale) !== l.reportingAmount) {
+        failures.push(`journal ${j.id} line ${l.lineNo} reporting amount differs from its transaction amount in ${l.txCurrency}`);
+      }
+      if (j.functionalCurrency === j.reportingCurrency && rescale(l.functionalAmount, l.functionalScale, l.reportingScale) !== l.reportingAmount) {
+        failures.push(`journal ${j.id} line ${l.lineNo} reporting amount differs from its functional amount in ${j.reportingCurrency}`);
       }
       // A control account line names the open item it moves (invariant 10, CLS-11).
       const control = reader.account?.(l.accountId)?.controlSubledger;

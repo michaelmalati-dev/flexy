@@ -17,6 +17,14 @@ import type { CommitPlan, CommitTx, LedgerSetup, LedgerStore } from "./store";
 export const OUT_OF_SCOPE = "OUT_OF_SCOPE";
 const STATED_AMOUNT_TYPES: readonly JournalType[] = ["opening", "migration", "reversal"];
 const MANUAL_SOURCES = ["manual_journal"];
+/**
+ * Opening and migration journals may state converted amounts, and migration
+ * skips fund balancing, so they come only from their own flows (the
+ * opening-balance flow and the importer, MIG-4) and only from a principal
+ * allowed to load balances (LED-9).
+ */
+export const BALANCE_LOAD_SOURCES: Readonly<Partial<Record<JournalType, string>>> = { opening: "opening_balances", migration: "migration" };
+export const BALANCE_LOAD_ROLES: readonly string[] = ["admin", "import_balances"];
 
 export interface EngineOptions {
   /** Injectable clock for tests. Returns an ISO timestamp in UTC. */
@@ -25,7 +33,13 @@ export interface EngineOptions {
 
 /** What validation needs beyond setup: the journals a request reverses. */
 interface ReversalFacts {
-  get(journalId: Id): { exists: boolean; reversed: boolean } | undefined;
+  get(journalId: Id): { exists: boolean; reversed: boolean; original?: PostedJournal | undefined } | undefined;
+}
+
+/** What validation needs to know about the request beyond its journals. */
+interface RequestFacts {
+  /** The request settles items, so it may carry settlement journals. */
+  settles: boolean;
 }
 
 export class PostingEngine {
@@ -57,7 +71,7 @@ export class PostingEngine {
 
     // ---- 5. Validate ------------------------------------------------------
     const reversals = await this.reversalFacts(snapshot);
-    const errors = [...built.errors, ...validate(setup, snapshot, principal, reversals)];
+    const errors = [...built.errors, ...validate(setup, snapshot, principal, reversals, factsOf(request))];
 
     // ---- 6. Authorize ----------------------------------------------------
     errors.push(...authorize(principal));
@@ -118,7 +132,7 @@ export class PostingEngine {
     const built = buildSnapshot(setup, proposal.request);
     const token = hashOf(built.snapshot);
     const reversals = await this.reversalFacts(built.snapshot);
-    const errors = [...built.errors, ...validate(setup, built.snapshot, proposer ?? approver, reversals)];
+    const errors = [...built.errors, ...validate(setup, built.snapshot, proposer ?? approver, reversals, factsOf(proposal.request))];
     if (errors.length > 0) return { status: "refused", errors };
     if (token !== proposal.snapshotHash) {
       return refused({ code: "SNAPSHOT_STALE", message: "The proposal no longer posts what was proposed; it returns to its proposer" });
@@ -173,13 +187,14 @@ export class PostingEngine {
   }
 
   private async reversalFacts(snapshot: Snapshot): Promise<ReversalFacts> {
-    const facts = new Map<Id, { exists: boolean; reversed: boolean }>();
+    const facts = new Map<Id, { exists: boolean; reversed: boolean; original?: PostedJournal | undefined }>();
     for (const j of snapshot.journals) {
       if (!j.reversesJournalId || facts.has(j.reversesJournalId)) continue;
       const target = await this.store.loadJournal(j.reversesJournalId);
       facts.set(j.reversesJournalId, {
         exists: target !== undefined,
         reversed: target ? await this.store.loadIsReversed(target.id) : false,
+        original: target,
       });
     }
     return facts;
@@ -409,6 +424,21 @@ function buildSnapshot(s: LedgerSetup, request: PostingRequest): { snapshot: Sna
         reportingAmount = reportingRate ? convert(line.amount, txScale, reportingRate.rate, reportingScale) : 0n;
       }
 
+      // A stated amount in a currency the line already has is that amount:
+      // no type unlocks a different one (LED-9). A reversal is checked
+      // against its original instead (validate), and a settlement's currency
+      // difference has no transaction amount by design.
+      if (STATED_AMOUNT_TYPES.includes(type) && type !== "reversal") {
+        if (line.functionalAmount !== undefined && txCurrency === functionalCurrency
+          && functionalAmount !== rescale(line.amount, txScale, functionalScale)) {
+          lat({ code: "STATED_AMOUNT_MISMATCH", message: `In ${txCurrency}, the functional amount is the transaction amount`, field: "functionalAmount" });
+        } else if (line.reportingAmount !== undefined && (
+          (txCurrency === reportingCurrency && reportingAmount !== rescale(line.amount, txScale, reportingScale))
+          || (functionalCurrency === reportingCurrency && reportingAmount !== rescale(functionalAmount, functionalScale, reportingScale)))) {
+          lat({ code: "STATED_AMOUNT_MISMATCH", message: `In ${reportingCurrency}, the reporting amount is the ${txCurrency === reportingCurrency ? "transaction" : "functional"} amount`, field: "reportingAmount" });
+        }
+      }
+
       const dimensions = { ...(line.dimensions ?? {}) };
       for (const valueId of Object.values(dimensions)) {
         const v = s.dimensionValue(valueId);
@@ -521,7 +551,7 @@ function addRoundingLine(s: LedgerSetup, j: SnapshotJournal, roundingAccountId: 
 // ---------------------------------------------------------------------------
 
 /** Every check, all errors returned together, each tied to a line and field. */
-function validate(s: LedgerSetup, snapshot: Snapshot, principal: Principal, reversals: ReversalFacts): LedgerError[] {
+function validate(s: LedgerSetup, snapshot: Snapshot, principal: Principal, reversals: ReversalFacts, request: RequestFacts): LedgerError[] {
   const errors: LedgerError[] = [];
   const balancingDims = s.dimensions().filter((d) => d.balancing && d.balancingFrom);
 
@@ -544,10 +574,27 @@ function validate(s: LedgerSetup, snapshot: Snapshot, principal: Principal, reve
       }
     }
 
+    // The journal type is earned, not chosen: each type that unlocks
+    // something comes only from its own flow (LED-2, LED-9, ENT-4).
+    const typeRefused = (message: string) => at({ code: "JOURNAL_TYPE_NOT_ALLOWED", message, field: "type" });
+    if (j.type === "reversal" && !j.reversesJournalId) typeRefused("A reversal names the journal it reverses");
+    if (j.reversesJournalId && j.type !== "reversal") typeRefused("A journal that reverses another is a reversal");
+    const loadSource = BALANCE_LOAD_SOURCES[j.type];
+    if (loadSource !== undefined) {
+      if (snapshot.source.type !== loadSource) typeRefused(`${j.type} journals come only from the ${loadSource} flow`);
+      if (principal.kind === "ai_agent" || !principal.roles.some((r) => BALANCE_LOAD_ROLES.includes(r))) {
+        typeRefused(`Only ${BALANCE_LOAD_ROLES.join(" or ")} can post ${j.type} journals`);
+      }
+    }
+    if (j.type === "settlement" && !request.settles) typeRefused("Settlement journals post only with the settlements they belong to");
+
     if (j.reversesJournalId) {
       const fact = reversals.get(j.reversesJournalId);
       if (!fact?.exists) at({ code: "JOURNAL_UNKNOWN", message: "The journal to reverse doesn't exist" });
       else if (fact.reversed) at({ code: "JOURNAL_ALREADY_REVERSED", message: "That journal has already been reversed" });
+      if (fact?.original) {
+        for (const m of reversalMismatches(fact.original, j)) at({ code: "REVERSAL_MISMATCH", message: `A reversal mirrors its original exactly: ${m.problem}`, line: m.lineNo });
+      }
     }
 
     j.lines.forEach((l) => {
@@ -751,6 +798,47 @@ function moduleStatus(s: LedgerSetup, entityId: Id, periodId: Id, module: string
 }
 
 // ---------------------------------------------------------------------------
+
+type MirrorLine = Pick<SnapshotLine,
+  | "lineNo" | "accountId" | "dimensionSetId" | "partyId" | "txCurrency" | "txScale" | "txAmount" | "functionalScale" | "functionalAmount"
+  | "reportingScale" | "reportingAmount" | "taxCode" | "quantity" | "quantityScale" | "unit" | "subledgerRecordId">;
+
+/**
+ * How a reversal differs from the journal it reverses (LED-2, invariant 4).
+ * A reversal is the original line for line: same entity, layer, accounts,
+ * dimensions, currencies, parties, tax codes, items and units, with every
+ * amount and quantity negated. Only its date may differ. Shared by the engine
+ * and the checker.
+ */
+export function reversalMismatches(
+  original: { entityId: Id; layerId: Id; lines: readonly MirrorLine[] },
+  reversal: { entityId: Id; layerId: Id; lines: readonly MirrorLine[] },
+): { lineNo?: number | undefined; problem: string }[] {
+  const out: { lineNo?: number | undefined; problem: string }[] = [];
+  if (reversal.entityId !== original.entityId) out.push({ problem: "another entity" });
+  if (reversal.layerId !== original.layerId) out.push({ problem: "another book layer" });
+  if (reversal.lines.length !== original.lines.length) {
+    out.push({ problem: `${reversal.lines.length} lines for the original's ${original.lines.length}` });
+    return out;
+  }
+  const neg = (v: bigint | undefined) => (v === undefined ? undefined : -v);
+  reversal.lines.forEach((r, i) => {
+    const o = original.lines[i]!;
+    const same = r.accountId === o.accountId && r.dimensionSetId === o.dimensionSetId && r.partyId === o.partyId
+      && r.txCurrency === o.txCurrency && r.txScale === o.txScale && r.functionalScale === o.functionalScale
+      && r.reportingScale === o.reportingScale && r.taxCode === o.taxCode && r.subledgerRecordId === o.subledgerRecordId
+      && r.unit === o.unit && r.quantityScale === o.quantityScale;
+    const negated = r.txAmount === -o.txAmount && r.functionalAmount === -o.functionalAmount
+      && r.reportingAmount === -o.reportingAmount && r.quantity === neg(o.quantity);
+    if (!same) out.push({ lineNo: r.lineNo, problem: `line ${r.lineNo} isn't the original's line ${o.lineNo}` });
+    else if (!negated) out.push({ lineNo: r.lineNo, problem: `line ${r.lineNo} doesn't negate the original's amounts` });
+  });
+  return out;
+}
+
+function factsOf(request: PostingRequest): RequestFacts {
+  return { settles: (request.settlements?.length ?? 0) > 0 };
+}
 
 function refused(error: LedgerError): PostingResult {
   return { status: "refused", errors: [error] };
