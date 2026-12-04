@@ -60,6 +60,9 @@
 -- in the same transaction: the original line for line, every amount negated,
 -- as reversalMismatches in engine.ts checks. Without it, a document set back
 -- to draft would post a second time when approved again.
+-- The mirror is checked again at commit, on the final lines, for every
+-- reversal written (journal_reversal_mirrors, like 0014's balance check):
+-- lines can be added to a journal until its transaction commits.
 -- After a change of status or journals, a document stands only on journals
 -- this transaction posted for it (journal.source_id), and an approved one on
 -- no reversal: otherwise a draft could go back to approved on its own
@@ -72,12 +75,16 @@
 -- kind, direction, entity, creator and creation time never change. A number,
 -- once issued, stays (document_number_fixed, 0006).
 --
--- What the database still takes on trust: the posting row itself. The app
--- role can insert postings, so a writer that first inserts the right posting
--- row can approve a draft with no journal, as the approval of a zero total
--- does, and issue its number; or mark a waiting proposal posted. Nothing
--- posts or reverses, so the ledger stays right. Closing it would need posting
--- to record the transaction that wrote it, as journal does since 0013.
+-- What the database still takes on trust: the posting row itself. While the
+-- app role writes postings, the database can't tell a posting the engine
+-- wrote from one another writer wrote. (A transaction stamp wouldn't help: a
+-- writer's own row carries its own transaction. The natural key already
+-- holds the event count, so a matching row comes from this event's commit or
+-- from such a writer.) So a writer that first inserts the right posting row
+-- can approve a draft with no journal, or on a small journal of its own, and
+-- issue the entity's next number; or mark a waiting proposal posted. None of
+-- this moves the ledger, and the app role can post any balanced journal
+-- anyway.
 
 begin;
 
@@ -257,6 +264,47 @@ $$;
 
 create trigger document_starts_as_draft after insert on document
   for each row execute function document_starts_as_draft();
+
+-- A reversal mirrors its original, checked at commit on the final lines, as
+-- 0014 checks balance. The document guard compares the lines at the
+-- document's update, but 0013 lets lines be added to a journal until its
+-- transaction commits, so lines added afterwards could undo a reversal that
+-- passed. This runs for every journal and line written: a reversal is checked
+-- against its original, and a journal that gains a line is checked against
+-- any reversal of it. Mirror means as reversalMismatches in engine.ts: same
+-- entity and layer, the original line for line, every amount negated.
+create function journal_reversal_mirrors() returns trigger language plpgsql
+  set search_path = pg_catalog, public, pg_temp as $$
+declare
+  jid uuid;
+  r record;
+begin
+  if tg_table_name = 'journal' then jid := new.id; else jid := new.journal_id; end if;
+  -- The journal itself if it is a reversal, and any reversal of it.
+  for r in select j.id, j.reverses_journal_id, j.entity_id, j.book_layer_id from public.journal j
+            where (j.id = jid and j.reverses_journal_id is not null) or j.reverses_journal_id = jid loop
+    if not exists (select 1 from public.journal oj where oj.id = r.reverses_journal_id
+                      and oj.entity_id = r.entity_id and oj.book_layer_id = r.book_layer_id)
+       or (select array_agg(row(l.account_id, l.dimension_set_id, l.party_id, l.tx_currency, l.tx_scale, l.functional_scale,
+                                l.reporting_scale, l.tax_code, l.subledger_record_id, l.unit, l.quantity_scale,
+                                -l.tx_amount, -l.functional_amount, -l.reporting_amount, -l.quantity) order by l.line_no)
+             from public.journal_line l where l.journal_id = r.reverses_journal_id)
+          is distinct from
+          (select array_agg(row(l.account_id, l.dimension_set_id, l.party_id, l.tx_currency, l.tx_scale, l.functional_scale,
+                                l.reporting_scale, l.tax_code, l.subledger_record_id, l.unit, l.quantity_scale,
+                                l.tx_amount, l.functional_amount, l.reporting_amount, l.quantity) order by l.line_no)
+             from public.journal_line l where l.journal_id = r.id) then
+      raise exception 'REVERSAL_MISMATCH: journal % does not mirror the journal it reverses', r.id using errcode = '23514';
+    end if;
+  end loop;
+  return null;
+end;
+$$;
+
+create constraint trigger journal_reversal_mirrors after insert on journal
+  deferrable initially deferred for each row execute function journal_reversal_mirrors();
+create constraint trigger journal_line_reversal_mirrors after insert on journal_line
+  deferrable initially deferred for each row execute function journal_reversal_mirrors();
 
 -- pgcrypto (0001) was never needed: gen_random_uuid() and sha256() are core
 -- functions, and no SQL here uses anything else from it. Dropped only where

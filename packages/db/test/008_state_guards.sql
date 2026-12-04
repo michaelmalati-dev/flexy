@@ -150,14 +150,16 @@ insert into document (id, org_id, kind, direction, entity_id, status, current_ve
     from unnest(array[:doc, '00000000-0000-0000-0000-000000000842', '00000000-0000-0000-0000-000000000843',
                       '00000000-0000-0000-0000-000000000844', '00000000-0000-0000-0000-000000000845',
                       '00000000-0000-0000-0000-000000000846', '00000000-0000-0000-0000-000000000847',
-                      '00000000-0000-0000-0000-000000000848']::uuid[]) d;
+                      '00000000-0000-0000-0000-000000000848', '00000000-0000-0000-0000-000000000849']::uuid[]) d;
 
 -- Helper: a balanced journal for document `doc`, the next in the entity's
 -- chain: cash `amt`, sales -`amt`. Given `reverses`, it is that journal's
 -- reversal, line for line with the amounts negated; `debit` puts its first
--- line on another account.
+-- line on another account, and `qty` puts a quantity of barrels on its first
+-- line, as given (a reversal passes the negated quantity itself).
 create function pg_temp.state_journal(j uuid, doc uuid, reverses uuid default null, amt bigint default 100,
-                                      debit uuid default '00000000-0000-0000-0000-000000000811') returns void language plpgsql as $$
+                                      debit uuid default '00000000-0000-0000-0000-000000000811', qty bigint default null)
+returns void language plpgsql as $$
 begin
   insert into journal (id, org_id, posting_id, entity_id, book_layer_id, sequence_no, effective_date, period_id, recorded_at,
                        journal_type, module, source_type, source_id, posted_by, functional_currency, reporting_currency, prev_hash, hash,
@@ -171,11 +173,12 @@ begin
            md5(j::text) || md5(j::text), reverses;
   insert into journal_line (id, journal_id, line_no, org_id, entity_id, book_layer_id, period_id, effective_date, account_id,
                             dimension_set_id, tx_currency, tx_scale, tx_amount, functional_scale, functional_amount,
-                            reporting_scale, reporting_amount, tax_code)
+                            reporting_scale, reporting_amount, tax_code, quantity, quantity_scale, unit)
     select gen_random_uuid(), j, n, '00000000-0000-0000-0000-000000000081', '00000000-0000-0000-0000-0000000008e1',
            '00000000-0000-0000-0000-0000000008b1', '00000000-0000-0000-0000-0000000008f1', '2026-12-03', a,
-           encode(sha256(''::bytea), 'hex'), 'USD', 2, x, 2, x, 2, x, 'OUT_OF_SCOPE'
-      from (values (1, debit, amt), (2, '00000000-0000-0000-0000-000000000812'::uuid, -amt)) v(n, a, signed),
+           encode(sha256(''::bytea), 'hex'), 'USD', 2, x, 2, x, 2, x, 'OUT_OF_SCOPE',
+           q, case when q is null then null else 0 end, case when q is null then null else 'bbl' end
+      from (values (1, debit, amt, qty), (2, '00000000-0000-0000-0000-000000000812'::uuid, -amt, null::bigint)) v(n, a, signed, q),
            lateral (select case when reverses is null then signed else -signed end as x) neg;
 end;
 $$;
@@ -187,6 +190,14 @@ create function pg_temp.event_posting(doc uuid, event text) returns void languag
   select '00000000-0000-0000-0000-000000000081', 'natural', format('doc:%s:%s:%s', d.id, d.event_count, event), repeat('e', 64),
          '00000000-0000-0000-0000-0000000008a1', '{}'
     from document d where d.id = doc;
+$$;
+-- Helper: the event's posting, then the statement: so a refusal comes from
+-- the rule under test, not from the missing posting (S10).
+create function pg_temp.with_posting(doc uuid, event text, stmt text) returns void language plpgsql as $$
+begin
+  perform pg_temp.event_posting(doc, event);
+  execute stmt;
+end;
 $$;
 
 -- S5. Every move the services make is accepted, in the order a document
@@ -282,10 +293,20 @@ update document set status = 'approved', number = 'INV-000006', event_count = 1,
  where id = '00000000-0000-0000-0000-000000000848';
 commit;
 
--- S6. Everything else is refused. 841 is voided, 842 and 848 approved, 843
--- deleted, 844 approved on a journal reversed earlier, 845 and 847 drafts,
--- 846 a draft on its reversal. Most of these refusals come before the posting check
--- (S10), so they need no posting.
+-- 849 is approved on a journal with a quantity of 5 barrels on its first line.
+begin;
+select pg_temp.event_posting('00000000-0000-0000-0000-000000000849', 'approve');
+select pg_temp.state_journal('00000000-0000-0000-0000-000000000863', '00000000-0000-0000-0000-000000000849', null, 100,
+                             '00000000-0000-0000-0000-000000000811', 5);
+update document set status = 'approved', number = 'INV-000007', event_count = 1,
+                    journal_ids = array['00000000-0000-0000-0000-000000000863']::uuid[]
+ where id = '00000000-0000-0000-0000-000000000849';
+commit;
+
+-- S6. Everything else is refused. 841 is voided, 842, 848 and 849 approved,
+-- 843 deleted, 844 approved on a journal reversed earlier, 845 and 847
+-- drafts, 846 a draft on its reversal. A posting move gets its event's
+-- posting row, so each case is refused by the rule it names, not by S10's.
 select pg_temp.must_refuse('S6 (voided back to approved)', 'DOCUMENT_STATE',
   $q$update document set status = 'approved' where id = '00000000-0000-0000-0000-000000000841'$q$);
 select pg_temp.must_refuse('S6 (voided back to draft, as a posting)', 'DOCUMENT_STATE',
@@ -317,21 +338,30 @@ select pg_temp.must_refuse('S6 (version jumps)', 'DOCUMENT_STATE',
 select pg_temp.must_refuse('S6 (entity changed)', 'DOCUMENT_STATE',
   $q$update document set direction = 'purchase' where id = '00000000-0000-0000-0000-000000000842'$q$);
 
--- A document stands only on journals this transaction posted for it (845 and
--- 846 are drafts, so these are approvals). Round 2's probe first: an
+-- A document stands only on journals this transaction posted for it (845,
+-- 846 and 847 are drafts, so these are approvals). Round 2's probe first: an
 -- unapproved draft set back to approved on its reversal, which the next void
 -- would reverse, posting the invoice again.
 select pg_temp.must_refuse('S6 (round 2''s probe: approved again on its reversal)', 'DOCUMENT_STATE: journal % was not posted for this document with this change',
-  $q$update document set status = 'approved', event_count = event_count + 1 where id = '00000000-0000-0000-0000-000000000846'$q$);
+  $q$select pg_temp.with_posting('00000000-0000-0000-0000-000000000846', 'approve',
+       $s$update document set status = 'approved', event_count = event_count + 1 where id = '00000000-0000-0000-0000-000000000846'$s$)$q$);
 select pg_temp.must_refuse('S6 (approved on a journal posted earlier)', 'DOCUMENT_STATE: journal % was not posted for this document with this change',
-  $q$update document set status = 'approved', event_count = event_count + 1, journal_ids = array['00000000-0000-0000-0000-000000000851']::uuid[] where id = '00000000-0000-0000-0000-000000000845'$q$);
+  $q$select pg_temp.with_posting('00000000-0000-0000-0000-000000000845', 'approve',
+       $s$update document set status = 'approved', event_count = event_count + 1, journal_ids = array['00000000-0000-0000-0000-000000000851']::uuid[]
+           where id = '00000000-0000-0000-0000-000000000845'$s$)$q$);
 select pg_temp.must_refuse('S6 (approved on a journal that doesn''t exist)', 'DOCUMENT_STATE: journal % was not posted for this document with this change',
-  $q$update document set status = 'approved', event_count = event_count + 1, journal_ids = array[gen_random_uuid()] where id = '00000000-0000-0000-0000-000000000845'$q$);
+  $q$select pg_temp.with_posting('00000000-0000-0000-0000-000000000845', 'approve',
+       $s$update document set status = 'approved', event_count = event_count + 1, journal_ids = array[gen_random_uuid()]
+           where id = '00000000-0000-0000-0000-000000000845'$s$)$q$);
 select pg_temp.must_refuse('S6 (approved on a NULL journal)', 'DOCUMENT_STATE: journal % was not posted for this document with this change',
-  $q$update document set status = 'approved', event_count = event_count + 1, journal_ids = array[null]::uuid[] where id = '00000000-0000-0000-0000-000000000845'$q$);
+  $q$select pg_temp.with_posting('00000000-0000-0000-0000-000000000845', 'approve',
+       $s$update document set status = 'approved', event_count = event_count + 1, journal_ids = array[null]::uuid[]
+           where id = '00000000-0000-0000-0000-000000000845'$s$)$q$);
 -- Two drafts approved in one transaction on one journal: the second isn't its document's.
 create function pg_temp.share_journal() returns void language plpgsql as $$
 begin
+  perform pg_temp.event_posting('00000000-0000-0000-0000-000000000845', 'approve');
+  perform pg_temp.event_posting('00000000-0000-0000-0000-000000000847', 'approve');
   perform pg_temp.state_journal('00000000-0000-0000-0000-000000000860', '00000000-0000-0000-0000-000000000845');
   update document set status = 'approved', event_count = event_count + 1, journal_ids = array['00000000-0000-0000-0000-000000000860']::uuid[]
    where id in ('00000000-0000-0000-0000-000000000845', '00000000-0000-0000-0000-000000000847');
@@ -345,6 +375,7 @@ select pg_temp.must_refuse('S6 (two drafts approved on one journal)', 'DOCUMENT_
 -- commit, whatever else the update says (round 1's probe first).
 create function pg_temp.swap_journal(doc uuid, status text) returns void language plpgsql as $$
 begin
+  perform pg_temp.event_posting(doc, case status when 'approved' then 'correct' else 'unapprove' end);
   -- In this transaction: a journal, its reversal, and a replacement. None of
   -- them is the document's own journal.
   perform pg_temp.state_journal('00000000-0000-0000-0000-00000000085c', doc);
@@ -357,39 +388,59 @@ begin
    where d.id = doc;
 end;
 $$;
--- A reversal of `original` for `doc` in this transaction, then `doc` to draft on it.
-create function pg_temp.unapprove_on(doc uuid, original uuid, amt bigint, debit uuid) returns void language plpgsql as $$
+-- The unapprove's posting and a reversal of `original` for `doc` in this
+-- transaction, then `doc` to draft on it.
+create function pg_temp.unapprove_on(doc uuid, original uuid, amt bigint, debit uuid, qty bigint default null)
+returns void language plpgsql as $$
 begin
-  perform pg_temp.state_journal('00000000-0000-0000-0000-000000000861', doc, original, amt, debit);
+  perform pg_temp.event_posting(doc, 'unapprove');
+  perform pg_temp.state_journal('00000000-0000-0000-0000-000000000861', doc, original, amt, debit, qty);
   update document set status = 'draft', event_count = event_count + 1, journal_ids = array['00000000-0000-0000-0000-000000000861']::uuid[]
    where id = doc;
 end;
 $$;
 select pg_temp.must_refuse('S6 (round 1''s probe: approved to draft, nothing reversed)', 'DOCUMENT_STATE: journal % is not fully reversed with this change',
-  $q$update document set status = 'draft', event_count = event_count + 1 where id = '00000000-0000-0000-0000-000000000842'$q$);
+  $q$select pg_temp.with_posting('00000000-0000-0000-0000-000000000842', 'unapprove',
+       $s$update document set status = 'draft', event_count = event_count + 1 where id = '00000000-0000-0000-0000-000000000842'$s$)$q$);
 select pg_temp.must_refuse('S6 (approved to voided, nothing reversed)', 'DOCUMENT_STATE: journal % is not fully reversed with this change',
-  $q$update document set status = 'voided', event_count = event_count + 1 where id = '00000000-0000-0000-0000-000000000842'$q$);
+  $q$select pg_temp.with_posting('00000000-0000-0000-0000-000000000842', 'void',
+       $s$update document set status = 'voided', event_count = event_count + 1 where id = '00000000-0000-0000-0000-000000000842'$s$)$q$);
 select pg_temp.must_refuse('S6 (approved: journals dropped, nothing reversed)', 'DOCUMENT_STATE: journal % is not fully reversed with this change',
-  $q$update document set event_count = event_count + 1, journal_ids = '{}' where id = '00000000-0000-0000-0000-000000000842'$q$);
+  $q$select pg_temp.with_posting('00000000-0000-0000-0000-000000000842', 'correct',
+       $s$update document set event_count = event_count + 1, journal_ids = '{}' where id = '00000000-0000-0000-0000-000000000842'$s$)$q$);
 select pg_temp.must_refuse('S6 (approved: journal_ids gains a NULL)', 'DOCUMENT_STATE: journal % is not fully reversed with this change',
-  $q$update document set event_count = event_count + 1, journal_ids = journal_ids || null::uuid where id = '00000000-0000-0000-0000-000000000842'$q$);
+  $q$select pg_temp.with_posting('00000000-0000-0000-0000-000000000842', 'correct',
+       $s$update document set event_count = event_count + 1, journal_ids = journal_ids || null::uuid where id = '00000000-0000-0000-0000-000000000842'$s$)$q$);
 select pg_temp.must_refuse('S6 (corrected onto a new journal, the old one not reversed)', 'DOCUMENT_STATE: journal % is not fully reversed with this change',
   $q$select pg_temp.swap_journal('00000000-0000-0000-0000-000000000842', 'approved')$q$);
 select pg_temp.must_refuse('S6 (unapproved on another journal''s reversal)', 'DOCUMENT_STATE: journal % is not fully reversed with this change',
   $q$select pg_temp.swap_journal('00000000-0000-0000-0000-000000000842', 'draft')$q$);
 select pg_temp.must_refuse('S6 (unapproved on a reversal posted earlier)', 'DOCUMENT_STATE: journal % is not fully reversed with this change',
-  $q$update document set status = 'draft', event_count = event_count + 1 where id = '00000000-0000-0000-0000-000000000844'$q$);
+  $q$select pg_temp.with_posting('00000000-0000-0000-0000-000000000844', 'unapprove',
+       $s$update document set status = 'draft', event_count = event_count + 1 where id = '00000000-0000-0000-0000-000000000844'$s$)$q$);
 -- Round 2's S2: a reversal counts only if it is the original line for line,
--- every amount negated (as reversalMismatches in engine.ts).
+-- every amount and quantity negated (as reversalMismatches in engine.ts).
 select pg_temp.must_refuse('S6 (unapproved on a 1.00 reversal of a 100.00 journal)', 'DOCUMENT_STATE: journal % is not fully reversed with this change',
   $q$select pg_temp.unapprove_on('00000000-0000-0000-0000-000000000842', '00000000-0000-0000-0000-000000000855', 1, '00000000-0000-0000-0000-000000000811')$q$);
 select pg_temp.must_refuse('S6 (unapproved on a reversal with a line on another account)', 'DOCUMENT_STATE: journal % is not fully reversed with this change',
   $q$select pg_temp.unapprove_on('00000000-0000-0000-0000-000000000842', '00000000-0000-0000-0000-000000000855', 100, '00000000-0000-0000-0000-000000000812')$q$);
+select pg_temp.must_refuse('S6 (unapproved on a reversal that keeps the quantity''s sign)', 'DOCUMENT_STATE: journal % is not fully reversed with this change',
+  $q$select pg_temp.unapprove_on('00000000-0000-0000-0000-000000000849', '00000000-0000-0000-0000-000000000863', 100, '00000000-0000-0000-0000-000000000811', 5)$q$);
+-- With its quantity negated, the same unapprove goes through, and the
+-- commit's own check (S11) passes it.
+begin;
+select pg_temp.event_posting('00000000-0000-0000-0000-000000000849', 'unapprove');
+select pg_temp.state_journal('00000000-0000-0000-0000-000000000868', '00000000-0000-0000-0000-000000000849', '00000000-0000-0000-0000-000000000863',
+                             100, '00000000-0000-0000-0000-000000000811', -5);
+update document set status = 'draft', event_count = event_count + 1, journal_ids = array['00000000-0000-0000-0000-000000000868']::uuid[]
+ where id = '00000000-0000-0000-0000-000000000849';
+commit;
 
 -- A full reversal is still not something to stand on: an approved document
 -- can't stand on a reversal, and leaving needs the new journals in the list.
 create function pg_temp.reverse_then(doc uuid, original uuid, status text, onto uuid[]) returns void language plpgsql as $$
 begin
+  perform pg_temp.event_posting(doc, case status when 'approved' then 'correct' else 'unapprove' end);
   perform pg_temp.state_journal('00000000-0000-0000-0000-000000000862', doc, original);
   update document d set status = reverse_then.status, event_count = d.event_count + 1,
                         current_version = d.current_version + case when reverse_then.status = 'approved' then 1 else 0 end,
@@ -510,4 +561,66 @@ select pg_temp.must_refuse('S10 (postings of other events, or under another scop
 select pg_temp.must_refuse('S10 (a waiting proposal released with no posting under its key)', 'PROPOSAL_STATE: proposal % is released only with its posting',
   $q$update proposal set status = 'posted', approved_by = approved_by || '00000000-0000-0000-0000-0000000008a1'::uuid where id = '00000000-0000-0000-0000-000000008204'$q$);
 
-\echo 'state guards: all 10 checks passed'
+-- S11. A reversal mirrors its original at commit too, on the final lines (as
+-- 0014 checks balance then). The guard compares the lines at the document's
+-- update, and lines can be added to a journal until its transaction commits
+-- (0013). Each case ends with SET CONSTRAINTS ALL IMMEDIATE, which runs the
+-- commit's checks at once.
+-- Helper: two more lines on `dst`, copies of `src`'s first two. `dst` still balances.
+create function pg_temp.add_lines_from(src uuid, dst uuid) returns void language sql as $$
+  insert into journal_line (id, journal_id, line_no, org_id, entity_id, book_layer_id, period_id, effective_date, account_id,
+                            dimension_set_id, tx_currency, tx_scale, tx_amount, functional_scale, functional_amount,
+                            reporting_scale, reporting_amount, tax_code)
+  select gen_random_uuid(), dst, l.line_no + 2, l.org_id, l.entity_id, l.book_layer_id, l.period_id, l.effective_date, l.account_id,
+         l.dimension_set_id, l.tx_currency, l.tx_scale, l.tx_amount, l.functional_scale, l.functional_amount,
+         l.reporting_scale, l.reporting_amount, l.tax_code
+    from journal_line l where l.journal_id = src and l.line_no <= 2;
+$$;
+-- The review's probe: a full reversal passes the guard at the unapprove, then
+-- the original's two lines are added to it. The draft would keep 100.00
+-- receivable, and approving it again would leave 200.00.
+create function pg_temp.reversal_then_lines() returns void language plpgsql as $$
+begin
+  perform pg_temp.event_posting('00000000-0000-0000-0000-000000000842', 'unapprove');
+  perform pg_temp.state_journal('00000000-0000-0000-0000-000000000864', '00000000-0000-0000-0000-000000000842',
+                                '00000000-0000-0000-0000-000000000855');
+  update document set status = 'draft', event_count = event_count + 1, journal_ids = array['00000000-0000-0000-0000-000000000864']::uuid[]
+   where id = '00000000-0000-0000-0000-000000000842';
+  perform pg_temp.add_lines_from('00000000-0000-0000-0000-000000000855', '00000000-0000-0000-0000-000000000864');
+  set constraints all immediate;
+end;
+$$;
+select pg_temp.must_refuse('S11 (the review''s probe: lines added to the reversal after the unapprove)',
+  'REVERSAL_MISMATCH: journal % does not mirror the journal it reverses', $q$select pg_temp.reversal_then_lines()$q$);
+-- The variant: approve and unapprove in one transaction, then the extra
+-- lines go on the original.
+create function pg_temp.original_then_lines() returns void language plpgsql as $$
+begin
+  perform pg_temp.event_posting('00000000-0000-0000-0000-000000000847', 'approve');
+  perform pg_temp.state_journal('00000000-0000-0000-0000-000000000865', '00000000-0000-0000-0000-000000000847');
+  update document set status = 'approved', event_count = event_count + 1, journal_ids = array['00000000-0000-0000-0000-000000000865']::uuid[]
+   where id = '00000000-0000-0000-0000-000000000847';
+  perform pg_temp.event_posting('00000000-0000-0000-0000-000000000847', 'unapprove');
+  perform pg_temp.state_journal('00000000-0000-0000-0000-000000000866', '00000000-0000-0000-0000-000000000847',
+                                '00000000-0000-0000-0000-000000000865');
+  update document set status = 'draft', event_count = event_count + 1, journal_ids = array['00000000-0000-0000-0000-000000000866']::uuid[]
+   where id = '00000000-0000-0000-0000-000000000847';
+  perform pg_temp.add_lines_from('00000000-0000-0000-0000-000000000865', '00000000-0000-0000-0000-000000000865');
+  set constraints all immediate;
+end;
+$$;
+select pg_temp.must_refuse('S11 (approved and unapproved in one transaction, then lines added to the original)',
+  'REVERSAL_MISMATCH: journal % does not mirror the journal it reverses', $q$select pg_temp.original_then_lines()$q$);
+-- Whatever writes it: a journal and a 1.00 reversal of it, with no document.
+create function pg_temp.plain_partial_reversal() returns void language plpgsql as $$
+begin
+  perform pg_temp.state_journal('00000000-0000-0000-0000-000000000867', '00000000-0000-0000-0000-000000000845');
+  perform pg_temp.state_journal('00000000-0000-0000-0000-000000000869', '00000000-0000-0000-0000-000000000845',
+                                '00000000-0000-0000-0000-000000000867', 1);
+  set constraints all immediate;
+end;
+$$;
+select pg_temp.must_refuse('S11 (a 1.00 reversal of a 100.00 journal, with no document)',
+  'REVERSAL_MISMATCH: journal % does not mirror the journal it reverses', $q$select pg_temp.plain_partial_reversal()$q$);
+
+\echo 'state guards: all 11 checks passed'

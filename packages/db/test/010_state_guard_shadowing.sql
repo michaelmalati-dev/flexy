@@ -7,7 +7,8 @@
 -- was posted earlier for another document. One transaction, rolled back.
 --
 -- Each check gets the real rows that every other rule needs, so a guard that
--- read the forged row would let its update through ("NOT REFUSED").
+-- read the forged row would let its update through ("NOT REFUSED"). G7 runs
+-- the checks 0023 defers to commit, which also must read the real tables.
 
 begin;
 
@@ -166,6 +167,19 @@ begin
   exception when others then
     if sqlerrm not like 'DOCUMENT_STATE: journal % is not fully reversed with this change' then
       raise exception 'FAILED G6: a temp journal_line table passed a 1.00 reversal of 100.00 as full: %', sqlerrm;
+    end if;
+  end;
+
+  -- G7. The commit's own mirror check reads the real tables too. 871 is still
+  -- queued for it from the setup above; running the commit's checks now must
+  -- refuse it, though the temp journal_line table says it mirrors 85f and the
+  -- temp journal table doesn't list it at all.
+  begin
+    set constraints all immediate;
+    raise exception 'NOT REFUSED';
+  exception when others then
+    if sqlerrm not like 'REVERSAL_MISMATCH: journal % does not mirror the journal it reverses' then
+      raise exception 'FAILED G7: a temp table passed a 1.00 reversal of 100.00 at commit: %', sqlerrm;
     end if;
   end;
 end;
