@@ -175,6 +175,56 @@ describe("the four kinds of change", () => {
   });
 });
 
+describe("changes to tax are classed by what posts (LED-2, LED-16, DOC-3)", () => {
+  const TAX = "acct-2200";
+  async function taxed() {
+    const w = await world();
+    const ok = async (r: Promise<{ status: string }>) => { const x = await r; if (x.status !== "done") throw new Error(show(x)); };
+    await ok(w.cmd({ type: "account.create", account: { id: TAX, code: "2200", name: "Sales tax payable", type: "liability", statistical: false, activeFrom: "2020-01-01", dimensionRules: {} } }));
+    await ok(w.cmd({ type: "taxCode.create", code: "SALES", name: "State and city sales tax", kind: "taxable", components: [
+      { id: "state", name: "State", authority: "State", accountId: TAX, rates: [{ from: "2026-01-01", rate: "0.0625" }] },
+      { id: "city", name: "City", authority: "City", accountId: TAX, rates: [{ from: "2026-01-01", rate: "0.02" }] },
+    ] }));
+    return w;
+  }
+  const header = { entityId: US, partyId: ACME, documentDate: "2026-12-03" };
+  const line = (unitPrice: string, taxCode: string) => ({ accountId: A.software, description: "Goods", quantity: "1", unitPrice, taxCode });
+
+  it("a change of tax code that lowers the total below what was paid releases the excess as a credit", async () => {
+    const w = await taxed();
+    const d = saved(await w.draft("invoice", "sales", { header, lines: [line("100.00", "SALES")] }));
+    saved(await w.service.approve(d.documentId, 1, MICHAEL));
+    const item = (await w.docs.openItemsFor(d.documentId))[0]!.item.id;
+    const money = posted(await w.payments.record({
+      key: "r", principalId: MICHAEL, entityId: US, partyId: ACME, role: "customer", direction: "in", date: "2026-12-05", currency: "USD",
+      amount: "108.25", via: { accountId: A.cash }, applications: [{ itemId: item, amount: "108.25" }],
+    })).itemIds[0]!;
+    const change: SaveDraftRequest = { documentId: d.documentId, expectedVersion: 1, kind: "invoice", direction: "sales", principalId: MICHAEL, header, lines: [line("100.00", "OUT_OF_SCOPE")] };
+    const preview = await w.service.previewCorrection(change);
+    expect(preview.status === "preview" && preview.kind).toBe("amount");
+    saved(await w.service.correct(change));
+    // The invoice now owes 100.00 and is paid; the 8.25 excess is a credit with Acme on its payment.
+    expect([w.store.itemBalance(item).tx, w.store.itemBalance(money).tx, net(w, TAX)]).toEqual([0n, -825n, 0n]);
+    expect((await w.service.settlementState(d.documentId))!.state).toBe("paid");
+    tiesOut(w);
+  });
+
+  it("a change of tax mode alone posts: the journal, the item and the tax follow the document", async () => {
+    const w = await taxed();
+    const d = saved(await w.draft("invoice", "sales", { header, lines: [line("108.25", "SALES")] }));
+    saved(await w.service.approve(d.documentId, 1, MICHAEL));
+    const item = (await w.docs.openItemsFor(d.documentId))[0]!.item.id;
+    expect([w.store.itemBalance(item).tx, net(w, TAX)]).toEqual([11719n, -894n]);
+    const r = saved(await w.service.correct({
+      documentId: d.documentId, expectedVersion: 1, kind: "invoice", direction: "sales", principalId: MICHAEL,
+      header: { ...header, taxMode: "inclusive" }, lines: [line("108.25", "SALES")],
+    }));
+    expect(r.record.eventCount).toBe(2);
+    expect([w.store.itemBalance(item).tx, net(w, TAX), net(w, A.software)]).toEqual([10825n, -825n, -10000n]);
+    tiesOut(w);
+  });
+});
+
 describe("what an edit can't do", () => {
   it("refuses another entity, a stale version, a draft, a voided document, and a closed period", async () => {
     const w = await world();

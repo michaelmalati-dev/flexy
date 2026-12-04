@@ -18,6 +18,7 @@ import {
   type LedgerSetup, type LedgerStore, type PostedJournal, type PostedLine, type PostingRecord,
   type PartyRole, type Proposal, type Rate, type SetupChange,
 } from "@flexy/ledger";
+import { beginAppTransaction } from "./app-role";
 import { fromJson, toJson } from "./json";
 
 /** The part of node-postgres this store uses, so tests can swap the driver. */
@@ -105,8 +106,7 @@ export class PgLedgerStore implements LedgerStore {
     const client = await this.pool.connect();
     let broken = false;
     try {
-      await client.query("begin");
-      await client.query("select set_config('app.org_id', $1, true)", [this.orgId]);
+      await beginAppTransaction(client, this.orgId);
       // Chart, dimension and other organization changes take the lock exclusively,
       // so no posting can read setup halfway through a change.
       const lockFn = plan.orgLock === "exclusive" ? "pg_advisory_xact_lock" : "pg_advisory_xact_lock_shared";
@@ -408,17 +408,17 @@ export class PgLedgerStore implements LedgerStore {
 
   private async withClient<T>(fn: (c: SqlClient) => Promise<T>): Promise<T> {
     const c = await this.pool.connect();
+    let broken = false;
     try {
-      await c.query("begin read only");
-      await c.query("select set_config('app.org_id', $1, true)", [this.orgId]);
+      await beginAppTransaction(c, this.orgId, true);
       const r = await fn(c);
       await c.query("commit");
       return r;
     } catch (e) {
-      try { await c.query("rollback"); } catch { /* connection gone */ }
+      try { await c.query("rollback"); } catch { broken = true; }
       throw e;
     } finally {
-      c.release();
+      c.release(broken ? true : undefined);
     }
   }
 }
@@ -1049,8 +1049,19 @@ function trimPrice(text: string): string {
  * organization changes nothing, and the commit is refused.
  */
 async function own(c: SqlClient, table: string, sql: string, values: unknown[]): Promise<void> {
-  const { rowCount } = await c.query(sql, values);
-  if (rowCount !== 1) throw new Error(`ID_IN_USE: that ${table} ID belongs to another organization`);
+  const inUse = () => new Error(`ID_IN_USE: that ${table} ID belongs to another organization`);
+  let rowCount: number | null;
+  try {
+    ({ rowCount } = await c.query(sql, values));
+  } catch (e) {
+    // Under the application role, row-level security hides the other
+    // organization's row. Depending on the Postgres release, ON CONFLICT
+    // DO UPDATE then either updates nothing or raises an RLS violation
+    // (42501). Both mean the ID is taken.
+    if (isPgError(e) && e.code === "42501") throw inUse();
+    throw e;
+  }
+  if (rowCount !== 1) throw inUse();
 }
 
 function rateOf(r: Row, prefix: "functional" | "reporting", from: string, to: string): Rate | undefined {

@@ -70,6 +70,11 @@ describe("worked example 4: a card receipt, a payout and a chargeback", () => {
     // Invoice 1061 is open again, with its original due date.
     const st = (await w.service.settlementState(inv1061.id))!;
     expect([st.state, st.items[0]!.open, st.items[0]!.item.dueDate]).toEqual(["unpaid", 50000n, "2026-12-31"]);
+    // A second chargeback of the same receipt, under another key, would bill the customer twice.
+    expect(codes(await w.payments.chargeback({
+      key: "cb-again", principalId: MICHAEL, receiptItemId: captured.itemIds[0]!, transitAccountId: RECEIPTS_TRANSIT, date: "2026-12-21",
+    }))).toEqual(["ITEM_SETTLED"]);
+    expect([w.store.itemBalance(captured.itemIds[0]!).tx, w.store.itemBalance(inv1061.item).tx]).toEqual([0n, 50000n]);
 
     const later = [await invoice(w, "600.00"), await invoice(w, "300.00")];
     const n1 = posted(await card(w, "c4", "2026-12-21", "600.00", later[0]!.item));

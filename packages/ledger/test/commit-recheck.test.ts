@@ -1,0 +1,68 @@
+// Checks that #28 asks to repeat at release and under the commit's locks:
+// M2 (a soft close that lands after validation) and M3 (who may release a
+// proposal, and the proposer is authorized again). CLS-1, AI-4, AI-6, CTL-4.
+
+import { describe, expect, it } from "vitest";
+import type { PostingResult } from "../src";
+import { BOT, CLERK, CONTROLLER, DEC, MICHAEL, US, post, setup, simple } from "./fixtures";
+
+function codes(r: PostingResult): string[] {
+  return r.status === "refused" ? r.errors.map((e) => e.code) : [];
+}
+
+/** Runs `change` inside commit, after validation and before the work: a change that lands between the two. */
+function interleave(store: ReturnType<typeof setup>["store"], change: () => void) {
+  const commit = store.commit.bind(store);
+  let done = false;
+  store.commit = (plan, work) => {
+    if (!done) { done = true; change(); }
+    return commit(plan, work);
+  };
+}
+
+describe("soft close rechecked under the locks (CLS-1, #28 M2)", () => {
+  it("refuses a clerk's posting when the period soft-closes after validation", async () => {
+    const { store, engine } = setup();
+    interleave(store, () => store.setPeriodStatus(US, DEC, "soft_closed"));
+    const r = await engine.submit(post("k", [simple()], { principalId: CLERK }));
+    expect(codes(r)).toEqual(["PERIOD_SOFT_CLOSED"]);
+    expect(store.allJournals()).toHaveLength(0);
+  });
+
+  it("still lets the soft-close role post when the period soft-closes after validation", async () => {
+    const { store, engine } = setup();
+    interleave(store, () => store.setPeriodStatus(US, DEC, "soft_closed"));
+    expect((await engine.submit(post("k", [simple()]))).status).toBe("posted");
+  });
+
+  it("refuses when the poster loses the soft-close role after validation", async () => {
+    const { store, engine } = setup();
+    store.setPeriodStatus(US, DEC, "soft_closed");
+    interleave(store, () => store.addPrincipal({ id: MICHAEL, kind: "person", name: "Michael", roles: ["admin"] }));
+    expect(codes(await engine.submit(post("k", [simple()])))).toEqual(["PERIOD_SOFT_CLOSED"]);
+  });
+});
+
+describe("who releases a proposal (CTL-4, AI-6, #28 M3)", () => {
+  it("refuses an approver that isn't a person", async () => {
+    const { store, engine } = setup();
+    store.addPrincipal({ id: "job-1", kind: "system_job", name: "Nightly", roles: ["admin"] });
+    store.addPrincipal({ id: "rule-1", kind: "rule", name: "Auto-approve", roles: [] });
+    const p = await engine.submit(post("ai", [simple()], { principalId: BOT }));
+    if (p.status !== "proposed") throw new Error("expected proposed");
+    expect(codes(await engine.approve(p.proposalId, "job-1"))).toEqual(["NOT_AUTHORIZED"]);
+    expect(codes(await engine.approve(p.proposalId, "rule-1"))).toEqual(["NOT_AUTHORIZED"]);
+    expect(store.allJournals()).toHaveLength(0);
+    expect((await engine.approve(p.proposalId, CONTROLLER)).status).toBe("posted");
+  });
+
+  it("authorizes the proposer again at release", async () => {
+    const { store, engine } = setup();
+    const p = await engine.submit(post("ai", [simple()], { principalId: BOT }));
+    if (p.status !== "proposed") throw new Error("expected proposed");
+    // The agent lost its human owner while the proposal waited.
+    store.addPrincipal({ id: BOT, kind: "ai_agent", name: "Categorizer", roles: [] });
+    expect(codes(await engine.approve(p.proposalId, CONTROLLER))).toEqual(["NOT_AUTHORIZED"]);
+    expect(store.allJournals()).toHaveLength(0);
+  });
+});
