@@ -13,9 +13,10 @@
 
 import {
   parseDecimal, pow10, roundDiv,
-  type DraftLine, type Id, type IsoDate, type LedgerSetup, type TaxCode, type TaxComponent, type TaxEntryDraft,
+  type DraftLine, type Id, type IsoDate, type LedgerSetup, type TaxCode, type TaxComponent, type TaxEntry, type TaxEntryDraft,
 } from "@flexy/ledger";
 import type { DocumentError, DocumentVersion } from "./model";
+import { derivedUuid } from "./service";
 
 const SCALE = 12;
 const ONE = pow10(SCALE);
@@ -172,6 +173,31 @@ export function reversingEntries(entries: readonly TaxEntryDraft[], journal: num
     ...e, id: entryId(seed, e.taxCode, e.componentId ?? "", `${e.direction}:${e.id}`), base: -e.base, tax: -e.tax,
     nonRecoverable: e.nonRecoverable === undefined ? undefined : -e.nonRecoverable, journal: e.lineNo === undefined ? undefined : journal,
   }));
+}
+
+/**
+ * The tax entries with no tax line (zero-rated and exempt sales and
+ * purchases) a document still has standing: what its approvals and
+ * corrections wrote, less what its reversals undid. They have no journal to
+ * follow, so a reversal undoes them by what is left, once per posting.
+ */
+export function standingUntaxed(entries: readonly TaxEntry[]): TaxEntryDraft[] {
+  const groups = new Map<string, { first: TaxEntry; base: bigint }>();
+  for (const e of entries) {
+    if (e.journalId !== undefined || e.tax !== 0n) continue;
+    const k = JSON.stringify([e.taxCode, e.componentId, e.authority, e.direction, e.kind, e.currency, e.taxDate, e.boxes]);
+    const g = groups.get(k);
+    if (g) g.base += e.base; else groups.set(k, { first: e, base: e.base });
+  }
+  return [...groups.values()].filter((g) => g.base !== 0n).map(({ first, base }) => {
+    const { postingId: _p, journalId: _j, ...rest } = first;
+    return { ...rest, base, nonRecoverable: undefined, lineNo: undefined };
+  });
+}
+
+/** Entries undoing a document's standing zero-rated and exempt entries, with IDs derived from `seed`. */
+export function untaxedReversals(entries: readonly TaxEntry[], seed: string): TaxEntryDraft[] {
+  return reversingEntries(standingUntaxed(entries), 0, `${seed}:untaxed`).map((e) => ({ ...e, id: derivedUuid(e.id), journal: undefined }));
 }
 
 /** Tax setup a document line can use, for the screen. */

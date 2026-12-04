@@ -14,7 +14,7 @@ import {
 } from "./model";
 import type { DocumentStore, OpenItemBalance } from "./store";
 import { prepareCorrection, type CorrectionKind } from "./corrections";
-import { reversingEntries, taxLines } from "./tax";
+import { reversingEntries, taxLines, untaxedReversals } from "./tax";
 import { toMinor } from "./payments";
 
 /** A stored tax entry as a draft again, for reversing it. */
@@ -238,6 +238,7 @@ export class DocumentService {
       taxEntries.push(...reversingEntries(own.map(asDraft), journals.length, `${r.id}:${r.eventCount}:${event}`).map((e) => ({ ...e, id: derivedUuid(e.id) })));
       journals.push(reversalDraft(j));
     }
+    taxEntries.push(...untaxedReversals(await this.store.taxEntriesFor(r.id), `${r.id}:${r.eventCount}:${event}`));
     const result = await this.engine.submit({
       mode: "post", key: `doc:${documentId}:${r.eventCount}:${event}`, keyScope: "natural", principalId,
       source: { type: `document.${r.kind}.${r.direction}`, id: documentId, version },

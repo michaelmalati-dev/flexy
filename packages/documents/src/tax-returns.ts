@@ -82,7 +82,9 @@ export class TaxReturnService {
     const lines: ReturnLine[] = [];
     for (const e of entries) {
       // Tax not yet due waits for its payment; the settlement's own entry joins the return.
-      if (!e.authority || !req.authorities.includes(e.authority) || filed.has(e.id) || e.taxDate > req.to || e.notYetDue) continue;
+      // Zero-rated and exempt codes charge nothing and name no authority, so their
+      // sales and purchases join whichever return of the entity takes them first.
+      if ((e.authority && !req.authorities.includes(e.authority)) || filed.has(e.id) || e.taxDate > req.to || e.notYetDue) continue;
       lines.push({ entry: e, functional: await this.functionalTax(e), adjustmentFor: e.taxDate < req.from ? e.taxDate : undefined });
     }
     const amountDue = -lines.reduce((t, l) => t + l.functional, 0n);
@@ -203,9 +205,11 @@ function figuresOf(lines: readonly ReturnLine[]): Record<string, string> {
   // Every component of a tax code carries the same base (State and City both
   // tax the same 1,000.00 of sales), so a base counts once per journal, tax
   // code and direction, and once per box, however many components share it.
+  // An entry with no component (zero-rated, exempt) is the only one of its kind.
   const counted = new Set<string>();
   const once = (k: string, e: TaxEntry) => {
-    const id = `${k}|${e.postingId}|${e.journalId ?? ""}|${e.documentId ?? ""}|${e.taxCode}|${e.direction}`;
+    if (!e.componentId) return true;
+    const id = `${k}|${e.postingId}|${e.journalId ?? ""}|${e.documentId ?? ""}|${e.taxCode}|${e.direction}|${e.taxDate}`;
     if (counted.has(id)) return false;
     counted.add(id);
     return true;

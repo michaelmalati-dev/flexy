@@ -24,12 +24,13 @@ async function setup() {
     { id: "state", name: "State", authority: "State", accountId: TAX, rates: [{ from: "2026-01-01", rate: "0.0625" }], boxes: { base: "1", tax: "2" } },
     { id: "city", name: "City", authority: "City", accountId: TAX, rates: [{ from: "2026-01-01", rate: "0.02" }], boxes: { tax: "3" } },
   ] });
+  await run({ type: "taxCode.create", code: "ZERO", name: "Zero-rated", kind: "zero_rated" });
   return { ...w, returns: new TaxReturnService(w.docs, w.engine) };
 }
 type W = Awaited<ReturnType<typeof setup>>;
 
-async function sell(w: W, kind: "invoice" | "credit_note", date: string, amount: string) {
-  const d = saved(await w.draft(kind, "sales", { header: { entityId: US, partyId: ACME, documentDate: date }, lines: [{ accountId: A.software, description: "Goods", quantity: "1", unitPrice: amount, taxCode: "SALES" }] }));
+async function sell(w: W, kind: "invoice" | "credit_note", date: string, amount: string, taxCode = "SALES") {
+  const d = saved(await w.draft(kind, "sales", { header: { entityId: US, partyId: ACME, documentDate: date }, lines: [{ accountId: A.software, description: "Goods", quantity: "1", unitPrice: amount, taxCode }] }));
   return saved(await w.service.approve(d.documentId, 1, MICHAEL));
 }
 function taxBalance(w: World): bigint {
@@ -95,6 +96,36 @@ describe("return bases (LED-16)", () => {
     const city = await w.returns.prepare({ entityId: US, authorities: ["City"], from: "2026-12-01", to: "2026-12-10" });
     if (city.status !== "prepared") throw new Error(show(city));
     expect([city.figures["sales.base.taxable"], city.figures["box.1"], city.amountDue]).toEqual(["90000", undefined, 1800n]);
+  });
+});
+
+describe("zero-rated and exempt sales on the return (LED-16)", () => {
+  it("reports zero-rated sales, and takes them off again when the invoice is corrected or voided", async () => {
+    const w = await setup();
+    await sell(w, "invoice", "2026-12-02", "1000.00");
+    const zero = await sell(w, "invoice", "2026-12-03", "400.00", "ZERO");
+    const p = await prepared(w, "2026-12-01", "2026-12-10");
+    expect([p.figures["sales.base.zero_rated"], p.figures["sales.base.taxable"], p.amountDue]).toEqual(["40000", "100000", 8250n]);
+
+    // Corrected to 300.00: the old 400.00 comes off and the new 300.00 goes on.
+    const v = (await w.docs.loadVersion(zero.documentId, 1))!;
+    const fixed = saved(await w.service.correct({
+      documentId: zero.documentId, expectedVersion: 1, kind: "invoice", direction: "sales", principalId: MICHAEL, header: { ...v.header },
+      lines: [{ accountId: A.software, description: "Goods", quantity: "1", unitPrice: "300.00", taxCode: "ZERO" }],
+    }));
+    expect((await prepared(w, "2026-12-01", "2026-12-10")).figures["sales.base.zero_rated"]).toBe("30000");
+
+    // Voided: nothing zero-rated is left to report.
+    saved(await w.service.void(zero.documentId, fixed.version, MICHAEL));
+    expect((await prepared(w, "2026-12-01", "2026-12-10")).figures["sales.base.zero_rated"]).toBe("0");
+    expect(checkInvariants(w.store)).toEqual([]);
+  });
+
+  it("takes zero-rated sales off when an invoice is unapproved", async () => {
+    const w = await setup();
+    const zero = await sell(w, "invoice", "2026-12-03", "400.00", "ZERO");
+    saved(await w.service.unapprove(zero.documentId, 1, MICHAEL));
+    expect((await prepared(w, "2026-12-01", "2026-12-10")).figures["sales.base.zero_rated"]).toBe("0");
   });
 });
 
