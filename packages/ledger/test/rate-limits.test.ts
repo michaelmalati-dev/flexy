@@ -35,7 +35,7 @@ describe("rate limits shared by both stores (LED-9, #27)", () => {
     expect(codes(await engine.submit(post("k13", [eurAt("0.8350000000001")])))).toEqual(["RATE_INVALID", "RATE_INVALID"]);
     const r = await engine.submit(post("k12", [eurAt("0.835000000001")]));
     expect(r.status).toBe("posted");
-    expect(verifyChains(store.allJournals()).ok).toBe(true);
+    expect(verifyChains(store.allJournals(), store.chainHeads()).ok).toBe(true);
   });
 
   it("refuses a stated rate of 18 or more integer digits", async () => {
