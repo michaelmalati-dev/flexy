@@ -444,6 +444,8 @@ export class PaymentService {
     const s = await this.store.setup();
     const w = (await this.workingItems([req.itemId])).get(req.itemId);
     if (!w || w.item.kind !== "in_transit") return refusedOne("ITEM_UNKNOWN", "That isn't money in transit", "itemId");
+    // A bank line clears what is still in transit, once: matched again, it would post money that doesn't exist (BNK-8).
+    if (w.tx === 0n) return refusedOne("ITEM_SETTLED", "Nothing is left in transit on that item; it has already cleared", "itemId");
     const bank = s.account(req.bankAccountId);
     const entity = s.entity(w.item.entityId)!;
     if (!bank || bank.controlSubledger) return refusedOne("ACCOUNT_REQUIRED", "Choose the bank account", "bankAccountId");
@@ -529,6 +531,12 @@ export class PaymentService {
     const all = await this.store.settlementsFor(receipt.item.id);
     const released = new Set(all.flatMap((x) => (x.releasesSettlementId ? [x.releasesSettlementId] : [])));
     const active = all.filter((x) => !x.releasesSettlementId && !released.has(x.id));
+    // What the receipt took off receivables goes back on, against the processor's in-transit account.
+    const original = (await this.store.openItems({ ids: [receipt.item.id] }))[0]!.original;
+    // Once its settlements are released, a receipt not yet charged back holds exactly what it received.
+    // After a chargeback it holds nothing, and a second one would bill the customer twice (example 4).
+    const reopened = active.reduce((t, st) => t + (st.debitItemId === receipt.item.id ? st.amount : -st.amount), receipt.tx);
+    if (original === 0n || reopened !== original) return refusedOne("ITEM_SETTLED", "That receipt has already been charged back or refunded", "receiptItemId");
     const journals: DraftJournal[] = [];
     const settlements: SettlementDraft[] = active.map((st) => ({
       id: derivedUuid(`release:${st.id}`), entityId: st.entityId, type: st.type, debitItemId: st.debitItemId, creditItemId: st.creditItemId,
@@ -536,8 +544,6 @@ export class PaymentService {
     }));
     const taxEntries: TaxEntryDraft[] = [];
     for (const st of active) await undoSettlementPostings(this.store, st, req.date, journals, taxEntries);
-    // What the receipt took off receivables goes back on, against the processor's in-transit account.
-    const original = (await this.store.openItems({ ids: [receipt.item.id] }))[0]!.original;
     const amount = -original;
     const base = { entityId: receipt.item.entityId, partyId: receipt.item.partyId, currency: receipt.item.currency, openedOn: req.date };
     const back: OpenItem = { ...base, id: derivedUuid(`chargeback:${req.principalId}:${req.key}`), controlAccountId: transit.id, subledger: transit.controlSubledger, kind: "chargeback" };
