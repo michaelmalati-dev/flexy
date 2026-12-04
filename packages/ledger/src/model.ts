@@ -502,10 +502,16 @@ export interface TaxReturn {
   entryIds: readonly Id[];
   /**
    * Zero-rated and exempt entries it reported without locking them: they
-   * name no authority and carry no tax. Each authority of the return has
-   * reported them, so later returns for that authority leave them out.
+   * name no authority and carry no tax. An entry is reported to an
+   * authority once, so later returns for that authority leave it out.
    */
   reportedEntryIds?: readonly Id[] | undefined;
+  /**
+   * For a reported entry that some of the return's authorities had already
+   * had: the authorities this return reports it to. An entry not listed
+   * here is reported to every authority of the return.
+   */
+  reportedAuthorities?: Readonly<Record<Id, readonly string[]>> | undefined;
   /**
    * The figures as filed, in the entity's currency: tax owed less tax
    * recoverable, less any credit carried from earlier returns. Negative
@@ -535,7 +541,19 @@ export interface TaxReturn {
  * and the engine checks the list against what was filed.
  */
 export type TaxReturnEvent =
-  | { action: "file"; taxReturn: TaxReturn }
+  | {
+    action: "file"; taxReturn: TaxReturn;
+    /**
+     * How many tax entries in the return's scope (`TaxEntryScope`: dated on
+     * or before its end, for its authorities or for none, not waiting for a
+     * payment) there were when it was prepared. Tax entries are only ever
+     * added, so the same count means the same entries. The engine checks it
+     * under the lock and refuses a return prepared from fewer
+     * (TAX_RETURN_STALE): what is filed, or approved later, is what the
+     * ledger gives at that moment (LED-16, AI-4).
+     */
+    taxEntryCount?: number | undefined;
+  }
   | { action: "remit"; returnId: Id; entityId?: Id | undefined; carriedReturnIds?: readonly Id[] | undefined };
 
 export interface DraftJournal {
@@ -754,7 +772,7 @@ export type ErrorCode =
   | "NOT_AUTHORIZED" | "APPROVER_NOT_PERSON" | "AI_PROPOSE_ONLY" | "SELF_APPROVAL" | "PROPOSAL_NOT_WAITING"
   | "SUBLEDGER_RECORD_MISSING" | "SUBLEDGER_RECORD_UNEXPECTED" | "SUBLEDGER_MISMATCH" | "DOCUMENT_STALE"
   | "SETTLEMENT_INVALID" | "SETTLEMENT_EXCEEDS_OPEN" | "SETTLEMENT_UNBALANCED" | "SETTLEMENT_RELEASE_INVALID" | "TAX_ENTRY_MISMATCH" | "SETTLEMENT_VALUE_MISMATCH" | "SETTLEMENT_DIFFERENCE_INVALID"
-  | "TAX_ENTRY_FILED" | "TAX_ENTRY_REPORTED" | "TAX_ENTRY_UNKNOWN" | "TAX_RETURN_INVALID" | "OPEN_ITEM_PAST_ZERO" | "DUPLICATE_RECORD"
+  | "TAX_ENTRY_FILED" | "TAX_ENTRY_REPORTED" | "TAX_ENTRY_UNKNOWN" | "TAX_RETURN_INVALID" | "TAX_RETURN_STALE" | "OPEN_ITEM_PAST_ZERO" | "DUPLICATE_RECORD"
   | "JOURNAL_OWNED_BY_SETTLEMENT" | "REALIZED_FX_ACCOUNT_MISSING";
 
 export interface LedgerError {

@@ -48,7 +48,7 @@ if (!DATABASE_URL) {
       const j = (await o.store.loadJournal(r.journalIds[0]!))!;
       expect(j.sequenceNo).toBe(1);
       expect(j.lines.map((l) => l.functionalAmount)).toEqual([12345n, -12345n]);
-      const text = await db.pool.query("select body from journal_text where digest = $1", [j.descriptionDigest]);
+      const text = await db.owner.query("select body from journal_text where digest = $1", [j.descriptionDigest]);
       expect(text.rows[0]!.body).toBe("Printer paper");
       await provenFromDatabase(o);
     });
@@ -58,7 +58,7 @@ if (!DATABASE_URL) {
       expect(codes(await o.engine.submit(req(o, "k1", [simple(o, 100n, { effectiveDate: "2026-11-20" })])))).toEqual(["PERIOD_CLOSED"]);
       expect(codes(await o.engine.submit(req(o, "k2", [jnl(o, [{ accountId: o.ids.rent!, amount: 5n }, { accountId: o.ids.cash!, amount: -5n }])])))).toEqual(["DIMENSION_REQUIRED"]);
       expect(codes(await o.engine.submit(req(o, "k3", [jnl(o, [{ accountId: o.ids.receivables!, amount: 5n }, { accountId: o.ids.locked!, amount: -5n }])])))).toEqual(["CONTROL_ACCOUNT", "ACCOUNT_LOCKED"]);
-      const { rows } = await db.pool.query("select count(*)::int as n from journal where org_id = $1", [o.orgId]);
+      const { rows } = await db.owner.query("select count(*)::int as n from journal where org_id = $1", [o.orgId]);
       expect(rows[0]!.n).toBe(0);
     });
 
@@ -105,7 +105,7 @@ if (!DATABASE_URL) {
       const results = await Promise.all(Array.from({ length: 12 }, () => o.engine.submit(req(o, "race", [simple(o)]))));
       expect(results.every((r) => r.status === "posted")).toBe(true);
       expect(new Set(results.map((r) => (r.status === "posted" ? r.postingId : ""))).size).toBe(1);
-      const { rows } = await db.pool.query("select count(*)::int as n from journal where org_id = $1", [o.orgId]);
+      const { rows } = await db.owner.query("select count(*)::int as n from journal where org_id = $1", [o.orgId]);
       expect(rows[0]!.n).toBe(1);
     });
 
@@ -114,7 +114,7 @@ if (!DATABASE_URL) {
       const results = await Promise.all(Array.from({ length: 30 }, (_, i) =>
         o.engine.submit(req(o, `c-${i}`, [simple(o, BigInt(100 + i), { entityId: i % 3 === 0 ? o.ids.uk! : o.ids.us! })]))));
       expect(results.map((r) => r.status)).toEqual(Array.from({ length: 30 }, () => "posted"));
-      const { rows } = await db.pool.query(
+      const { rows } = await db.owner.query(
         "select sequence_no from journal where entity_id = $1 order by sequence_no", [o.ids.us]);
       expect(rows.map((r) => Number(r.sequence_no))).toEqual(Array.from({ length: 20 }, (_, i) => i + 1));
       await provenFromDatabase(o);
@@ -166,7 +166,7 @@ if (!DATABASE_URL) {
       const j = (await o.store.loadJournal(done.journalIds[0]!))!;
       expect(j.postedBy).toBe(o.ids.bot);
       expect(j.approvedBy).toEqual([o.ids.controller]);
-      const { rows } = await db.pool.query("select status from proposal where id = $1", [p.proposalId]);
+      const { rows } = await db.owner.query("select status from proposal where id = $1", [p.proposalId]);
       expect(rows[0]!.status).toBe("posted");
       await provenFromDatabase(o);
     });
@@ -178,7 +178,7 @@ if (!DATABASE_URL) {
       posted(await o.engine.submit(req(o, "k1", [simple(o)])));
       let error = "";
       try {
-        await db.pool.query("update journal_line set functional_amount = 1 where org_id = $1", [o.orgId]);
+        await db.owner.query("update journal_line set functional_amount = 1 where org_id = $1", [o.orgId]);
       } catch (e) {
         error = (e as Error).message;
       }
@@ -190,7 +190,7 @@ if (!DATABASE_URL) {
       for (let i = 0; i < 15; i++) {
         posted(await o.engine.submit(req(o, `k-${i}`, [simple(o, BigInt(1000 + i * 37), { entityId: i % 2 ? o.ids.uk! : o.ids.us! })])));
       }
-      const { rows } = await db.pool.query(
+      const { rows } = await db.owner.query(
         `with lines as (
            select entity_id, account_id, period_id, sum(functional_amount) as amount
              from journal_line where org_id = $1 group by 1, 2, 3),

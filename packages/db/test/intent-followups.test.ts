@@ -57,7 +57,7 @@ if (!DATABASE_URL) {
       const o = await newOrg(db.pool);
       const w = await world(o, db.pool);
       const before = (await w.docs.loadDocument(w.id))!;
-      const journals = async () => (await db.pool.query("select count(*)::int as n from journal where org_id = $1", [o.orgId])).rows[0]!.n as number;
+      const journals = async () => (await db.owner.query("select count(*)::int as n from journal where org_id = $1", [o.orgId])).rows[0]!.n as number;
       const posted = await journals();
       const words = w.edit({ header: { ...w.header, memo: "Net 30, as agreed" } });
       const first = saved(await w.service.correct(words));
@@ -102,7 +102,7 @@ if (!DATABASE_URL) {
         w.interleave(() => run(winner, o.ids.michael!));
         expect(refusal(await run(loser, o.ids.controller!))).toEqual([["VERSION_STALE", "The document changed since you opened it"]]);
         expect((await w.docs.loadDocument(w.id))!.eventCount).toBe(2);
-        const { rows } = await db.pool.query("select count(*)::int as n from journal where org_id = $1 and reverses_journal_id is not null", [o.orgId]);
+        const { rows } = await db.owner.query("select count(*)::int as n from journal where org_id = $1 and reverses_journal_id is not null", [o.orgId]);
         expect(rows[0]!.n).toBe(1);
       });
     }
@@ -115,7 +115,7 @@ if (!DATABASE_URL) {
       const records = all.map((r) => saved(r).record);
       for (const r of records) expect(r).toEqual(records[0]);
       expect(records[0]).toMatchObject({ currentVersion: 2, eventCount: 2 });
-      const { rows } = await db.pool.query("select count(*)::int as n from document_version where org_id = $1 and document_id = $2", [o.orgId, w.id]);
+      const { rows } = await db.owner.query("select count(*)::int as n from document_version where org_id = $1 and document_id = $2", [o.orgId, w.id]);
       expect(rows[0]!.n).toBe(2);
     });
 
@@ -139,10 +139,10 @@ if (!DATABASE_URL) {
       const mine = w.edit({ header: { ...w.header, memo: "Michael's memo" } });
       const r = saved(await w.service.correct(mine));
       expect(r.record).toMatchObject({ currentVersion: 2, eventCount: 2 });
-      const status = async (id: string) => (await db.pool.query("select status from proposal where id = $1", [id])).rows[0]!.status;
+      const status = async (id: string) => (await db.owner.query("select status from proposal where id = $1", [id])).rows[0]!.status;
       expect(await status(p.proposalId)).toBe("returned");
       // The return is logged: who returned it, the posting that replaced it, and why.
-      const posting = (await db.pool.query("select id from posting where org_id = $1 and key_scope = 'natural' and request_key = $2", [o.orgId, `doc:${w.id}:1:correct`])).rows[0]!.id;
+      const posting = (await db.owner.query("select id from posting where org_id = $1 and key_scope = 'natural' and request_key = $2", [o.orgId, `doc:${w.id}:1:correct`])).rows[0]!.id;
       expect(await o.store.loadCommand("natural", `proposal.return:doc:${w.id}:1:correct`)).toMatchObject({
         scopeEntityId: undefined, principalId: o.ids.michael, command: "proposal.return", targetType: "proposal", targetId: p.proposalId,
         oldValue: { status: "waiting", proposedBy: o.ids.bot }, newValue: { status: "returned", postingId: posting },
@@ -176,7 +176,7 @@ if (!DATABASE_URL) {
       const r = saved(await w.service.correct(w.edit({ lines: [w.line("450.00")] })));
       expect(r.record).toMatchObject({ currentVersion: 2, eventCount: 2 });
       if (agent?.status !== "proposed") throw new Error(JSON.stringify(agent));
-      expect((await db.pool.query("select status from proposal where id = $1", [agent.proposalId])).rows[0]!.status).toBe("returned");
+      expect((await db.owner.query("select status from proposal where id = $1", [agent.proposalId])).rows[0]!.status).toBe("returned");
       expect(await o.store.loadCommand("natural", `proposal.return:doc:${w.id}:1:correct`)).toMatchObject({ targetId: agent.proposalId });
     });
 
@@ -196,7 +196,7 @@ if (!DATABASE_URL) {
       const r = saved(await w.service.correct(w.edit({ lines: [w.line("450.00")] })));
       expect(r.record).toMatchObject({ currentVersion: 2, eventCount: 2 });
       if (agent?.status !== "proposed") throw new Error(JSON.stringify(agent));
-      expect((await db.pool.query("select status from proposal where id = $1", [agent.proposalId])).rows[0]!.status).toBe("returned");
+      expect((await db.owner.query("select status from proposal where id = $1", [agent.proposalId])).rows[0]!.status).toBe("returned");
       expect(await o.store.loadCommand("natural", `proposal.return:doc:${w.id}:1:correct`)).toMatchObject({ targetId: agent.proposalId, principalId: o.ids.michael });
       expect(verifyAuditChains(await o.store.loadAuditEntries())).toMatchObject({ ok: true });
     });
@@ -210,7 +210,7 @@ if (!DATABASE_URL) {
       saved(await w.service.saveDraft({ documentId: d.documentId, expectedVersion: 1, kind: "invoice", direction: "sales", principalId: o.ids.michael!, header: w.header, lines: [w.line("120.00")] }));
       const r = saved(await w.service.approve(d.documentId, 2, o.ids.controller!));
       expect(r.record).toMatchObject({ status: "approved", currentVersion: 2, eventCount: 1 });
-      expect((await db.pool.query("select status from proposal where id = $1", [p.proposalId])).rows[0]!.status).toBe("returned");
+      expect((await db.owner.query("select status from proposal where id = $1", [p.proposalId])).rows[0]!.status).toBe("returned");
       expect(await o.store.loadCommand("natural", `proposal.return:doc:${d.documentId}:0:approve`)).toMatchObject({ principalId: o.ids.controller, targetId: p.proposalId });
       const late = await o.engine.approve(p.proposalId, o.ids.controller!);
       expect(late.status === "refused" && late.errors.map((e) => e.code)).toEqual(["PROPOSAL_NOT_WAITING"]);

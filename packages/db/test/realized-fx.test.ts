@@ -65,14 +65,14 @@ if (!DATABASE_URL) {
 
     it("changes nothing else and creates nothing: other fields are refused with a code (review of #83)", async () => {
       const o = await newOrg(db.pool);
-      const row = async () => (await db.pool.query("select code, name, kind, functional_currency, fiscal_calendar_id from entity where org_id = $1 order by code", [o.orgId])).rows;
+      const row = async () => (await db.owner.query("select code, name, kind, functional_currency, fiscal_calendar_id from entity where org_id = $1 order by code", [o.orgId])).rows;
       const before = await row();
       const fixed = await o.commands.execute({ key: "fixed", principalId: o.ids.michael!, command: { type: "entity.update", entityId: o.ids.us!, changes: { functionalCurrency: "EUR", kind: "elimination" } as never } });
       expect(codes(fixed)).toEqual(["ENTITY_FIELD_FIXED"]);
       const twin = await o.commands.execute({ key: "twin", principalId: o.ids.michael!, command: { type: "entity.update", entityId: o.ids.us!, changes: { id: randomUUID(), code: "XX", name: "New" } as never } });
       expect(codes(twin)).toEqual(["ENTITY_FIELD_FIXED"]);
       expect(await row()).toEqual(before);
-      const { rows } = await db.pool.query("select count(*)::int as n from audit_log where org_id = $1 and command = 'entity.update'", [o.orgId]);
+      const { rows } = await db.owner.query("select count(*)::int as n from audit_log where org_id = $1 and command = 'entity.update'", [o.orgId]);
       expect(rows[0]!.n).toBe(0);
     });
 
@@ -80,7 +80,7 @@ if (!DATABASE_URL) {
       const o = await newOrg(db.pool);
       const party = await customer(o);
       // As a row written before migration 0019 looks: no account. (The owner role may update setup rows.)
-      await db.pool.query("update entity set realized_fx_account_id = null where id = $1", [o.ids.uk]);
+      await db.owner.query("update entity set realized_fx_account_id = null where id = $1", [o.ids.uk]);
       expect((await o.store.setup()).entity(o.ids.uk!)!.realizedFxAccountId).toBeUndefined();
       expect(codes(await settle(o, "none", party, undefined, o.ids.fx!))).toEqual(["REALIZED_FX_ACCOUNT_MISSING"]);
       const set = await o.commands.execute({ key: "set", principalId: o.ids.michael!, command: { type: "entity.update", entityId: o.ids.uk!, changes: { realizedFxAccountId: o.ids.fx! } } });
@@ -129,7 +129,7 @@ if (!DATABASE_URL) {
       const item = (await docs.openItemsFor(inv.documentId))[0]!.item.id;
       const applied = await payments.applyDeposit({ key: "apply", principalId: o.ids.michael!, depositItemId: dep.itemIds[0]!, targetItemId: item, amount: "1000.00", date: "2026-12-15" });
       expect(applied.status).toBe("posted");
-      const net = async (account: string) => (await db.pool.query("select coalesce(sum(functional_amount), 0)::text as v from journal_line where org_id = $1 and account_id = $2", [o.orgId, account])).rows[0]!.v;
+      const net = async (account: string) => (await db.owner.query("select coalesce(sum(functional_amount), 0)::text as v from journal_line where org_id = $1 and account_id = $2", [o.orgId, account])).rows[0]!.v;
       expect([await net(o.ids.software!), await net(o.ids.fx!)]).toEqual(["-166830", "0"]);
       // The engine finds the deposit behind the applied item in the ledger, not in the request.
       const fixed = await service.correct({ documentId: inv.documentId, expectedVersion: 1, kind: "invoice", direction: "sales", principalId: o.ids.michael!, header: { entityId: o.ids.uk!, partyId: party, documentDate: "2026-12-15", currency: "EUR" }, lines: lines("1900.00") });
@@ -210,7 +210,7 @@ if (!DATABASE_URL) {
       const item = (await docs.openItemsFor(inv.documentId))[0]!.item.id;
       const paid = await payments.record({ key: "pay", principalId: o.ids.michael!, entityId: o.ids.uk!, partyId: party, role: "customer", direction: "in", date: "2026-12-16", currency: "EUR", amount: "1000.00", via: { accountId: o.ids.eurBank! }, applications: [{ itemId: item, amount: "1000.00" }] });
       expect(paid.status).toBe("posted");
-      const { rows } = await db.pool.query("select sum(functional_amount)::text as v from journal_line where org_id = $1 and account_id = $2", [o.orgId, o.ids.fx]);
+      const { rows } = await db.owner.query("select sum(functional_amount)::text as v from journal_line where org_id = $1 and account_id = $2", [o.orgId, o.ids.fx]);
       expect(rows[0]!.v).toBe("170");
     });
   });
