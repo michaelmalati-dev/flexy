@@ -75,6 +75,8 @@ There are two cases.
 
 A stated line `rate` is written in its shortest form (`"1.06"` for `1.060`), as rates are in the journal hash. A rate that isn't a valid decimal is left as sent; the request is refused anyway.
 
+`otherModules` is hashed only when it names a module: an empty list is the same as none, and a request that names none hashes exactly as it did before the field existed, so no stored hash changes.
+
 Not treated as the same: a `periodId` left out and the period the date falls in, because a stated period can name the adjustment period.
 
 An organization has one base layer and an entity's functional currency never changes, so a stored hash stays valid.

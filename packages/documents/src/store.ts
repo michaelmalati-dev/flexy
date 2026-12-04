@@ -44,6 +44,8 @@ export interface DocumentStore {
   /** The next number in a gapless sequence per entity and key, outside a posting. */
   allocateNumber(entityId: Id, key: string): Promise<number>;
   loadJournal(id: Id): Promise<PostedJournal | undefined>;
+  /** Every journal with a line that names an open item, oldest first. */
+  journalsNaming(itemId: Id): Promise<PostedJournal[]>;
   /** The open items a document opened, with their balances. */
   openItemsFor(documentId: Id): Promise<OpenItemBalance[]>;
   /** Open items with their balances, in the order they were opened. */
@@ -128,6 +130,7 @@ export class InMemoryDocumentStore implements DocumentStore {
   async allocateNumber(entityId: Id, key: string) { return this.ledger.allocateNumberNow(entityId, key); }
 
   async loadJournal(id: Id) { return this.ledger.journal(id); }
+  async journalsNaming(itemId: Id) { return this.ledger.allJournals().filter((j) => j.lines.some((l) => l.subledgerRecordId === itemId)); }
 
   async openItemsFor(documentId: Id): Promise<OpenItemBalance[]> { return this.openItems({ documentId }); }
 

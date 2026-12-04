@@ -68,16 +68,18 @@ describe("open items never pass zero (#53)", () => {
     expect([store.itemBalance("item-d").tx, store.itemBalance("item-c").tx]).toEqual([10000n, -10000n]);
   });
 
-  it("judges an item by its own currency: tx at zero with home-currency value left is not past zero", async () => {
+  it("judges an item by its own currency: tx at zero with home-currency value left is not past zero, but is refused as unbalanced (#64)", async () => {
     const { store, engine } = await world();
     const eur = item("item-eur", { entityId: UK, currency: "EUR" });
     const uk = (key: string, lines: ReturnType<typeof line>[], extra: Partial<PostingRequest> = {}) =>
       post(key, [journal(lines, { entityId: UK })], { principalId: CLERK, source: { type: "test" }, ...extra });
-    // Opens at 0.8350 (GBP 83.50) and clears at 0.8333 (GBP 83.33): EUR 0 left, GBP 0.17 left for the difference.
+    // Opens at 0.8350 (GBP 83.50) and clears at 0.8333 (GBP 83.33): EUR 0 left, GBP 0.17 left with no difference posted.
     const inv = await engine.submit(uk("inv-eur", [on("item-eur", 10000n, A.receivables), line(A.sales, -10000n, { currency: "EUR" })].map((l) => ({ ...l, currency: "EUR" })), { openItems: [eur] }));
     expect(codes(inv)).toEqual([]);
-    expect((await engine.submit(uk("clear-eur", [{ ...on("item-eur", -10000n), currency: "EUR", rate: "0.8333" }, line(A.cash, 8333n)]))).status).toBe("posted");
-    expect(store.itemBalance("item-eur")).toEqual({ tx: 0n, functional: 17n });
+    expect(codes(await engine.submit(uk("clear-eur", [{ ...on("item-eur", -10000n), currency: "EUR", rate: "0.8333" }, line(A.cash, 8333n)])))).toEqual(["SETTLEMENT_UNBALANCED"]);
+    // At the item's own rate it clears to nil in both currencies.
+    expect((await engine.submit(uk("clear-own", [{ ...on("item-eur", -10000n), currency: "EUR", rate: "0.8350" }, line(A.cash, 8350n)]))).status).toBe("posted");
+    expect(store.itemBalance("item-eur")).toEqual({ tx: 0n, functional: 0n });
   });
 
   it("holds deposit items to their side too: a deposit can't be used past what it holds", async () => {
