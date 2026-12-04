@@ -3,7 +3,7 @@
 
 import { randomUUID } from "node:crypto";
 import { afterAll, describe, expect, it } from "vitest";
-import { checkInvariants, verifyChains, type SetupCommand } from "@flexy/ledger";
+import { checkInvariants, verifyChains, type PostingRequest, type SetupCommand } from "@flexy/ledger";
 import { DocumentService, PaymentService, TaxReturnService } from "@flexy/documents";
 import { PgDocumentStore, allocateNumber } from "../src";
 import { DATABASE_URL, newOrg, scratchDatabase, type Org } from "./support";
@@ -624,6 +624,60 @@ if (!DATABASE_URL) {
       const reader = await o.store.reader();
       const setup = await o.store.setup();
       expect(checkInvariants(Object.assign(reader, { account: (id: string) => setup.account(id) }))).toEqual([]);
+    });
+
+    it("carries a credit once on Postgres when two returns that carry it are filed together, and never settles a carried credit alone (review of #76)", async () => {
+      const o = await newOrg(db.pool);
+      await withParties(o);
+      const tax = randomUUID();
+      const run = async (key: string, command: SetupCommand) => {
+        const r = await o.commands.execute({ key, principalId: o.ids.michael!, command });
+        if (r.status !== "done") throw new Error(JSON.stringify(r));
+      };
+      await run("acct-tax", { type: "account.create", account: { id: tax, code: "2200", name: "Sales tax payable", type: "liability", statistical: false, activeFrom: "2020-01-01", dimensionRules: {} } });
+      await run("tc", { type: "taxCode.create", code: "STATE", name: "State", kind: "taxable", components: [
+        { id: "state", name: "State", authority: "State", accountId: tax, rates: [{ from: "2026-01-01", rate: "0.0825" }] }] });
+      const docs = new PgDocumentStore(db.pool, o.orgId);
+      const service = new DocumentService(docs, o.engine);
+      const returns = new TaxReturnService(docs, o.engine);
+      // Each filing waits at the engine until the other gets there: neither has committed when the other prepares again,
+      // so the engine's check under the lock decides, every time.
+      let waiting: (() => void)[] = [];
+      const meet = () => new Promise<void>((resolve) => { waiting.push(resolve); if (waiting.length === 2) { waiting.forEach((f) => f()); waiting = []; } });
+      const gated = new Proxy(o.engine, { get: (t, p) => (p === "submit" ? async (r: PostingRequest) => { await meet(); return t.submit(r); }
+        : typeof Reflect.get(t, p) === "function" ? (Reflect.get(t, p) as (...a: unknown[]) => unknown).bind(t) : Reflect.get(t, p)) });
+      const together = new TaxReturnService(docs, gated);
+      const sell = async (kind: "invoice" | "credit_note", date: string, amount: string) => {
+        const d = await service.saveDraft({ kind, direction: "sales", principalId: o.ids.michael!, header: { entityId: o.ids.us!, partyId: ids.acme, documentDate: date }, lines: [{ accountId: o.ids.software!, description: "Work", quantity: "1", unitPrice: amount, taxCode: "STATE" }] });
+        if (d.status !== "saved") throw new Error(JSON.stringify(d));
+        expect((await service.approve(d.documentId, 1, o.ids.michael!)).status).toBe("saved");
+      };
+      const prep = async (from: string, to: string) => {
+        const p = await returns.prepare({ entityId: o.ids.us!, authorities: ["State"], from, to });
+        if (p.status !== "prepared") throw new Error(JSON.stringify(p));
+        return p;
+      };
+      const codes = (r: { status: string; errors?: { code: string }[] }) => (r.status === "refused" ? r.errors!.map((e) => e.code).join() : r.status);
+
+      await sell("credit_note", "2026-12-02", "100.00");
+      const credit = await prep("2026-12-01", "2026-12-05");
+      expect([credit.amountDue, codes(await returns.file({ prepared: credit, principalId: o.ids.michael!, filedOn: "2026-12-06" }))]).toEqual([-825n, "filed"]);
+      await sell("invoice", "2026-12-12", "1000.00");
+      // A return with no entries of its own and one for a later period both carry the credit; nothing else is shared.
+      const [a, b] = [await prep("2026-12-06", "2026-12-10"), await prep("2026-12-11", "2026-12-15")];
+      expect([a.lines.length, a.carried, a.amountDue, b.carried, b.amountDue]).toEqual([0, [{ returnId: credit.id, credit: 825n }], -825n, [{ returnId: credit.id, credit: 825n }], 7425n]);
+      const both = await Promise.all([a, b].map((p) => together.file({ prepared: p, principalId: o.ids.michael!, filedOn: "2026-12-16" })));
+      expect(both.map(codes).sort()).toEqual(["TAX_RETURN_INVALID", "filed"]);
+      const { rows } = await db.pool.query("select return_id from tax_return_carried where org_id = $1 and carried_return_id = $2", [o.orgId, credit.id]);
+      expect(rows.length).toBe(1);
+
+      // In the engine itself: carrying the credit again, and settling it alone, are refused before anything is written.
+      const raw = (key: string, req: Pick<PostingRequest, "source" | "taxReturn">) => o.engine.submit({ mode: "post", key, principalId: o.ids.michael!, journals: [], ...req });
+      expect(codes(await raw("carry-again", { source: { type: "tax.return.file" }, taxReturn: { action: "file", taxReturn: {
+        id: randomUUID(), entityId: o.ids.us!, authorities: ["State"], from: "2027-01-01", to: "2027-01-31", status: "filed", entryIds: [], carriedReturnIds: [credit.id],
+        amountDue: -825n, figures: {}, filedBy: o.ids.michael!, filedOn: "2027-01-31" } } }))).toBe("TAX_RETURN_INVALID");
+      expect(codes(await raw("settle-alone", { source: { type: "tax.return.remit" }, taxReturn: { action: "remit", returnId: credit.id, entityId: o.ids.us! } }))).toBe("TAX_RETURN_INVALID");
+      expect([(await docs.loadTaxReturn(credit.id))!.status, (await db.pool.query("select 1 from tax_return_carried where org_id = $1", [o.orgId])).rows.length]).toEqual(["filed", 1]);
     });
 
     it("keeps base groups and reported zero-rated sales on Postgres: State and City file separately, each counting a base once", async () => {

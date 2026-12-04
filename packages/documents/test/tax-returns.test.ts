@@ -764,4 +764,21 @@ describe("tax owed back: carried into the next return, or refunded (LED-16, #36 
     // The carried return can't be settled on its own.
     expect(codesOf(await w.engine.submit({ mode: "post", key: "s3", principalId: MICHAEL, source: { type: "tax.return.remit" }, journals: [], taxReturn: { action: "remit", returnId: credit.id } }))).toEqual(["TAX_RETURN_INVALID"]);
   });
+
+  it("refuses, in the engine, a filing that carries a credit refunded since it was prepared", async () => {
+    const { w, credit } = await owedBack();
+    await sell(w, "invoice", "2026-12-22", "1000.00");
+    const next = await prepared(w, "2026-12-21", "2026-12-31"); // carries the 8.25
+    expect((await w.returns.refund({ key: "refund", principalId: MICHAEL, returnId: credit.id, date: "2026-12-22", viaAccountId: A.cash })).status).toBe("posted");
+    // The person's copy is stale...
+    expect(codesOf(await w.returns.file({ prepared: next, principalId: MICHAEL, filedOn: "2026-12-31" }))).toEqual(["TAX_RETURN_STALE"]);
+    // ...and the engine refuses the same filing itself, which is how an AI agent's waiting proposal reaches it.
+    const r = await w.engine.submit({
+      mode: "post", key: "old-filing", principalId: MICHAEL, source: { type: "tax.return.file" }, journals: [],
+      taxReturn: { action: "file", taxReturn: { id: next.id, entityId: US, authorities: ["State", "City"], from: "2026-12-21", to: "2026-12-31", status: "filed",
+        entryIds: next.lines.map((l) => l.entry.id), carriedReturnIds: [credit.id], amountDue: next.amountDue, figures: next.figures, filedBy: MICHAEL, filedOn: "2026-12-31" } },
+    });
+    expect(codesOf(r)).toEqual(["TAX_RETURN_INVALID"]);
+    expect(taxBalance(w)).toBe(-8250n); // the sale's tax; the credit is gone once, not twice
+  });
 });
