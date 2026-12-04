@@ -17,4 +17,8 @@ export type { TaxResult } from "./tax";
 export { TaxReturnService } from "./tax-returns";
 export type { FileRequest, PrepareRequest, PreparedReturn, RemitRequest, ReturnLine } from "./tax-returns";
 export { ADDRESS_FIELDS } from "./addresses";
+export { CodingService } from "./coding";
+export type { AlwaysLineChange, AlwaysPreview, AlwaysRequest, AlwaysResult, DefaultField } from "./coding";
+export { HISTORY_DEPTH, accuracyOf, countedOutcomes, fieldLabel, isLineField, lineValue, outcomesAt } from "./field-sources";
+export type { AccuracyKey, AccuracyRow, AiSuggestion, FieldSuggestion, LineOrigin, SuggestionOutcome, SuggestionSource } from "./field-sources";
 export type { AddressField, AddressInputs, PriorVersion } from "./addresses";

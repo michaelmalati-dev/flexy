@@ -5,6 +5,7 @@
 // new values (8). Nothing here touches a journal.
 
 import { canonicalJson, hashOf, sha256Hex, uuidv7 } from "./canonical";
+import { decideDimensionDefaults } from "./dimension-defaults";
 import type {
   Account, AuditEntry, Entity, Party, PartyRole, FiscalCalendar, FiscalPeriod, ReopenRequest, CommandError, CommandRequest, CommandResult, Id, IsoDate, MileageRate, MileageUnit, PeriodStatus, Principal,
   SetupChange, SetupCommand, TaxCode, TaxComponent,
@@ -50,6 +51,8 @@ const ROLE_FOR: Record<SetupCommand["type"], string | null> = {
   "party.setSignIn": "manage_access",
   "item.create": "manage_items",
   "item.update": "manage_items",
+  // An account's defaults need manage_chart; a person sets their own, or someone who manages access does (decided there).
+  "dimensionDefaults.set": null,
 };
 
 /** What party.update may change. */
@@ -736,6 +739,9 @@ function decide(s: LedgerSetup, c: SetupCommand, actorId: Id, today: IsoDate): D
         newValue: c.type === "item.update" ? pick(item, Object.keys(c.changes)) : item,
       };
     }
+
+    case "dimensionDefaults.set":
+      return decideDimensionDefaults(s, c, actorId);
 
     case "taxCode.create": {
       if (s.taxCodeExists(c.code)) return { errors: [{ code: "TAX_CODE_EXISTS", message: `Tax code ${c.code} exists`, field: "code" }] };
