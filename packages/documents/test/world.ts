@@ -6,6 +6,7 @@ import { DocumentService, InMemoryDocumentStore, PaymentService, type Direction,
 import { A, DEPT, MICHAEL, SALES_DEPT, US, setup } from "../../ledger/test/fixtures";
 
 export const AP = "acct-2000";
+/** FX is the fixture entities' realized currency gain and loss account (A.realizedFx). */
 export const DISCOUNTS = "acct-4900", FX = "acct-7900", TRANSIT = "acct-1050", BADDEBT = "acct-6900";
 export const RECEIPTS_TRANSIT = "acct-1060", FEES = "acct-6950";
 export const DEPOSITS = "acct-2300", REFUNDABLE = "acct-2310", ADVANCES = "acct-1400";
@@ -25,7 +26,6 @@ export async function world() {
   const acct = (id: string, code: string, name: string, type: "asset" | "expense" | "liability", extra: object = {}) =>
     must({ type: "account.create", account: { id, code, name, type, statistical: false, activeFrom: "2020-01-01", dimensionRules: {}, ...extra } });
   await acct(DISCOUNTS, "4900", "Discounts allowed", "expense");
-  await acct(FX, "7900", "Realized currency gains and losses", "expense");
   await acct(BADDEBT, "6900", "Bad debts", "expense");
   await acct(TRANSIT, "1050", "Payments in transit", "asset", { controlSubledger: "payments_in_transit" });
   await acct(RECEIPTS_TRANSIT, "1060", "Receipts in transit", "asset", { controlSubledger: "receipts_in_transit" });
@@ -49,7 +49,7 @@ export async function world() {
 
   const docs = new InMemoryDocumentStore(store);
   const engine = new PostingEngine(store);
-  const service = new DocumentService(docs, engine, { now: () => "2026-12-03T20:00:00.000Z", realizedFxAccountId: FX });
+  const service = new DocumentService(docs, engine, { now: () => "2026-12-03T20:00:00.000Z" });
   const draft = (kind: DocumentKind, direction: Direction, extra: Partial<SaveDraftRequest> = {}) =>
     service.saveDraft({
       kind, direction, principalId: MICHAEL,
@@ -57,7 +57,7 @@ export async function world() {
       lines: direction === "sales" ? [{ itemId: CONSULT, quantity: "3" }] : [{ accountId: A.supplies, description: "Paper", quantity: "3", unitPrice: "125.00" }],
       ...extra,
     });
-  const payments = new PaymentService(docs, engine, { realizedFxAccountId: FX });
+  const payments = new PaymentService(docs, engine);
   return { store, cmd, docs, service, draft, engine, payments };
 }
 

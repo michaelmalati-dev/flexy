@@ -43,7 +43,7 @@ export type PreparedCorrection =
 const refused = (e: DocumentError): { result: DocumentResult } => ({ result: { status: "refused", errors: [e] } });
 
 export async function prepareCorrection(
-  store: DocumentStore, req: SaveDraftRequest, at: string, realizedFxAccountId: Id | undefined,
+  store: DocumentStore, req: SaveDraftRequest, at: string,
 ): Promise<PreparedCorrection> {
   if (!req.documentId) return refused({ code: "DOCUMENT_UNKNOWN", message: "Name the document to correct", field: "documentId" });
   const record = await store.loadDocument(req.documentId);
@@ -231,7 +231,7 @@ export async function prepareCorrection(
       if (!differenceAccountId) return refused({ code: "ACCOUNT_REQUIRED", message: "The document has no income or expense line for the deposit's rate to adjust", field: "lines" });
     }
     // A date correction leaves the item's own date as it was, and a settlement can't be dated before either item.
-    const r = pair(s, { realizedFxAccountId }, target, other, amount, st.type, laterOf(date, other.item.openedOn, oldItem.openedOn),
+    const r = pair(s, target, other, amount, st.type, laterOf(date, other.item.openedOn, oldItem.openedOn),
       payment ? linkedDiscountSeed(payment) : `correction:${record.id}:${record.eventCount}:${i}`, journals, differenceAccountId);
     if ("error" in r) return { result: { status: "refused", errors: [r.error] } };
     appliedAs.set(st.id, r.settlement.id);

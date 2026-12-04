@@ -6,7 +6,7 @@
 // reverses what the first one posted.
 
 import {
-  abs, convert, hashOf, normalizeDecimal, parseDecimal, pow10, roundDiv,
+  DEPOSIT_SUBLEDGERS, abs, convert, engineAccountProblem, hashOf, normalizeDecimal, parseDecimal, pow10, roundDiv,
   type DraftJournal, type DraftLine, type Id, type IsoDate, type LedgerError, type LedgerSetup, type OpenItem,
   type PostingEngine, type PostingRequest, type PostingResult, type SettlementDraft, type SettlementType, type TaxEntryDraft,
 } from "@flexy/ledger";
@@ -15,11 +15,6 @@ import { derivedUuid } from "./ids";
 import { activeSettlements, releaseAll, withLinkedDiscounts } from "./release";
 import { cancelTaxDue, moveTaxDue } from "./tax-due";
 import type { DocumentStore, OpenItemBalance } from "./store";
-
-export interface PaymentServiceOptions {
-  /** Where realized currency differences post, unless a request names another account. */
-  realizedFxAccountId?: Id | undefined;
-}
 
 export interface Application {
   /** The invoice's or bill's open item. */
@@ -60,8 +55,8 @@ export interface MoneyRequest {
   depositAccountId?: Id | undefined;
 }
 
-/** Control accounts that hold deposits and advances, by the subledger that owns them. */
-export const DEPOSIT_SUBLEDGERS = ["customer_deposits", "customer_deposits_refundable", "supplier_advances"] as const;
+/** Control accounts that hold deposits and advances, by the subledger that owns them: the engine's own list. */
+export { DEPOSIT_SUBLEDGERS } from "@flexy/ledger";
 
 export interface ApplyDepositRequest {
   key: string;
@@ -116,7 +111,7 @@ export interface ClearRequest {
   /** What the bank actually moved, in the bank's currency. */
   bankAmount: string;
   date: IsoDate;
-  /** Where a gap between the in-transit amount and the bank's posts. Defaults to realized currency differences. */
+  /** Where a gap between the in-transit amount and the bank's posts. Defaults to the entity's realized currency differences account. */
   differenceAccountId?: Id | undefined;
 }
 
@@ -143,7 +138,14 @@ export interface ChargebackRequest {
   /** The in-transit account the processor holds money in. */
   transitAccountId: Id;
   date: IsoDate;
-  /** The processor's chargeback fee, if any. */
+  /**
+   * What the processor took back, in the in-transit account's currency, when
+   * that isn't the receipt's (a euro receipt the processor settles in
+   * sterling). Defaults to the receipt's own home-currency value. Any gap to
+   * that value is a realized currency difference.
+   */
+  transitAmount?: string | undefined;
+  /** The processor's chargeback fee, if any, in the in-transit account's currency. */
   fee?: string | undefined;
   feeAccountId?: Id | undefined;
 }
@@ -175,7 +177,6 @@ export class PaymentService {
   constructor(
     private readonly store: DocumentStore,
     private readonly engine: PostingEngine,
-    private readonly options: PaymentServiceOptions = {},
   ) {}
 
   // Every keyed request is answered first from its key (LED-12): the checks
@@ -328,7 +329,7 @@ export class PaymentService {
       const a = toMinor(app.amount, currency.minorScale);
       if (a === undefined || a <= 0n) return refusedOne("AMOUNT_INVALID", "Enter a positive amount to apply", `applications.${i}.amount`);
       const openBefore = target.tx;
-      const r = pair(s, this.options, target, money, a, "cash", req.date, `${moneyItem.id}:${i}`, journals);
+      const r = pair(s, target, money, a, "cash", req.date, `${moneyItem.id}:${i}`, journals);
       if ("error" in r) return { status: "refused", errors: [{ ...r.error, field: `applications.${i}` }] };
       r.settlement.taxJournal = await moveTaxDue(this.store, s, target, a, openBefore, "cash", r.settlement.date, r.settlement.id, journals, taxEntries);
       settlements.push(r.settlement);
@@ -336,7 +337,7 @@ export class PaymentService {
         const d = toMinor(app.discount, currency.minorScale);
         if (d === undefined || d <= 0n) return refusedOne("AMOUNT_INVALID", "Enter a positive discount", `applications.${i}.discount`);
         if (!req.discountAccountId || !s.account(req.discountAccountId)) return refusedOne("ACCOUNT_REQUIRED", "Choose the discounts account", "discountAccountId");
-        const adj = adjustment(s, this.options, target, d, req.discountAccountId, "discount", req.date, `${moneyItem.id}:${i}:discount`, journals);
+        const adj = adjustment(s, target, d, req.discountAccountId, "discount", req.date, `${moneyItem.id}:${i}:discount`, journals);
         if ("error" in adj) return { status: "refused", errors: [{ ...adj.error, field: `applications.${i}.discount` }] };
         items.push(adj.item);
         settlements.push(adj.settlement);
@@ -405,7 +406,7 @@ export class PaymentService {
       if (!differenceAccountId) return refusedOne("ACCOUNT_REQUIRED", "The document has no income or expense line to adjust", "targetItemId");
     }
     const openBefore = target.tx;
-    const p = pair(s, this.options, target, source, a, "deposit", date, `${moved.id}:apply`, journals, differenceAccountId);
+    const p = pair(s, target, source, a, "deposit", date, `${moved.id}:apply`, journals, differenceAccountId);
     if ("error" in p) return { status: "refused", errors: [p.error] };
     const taxEntries: TaxEntryDraft[] = [];
     p.settlement.taxJournal = await moveTaxDue(this.store, s, target, a, openBefore, "deposit", date, p.settlement.id, journals, taxEntries);
@@ -444,7 +445,7 @@ export class PaymentService {
     const journals: DraftJournal[] = [];
     const date = laterOf(req.date, target.item.openedOn, source.item.openedOn);
     const openBefore = target.tx;
-    const r = pair(s, this.options, target, source, a, req.type ?? "cash", date, `apply:${req.principalId}:${req.key}`, journals);
+    const r = pair(s, target, source, a, req.type ?? "cash", date, `apply:${req.principalId}:${req.key}`, journals);
     if ("error" in r) return { status: "refused", errors: [r.error] };
     const taxEntries: TaxEntryDraft[] = [];
     r.settlement.taxJournal = await moveTaxDue(this.store, s, target, a, openBefore, req.type ?? "cash", date, r.settlement.id, journals, taxEntries);
@@ -467,7 +468,7 @@ export class PaymentService {
     const taxEntries: TaxEntryDraft[] = [];
     const date = laterOf(req.date, target.item.openedOn);
     const openBefore = target.tx;
-    const adj = adjustment(s, this.options, target, a, req.accountId, req.type, date, `${req.type}:${req.principalId}:${req.key}`, journals, req.reason);
+    const adj = adjustment(s, target, a, req.accountId, req.type, date, `${req.type}:${req.principalId}:${req.key}`, journals, req.reason);
     if ("error" in adj) return { status: "refused", errors: [adj.error] };
     // A write-off reverses the written-off share of tax not yet due: it never falls due (review finding 12).
     if (req.type === "write_off") {
@@ -528,7 +529,12 @@ export class PaymentService {
       { accountId: bank.id, amount: bankLine, currency: bankCurrency, partyId: w.item.partyId },
     ];
     if (gap !== 0n) {
-      const diff = req.differenceAccountId ?? this.options.realizedFxAccountId;
+      let diff = req.differenceAccountId;
+      if (diff === undefined && entity.realizedFxAccountId !== undefined) {
+        const fx = realizedFxAccount(s, entity.id, laterOf(req.date, w.item.openedOn));
+        if ("error" in fx) return { status: "refused", errors: [{ ...fx.error, field: "differenceAccountId" }] };
+        diff = fx.accountId;
+      }
       if (!diff || !s.account(diff)) return refusedOne("ACCOUNT_REQUIRED", "Choose where the difference posts", "differenceAccountId");
       lines.splice(1, 0, { accountId: diff, amount: gap, currency: bankCurrency, partyId: w.item.partyId });
     }
@@ -581,6 +587,13 @@ export class PaymentService {
    * A card receipt reversed by the customer's bank (worked example 4). Its
    * settlements release, so what it paid reopens with its original due date;
    * the processor takes the money back out of transit, with any fee.
+   *
+   * A foreign-currency receipt closes at its own rate (#36 L5), as a deposit
+   * does when applied: its line carries the receipt's rate, so the item ends
+   * at nil in both currencies. The in-transit item is in the in-transit
+   * account's currency, as the receipt's own was. Whatever the two lines
+   * differ by in home currency is a realized currency difference, posted to
+   * the entity's account.
    */
   private async chargebackNow(req: ChargebackRequest): Promise<MoneyResult> {
     const s = await this.store.setup();
@@ -588,8 +601,17 @@ export class PaymentService {
     if (!receipt || receipt.item.kind !== "receipt") return refusedOne("ITEM_UNKNOWN", "That isn't a receipt", "receiptItemId");
     const transit = s.account(req.transitAccountId);
     if (!transit?.controlSubledger) return refusedOne("ACCOUNT_REQUIRED", "Choose the processor's in-transit account", "transitAccountId");
+    const entity = s.entity(receipt.item.entityId)!;
+    const fc = entity.functionalCurrency;
     const scale = s.currency(receipt.item.currency)?.minorScale ?? 2;
-    const fee = req.fee === undefined ? 0n : toMinor(req.fee, scale);
+    const fScale = s.currency(fc)?.minorScale ?? 2;
+    // The processor's side is in the in-transit account's currency: the receipt's, or the entity's own.
+    const transitCurrency = transit.fixedCurrency ?? fc;
+    if (transitCurrency !== receipt.item.currency && transitCurrency !== fc) {
+      return refusedOne("CURRENCY_NOT_ALLOWED", "The in-transit account must be in the receipt's currency or the entity's", "transitAccountId");
+    }
+    const tScale = s.currency(transitCurrency)?.minorScale ?? 2;
+    const fee = req.fee === undefined ? 0n : toMinor(req.fee, tScale);
     if (fee === undefined || fee < 0n) return refusedOne("AMOUNT_INVALID", "Enter the chargeback fee", "fee");
     if (fee > 0n && (!req.feeAccountId || !s.account(req.feeAccountId))) return refusedOne("ACCOUNT_REQUIRED", "Choose the processing fees account", "feeAccountId");
     const active = activeSettlements(await this.store.settlementsFor(receipt.item.id));
@@ -604,16 +626,51 @@ export class PaymentService {
     // The receipt's settlements release, each with the early-payment discount it earned (#36 M2).
     const settlements = await releaseAll(this.store, await withLinkedDiscounts(this.store, active), req.date, journals, taxEntries);
     const amount = -original;
-    const base = { entityId: receipt.item.entityId, partyId: receipt.item.partyId, currency: receipt.item.currency, openedOn: req.date };
+    const foreign = receipt.item.currency !== fc;
+    // The receipt's own home-currency value, once its settlements are released: their amounts come
+    // back, and so does any currency difference they posted to the receipt's own item (review of #83).
+    let differences = 0n;
+    for (const st of active) {
+      for (const l of st.differenceJournalId ? (await this.store.loadJournal(st.differenceJournalId))?.lines ?? [] : []) {
+        if (l.subledgerRecordId === receipt.item.id) differences += l.functionalAmount;
+      }
+    }
+    const value = abs(active.reduce((t, st) => t + (st.debitItemId === receipt.item.id ? st.functionalAmount : -st.functionalAmount), receipt.functional) - differences);
+    const rate = foreign ? ratio(value, fScale, abs(amount), scale) : undefined;
+    // What the processor takes back, and its home-currency value.
+    let transitAmount = abs(amount);
+    let transitValue = value;
+    let transitRate: string | undefined;
+    if (transitCurrency !== receipt.item.currency) {
+      const stated = req.transitAmount === undefined ? value : toMinor(req.transitAmount, tScale);
+      if (stated === undefined || stated <= 0n) return refusedOne("AMOUNT_INVALID", `Enter what the processor took back, in ${transitCurrency}`, "transitAmount");
+      transitAmount = stated;
+      transitValue = stated;
+    } else {
+      if (req.transitAmount !== undefined) return refusedOne("AMOUNT_INVALID", "The in-transit account is in the receipt's currency, so the processor takes back the receipt's amount", "transitAmount");
+      if (foreign) {
+        const today = s.rate(receipt.item.currency, fc, req.date);
+        if (!today) return refusedOne("RATE_MISSING", `No ${receipt.item.currency}→${fc} rate on or before ${req.date}`, "date");
+        // Stated on the line, so every line's reporting amount follows its home-currency value and the journal balances there too.
+        transitRate = today.rate;
+        transitValue = convert(transitAmount, scale, today.rate, fScale);
+      }
+    }
+    const side = amount > 0n ? 1n : -1n; // the line that closes the receipt
+    const base = { entityId: receipt.item.entityId, partyId: receipt.item.partyId, currency: transitCurrency, openedOn: req.date };
     const back: OpenItem = { ...base, id: derivedUuid(`chargeback:${req.principalId}:${req.key}`), controlAccountId: transit.id, subledger: transit.controlSubledger, kind: "chargeback" };
     const items: OpenItem[] = [back];
-    journals.push({
-      entityId: base.entityId, effectiveDate: req.date, description: "Chargeback",
-      lines: [
-        { accountId: receipt.item.controlAccountId, amount, currency: base.currency, partyId: base.partyId, subledgerRecordId: receipt.item.id },
-        { accountId: transit.id, amount: -amount, currency: base.currency, partyId: base.partyId, subledgerRecordId: back.id },
-      ],
-    });
+    const lines: DraftLine[] = [
+      { accountId: receipt.item.controlAccountId, amount, currency: receipt.item.currency, rate, partyId: base.partyId, subledgerRecordId: receipt.item.id },
+      { accountId: transit.id, amount: -side * transitAmount, currency: transitCurrency, rate: transitRate, partyId: base.partyId, subledgerRecordId: back.id },
+    ];
+    const gap = side * (transitValue - value);
+    if (gap !== 0n) {
+      const fx = realizedFxAccount(s, entity.id, req.date);
+      if ("error" in fx) return { status: "refused", errors: [{ ...fx.error, field: "receiptItemId" }] };
+      lines.push({ accountId: fx.accountId, amount: gap, currency: fc, partyId: base.partyId, description: "Realized currency difference" });
+    }
+    journals.push({ entityId: base.entityId, effectiveDate: req.date, description: "Chargeback", lines });
     if (fee > 0n) {
       const feeItem: OpenItem = { ...base, id: derivedUuid(`chargeback-fee:${req.principalId}:${req.key}`), controlAccountId: transit.id, subledger: transit.controlSubledger, kind: "chargeback_fee" };
       items.push(feeItem);
@@ -684,7 +741,7 @@ export class PaymentService {
       const a = toMinor(r.amount, s.currency(base.currency)?.minorScale ?? 2)!;
       const source = sources.get(r.sign === 1n ? arItem.id : apItem.id)!;
       const openBefore = r.w!.tx;
-      const p = pair(s, this.options, r.w!, source, a, "netting", laterOf(req.date, r.w!.item.openedOn), `${arItem.id}:${i}`, journals);
+      const p = pair(s, r.w!, source, a, "netting", laterOf(req.date, r.w!.item.openedOn), `${arItem.id}:${i}`, journals);
       if ("error" in p) return { status: "refused", errors: [{ ...p.error, field: `items.${i}` }] };
       p.settlement.taxJournal = await moveTaxDue(this.store, s, r.w!, a, openBefore, "netting", p.settlement.date, p.settlement.id, journals, taxEntries);
       settlements.push(p.settlement);
@@ -736,7 +793,7 @@ function share(w: Working, a: bigint): bigint {
  * Updates both working balances, and appends the difference journal.
  */
 export function pair(
-  s: LedgerSetup, options: PaymentServiceOptions, target: Working, source: Working, a: bigint, type: SettlementType,
+  s: LedgerSetup, target: Working, source: Working, a: bigint, type: SettlementType,
   date: IsoDate, seed: string, journals: DraftJournal[], differenceAccountId?: Id,
 ): { settlement: SettlementDraft } | { error: DocumentError } {
   const t = target.item;
@@ -755,8 +812,11 @@ export function pair(
   const diff = targetIsDebit ? moved - share(target, a) : -share(target, a) - moved;
   let differenceJournal: number | undefined;
   if (diff !== 0n) {
-    const fx = differenceAccountId ?? options.realizedFxAccountId;
-    if (!fx || !s.account(fx)) return { error: { code: "ACCOUNT_REQUIRED", message: "Set the realized currency gain and loss account" } };
+    // The entity's own account (LED-9); the engine refuses any other, except a deposit's document line.
+    const own = differenceAccountId === undefined ? realizedFxAccount(s, t.entityId, date) : { accountId: differenceAccountId };
+    if ("error" in own) return own;
+    const fx = own.accountId;
+    if (!s.account(fx)) return { error: { code: "ACCOUNT_REQUIRED", message: "The account for the deposit's rate gap doesn't exist" } };
     differenceJournal = journals.length;
     journals.push({
       entityId: t.entityId, effectiveDate: date, type: "settlement",
@@ -779,9 +839,28 @@ export function pair(
   };
 }
 
+/**
+ * The entity's realized currency account, checked when a difference needs it
+ * (review of #83). Setup checked it, but the account can change after: made a
+ * parent, locked or retired. The posting would then be refused for a reason
+ * that names something else, so say what is wrong with the entity's setting.
+ */
+function realizedFxAccount(s: LedgerSetup, entityId: Id, on: IsoDate): { accountId: Id } | { error: DocumentError } {
+  const entity = s.entity(entityId);
+  const a = entity?.realizedFxAccountId ? s.account(entity.realizedFxAccountId) : undefined;
+  if (!entity || !a) {
+    return { error: { code: "REALIZED_FX_ACCOUNT_MISSING", message: "This has a currency difference, and the entity has no realized currency gain and loss account; set one on the entity" } };
+  }
+  const problem = engineAccountProblem(s, entity, a, on);
+  if (problem) {
+    return { error: { code: "REALIZED_FX_ACCOUNT_INVALID", message: `The entity's realized currency gain and loss account, ${a.code}, ${problem}; set another on the entity` } };
+  }
+  return { accountId: a.id };
+}
+
 /** A discount or write-off: a journal that opens an offsetting item, and the settlement that pairs it with the target. */
 function adjustment(
-  s: LedgerSetup, options: PaymentServiceOptions, target: Working, a: bigint, accountId: Id, type: "discount" | "write_off",
+  s: LedgerSetup, target: Working, a: bigint, accountId: Id, type: "discount" | "write_off",
   date: IsoDate, seed: string, journals: DraftJournal[], reason?: string,
 ): { item: OpenItem; settlement: SettlementDraft } | { error: DocumentError } {
   const t = target.item;
@@ -807,7 +886,7 @@ function adjustment(
     ],
   });
   const w: Working = { item, tx: sign * a, functional };
-  const r = pair(s, options, target, w, a, type, date, seed, journals);
+  const r = pair(s, target, w, a, type, date, seed, journals);
   if ("error" in r) return r;
   return { item, settlement: r.settlement };
 }

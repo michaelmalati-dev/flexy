@@ -225,14 +225,14 @@ if (!DATABASE_URL) {
     it("posts worked example 3 on Postgres: a euro bill paid from sterling, the loss on the bill's item, the bank's rate", async () => {
       const o = await newOrg(db.pool);
       await withParties(o);
-      const fx = randomUUID(), transit = randomUUID();
-      for (const [id, code, name, extra] of [[fx, "7900", "Realized currency gains and losses", {}], [transit, "1050", "Payments in transit", { controlSubledger: "payments_in_transit" }]] as const) {
-        const r = await o.commands.execute({ key: `acct-${code}`, principalId: o.ids.michael!, command: { type: "account.create", account: { id, code, name, type: id === fx ? "expense" : "asset", statistical: false, activeFrom: "2020-01-01", dimensionRules: {}, ...extra } } });
+      const fx = o.ids.fx!, transit = randomUUID();
+      for (const [id, code, name, extra] of [[transit, "1050", "Payments in transit", { controlSubledger: "payments_in_transit" }]] as const) {
+        const r = await o.commands.execute({ key: `acct-${code}`, principalId: o.ids.michael!, command: { type: "account.create", account: { id, code, name, type: "asset", statistical: false, activeFrom: "2020-01-01", dimensionRules: {}, ...extra } } });
         if (r.status !== "done") throw new Error(JSON.stringify(r));
       }
       const docs = new PgDocumentStore(db.pool, o.orgId);
       const service = new DocumentService(docs, o.engine);
-      const payments = new PaymentService(docs, o.engine, { realizedFxAccountId: fx });
+      const payments = new PaymentService(docs, o.engine);
       const bill = await service.saveDraft({ kind: "invoice", direction: "purchase", principalId: o.ids.michael!, header: { entityId: o.ids.uk!, partyId: ids.paperco, documentDate: "2026-12-03", currency: "EUR" }, lines: [{ accountId: o.ids.supplies!, description: "Paper", quantity: "1", unitPrice: "1200.00" }] });
       if (bill.status !== "saved") throw new Error(JSON.stringify(bill));
       expect((await service.approve(bill.documentId, 1, o.ids.michael!)).status).toBe("saved");
@@ -590,12 +590,9 @@ if (!DATABASE_URL) {
     it("corrects an applied EUR credit note on Postgres: the difference on the invoice comes back before it is applied again (round 2 of #72)", async () => {
       const o = await newOrg(db.pool);
       await withParties(o);
-      const fx = randomUUID();
-      const acct = await o.commands.execute({ key: "acct-7900", principalId: o.ids.michael!, command: { type: "account.create", account: { id: fx, code: "7900", name: "Realized currency gains and losses", type: "expense", statistical: false, activeFrom: "2020-01-01", dimensionRules: {} } } });
-      if (acct.status !== "done") throw new Error(JSON.stringify(acct));
       const docs = new PgDocumentStore(db.pool, o.orgId);
-      const service = new DocumentService(docs, o.engine, { realizedFxAccountId: fx });
-      const payments = new PaymentService(docs, o.engine, { realizedFxAccountId: fx });
+      const service = new DocumentService(docs, o.engine);
+      const payments = new PaymentService(docs, o.engine);
       const lines = (unitPrice: string) => [{ accountId: o.ids.software!, description: "Work", quantity: "1", unitPrice }];
       const doc = async (kind: "invoice" | "credit_note", date: string, price: string) => {
         const d = await service.saveDraft({ kind, direction: "sales", principalId: o.ids.michael!, header: { entityId: o.ids.uk!, partyId: ids.acme, documentDate: date, currency: "EUR" }, lines: lines(price) });
