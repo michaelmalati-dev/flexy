@@ -272,10 +272,14 @@ function decide(s: LedgerSetup, c: SetupCommand, actorId: Id): Decision | { erro
       const old = s.periodStatus(c.entityId, c.periodId, c.module, layerId);
       checkCloseOrder(s, c.entityId, c.periodId, c.module, layerId, c.status, fail);
 
-      // Reopening a closed period needs its lock holder (CLS-2).
+      // A closed period with a lock holder changes only by its holder (CLS-2):
+      // reopening, and re-closing too, since a re-close sets the holder and
+      // would otherwise let anyone take the lock and then reopen.
       const holder = s.periodLockHolder(c.entityId, c.periodId, c.module, layerId);
-      if (old === "closed" && c.status !== "closed" && holder && holder !== actorId) {
-        fail("LOCK_HOLDER_APPROVAL_REQUIRED", "Only the lock holder can reopen this period; send them a reopen request", "status");
+      if (old === "closed" && holder && holder !== actorId) {
+        fail("LOCK_HOLDER_APPROVAL_REQUIRED", c.status === "closed"
+          ? "Only the lock holder can re-close this period or hand its lock to someone else"
+          : "Only the lock holder can reopen this period; send them a reopen request", "status");
       }
       const lockHolderId = c.status === "closed" ? (c.lockHolderId ?? actorId) : undefined;
       if (lockHolderId && s.principal(lockHolderId)?.kind !== "person") {
