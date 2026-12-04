@@ -18,10 +18,13 @@
 -- so no bigint is negated, and a total past bigint fails here as it would
 -- have failed in the store.
 --
--- Cost: the rebuild reads every journal line, while the cache's exclusive
--- lock is held, so postings wait until this commits. On a large ledger, run
--- it at a quiet time. The lock timeout makes a busy deploy fail fast instead;
--- nothing is applied then, and the migration can simply be run again.
+-- Cost: the rebuild reads every journal line while the cache's exclusive
+-- lock is held. Until this commits, every posting AND every read of the
+-- balance cache waits, in every organization (reports, trial balances, the
+-- checker). Measured in review: about 1.7 s per 400,000 lines, so roughly
+-- 40 s per 10 million. On a large ledger, run it at a quiet time. The lock
+-- timeout makes a busy deploy fail fast instead; nothing is applied then, and
+-- the migration can simply be run again.
 
 begin;
 
