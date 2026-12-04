@@ -86,7 +86,8 @@ if (!DATABASE_URL) {
       const audit = rows[0] as { principal_id: string; old_value: { contacts: PartyContact[] }; new_value: { addresses: PartyAddress[] } };
       expect(audit.old_value.contacts.map((c) => c.name)).toEqual(["Sam Ortiz", "Jo Park"]);
       expect(audit.new_value.addresses[1]!.lines).toEqual(["1 New Port Rd"]);
-      expect(verifyAuditChains(await o.store.loadAuditEntries()).ok).toBe(true);
+      const log = await o.store.loadAuditChains();
+      expect(verifyAuditChains(log.entries, log.heads).ok).toBe(true);
     });
 
     it("a refused change writes nothing", async () => {

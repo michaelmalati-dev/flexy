@@ -488,7 +488,7 @@ describe("a person's approve, void or unapprove wins over an AI agent's waiting 
       expect((await w.store.loadProposal(proposalId))!.status).toBe("returned");
       expect(await returnedFor(w, `doc:${inv.id}:1:${event}`)).toMatchObject({ principalId: MICHAEL, targetId: proposalId });
       expect(w.store.allJournals()).toHaveLength(2);
-      expect(verifyAuditChains(w.store.allAuditEntries())).toMatchObject({ ok: true });
+      expect(verifyAuditChains(w.store.allAuditEntries(), w.store.auditChainHeads())).toMatchObject({ ok: true });
       expect(checkInvariants(w.store)).toEqual([]);
     });
   }

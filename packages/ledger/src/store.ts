@@ -59,7 +59,13 @@ export interface LedgerSetup {
   periodStatuses(entityId: Id, periodId: Id, layerId: Id): readonly { module: string; status: PeriodStatus }[];
 }
 
-/** One balance-cache row: period activity only, never an opening balance (LED-14). */
+/**
+ * One balance-cache row: period activity only, never an opening balance
+ * (LED-14). A unit's quantities at different scales are kept in different
+ * rows, so each row's quantity is an exact total at its own scale; add rows of
+ * one unit only after bringing them to one scale. Lines with no quantity are
+ * at scale 0.
+ */
 export interface BalanceRow {
   entityId: Id;
   layerId: Id;
@@ -67,6 +73,7 @@ export interface BalanceRow {
   dimensionSetId: string;
   txCurrency: string;
   unit: string;
+  quantityScale: number;
   periodId: Id;
   txDebit: bigint;
   txCredit: bigint;
@@ -105,6 +112,16 @@ export interface RevaluationRead {
 export interface ChainHead {
   sequenceNo: number;
   hash: string;
+}
+
+/** An entity's journal chain head as stored (entity_chain): its last sequence number and hash. */
+export interface EntityChainHead extends ChainHead {
+  entityId: Id;
+}
+
+/** An audit chain's head as stored (audit_chain). No scope is the organization's chain. */
+export interface AuditChainHead extends ChainHead {
+  scopeEntityId?: Id | undefined;
 }
 
 /** What a commit will touch, so a database store can lock and prefetch it. */
