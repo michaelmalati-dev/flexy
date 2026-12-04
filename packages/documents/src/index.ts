@@ -17,4 +17,6 @@ export type { TaxResult } from "./tax";
 export { TaxReturnService } from "./tax-returns";
 export type { FileRequest, PrepareRequest, PreparedReturn, RemitRequest, ReturnLine } from "./tax-returns";
 export { ADDRESS_FIELDS } from "./addresses";
+export { BankDetailsService } from "./bank-details";
+export type { ApproveBankDetails, BankDetailsResult, BankDetailsView, PaymentFileDetails, ProposeBankDetails, RejectBankDetails } from "./bank-details";
 export type { AddressField, AddressInputs, PriorVersion } from "./addresses";
