@@ -14,22 +14,23 @@ const codes = (r: { status: string; errors?: { code: string; field?: string | un
 describe("the characters free text can't hold (#99)", () => {
   it("refuses control characters but tab and line breaks, unpaired surrogates and noncharacters, and takes the rest", () => {
     const refused = ["\u0000", "\u0008", "\u000b", "\u000c", "\u000e", "\u001f", "\u007f", "\u0080", "\u0085", "\u009f", "\ud800", "\udbff", "\udc00", "\udfff",
-      "\ude00\ud83d", "﷐", "﷯", "￾", "￿", "\u{1fffe}", "\u{1ffff}", "\u{10fffe}", "\u{10ffff}"];
+      "\ude00\ud83d", "\ufdd0", "\ufdef", "\ufffe", "\uffff", "\u{1fffe}", "\u{1ffff}", "\u{10fffe}", "\u{10ffff}"];
     expect(refused.map((c) => unstorableCharacter(`ok ${c} ok`))).toEqual(refused.map((c) => `U+${c.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}`));
-    const taken = ["\t", "\n", "\r", " ", " ", "é", "é", "​", "‍", "﻿", "�", "", "﷏", "ﷰ", "\u{1f600}", "\u{1fffd}", "\u{10fffd}"];
+    const taken = ["\t", "\n", "\r", " ", "\u00a0", "é", "e\u0301", "\u200b", "\u200d", "\ufeff", "\ufffd", "\ue000", "\ufdcf", "\ufdf0", "\u{1f600}", "\u{1fffd}", "\u{10fffd}"];
     expect(taken.map((c) => unstorableCharacter(`ok ${c} ok`))).toEqual(taken.map(() => undefined));
   });
 
-  it("checks every string and object key, caps a field by its name, gives a list's items the list's cap, and leaves contact and address lengths to their own rules", () => {
+  it("checks every string and object key, caps a field by its name, gives a list's items the list's cap, and leaves fields with rules of their own to them", () => {
     const problems = (x: unknown) => textErrors(x).map((e) => `${e.code} ${e.field}`);
     expect(problems({ name: "x".repeat(200), memo: "x".repeat(4000), key: "x".repeat(200), id: "x".repeat(10_000) })).toEqual([]);
     expect(problems({ name: "x".repeat(201), memo: "x".repeat(4001), key: "x".repeat(201), id: "x".repeat(10_001) }))
       .toEqual(["TEXT_TOO_LONG name", "TEXT_TOO_LONG memo", "TEXT_TOO_LONG key", "TEXT_TOO_LONG id"]);
     expect(problems({ roles: ["admin", "y".repeat(101)], dimensions: { "a\u0000": "b" }, lines: [{ description: "z\ud800" }] }))
       .toEqual(["TEXT_TOO_LONG roles.1", "TEXT_INVALID dimensions.a\u0000", "TEXT_INVALID lines.0.description"]);
-    expect(problems({ changes: { contacts: [{ name: "n".repeat(300), email: "e\u0000" }], addresses: [{ lines: ["l".repeat(300)] }] } }))
-      .toEqual(["TEXT_INVALID changes.contacts.0.email"]);
-    expect(problems({ billTo: { city: "c".repeat(300) }, shipTo: { city: "￿" } })).toEqual(["TEXT_INVALID shipTo.city"]);
+    // Contacts, addresses, receipts and a mileage rate's reason have rules and codes of their own: their callers name them, and the walk leaves them alone.
+    const party = { changes: { contacts: [{ name: "n".repeat(300), email: "e\u0000" }], addresses: [{ lines: ["l\ud800"] }] }, memo: "m\uffff" };
+    expect(textErrors(party, "", new Set(["contacts", "addresses"])).map((e) => `${e.code} ${e.field}`)).toEqual(["TEXT_INVALID memo"]);
+    expect(problems(party)).toEqual(["TEXT_TOO_LONG changes.contacts.0.name", "TEXT_INVALID changes.contacts.0.email", "TEXT_INVALID changes.addresses.0.lines.0", "TEXT_INVALID memo"]);
     // Nothing is cleaned up: the text checked is left exactly as it was.
     const text = { memo: " Café \r\n" };
     textErrors(text);

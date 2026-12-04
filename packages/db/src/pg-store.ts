@@ -20,7 +20,7 @@
 
 import {
   InMemoryLedgerStore, inTaxEntryScope, isMonetary, normalizeDecimal, taxEntryScopeKey, withinAmountCap,
-  type AuditEntry, type BalanceRow, type ChainHead, type CommitPlan, type CommitTx, type DocumentState, type Id, type ItemBalance, type ItemDueDate, type LedgerReader, type OpenItem, type Settlement, type TaxCode, type TaxEntry, type TaxReturn,
+  type AuditChainHead, type AuditEntry, type BalanceRow, type ChainHead, type CommitPlan, type CommitTx, type DocumentState, type EntityChainHead, type Id, type ItemBalance, type ItemDueDate, type LedgerReader, type OpenItem, type Settlement, type TaxCode, type TaxEntry, type TaxReturn,
   type LedgerSetup, type LedgerStore, type PostedJournal, type PostedLine, type PostingRecord,
   type PartyRole, type Proposal, type Rate, type RevaluationJob, type RevaluationRead, type RevaluationRun, type RevaluationScope, type SetupChange, type TaxEntryScope,
 } from "@flexy/ledger";
@@ -107,6 +107,23 @@ export class PgLedgerStore implements LedgerStore {
   }
 
   /**
+   * Every audit entry and every audit chain's stored head, in one snapshot,
+   * for verifyAuditChains (CTL-6). Read apart, a command committed between the
+   * two reads would look like a deleted entry.
+   */
+  async loadAuditChains(): Promise<{ entries: AuditEntry[]; heads: AuditChainHead[] }> {
+    return this.withClient(async (c) => {
+      const entries = await loadAudit(c, this.orgId, "", []);
+      const { rows } = await c.query(
+        "select scope_entity_id, last_sequence_no, last_hash from audit_chain where org_id = $1", [this.orgId]);
+      const heads = rows.map((r): AuditChainHead => ({
+        scopeEntityId: opt(r.scope_entity_id), sequenceNo: Number(r.last_sequence_no), hash: str(r.last_hash),
+      }));
+      return { entries, heads };
+    });
+  }
+
+  /**
    * Every journal, line, cache row and settlement, for the invariant checker
    * and reports. One read-only transaction, so one snapshot: a settlement
    * committed between two reads would look like an item at zero that still
@@ -118,14 +135,14 @@ export class PgLedgerStore implements LedgerStore {
         "select id from journal where org_id = $1 order by entity_id, sequence_no", [this.orgId]);
       const journals = await loadJournals(c, this.orgId, ids.map((r) => String(r.id)));
       const { rows } = await c.query(
-        `select entity_id, book_layer_id, account_id, dimension_set_id, tx_currency, unit, period_id,
+        `select entity_id, book_layer_id, account_id, dimension_set_id, tx_currency, unit, quantity_scale, period_id,
                 tx_debit, tx_credit, functional_debit, functional_credit, reporting_debit, reporting_credit,
                 quantity, line_count
            from balance_cache where org_id = $1 and ledger_version = 'actual'`, [this.orgId]);
       const cache: BalanceRow[] = rows.map((r) => ({
         entityId: str(r.entity_id), layerId: str(r.book_layer_id), accountId: str(r.account_id),
         dimensionSetId: str(r.dimension_set_id), txCurrency: str(r.tx_currency), unit: str(r.unit),
-        periodId: str(r.period_id),
+        quantityScale: Number(r.quantity_scale), periodId: str(r.period_id),
         txDebit: big(r.tx_debit), txCredit: big(r.tx_credit),
         functionalDebit: big(r.functional_debit), functionalCredit: big(r.functional_credit),
         reportingDebit: big(r.reporting_debit), reportingCredit: big(r.reporting_credit),
@@ -133,9 +150,16 @@ export class PgLedgerStore implements LedgerStore {
       }));
       const sets = await loadDimensionSets(c, this.orgId, cache.map((r) => r.dimensionSetId));
       const settlements = await loadSettlements(c, this.orgId, "", []);
+      // The heads the verifier checks each chain against (LED-2), in the same snapshot as the journals.
+      const { rows: headRows } = await c.query(
+        "select entity_id, last_sequence_no, last_hash from entity_chain where org_id = $1", [this.orgId]);
+      const heads = headRows.map((r): EntityChainHead => ({
+        entityId: str(r.entity_id), sequenceNo: Number(r.last_sequence_no), hash: str(r.last_hash),
+      }));
       return {
         allSettlements: () => settlements,
         allJournals: () => journals,
+        chainHeads: () => heads,
         balanceRows: () => cache,
         dimensionSet: (id: string) => sets.get(id),
       };
@@ -733,6 +757,14 @@ export async function loadSetup(c: SqlClient, orgId: Id): Promise<InMemoryLedger
       rate: normalizeDecimal(str(r.rate)), source: str(r.source),
     });
   }
+  // Every revision, oldest first: the latest on a date stands, and one with no rate withdraws it (DOC-15).
+  for (const r of await q(`select entity_id, unit, currency, rate::text, valid_from::text, revision, reason
+                             from mileage_rate where org_id = $1 order by valid_from, revision`)) {
+    s.addMileageRate({
+      entityId: str(r.entity_id), unit: r.unit as never, currency: str(r.currency), from: str(r.valid_from), revision: Number(r.revision),
+      ...(r.rate === null ? {} : { rate: normalizeDecimal(str(r.rate)) }), ...(r.reason === null ? {} : { reason: str(r.reason) }),
+    });
+  }
   for (const r of await q("select code, name, kind, components::text as components, version from tax_code where org_id = $1")) {
     s.addTaxCode(str(r.code), { name: str(r.name), kind: str(r.kind) as TaxCode["kind"], components: fromJson(str(r.components)), version: Number(r.version) });
   }
@@ -741,13 +773,14 @@ export async function loadSetup(c: SqlClient, orgId: Id): Promise<InMemoryLedger
   }
   const roles = new Map<string, PartyRole[]>();
   for (const r of await q(`select party_id, role, control_account_id, terms_days, currency, default_account_id, default_tax_code,
-                                  default_dimensions from party_role where org_id = $1 order by role`)) {
+                                  default_dimensions, principal_id, no_sign_in from party_role where org_id = $1 order by role`)) {
     const list = roles.get(str(r.party_id)) ?? [];
     const dims = r.default_dimensions as Record<string, string>;
     list.push({
       role: r.role as PartyRole["role"], controlAccountId: str(r.control_account_id), termsDays: Number(r.terms_days),
       currency: opt(r.currency), defaultAccountId: opt(r.default_account_id), defaultTaxCode: opt(r.default_tax_code),
-      defaultDimensions: Object.keys(dims).length ? dims : undefined,
+      defaultDimensions: Object.keys(dims).length ? dims : undefined, principalId: opt(r.principal_id),
+      ...(r.no_sign_in === true ? { noSignIn: true } : {}),
     });
     roles.set(str(r.party_id), list);
   }
@@ -1076,12 +1109,15 @@ async function insertJournal(c: SqlClient, orgId: Id, j: PostedJournal): Promise
   }
 }
 
-/** Adds the posting's lines to the balance cache inside the same transaction (LED-14). */
+/**
+ * Adds the posting's lines to the balance cache inside the same transaction
+ * (LED-14). A unit's quantities at different scales go in different rows.
+ */
 async function upsertBalances(c: SqlClient, orgId: Id, journals: readonly PostedJournal[]): Promise<void> {
   const rows = new Map<string, { j: PostedJournal; l: PostedLine; v: bigint[] }>();
   for (const j of journals) {
     for (const l of j.lines) {
-      const key = [j.entityId, j.layerId, l.accountId, l.dimensionSetId, l.txCurrency, l.unit ?? "", j.periodId].join("|");
+      const key = [j.entityId, j.layerId, l.accountId, l.dimensionSetId, l.txCurrency, l.unit ?? "", l.quantityScale ?? 0, j.periodId].join("|");
       const r = rows.get(key) ?? { j, l, v: [0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n] };
       const split = (x: bigint) => (x >= 0n ? [x, 0n] : [0n, -x]);
       const [td, tc] = split(l.txAmount);
@@ -1094,11 +1130,11 @@ async function upsertBalances(c: SqlClient, orgId: Id, journals: readonly Posted
   }
   for (const { j, l, v } of rows.values()) {
     await c.query(
-      `insert into balance_cache (org_id, entity_id, book_layer_id, account_id, dimension_set_id, tx_currency, unit, period_id,
+      `insert into balance_cache (org_id, entity_id, book_layer_id, account_id, dimension_set_id, tx_currency, unit, quantity_scale, period_id,
                                   tx_debit, tx_credit, functional_debit, functional_credit, reporting_debit, reporting_credit,
                                   quantity, line_count)
-       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
-       on conflict (org_id, ledger_version, entity_id, book_layer_id, account_id, dimension_set_id, tx_currency, unit, period_id)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+       on conflict (org_id, ledger_version, entity_id, book_layer_id, account_id, dimension_set_id, tx_currency, unit, quantity_scale, period_id)
        do update set tx_debit = balance_cache.tx_debit + excluded.tx_debit,
                      tx_credit = balance_cache.tx_credit + excluded.tx_credit,
                      functional_debit = balance_cache.functional_debit + excluded.functional_debit,
@@ -1107,7 +1143,7 @@ async function upsertBalances(c: SqlClient, orgId: Id, journals: readonly Posted
                      reporting_credit = balance_cache.reporting_credit + excluded.reporting_credit,
                      quantity = balance_cache.quantity + excluded.quantity,
                      line_count = balance_cache.line_count + excluded.line_count`,
-      [orgId, j.entityId, j.layerId, l.accountId, l.dimensionSetId, l.txCurrency, l.unit ?? "", j.periodId,
+      [orgId, j.entityId, j.layerId, l.accountId, l.dimensionSetId, l.txCurrency, l.unit ?? "", l.quantityScale ?? 0, j.periodId,
        ...v.map(String)]);
   }
 }
@@ -1126,10 +1162,10 @@ export async function savePartyRoles(c: SqlClient, orgId: Id, p: { id: Id; roles
   for (const r of p.roles) {
     await c.query(
       `insert into party_role (party_id, org_id, role, control_account_id, terms_days, currency, default_account_id,
-                               default_tax_code, default_dimensions)
-       values ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb)`,
+                               default_tax_code, default_dimensions, principal_id, no_sign_in)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11)`,
       [p.id, orgId, r.role, r.controlAccountId, r.termsDays, r.currency ?? null, r.defaultAccountId ?? null,
-       r.defaultTaxCode ?? null, JSON.stringify(r.defaultDimensions ?? {})]);
+       r.defaultTaxCode ?? null, JSON.stringify(r.defaultDimensions ?? {}), r.principalId ?? null, r.noSignIn === true]);
   }
 }
 
@@ -1207,6 +1243,13 @@ async function applySetup(c: SqlClient, orgId: Id, change: SetupChange): Promise
         `insert into currency_rate (org_id, from_currency, to_currency, rate_date, rate_type, rate, source)
          values ($1, $2, $3, $4, $5, $6, $7)`,
         [orgId, change.rate.from, change.rate.to, change.rate.date, change.rate.type, change.rate.rate, change.rate.source]);
+      return;
+    case "mileageRate":
+      await c.query(
+        `insert into mileage_rate (org_id, entity_id, unit, currency, valid_from, revision, rate, reason)
+         values ($1, $2, $3, $4, $5, $6, $7, $8)`,
+        [orgId, change.rate.entityId, change.rate.unit, change.rate.currency, change.rate.from, change.rate.revision,
+         change.rate.rate ?? null, change.rate.reason ?? null]);
       return;
     case "taxCode": {
       const t = change.taxCode;

@@ -43,7 +43,7 @@ describe("period.reassignLock (CLS-2)", () => {
       oldValue: { status: "closed", lockHolderId: CONTROLLER },
       newValue: { status: "closed", lockHolderId: "p-new", reason: "The controller has left the company" },
     });
-    expect(verifyAuditChains(store.allAuditEntries()).ok).toBe(true);
+    expect(verifyAuditChains(store.allAuditEntries(), store.auditChainHeads()).ok).toBe(true);
     // The new holder reopens directly; the old one can't.
     expect(codes(await cmd({ type: "period.setStatus", ...target, status: "open" }, CONTROLLER))).toEqual(["LOCK_HOLDER_APPROVAL_REQUIRED"]);
     expect((await cmd({ type: "period.setStatus", ...target, status: "open" }, "p-new")).status).toBe("done");
@@ -108,7 +108,7 @@ describe("period.reassignLock (CLS-2)", () => {
     expect(codes(await cmd(decide("r2"), CONTROLLER))).toEqual(["NOT_LOCK_HOLDER"]);
     expect((await cmd(decide("r2"), "p-new")).status).toBe("done");
     expect(store.periodStatus(US, DEC, "gl", BASE)).toBe("open");
-    expect(verifyAuditChains(store.allAuditEntries()).ok).toBe(true);
+    expect(verifyAuditChains(store.allAuditEntries(), store.auditChainHeads()).ok).toBe(true);
   });
 
   it("is checked again under the locks: the admin de-roled, or the period reopened, after the first check", async () => {

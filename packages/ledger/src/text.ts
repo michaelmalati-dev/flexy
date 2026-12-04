@@ -5,11 +5,16 @@
 // checked, the same way whatever the store, and refused, never cleaned up:
 // the hash chain hashes exactly the text that is stored.
 //
-// Refused: control characters other than tab, line feed and carriage return
-// (C0, DEL and C1), unpaired surrogates, and Unicode noncharacters (U+FDD0 to
-// U+FDEF, and the last two code points of every plane). Free-text fields also
-// have a length cap each, by the field's name (TEXT_CAPS); any other string
-// may hold up to TEXT_MAX.
+// Refused as TEXT_INVALID: control characters other than tab, line feed and
+// carriage return (C0, DEL and C1), unpaired surrogates, and Unicode
+// noncharacters (U+FDD0 to U+FDEF, and the last two code points of every
+// plane). Free-text fields also have a length cap each, by the field's name
+// (TEXT_CAPS, TEXT_TOO_LONG); any other string may hold up to TEXT_MAX.
+//
+// A field with a text rule of its own keeps that rule and its code: contacts
+// and addresses (`checkPartyDetails`, `checkPostalAddress`), and receipt
+// references and mileage-rate reasons (`isStorableText`, #107). Their callers
+// name them, and the walk leaves them to their rules.
 
 export type TextErrorCode = "TEXT_INVALID" | "TEXT_TOO_LONG";
 
@@ -38,20 +43,13 @@ export const TEXT_CAPS: Readonly<Record<string, number>> = {
   // Names and references.
   name: 200, reference: 200, source: 200,
   email: 254,
-  // What a person writes: reasons, descriptions and memos.
-  reason: 1000,
+  // What a person writes: reasons (as a mileage rate's, #107), descriptions and memos.
+  reason: 500,
   description: 4000, memo: 4000,
 };
 
 /** The most any other string may hold. */
 export const TEXT_MAX = 10_000;
-
-/**
- * Parts whose lengths and formats are checked by their own rules (contacts
- * and addresses: `checkPartyDetails`, `checkPostalAddress`). Only their
- * characters are checked here.
- */
-const OWN_RULES = new Set(["contacts", "addresses", "billTo", "shipTo", "supplierAddress"]);
 
 /** The first character of `text` that can't be stored, as U+XXXX, or undefined when every one can. */
 export function unstorableCharacter(text: string): string | undefined {
@@ -74,18 +72,21 @@ export function textError(text: string, field: string, max: number | undefined):
   return undefined;
 }
 
+const NONE: ReadonlySet<string> = new Set();
+
 /**
  * Every string in `value`, the keys of its objects included, checked: each
  * for its characters, and against the cap of its field's name (TEXT_CAPS) or
  * TEXT_MAX. `field` names `value` itself when it is a single field, such as
- * "key". Nothing is changed: a problem is reported, never fixed.
+ * "key". Fields named in `own` have rules of their own, and are left to them.
+ * Nothing is changed: a problem is reported, never fixed.
  */
-export function textErrors(value: unknown, field = ""): TextError[] {
+export function textErrors(value: unknown, field = "", own: ReadonlySet<string> = NONE): TextError[] {
   const out: TextError[] = [];
   const nameOf = (path: string) => path.split(".").filter((p) => !/^\d+$/.test(p)).at(-1) ?? "";
-  const visit = (x: unknown, path: string, capped: boolean, depth: number): void => {
+  const visit = (x: unknown, path: string, depth: number): void => {
     if (typeof x === "string") {
-      const e = textError(x, path, capped ? TEXT_CAPS[nameOf(path)] ?? TEXT_MAX : undefined);
+      const e = textError(x, path, TEXT_CAPS[nameOf(path)] ?? TEXT_MAX);
       if (e) out.push(e);
       return;
     }
@@ -94,12 +95,34 @@ export function textErrors(value: unknown, field = ""): TextError[] {
     for (const [k, v] of entries) {
       const at = path ? `${path}.${k}` : k;
       if (!Array.isArray(x)) {
+        if (own.has(k)) continue;
         const bad = textError(k, at, TEXT_MAX);
         if (bad) out.push({ ...bad, message: `A field name: ${bad.message}` });
       }
-      visit(v, at, capped && !OWN_RULES.has(k), depth + 1);
+      visit(v, at, depth + 1);
     }
   };
-  visit(value, field, true, 0);
+  visit(value, field, 0);
   return out;
+}
+
+/**
+ * Whether text can be kept as given in both stores: not blank, at most `max`
+ * UTF-16 code units, on one line, with no control characters and no unpaired
+ * surrogates, which Postgres text and JSON can't hold, and nothing else the
+ * shared check refuses (noncharacters), so a posting never refuses what a
+ * save took.
+ */
+export function isStorableText(text: unknown, max: number): text is string {
+  if (typeof text !== "string" || text.length > max || text.trim() === "" || unstorableCharacter(text)) return false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (c < 0x20 || c === 0x7f || (c >= 0xdc00 && c <= 0xdfff)) return false;
+    if (c >= 0xd800 && c <= 0xdbff) {
+      const next = text.charCodeAt(i + 1);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) return false;
+      i++;
+    }
+  }
+  return true;
 }

@@ -236,7 +236,7 @@ describe("a run revalues foreign open items at the closing rate and undoes it on
     expect(itemBalance(w, item)).toEqual({ tx: 100000n, functional: 83500n });
     expect([net(w, UNREALIZED, DEC), net(w, UNREALIZED, JAN)]).toEqual([-700n, 700n]);
     expect(checkInvariants(w.store, w.store.dimensions())).toEqual([]);
-    expect(verifyChains(w.store.allJournals()).ok).toBe(true);
+    expect(verifyChains(w.store.allJournals(), w.store.chainHeads()).ok).toBe(true);
     // The run is kept with what it read.
     const [run] = await w.store.loadRevaluationRuns(JOB, UK, DEC);
     expect(run).toMatchObject({ id: r.runId, runNumber: 1, parts: 1, principalId: MICHAEL, rates: { EUR: { rate: "0.8420", date: "2026-12-31", type: "daily" } } });

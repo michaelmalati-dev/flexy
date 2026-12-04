@@ -19,8 +19,10 @@ async function textWorld(o: Org, pool: SqlPool): Promise<TextWorld> {
     const r = await o.commands.execute({ key: `free-text-${n++}`, principalId: o.ids.michael!, command });
     if (r.status !== "done") throw new Error(`${command.type}: ${JSON.stringify(r)}`);
   };
-  const acme = randomUUID(), closer = randomUUID(), item = randomUUID(), badDebt = randomUUID();
+  const acme = randomUUID(), employee = randomUUID(), claims = randomUUID(), closer = randomUUID(), item = randomUUID(), badDebt = randomUUID();
   await run({ type: "party.create", party: { id: acme, name: "Acme Corp", roles: [{ role: "customer", controlAccountId: o.ids.receivables!, termsDays: 30 }] } });
+  await run({ type: "account.create", account: { id: claims, code: "2150", name: "Employee claims payable", type: "liability", statistical: false, activeFrom: "2020-01-01", dimensionRules: {}, controlSubledger: "employee_claims" } });
+  await run({ type: "party.create", party: { id: employee, name: "Ann Lee", roles: [{ role: "employee", controlAccountId: claims, termsDays: 0, noSignIn: true }] } });
   await run({ type: "principal.create", principal: { id: closer, kind: "person", name: "Closer", roles: ["close_periods"] } });
   await run({ type: "item.create", item: { id: item, code: "WIDGET", name: "Widget", unit: "each", currency: "USD", incomeAccountId: o.ids.software!, tracked: false } });
   await run({ type: "account.create", account: { id: badDebt, code: "6900", name: "Bad debts", type: "expense", statistical: false, activeFrom: "2020-01-01", dimensionRules: {} } });
@@ -36,14 +38,14 @@ async function textWorld(o: Org, pool: SqlPool): Promise<TextWorld> {
     ids: {
       // November is closed by Michael in newOrg, so he holds its lock.
       michael: o.ids.michael!, closer, us: o.ids.us!, cal: o.ids.cal!, nov: o.ids.nov!, cash: o.ids.cash!, software: o.ids.software!, receivables: o.ids.receivables!,
-      rounding: o.ids.rounding!, badDebt, acme, dimension: o.ids.dept!, value: o.ids.sales!, item, invoice: d.documentId, invoiceItem: (await docs.openItemsFor(d.documentId))[0]!.item.id,
+      rounding: o.ids.rounding!, badDebt, acme, employee, dimension: o.ids.dept!, value: o.ids.sales!, item, invoice: d.documentId, invoiceItem: (await docs.openItemsFor(d.documentId))[0]!.item.id,
     },
     fresh: () => randomUUID(),
   };
 }
 
 /** Clean text that a careless cleanup would change: a tab, a Windows line break, a combining accent, an emoji, a byte-order mark and a zero-width joiner. */
-const AS_TYPED = "Tab\there\r\nNext line: Café 😀 ﻿BOM ‍ end";
+const AS_TYPED = "Tab\there\r\nNext line: Cafe\u0301 😀 \ufeffBOM \u200d end";
 
 if (!DATABASE_URL) {
   describe("Free text on Postgres", () => {
@@ -74,13 +76,13 @@ if (!DATABASE_URL) {
         [o.orgId, [journal.descriptionDigest, journal.lines[0]!.descriptionDigest]]);
       expect(rows.map((t) => [t.body, sha256Hex(`${String(t.salt)}:${String(t.body)}`) === t.digest])).toEqual([[AS_TYPED, true], [AS_TYPED, true]]);
       const d = await w.service.saveDraft({ kind: "invoice", direction: "sales", principalId: o.ids.michael!,
-        header: { entityId: o.ids.us!, partyId: w.ids.acme, documentDate: "2026-12-03", memo: AS_TYPED, reference: "Café" },
+        header: { entityId: o.ids.us!, partyId: w.ids.acme, documentDate: "2026-12-03", memo: AS_TYPED, reference: "Cafe\u0301" },
         lines: [{ accountId: o.ids.software!, description: AS_TYPED, quantity: "1", unitPrice: "10.00" }] });
       if (d.status !== "saved") throw new Error(JSON.stringify(d));
       const v = (await w.docs.loadVersion(d.documentId, 1))!;
-      expect([v.header.memo, v.header.reference, v.lines[0]!.description]).toEqual([AS_TYPED, "Café", AS_TYPED]);
+      expect([v.header.memo, v.header.reference, v.lines[0]!.description]).toEqual([AS_TYPED, "Cafe\u0301", AS_TYPED]);
       const reader = await o.store.reader();
-      expect(verifyChains(reader.allJournals()).ok).toBe(true);
+      expect(verifyChains(reader.allJournals(), reader.chainHeads()).ok).toBe(true);
     });
 
     it("refuses an organization whose name can't be stored, before writing anything", async () => {

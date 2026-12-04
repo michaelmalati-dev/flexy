@@ -2,7 +2,7 @@
 // A kind and a direction say which document it is. Spec: "One document model"
 // in claude/gl-erp-documents-payments-design.md.
 
-import type { Id, IsoDate, PostalAddress } from "@flexy/ledger";
+import type { Id, IsoDate, MileageUnit, PostalAddress } from "@flexy/ledger";
 import type { AddressInputs } from "./addresses";
 
 export type DocumentKind = "invoice" | "credit_note" | "quote" | "order" | "expense_claim" | "cash" | "transfer";
@@ -24,8 +24,8 @@ export const DOCUMENT_TYPES: Readonly<Record<DocumentKind, Partial<Record<Direct
   transfer: { purchase: { label: "Transfer", prefix: "TRF" } },
 };
 
-/** Where a filled-in field's value came from, shown beside the field. */
-export type FieldSource = "entered" | "item" | "party";
+/** Where a filled-in field's value came from, shown beside the field. A mileage line's unit price is its mileage rate. */
+export type FieldSource = "entered" | "item" | "party" | "mileage_rate";
 
 export interface DocumentHeader {
   entityId: Id;
@@ -75,6 +75,14 @@ export interface DocumentLine {
   dimensions: Readonly<Record<Id, Id>>;
   /** The source of every field the system filled (design: "Each field remembers its source"). */
   sources: Readonly<Record<string, FieldSource>>;
+  /** An expense claim line's receipt: a reference to its attachment, kept with the version. The file is stored elsewhere (DOC-15). */
+  receipt?: string | undefined;
+  /**
+   * An expense claim's mileage line (DOC-15). The distance is the quantity,
+   * in this unit; the unit price is the entity's mileage rate in force on the
+   * trip date when the line was priced, which the claim keeps once approved.
+   */
+  mileage?: { unit: MileageUnit; tripDate: IsoDate } | undefined;
 }
 
 /** The full document as saved. A version never changes. */
@@ -120,6 +128,14 @@ export interface DraftLineInput {
   unitPrice?: string | undefined;
   taxCode?: string | undefined;
   dimensions?: Readonly<Record<Id, Id>> | undefined;
+  /** An expense claim line's receipt: a reference to its attachment. Blank is none. */
+  receipt?: string | undefined;
+  /**
+   * Makes an expense claim line a mileage line: the quantity is the distance,
+   * in mi or km, and the unit price comes from the entity's mileage rates on
+   * the trip date, so it isn't typed.
+   */
+  mileage?: { unit: MileageUnit; tripDate: IsoDate } | undefined;
 }
 
 export interface SaveDraftRequest {
@@ -140,9 +156,11 @@ export type DocumentErrorCode =
   | "CURRENCY_UNKNOWN" | "ITEM_UNKNOWN" | "ITEM_ARCHIVED" | "ACCOUNT_UNKNOWN" | "CONTROL_ACCOUNT" | "TAX_CODE_UNKNOWN"
   | "DIMENSION_VALUE_UNKNOWN" | "NUMBER_INVALID" | "DATE_INVALID" | "DOCUMENT_UNKNOWN" | "VERSION_STALE"
   | "NOT_A_DRAFT" | "NOT_SUBMITTED" | "DOCUMENT_CHANGED_TYPE"
-  | "PARTY_REQUIRED" | "ACCOUNT_REQUIRED" | "DOCUMENT_EMPTY" | "NOT_APPROVED" | "SETTLED" | "TAX_RATE_MISSING" | "TAX_CODE_INVALID"
+  | "PARTY_REQUIRED" | "ACCOUNT_REQUIRED" | "ACCOUNT_NOT_ALLOWED" | "DOCUMENT_EMPTY" | "NOT_APPROVED" | "SETTLED" | "TAX_RATE_MISSING" | "TAX_CODE_INVALID"
   | "POSTING_REFUSED" | "TOTAL_CHANGES_SIDE" | "TOTAL_WRONG_SIGN" | "AMOUNT_TOO_LARGE"
-  | "ADDRESS_INVALID" | "ADDRESS_UNKNOWN" | "ADDRESS_NOT_APPLICABLE" | "COUNTRY_UNKNOWN" | "TEXT_INVALID" | "TEXT_TOO_LONG";
+  | "ADDRESS_INVALID" | "ADDRESS_UNKNOWN" | "ADDRESS_NOT_APPLICABLE" | "COUNTRY_UNKNOWN"
+  | "MILEAGE_INVALID" | "MILEAGE_RATE_MISSING" | "MILEAGE_RATE_CHANGED" | "MILEAGE_TRIP_AHEAD" | "RECEIPT_INVALID" | "CONTROL_ACCOUNT_INVALID"
+  | "TEXT_INVALID" | "TEXT_TOO_LONG";
 
 export interface DocumentError {
   /** A document code, or the posting engine's own code where the engine refused. */

@@ -91,7 +91,7 @@ describe("returning an AI agent's proposal: races, the trail, and who is told (r
       oldValue: { status: "waiting", proposedBy: BOT },
       newValue: { status: "returned", postingId: r.postingId, reason: "A person posted under the same request key, so the AI agent's proposal went back to the agent" },
     });
-    expect(verifyAuditChains(w.store.allAuditEntries())).toMatchObject({ ok: true });
+    expect(verifyAuditChains(w.store.allAuditEntries(), w.store.auditChainHeads())).toMatchObject({ ok: true });
     // The person's retry replays and logs nothing more.
     expect((await w.engine.submit(personPost())).status).toBe("posted");
     expect(w.store.allAuditEntries().filter((a) => a.command === "proposal.return")).toHaveLength(1);
@@ -138,7 +138,7 @@ describe("returning an AI agent's proposal: races, the trail, and who is told (r
     expect((await w.store.loadProposal(proposalId))!.status).toBe("returned");
     expect(await returnEntry(w)).toMatchObject({ targetId: proposalId, newValue: { postingId: r.status === "posted" ? r.postingId : "" } });
     expect(w.store.allJournals()).toHaveLength(1);
-    expect(verifyAuditChains(w.store.allAuditEntries())).toMatchObject({ ok: true });
+    expect(verifyAuditChains(w.store.allAuditEntries(), w.store.auditChainHeads())).toMatchObject({ ok: true });
   });
 
   it("a person's proposal that lands inside the person's commit keeps its key: the posting is refused and nothing is returned", async () => {

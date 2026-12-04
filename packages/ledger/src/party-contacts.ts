@@ -7,6 +7,7 @@
 // can drive destination sales-tax sourcing once tax jurisdictions exist.
 
 import type { Id } from "./model";
+import { unstorableCharacter } from "./text";
 
 export const CONTACT_ROLES = ["primary", "billing", "purchasing", "sales", "shipping", "accounting"] as const;
 export type ContactRole = (typeof CONTACT_ROLES)[number];
@@ -104,11 +105,14 @@ const MAX_TEXT = 200;
 const MAX_ROWS = 200;
 
 const isRecord = (x: unknown): x is Record<string, unknown> => typeof x === "object" && x !== null && !Array.isArray(x);
-/** A trimmed string, undefined when absent or blank, or null when it isn't text, is too long or holds control characters. */
+/**
+ * A trimmed string, undefined when absent or blank, or null when it isn't text, is too long, or holds a
+ * control character or anything else no store can keep (#99: an unpaired surrogate, a noncharacter).
+ */
 function text(x: unknown): string | undefined | null {
   if (x === undefined || x === null) return undefined;
   // eslint-disable-next-line no-control-regex
-  if (typeof x !== "string" || x.length > MAX_TEXT || /[\u0000-\u001f\u007f]/.test(x)) return null;
+  if (typeof x !== "string" || x.length > MAX_TEXT || /[\u0000-\u001f\u007f]/.test(x) || unstorableCharacter(x)) return null;
   return x.trim() || undefined;
 }
 

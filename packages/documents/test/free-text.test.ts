@@ -8,7 +8,7 @@ import { beforeAll, describe, expect, it } from "vitest";
 import { CommandEngine, sha256Hex, verifyChains } from "@flexy/ledger";
 import { TaxReturnService, type DocumentResult } from "../src";
 import { A, CAL, DEPT, MICHAEL, NOV, SALES_DEPT, US } from "../../ledger/test/fixtures";
-import { ACME, BADDEBT, WIDGET, world } from "./world";
+import { ACME, ANN, BADDEBT, WIDGET, world } from "./world";
 import { FREE_TEXT_CASES, mismatchesOf, type TextWorld } from "./free-text-cases";
 
 function saved<T extends { status: string }>(r: T): T { if (r.status !== "saved" && r.status !== "done") throw new Error(JSON.stringify(r)); return r; }
@@ -27,7 +27,7 @@ async function textWorld() {
     engine: w.engine, commands: new CommandEngine(w.store), service: w.service, payments: w.payments, returns: new TaxReturnService(w.docs, w.engine), docs: w.docs,
     ids: {
       michael: MICHAEL, closer, us: US, cal: CAL, nov: NOV, cash: A.cash, software: A.software, receivables: A.receivables, rounding: A.rounding, badDebt: BADDEBT,
-      acme: ACME, dimension: DEPT, value: SALES_DEPT, item: WIDGET, invoice: d.documentId, invoiceItem,
+      acme: ACME, employee: ANN, dimension: DEPT, value: SALES_DEPT, item: WIDGET, invoice: d.documentId, invoiceItem,
     },
     fresh: () => randomUUID(),
   };
@@ -35,7 +35,7 @@ async function textWorld() {
 }
 
 /** Clean text that a careless cleanup would change: a tab, a Windows line break, a combining accent, an emoji, a byte-order mark and a zero-width joiner. */
-const AS_TYPED = "Tab\there\r\nNext line: Café 😀 ﻿BOM ‍ end";
+const AS_TYPED = "Tab\there\r\nNext line: Cafe\u0301 😀 \ufeffBOM \u200d end";
 
 describe("free text on the memory store (#99): every field refuses unstorable text and text past its cap, with one code each, and takes clean text at its cap", () => {
   let w: Awaited<ReturnType<typeof textWorld>>;
@@ -57,10 +57,10 @@ describe("free text on the memory store (#99)", () => {
       const kept = w.store.text(digest)!;
       expect([kept.body, sha256Hex(`${kept.salt}:${kept.body}`)]).toEqual([AS_TYPED, digest]);
     }
-    const d = saved(await w.draft("invoice", "sales", { header: { entityId: US, partyId: ACME, documentDate: "2026-12-03", memo: AS_TYPED, reference: "Café" },
+    const d = saved(await w.draft("invoice", "sales", { header: { entityId: US, partyId: ACME, documentDate: "2026-12-03", memo: AS_TYPED, reference: "Cafe\u0301" },
       lines: [{ accountId: A.software, description: AS_TYPED, quantity: "1", unitPrice: "10.00" }] })) as Extract<DocumentResult, { status: "saved" }>;
     const v = (await w.docs.loadVersion(d.documentId, 1))!;
-    expect([v.header.memo, v.header.reference, v.lines[0]!.description]).toEqual([AS_TYPED, "Café", AS_TYPED]);
-    expect(verifyChains(w.store.allJournals()).ok).toBe(true);
+    expect([v.header.memo, v.header.reference, v.lines[0]!.description]).toEqual([AS_TYPED, "Cafe\u0301", AS_TYPED]);
+    expect(verifyChains(w.store.allJournals(), w.store.chainHeads()).ok).toBe(true);
   });
 });

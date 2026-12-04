@@ -168,7 +168,7 @@ if (!DATABASE_URL) {
       const reader = await o.store.reader();
       const setup = await o.store.setup();
       expect(checkInvariants(Object.assign(reader, { account: (id: string) => setup.account(id) }))).toEqual([]);
-      expect(verifyChains(reader.allJournals()).ok).toBe(true);
+      expect(verifyChains(reader.allJournals(), reader.chainHeads()).ok).toBe(true);
       const { rows } = await db.owner.query(
         `select sum(l.functional_amount)::text as ledger,
                 (select sum(x.functional_amount)::text from journal_line x where x.org_id = $1 and x.subledger_record_id is not null) as items
@@ -279,7 +279,7 @@ if (!DATABASE_URL) {
       const reader = await o.store.reader();
       const setup = await o.store.setup();
       expect(checkInvariants(Object.assign(reader, { account: (id: string) => setup.account(id) }))).toEqual([]);
-      expect(verifyChains(reader.allJournals()).ok).toBe(true);
+      expect(verifyChains(reader.allJournals(), reader.chainHeads()).ok).toBe(true);
       const { rows } = await db.owner.query(
         `select a.id, coalesce(sum(l.functional_amount), 0)::text as ledger,
                 (select coalesce(sum(x.fn), 0)::text from (
@@ -330,7 +330,7 @@ if (!DATABASE_URL) {
       const reader = await o.store.reader();
       const setup = await o.store.setup();
       expect(checkInvariants(Object.assign(reader, { account: (id: string) => setup.account(id) }))).toEqual([]);
-      expect(verifyChains(reader.allJournals()).ok).toBe(true);
+      expect(verifyChains(reader.allJournals(), reader.chainHeads()).ok).toBe(true);
     });
 
     it("posts a card receipt, a chargeback and a payout on Postgres, and receipts in transit returns to zero", async () => {

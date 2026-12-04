@@ -35,7 +35,7 @@ if (!DATABASE_URL) {
       const r = await post("k12", "0.835000000001");
       expect(r.status).toBe("posted");
       const reader = await o.store.reader();
-      expect(verifyChains(reader.allJournals()).ok).toBe(true);
+      expect(verifyChains(reader.allJournals(), reader.chainHeads()).ok).toBe(true);
       expect(checkInvariants(reader)).toEqual([]);
     });
 

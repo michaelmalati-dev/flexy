@@ -3,7 +3,9 @@
 // can keep, with one character too many, and with clean text at its cap, and
 // lists every outcome that isn't the expected one. The memory store's test and
 // the Postgres test run the same table, so both stores must give the same
-// refusals with the same codes (the QA plan's parity rule).
+// refusals with the same codes (the QA plan's parity rule). A field with a
+// text rule of its own (contacts, addresses, receipt references and mileage
+// rate reasons) refuses with its own code.
 
 import type { CommandEngine, CommandResult, PostingEngine, PostingRequest, PostingResult, SetupCommand } from "@flexy/ledger";
 import type { DocumentResult, DocumentService, DocumentStore, MoneyResult, PaymentService, PreparedReturn, TaxReturnService } from "../src";
@@ -24,8 +26,8 @@ export interface TextWorld {
     /** A closed general-ledger period of `us`, with a lock holder. */
     nov: string;
     cash: string; software: string; receivables: string; rounding: string; badDebt: string;
-    /** A customer. */
-    acme: string;
+    /** A customer, and an employee with no login. */
+    acme: string; employee: string;
     dimension: string; value: string; item: string;
     /** An approved sales invoice at 100.00, with no tax, and its open item. */
     invoice: string; invoiceItem: string;
@@ -40,6 +42,8 @@ export interface FreeTextCase {
   field: string;
   /** Where the refusal points. */
   path: string;
+  /** The code a field with a text rule of its own refuses with. Otherwise TEXT_INVALID. */
+  code?: string;
   /** The field's length cap (TEXT_CAPS). None where the field has its own rules (contacts and addresses). */
   cap?: number;
   /** Clean text the field takes; it is padded to the cap. */
@@ -52,7 +56,7 @@ export const UNSTORABLE: Readonly<Record<string, string>> = {
   "NUL": "a\u0000b",
   "an unpaired high surrogate": "a\ud800b",
   "an unpaired low surrogate": "a\udc00b",
-  "a noncharacter": "a￿b",
+  "a noncharacter": "a\uffffb",
   "a control character": "a\u0007b",
 };
 
@@ -100,6 +104,17 @@ function draft(w: TextWorld, over: { memo?: string; reference?: string; descript
     },
     lines: [{ accountId: w.ids.software, description: over.description ?? "Work", quantity: "1", unitPrice: "10.00" }],
   });
+}
+
+const futureRates = new WeakMap<TextWorld, Promise<unknown>>();
+/** A mileage rate not yet in force, added once: what a withdrawal can take back. */
+function futureRate(w: TextWorld): Promise<unknown> {
+  if (!futureRates.has(w)) {
+    futureRates.set(w, cmd(w, { type: "mileageRate.add", rate: { entityId: w.ids.us, unit: "km", currency: "USD", rate: "0.45", from: "2027-02-01" } }).then((r) => {
+      if (r.status !== "done") throw new Error(JSON.stringify(r));
+    }));
+  }
+  return futureRates.get(w)!;
 }
 
 const returns = new WeakMap<TextWorld, Map<string, Promise<string>>>();
@@ -180,12 +195,13 @@ export const FREE_TEXT_CASES: readonly FreeTextCase[] = [
   { field: "party tax ID", path: "party.taxId", cap: 100, run: (w, t) => cmd(w, { type: "party.create", party: { id: w.fresh(), name: "Globex", taxId: t, roles: [] } }) },
   { field: "party email", path: "party.email", cap: 254, run: (w, t) => cmd(w, { type: "party.create", party: { id: w.fresh(), name: "Globex", email: t, roles: [] } }) },
   { field: "party name, changed", path: "changes.name", cap: 200, run: async (w, t) => cmd(w, { type: "party.update", partyId: w.ids.acme, changes: { name: t } }) },
-  { field: "contact name", path: "changes.contacts.0.name", run: (w, t) => contact(w, { name: t }) },
-  { field: "contact email", path: "changes.contacts.0.email", clean: "jø@acme.example", run: (w, t) => contact(w, { email: t }) },
-  { field: "contact phone", path: "changes.contacts.0.phone", clean: "+1 918 555 0100", run: (w, t) => contact(w, { phone: t }) },
-  { field: "address line", path: "changes.addresses.0.lines.0", run: (w, t) => address(w, { line: t }) },
-  { field: "address city", path: "changes.addresses.0.city", run: (w, t) => address(w, { city: t }) },
-  { field: "address label", path: "changes.addresses.0.label", run: (w, t) => address(w, { label: t }) },
+  // Contacts and addresses keep their own rules and codes (#66): one line, 200 characters.
+  { field: "contact name", path: "contacts[0].name", code: "CONTACT_INVALID", run: (w, t) => contact(w, { name: t }) },
+  { field: "contact email", path: "contacts[0].email", code: "EMAIL_INVALID", clean: "jø@acme.example", run: (w, t) => contact(w, { email: t }) },
+  { field: "contact phone", path: "contacts[0].phone", code: "PHONE_INVALID", clean: "+1 918 555 0100", run: (w, t) => contact(w, { phone: t }) },
+  { field: "address line", path: "addresses[0].lines", code: "ADDRESS_INVALID", run: (w, t) => address(w, { line: t }) },
+  { field: "address city", path: "addresses[0].city", code: "ADDRESS_INVALID", run: (w, t) => address(w, { city: t }) },
+  { field: "address label", path: "addresses[0].label", code: "ADDRESS_INVALID", run: (w, t) => address(w, { label: t }) },
   {
     field: "item code", path: "item.code", cap: 100,
     run: (w, t) => cmd(w, { type: "item.create", item: { id: w.fresh(), code: t, name: "Gadget", unit: "each", currency: "USD", incomeAccountId: w.ids.software, tracked: false } }),
@@ -213,20 +229,40 @@ export const FREE_TEXT_CASES: readonly FreeTextCase[] = [
   },
   { field: "rate source", path: "rate.source", cap: 200, run: (w, t) => cmd(w, { type: "rate.add", rate: { from: "EUR", to: "USD", date: "2026-12-20", type: "daily", rate: "1.05", source: t } }) },
   {
-    field: "reopen reason", path: "reason", cap: 1000,
+    field: "reopen reason", path: "reason", cap: 500,
     run: (w, t) => cmd(w, { type: "period.requestReopen", requestId: w.fresh(), entityId: w.ids.us, periodId: w.ids.nov, module: "gl", status: "open", reason: t }, w.fresh(), w.ids.closer),
   },
   {
-    field: "lock takeover reason", path: "reason", cap: 1000,
+    field: "lock takeover reason", path: "reason", cap: 500,
     run: (w, t) => cmd(w, { type: "period.reassignLock", entityId: w.ids.us, periodId: w.ids.nov, module: "gl", lockHolderId: w.ids.closer, reason: t }),
+  },
+  // A mileage rate's reason keeps its own rule and code (#107): one line, 500 characters.
+  {
+    field: "mileage rate reason", path: "reason", code: "REASON_INVALID",
+    run: (w, t) => cmd(w, { type: "mileageRate.add", rate: { entityId: w.ids.us, unit: "mi", currency: "USD", rate: "0.70", from: "2027-01-01" }, reason: t }),
+  },
+  {
+    field: "mileage rate withdrawal reason", path: "reason", code: "REASON_INVALID",
+    run: async (w, t) => {
+      await futureRate(w);
+      return cmd(w, { type: "mileageRate.withdraw", entityId: w.ids.us, unit: "km", currency: "USD", from: "2027-02-01", reason: t });
+    },
   },
 
   // ---- Documents ----
   { field: "document memo", path: "memo", cap: 4000, run: (w, t) => draft(w, { memo: t }) },
   { field: "document reference", path: "reference", cap: 200, run: (w, t) => draft(w, { reference: t }) },
   { field: "document line description", path: "description", cap: 4000, run: (w, t) => draft(w, { description: t }) },
-  { field: "document bill-to line", path: "billTo.lines.0", run: (w, t) => draft(w, { billToLine: t }) },
-  { field: "document ship-to city", path: "shipTo.city", run: (w, t) => draft(w, { shipToCity: t }) },
+  { field: "document bill-to line", path: "billTo.lines", code: "ADDRESS_INVALID", run: (w, t) => draft(w, { billToLine: t }) },
+  { field: "document ship-to city", path: "shipTo.city", code: "ADDRESS_INVALID", run: (w, t) => draft(w, { shipToCity: t }) },
+  // A receipt reference keeps its own rule and code (#107): one line, 500 characters.
+  {
+    field: "receipt reference", path: "receipt", code: "RECEIPT_INVALID",
+    run: (w, t) => w.service.saveDraft({
+      kind: "expense_claim", direction: "purchase", principalId: w.ids.michael, header: { entityId: w.ids.us, partyId: w.ids.employee, documentDate: DATE },
+      lines: [{ accountId: w.ids.software, description: "Taxi", quantity: "1", unitPrice: "23.45", receipt: t }],
+    }),
+  },
   {
     field: "corrected memo", path: "memo", cap: 4000,
     run: async (w, t) => w.service.correct({
@@ -246,7 +282,7 @@ export const FREE_TEXT_CASES: readonly FreeTextCase[] = [
     run: (w, t) => w.payments.record({ key: w.fresh(), principalId: w.ids.michael, entityId: w.ids.us, partyId: w.ids.acme, role: "customer", direction: "in", date: DATE, currency: "USD", amount: "1.00", via: { accountId: w.ids.cash }, reference: t }),
   },
   {
-    field: "write-off reason", path: "reason", cap: 1000,
+    field: "write-off reason", path: "reason", cap: 500,
     run: (w, t) => w.payments.adjust({ key: w.fresh(), principalId: w.ids.michael, itemId: w.ids.invoiceItem, amount: "0.01", accountId: w.ids.badDebt, type: "write_off", date: DATE, reason: t }),
   },
 
@@ -287,7 +323,7 @@ export async function mismatchesOf(w: TextWorld, c: FreeTextCase): Promise<strin
   const out: string[] = [];
   for (const [what, text] of Object.entries(UNSTORABLE)) {
     const got = await attempt(c, w, text);
-    if (got !== `TEXT_INVALID at ${c.path}`) out.push(`with ${what}: ${got}`);
+    if (got !== `${c.code ?? "TEXT_INVALID"} at ${c.path}`) out.push(`with ${what}: ${got}`);
   }
   if (c.cap !== undefined) {
     const got = await attempt(c, w, "x".repeat(c.cap + 1));

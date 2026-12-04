@@ -1,11 +1,12 @@
 import { ZERO_HASH } from "./canonical";
 import { normalizeTaxComponents } from "./commands";
+import { byDateUnitCurrency } from "./mileage";
 import { BALANCE_MAX, BALANCE_MIN, withinAmountCap } from "./money";
 import type {
   Account, AuditEntry, Book, DocumentState, ItemBalance, ItemDueDate, OpenItem, Settlement, TaxCode, TaxEntry, TaxReturn, BookLayer, Currency, Dimension, DimensionValue, Entity, FiscalCalendar, FiscalPeriod, Id, IsoDate,
-  Item, Organization, Party, PeriodStatus, PostedJournal, PostingRecord, Principal, Proposal, Rate, ReopenRequest, RevaluationJob, RevaluationRun, RevaluationScope, SetupChange,
+  Item, MileageRate, Organization, Party, PeriodStatus, PostedJournal, PostingRecord, Principal, Proposal, Rate, ReopenRequest, RevaluationJob, RevaluationRun, RevaluationScope, SetupChange,
 } from "./model";
-import { inTaxEntryScope, taxEntryScopeKey as scopeKey, type BalanceRow, type ChainHead, type CommitPlan, type CommitTx, type LedgerSetup, type LedgerStore, type RevaluationRead, type TaxEntryScope } from "./store";
+import { inTaxEntryScope, taxEntryScopeKey as scopeKey, type AuditChainHead, type BalanceRow, type ChainHead, type CommitPlan, type CommitTx, type EntityChainHead, type LedgerSetup, type LedgerStore, type RevaluationRead, type TaxEntryScope } from "./store";
 
 /**
  * An in-memory store for tests and for the engine's property tests. It
@@ -30,6 +31,7 @@ export class InMemoryLedgerStore implements LedgerStore {
   private readonly partyMap = new Map<Id, Party>();
   private readonly itemMap = new Map<Id, Item>();
   private readonly rates: Rate[] = [];
+  private readonly mileage: MileageRate[] = [];
   private readonly taxCodes = new Map<string, TaxCode>();
   private readonly taxEntryList: TaxEntry[] = [];
   private readonly taxReturns = new Map<Id, TaxReturn>();
@@ -140,6 +142,7 @@ export class InMemoryLedgerStore implements LedgerStore {
   addParty(p: Party): this { this.partyMap.set(p.id, p); return this; }
   addItem(i: Item): this { this.itemMap.set(i.id, i); return this; }
   addRate(r: Rate): this { this.rates.push(r); return this; }
+  addMileageRate(r: MileageRate): this { this.mileage.push(r); return this; }
   /** Loads a tax code. Rate text is normalized here, so rows stored in an older form read like new ones (LED-9). */
   addTaxCode(code: string, setup?: Omit<TaxCode, "code" | "version"> & { version?: number }): this {
     this.taxCodes.set(code, { code, name: setup?.name ?? code, kind: setup?.kind ?? (code === "EXEMPT" ? "exempt" : "out_of_scope"), components: normalizeTaxComponents(setup?.components ?? []), version: setup?.version ?? 1 });
@@ -200,6 +203,10 @@ export class InMemoryLedgerStore implements LedgerStore {
       if (r.from === from && r.to === to && r.date <= date && (!best || r.date > best.date)) best = r;
     }
     return best;
+  }
+  /** Every revision recorded, oldest first, then by unit, currency and revision (`standingMileageRates` picks those that stand). */
+  mileageRates(entityId: Id): readonly MileageRate[] {
+    return this.mileage.filter((r) => r.entityId === entityId).sort(byDateUnitCurrency);
   }
   ratesBetween(from: string, to: string): readonly Rate[] { return this.rates.filter((r) => r.from === from && r.to === to); }
   taxCodeExists(code: string): boolean { return this.taxCodes.has(code); }
@@ -267,6 +274,8 @@ export class InMemoryLedgerStore implements LedgerStore {
   isReversed(journalId: Id): boolean { return this.reversed.has(journalId); }
   allJournals(): readonly PostedJournal[] { return this.journalOrder.map((id) => this.journals.get(id)!); }
   chainHead(entityId: Id): ChainHead { return this.heads.get(entityId) ?? { sequenceNo: 0, hash: ZERO_HASH }; }
+  /** Every entity chain's head, for the verifier (LED-2). */
+  chainHeads(): readonly EntityChainHead[] { return [...this.heads].map(([entityId, h]) => ({ entityId, ...h })); }
   findCommand(keyScope: string, key: string): AuditEntry | undefined {
     return this.audit.find((a) => a.keyScope === keyScope && a.key === key);
   }
@@ -274,6 +283,10 @@ export class InMemoryLedgerStore implements LedgerStore {
     return this.auditHeads.get(scopeEntityId ?? "") ?? { sequenceNo: 0, hash: ZERO_HASH };
   }
   allAuditEntries(): readonly AuditEntry[] { return this.audit; }
+  /** Every audit chain's head, for the verifier (CTL-6). */
+  auditChainHeads(): readonly AuditChainHead[] {
+    return [...this.auditHeads].map(([scope, h]) => ({ scopeEntityId: scope === "" ? undefined : scope, ...h }));
+  }
   documentStateOf(id: Id): DocumentState | undefined { return this.docStates.get(id); }
   /** Document versions written by a posting commit, for the in-memory document store. */
   documentVersionOf(id: Id, version: number): unknown { return this.docVersions.get(`${id}#${version}`); }
@@ -791,6 +804,7 @@ export class InMemoryLedgerStore implements LedgerStore {
       case "periodStatus": this.setPeriodStatus(c.entityId, c.periodId, c.status, c.module, c.layerId, c.lockHolderId, c.lockEpoch); break;
       case "reopenRequest": this.addReopenRequest(c.request); break;
       case "rate": this.rates.push(c.rate); break;
+      case "mileageRate": this.addMileageRate(c.rate); break;
       case "taxCode": this.taxCodes.set(c.code, c.taxCode ?? { code: c.code, name: c.name, kind: c.code === "EXEMPT" ? "exempt" : "out_of_scope", components: [], version: 1 }); break;
       case "calendar": this.addCalendar(c.calendar); break;
       case "period": this.addPeriods([c.period]); break;
@@ -812,7 +826,7 @@ export class InMemoryLedgerStore implements LedgerStore {
 }
 
 function cacheKey(j: PostedJournal, l: PostedJournal["lines"][number]): string {
-  return [j.entityId, j.layerId, l.accountId, l.dimensionSetId, l.txCurrency, l.unit ?? "", j.periodId].join("|");
+  return [j.entityId, j.layerId, l.accountId, l.dimensionSetId, l.txCurrency, l.unit ?? "", l.quantityScale ?? 0, j.periodId].join("|");
 }
 
 function addToCache(cache: Map<string, BalanceRow>, j: PostedJournal, l: PostedJournal["lines"][number]): void {
@@ -820,7 +834,7 @@ function addToCache(cache: Map<string, BalanceRow>, j: PostedJournal, l: PostedJ
   const key = cacheKey(j, l);
   const row = cache.get(key) ?? {
     entityId: j.entityId, layerId: j.layerId, accountId: l.accountId, dimensionSetId: l.dimensionSetId,
-    txCurrency: l.txCurrency, unit, periodId: j.periodId,
+    txCurrency: l.txCurrency, unit, quantityScale: l.quantityScale ?? 0, periodId: j.periodId,
     txDebit: 0n, txCredit: 0n, functionalDebit: 0n, functionalCredit: 0n,
     reportingDebit: 0n, reportingCredit: 0n, quantity: 0n, lineCount: 0,
   };
