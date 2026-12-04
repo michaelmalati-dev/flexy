@@ -489,3 +489,122 @@ describe("return bases in the entity's currency (LED-16, #36 M5)", () => {
     expect(r.status === "refused" && r.errors.map((e) => e.code)).toEqual(["TAX_ENTRY_MISMATCH"]);
   });
 });
+
+describe("tax owed back: carried into the next return, or refunded (LED-16, #36 M3)", () => {
+  const codesOf = (r: { status: string; errors?: { code: string }[] }) => (r.status === "refused" ? r.errors!.map((e) => e.code) : [r.status]);
+  const fileIt = async (w: W, p: PreparedReturn, filedOn = "2026-12-31") => {
+    const r = await w.returns.file({ prepared: p, principalId: MICHAEL, filedOn });
+    if (r.status !== "filed") throw new Error(show(r));
+    return r.taxReturn;
+  };
+  const linesOf = (w: W, journalId: string) => w.store.journal(journalId)!.lines.map((l) => [l.accountId, l.functionalAmount]);
+  /** The design's example up to the return that is owed back: 412.50 remitted, then a late credit note files as -8.25. */
+  async function owedBack() {
+    const w = await setup();
+    await sell(w, "invoice", "2026-12-02", "3000.00");
+    await sell(w, "invoice", "2026-12-04", "2000.00");
+    const first = await prepared(w, "2026-12-01", "2026-12-10");
+    await fileIt(w, first, "2026-12-12");
+    expect((await w.returns.remit({ key: "remit-1", principalId: MICHAEL, returnId: first.id, date: "2026-12-12", viaAccountId: A.cash })).status).toBe("posted");
+    await sell(w, "credit_note", "2026-12-08", "100.00");
+    const credit = await prepared(w, "2026-12-11", "2026-12-20");
+    expect([credit.amountDue, credit.carried]).toEqual([-825n, []]);
+    await fileIt(w, credit, "2026-12-21");
+    expect(taxBalance(w)).toBe(825n); // a receivable from the authority
+    return { w, first, credit };
+  }
+
+  it("carries the credit into the next return for the same authorities, once, and remitting that return settles both", async () => {
+    const { w, credit } = await owedBack();
+    // Nothing to remit on a return that is owed back.
+    expect(codesOf(await w.returns.remit({ key: "remit-2", principalId: MICHAEL, returnId: credit.id, date: "2026-12-21", viaAccountId: A.cash }))).toEqual(["TAX_RETURN_INVALID"]);
+
+    await sell(w, "invoice", "2026-12-22", "1000.00");
+    expect(taxBalance(w)).toBe(-7425n);
+    const next = await prepared(w, "2026-12-21", "2026-12-31");
+    expect([next.carried, next.amountDue, next.figures["credit.carried"], next.figures["sales.tax.State.state"], next.problems])
+      .toEqual([[{ returnId: credit.id, credit: 825n }], 7425n, "825", "6250", []]);
+    // A return for other authorities doesn't take State and City's credit.
+    const stateOnly = await w.returns.prepare({ entityId: US, authorities: ["State"], from: "2026-12-21", to: "2026-12-31" });
+    expect(stateOnly.status === "prepared" && [stateOnly.carried, stateOnly.amountDue]).toEqual([[], 6250n]);
+
+    const filed = await fileIt(w, next);
+    expect([filed.amountDue, filed.carriedReturnIds, filed.figures["credit.carried"]]).toEqual([7425n, [credit.id], "825"]);
+    expect(w.store.taxReturn(credit.id)!.status).toBe("filed");
+    // Carried once: no later return takes it again, and it can no longer be refunded.
+    expect((await prepared(w, "2026-12-25", "2026-12-31")).carried).toEqual([]);
+    expect(codesOf(await w.returns.refund({ key: "refund-late", principalId: MICHAEL, returnId: credit.id, date: "2026-12-31", viaAccountId: A.cash }))).toEqual(["TAX_RETURN_INVALID"]);
+
+    // The remittance pays 74.25 and clears both returns' entries: Sales tax payable ends at nil.
+    const remit = await w.returns.remit({ key: "remit-3", principalId: MICHAEL, returnId: next.id, date: "2026-12-31", viaAccountId: A.cash });
+    if (remit.status !== "posted") throw new Error(show(remit));
+    expect(linesOf(w, remit.journalIds[0]!)).toEqual([[TAX, 7425n], [A.cash, -7425n]]);
+    expect(taxBalance(w)).toBe(0n);
+    const [a, b] = [w.store.taxReturn(credit.id)!, w.store.taxReturn(next.id)!];
+    expect([a.status, b.status, a.remittancePostingId === b.remittancePostingId]).toEqual(["paid", "paid", true]);
+    expect((await prepared(w, "2026-12-25", "2026-12-31")).problems).toEqual([]);
+    expect(checkInvariants(w.store)).toEqual([]);
+  });
+
+  it("records the authority's refund against a return that is owed back, once, and then carries nothing", async () => {
+    const { w, first, credit } = await owedBack();
+    // A return with tax to pay has no refund.
+    expect(codesOf(await w.returns.refund({ key: "refund-0", principalId: MICHAEL, returnId: first.id, date: "2026-12-22", viaAccountId: A.cash }))).toEqual(["TAX_RETURN_INVALID"]);
+    const req = { key: "refund-1", principalId: MICHAEL, returnId: credit.id, date: "2026-12-22", viaAccountId: A.cash };
+    const refund = await w.returns.refund(req);
+    if (refund.status !== "posted") throw new Error(show(refund));
+    expect(linesOf(w, refund.journalIds[0]!)).toEqual([[TAX, -825n], [A.cash, 825n]]);
+    expect([taxBalance(w), w.store.taxReturn(credit.id)!.status]).toEqual([0n, "paid"]);
+    // A retry replays; another refund of the same return is refused.
+    expect(await w.returns.refund(req)).toEqual(refund);
+    expect(codesOf(await w.returns.refund({ ...req, key: "refund-2" }))).toEqual(["TAX_RETURN_INVALID"]);
+    await sell(w, "invoice", "2026-12-22", "1000.00");
+    const next = await prepared(w, "2026-12-21", "2026-12-31");
+    expect([next.carried, next.amountDue, next.figures["credit.carried"], next.problems]).toEqual([[], 8250n, undefined, []]);
+    expect(checkInvariants(w.store)).toEqual([]);
+  });
+
+  it("carries a credit through a return that is still owed back, and closes a return that comes to nil with nothing paid", async () => {
+    const w = await setup();
+    await sell(w, "credit_note", "2026-12-02", "1000.00");
+    const x = await prepared(w, "2026-12-01", "2026-12-05");
+    await fileIt(w, x);
+    await sell(w, "invoice", "2026-12-07", "300.00");
+    const y = await prepared(w, "2026-12-06", "2026-12-10");
+    expect([y.carried, y.amountDue]).toEqual([[{ returnId: x.id, credit: 8250n }], -5775n]);
+    await fileIt(w, y);
+    await sell(w, "invoice", "2026-12-12", "700.00");
+    const z = await prepared(w, "2026-12-11", "2026-12-15");
+    expect([z.carried, z.amountDue]).toEqual([[{ returnId: y.id, credit: 5775n }], 0n]);
+    await fileIt(w, z);
+    expect(taxBalance(w)).toBe(0n);
+    // Nil to pay and nothing left on the tax account: closing it posts no journal and settles all three.
+    const close = await w.returns.remit({ key: "close", principalId: MICHAEL, returnId: z.id, date: "2026-12-16", viaAccountId: A.cash });
+    expect(close).toEqual({ status: "posted", journalIds: [] });
+    expect([x, y, z].map((r) => w.store.taxReturn(r.id)!.status)).toEqual(["paid", "paid", "paid"]);
+    expect([(await prepared(w, "2026-12-16", "2026-12-31")).problems, checkInvariants(w.store)]).toEqual([[], []]);
+  });
+
+  it("refuses, in the engine, a filing that carries what isn't an open credit, and a settlement that names the wrong returns", async () => {
+    const { w, first, credit } = await owedBack();
+    const raw = (id: string, carriedReturnIds: string[], authorities = ["State", "City"]) => w.engine.submit({
+      mode: "post", key: `raw-${id}`, principalId: MICHAEL, source: { type: "tax.return.file" }, journals: [],
+      taxReturn: { action: "file", taxReturn: { id, entityId: US, authorities, from: "2027-01-01", to: "2027-01-31", status: "filed", entryIds: [], carriedReturnIds,
+        amountDue: 0n, figures: {}, filedBy: MICHAEL, filedOn: "2027-01-31" } },
+    });
+    const id = (n: number) => `00000000-0000-8000-8000-00000000010${n}`;
+    expect(codesOf(await raw(id(1), [first.id]))).toEqual(["TAX_RETURN_INVALID"]); // paid, and never owed back
+    expect(codesOf(await raw(id(2), [credit.id], ["State"]))).toEqual(["TAX_RETURN_INVALID"]); // other authorities
+    expect(codesOf(await raw(id(3), [credit.id, credit.id]))).toEqual(["TAX_RETURN_INVALID"]); // named twice
+    expect(codesOf(await raw(id(4), [credit.id]))).toEqual(["posted"]);
+    expect(codesOf(await raw(id(5), [credit.id]))).toEqual(["TAX_RETURN_INVALID"]); // carried already
+    // Settling the carrying return must name exactly the returns it carried.
+    const settle = (key: string, carriedReturnIds?: string[]) => w.engine.submit({
+      mode: "post", key, principalId: MICHAEL, source: { type: "tax.return.remit" }, journals: [], taxReturn: { action: "remit", returnId: id(4), entityId: US, carriedReturnIds },
+    });
+    expect(codesOf(await settle("s1"))).toEqual(["TAX_RETURN_INVALID"]);
+    expect(codesOf(await settle("s2", [credit.id, first.id]))).toEqual(["TAX_RETURN_INVALID"]);
+    // The carried return can't be settled on its own.
+    expect(codesOf(await w.engine.submit({ mode: "post", key: "s3", principalId: MICHAEL, source: { type: "tax.return.remit" }, journals: [], taxReturn: { action: "remit", returnId: credit.id } }))).toEqual(["TAX_RETURN_INVALID"]);
+  });
+});

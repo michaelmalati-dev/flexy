@@ -8,6 +8,11 @@
 //   - an entry belongs to one return, once, and filing locks it.
 // Filing is a command by a named person that stores the figures as filed.
 // The remittance clears the tax accounts for exactly what was filed.
+//
+// Tax owed back (a return that comes to less than nil) is a receivable from
+// the authority. Either its refund is received against it, or the next
+// return filed for the same authorities carries the credit: that return's
+// amount due is less by it, and settling that return settles both.
 
 import {
   convert, hashOf, roundDiv, type DraftLine, type Id, type IsoDate, type LedgerSetup, type OpenItem, type PostingEngine, type PostingResult, type TaxEntry, type TaxReturn,
@@ -43,7 +48,15 @@ export interface PreparedReturn {
   lines: ReturnLine[];
   /** Zero-rated and exempt entries it reports in its figures without locking them: they carry no tax. */
   reported: ReturnLine[];
-  /** Tax owed less tax recoverable, in the entity's currency. Negative means the authority owes the business. */
+  /**
+   * Earlier returns for the same authorities that were owed back, with no refund received and not
+   * carried yet: this return carries their credit, a positive amount each.
+   */
+  carried: { returnId: Id; credit: bigint }[];
+  /**
+   * Tax owed less tax recoverable, less any credit carried from earlier returns, in the entity's
+   * currency. Negative means the authority owes the business.
+   */
   amountDue: bigint;
   /** Sales and purchase bases and tax by kind and component, and by return box. */
   figures: Record<string, string>;
@@ -70,6 +83,16 @@ export interface RemitRequest {
   /** A filing allowance the authority lets the filer keep, as a fraction such as "0.005". */
   allowanceRate?: string | undefined;
   allowanceAccountId?: Id | undefined;
+}
+
+/** The authority's refund of a return that was owed back, received into the bank or payments in transit. */
+export interface RefundRequest {
+  key: string;
+  principalId: Id;
+  returnId: Id;
+  date: IsoDate;
+  viaAccountId: Id;
+  partyId?: Id | undefined;
 }
 
 /** A refusal names the waiting proposal when an AI agent's filing of the same return holds it (TAX_RETURN_PROPOSED). */
@@ -108,10 +131,20 @@ export class TaxReturnService {
       if (!req.authorities.includes(e.authority) || filed.has(e.id) || e.taxDate > req.to || e.notYetDue) continue;
       lines.push({ entry: e, functional: await this.functionalTax(e), functionalBase: await this.functionalBase(s, e, baseProblems), adjustmentFor: e.taxDate < req.from ? e.taxDate : undefined });
     }
-    const amountDue = -lines.reduce((t, l) => t + l.functional, 0n);
+    const id = derivedUuid(`tax-return:${req.entityId}:${[...req.authorities].sort().join(",")}:${req.from}:${req.to}`);
+    // "Less any credit carried from the last return": every return for these same authorities
+    // that was owed back, has had no refund, and that no filed return has carried yet (#36 M3).
+    const returns = await this.store.taxReturnsForEntity(req.entityId);
+    const taken = new Set(returns.flatMap((r) => r.carriedReturnIds ?? []));
+    const carried = returns
+      .filter((r) => r.id !== id && r.status === "filed" && r.amountDue < 0n && !taken.has(r.id) && sameAuthorities(r.authorities, req.authorities))
+      .map((r) => ({ returnId: r.id, credit: -r.amountDue }));
+    const credit = carried.reduce((t, c) => t + c.credit, 0n);
+    const amountDue = -lines.reduce((t, l) => t + l.functional, 0n) - credit;
+    const figures = figuresOf([...lines, ...reported], onInvoice);
+    if (carried.length) figures["credit.carried"] = String(credit);
     return {
-      status: "prepared", id: derivedUuid(`tax-return:${req.entityId}:${[...req.authorities].sort().join(",")}:${req.from}:${req.to}`),
-      request: req, lines, reported, amountDue, figures: figuresOf([...lines, ...reported], onInvoice), problems: [...await this.tieOut(s, req.entityId), ...baseProblems],
+      status: "prepared", id, request: req, lines, reported, carried, amountDue, figures, problems: [...await this.tieOut(s, req.entityId), ...baseProblems],
     };
   }
 
@@ -154,6 +187,7 @@ export class TaxReturnService {
       id: p.id, entityId: p.request.entityId, authorities: p.request.authorities, from: p.request.from, to: p.request.to, status: "filed",
       entryIds: p.lines.map((l) => l.entry.id), reportedEntryIds: p.reported.length ? p.reported.map((l) => l.entry.id).sort() : undefined,
       amountDue: p.amountDue, figures: p.figures, filedBy: req.principalId, filedOn: req.filedOn, reference: req.reference,
+      carriedReturnIds: p.carried.length ? p.carried.map((c) => c.returnId) : undefined,
     };
     const r = await this.engine.submit({
       mode: "post", key, keyScope: "natural", principalId: req.principalId, intentHash: intent,
@@ -166,35 +200,68 @@ export class TaxReturnService {
   /**
    * Releases the remittance for a filed return: every tax account is
    * cleared by exactly what the return filed on it, less any filing
-   * allowance, which is other income (the design's example).
+   * allowance, which is other income (the design's example). A return that
+   * carried earlier credits pays its amount due, which is already less by
+   * them, and clears their entries too: they are settled with it. A return
+   * that came to exactly nil is closed the same way, with nothing paid.
    */
   async remit(req: RemitRequest): Promise<TaxResultOf<{ status: "posted"; journalIds: Id[] }>> {
+    return this.settle("tax.return.remit", req);
+  }
+
+  /**
+   * Records the authority's refund of a return that was owed back ("a refund
+   * is received against it"): the bank is debited and the tax accounts are
+   * cleared by what the return filed. Refused once a later return has
+   * carried the credit instead.
+   */
+  async refund(req: RefundRequest): Promise<TaxResultOf<{ status: "posted"; journalIds: Id[] }>> {
+    return this.settle("tax.return.refund", req);
+  }
+
+  private async settle(event: "tax.return.remit" | "tax.return.refund", req: RemitRequest): Promise<TaxResultOf<{ status: "posted"; journalIds: Id[] }>> {
     // A retry is answered from its key before the checks below, which a twin that paid first would fail (LED-12).
-    const intent = hashOf({ event: "tax.return.remit", req });
+    const intent = hashOf({ event, req });
     const prior = await this.engine.replayOf(req.principalId, req.key, intent);
     if (prior) return answerOf(prior);
-    const r = await this.remitNow(req, intent);
+    const r = await this.settleNow(event, req, intent);
     if (r.status !== "refused") return r;
     // A twin may have paid it between that look and the checks: ask again, exactly.
     const twin = await this.engine.replayOf(req.principalId, req.key, intent);
     return twin ? answerOf(twin) : r;
   }
 
-  private async remitNow(req: RemitRequest, intent: string): Promise<TaxResultOf<{ status: "posted"; journalIds: Id[] }>> {
+  private async settleNow(event: "tax.return.remit" | "tax.return.refund", req: RemitRequest, intent: string): Promise<TaxResultOf<{ status: "posted"; journalIds: Id[] }>> {
+    const refund = event === "tax.return.refund";
     const s = await this.store.setup();
     const ret = await this.store.loadTaxReturn(req.returnId);
     if (!ret) return refused("TAX_RETURN_INVALID", "No such return", "returnId");
     if (ret.status !== "filed") return refused("TAX_RETURN_INVALID", "That return is already paid", "returnId");
-    if (ret.amountDue <= 0n) return refused("TAX_RETURN_INVALID", "Nothing is due; a credit carries to the next return", "returnId");
+    const returns = new Map((await this.store.taxReturnsForEntity(ret.entityId)).map((r) => [r.id, r]));
+    if ([...returns.values()].some((r) => r.carriedReturnIds?.includes(ret.id))) {
+      return refused("TAX_RETURN_INVALID", "That return's credit was carried into a later return, which settles it", "returnId");
+    }
+    if (!refund && ret.amountDue < 0n) {
+      return refused("TAX_RETURN_INVALID", "Nothing is due: the authority owes this. Record its refund when it arrives, or the credit carries into the next return", "returnId");
+    }
+    if (refund && ret.amountDue >= 0n) return refused("TAX_RETURN_INVALID", "The authority owes nothing on that return", "returnId");
     const via = s.account(req.viaAccountId);
     if (!via) return refused("ACCOUNT_REQUIRED", "Choose the bank or payments in transit", "viaAccountId");
     if (via.controlSubledger && !req.partyId) return refused("PARTY_REQUIRED", "Name the authority as a party to pay it through payments in transit", "partyId");
     const entity = s.entity(ret.entityId)!;
 
-    // What the return filed, per tax account.
+    // The returns whose credit this one carried, directly or through another: settled with it.
+    const settled = [ret];
+    for (let i = 0; i < settled.length; i++) {
+      for (const id of settled[i]!.carriedReturnIds ?? []) {
+        const c = returns.get(id);
+        if (c && !settled.includes(c)) settled.push(c);
+      }
+    }
+    // What they filed, per tax account.
     const byAccount = new Map<Id, bigint>();
     const entries = new Map((await this.store.taxEntriesForEntity(ret.entityId)).map((e) => [e.id, e]));
-    for (const id of ret.entryIds) {
+    for (const id of settled.flatMap((r) => r.entryIds)) {
       const e = entries.get(id)!;
       if (!e.journalId) continue;
       const line = (await this.store.loadJournal(e.journalId))!.lines.find((l) => l.lineNo === e.lineNo)!;
@@ -208,24 +275,31 @@ export class TaxReturnService {
       }
       allowance = roundHalfAway(ret.amountDue * rate, 10n ** 12n);
     }
-    const lines: DraftLine[] = [...byAccount].map(([accountId, v]) => ({ accountId, amount: -v, currency: entity.functionalCurrency, description: "Tax remitted" }));
+    const lines: DraftLine[] = [...byAccount].filter(([, v]) => v !== 0n)
+      .map(([accountId, v]) => ({ accountId, amount: -v, currency: entity.functionalCurrency, description: refund ? "Tax refunded" : "Tax remitted" }));
     if (allowance) lines.push({ accountId: req.allowanceAccountId!, amount: -allowance, currency: entity.functionalCurrency, description: "Filing allowance" });
+    // Positive is paid to the authority; negative is its refund coming in.
     const pay = ret.amountDue - allowance;
     const items: OpenItem[] = [];
-    const viaLine: DraftLine = { accountId: via.id, amount: -pay, currency: entity.functionalCurrency, partyId: req.partyId };
-    if (via.controlSubledger) {
-      const item: OpenItem = {
-        id: derivedUuid(`tax-remit:${ret.id}`), entityId: ret.entityId, partyId: req.partyId!, controlAccountId: via.id,
-        subledger: via.controlSubledger, currency: entity.functionalCurrency, openedOn: req.date, kind: "in_transit", reference: ret.reference,
-      };
-      items.push(item);
-      viaLine.subledgerRecordId = item.id;
+    if (pay !== 0n) {
+      const viaLine: DraftLine = { accountId: via.id, amount: -pay, currency: entity.functionalCurrency, partyId: req.partyId };
+      if (via.controlSubledger) {
+        const item: OpenItem = {
+          id: derivedUuid(`tax-remit:${ret.id}`), entityId: ret.entityId, partyId: req.partyId!, controlAccountId: via.id,
+          subledger: via.controlSubledger, currency: entity.functionalCurrency, openedOn: req.date, kind: "in_transit", reference: ret.reference,
+        };
+        items.push(item);
+        viaLine.subledgerRecordId = item.id;
+      }
+      lines.push(viaLine);
     }
-    lines.push(viaLine);
+    const carriedReturnIds = settled.slice(1).map((r) => r.id).sort();
     const r = await this.engine.submit({
-      mode: "post", key: req.key, principalId: req.principalId, intentHash: intent, source: { type: "tax.return.remit", id: ret.id }, module: "tax",
-      journals: [{ entityId: ret.entityId, effectiveDate: req.date, description: `Tax remittance ${ret.from} to ${ret.to}`, lines }],
-      openItems: items, taxReturn: { action: "remit", returnId: ret.id },
+      mode: "post", key: req.key, principalId: req.principalId, intentHash: intent, source: { type: event, id: ret.id }, module: "tax",
+      // A return that came to nil with nothing left on any tax account has nothing to post: it is only closed.
+      journals: lines.length ? [{ entityId: ret.entityId, effectiveDate: req.date, description: `Tax ${refund ? "refund" : "remittance"} ${ret.from} to ${ret.to}`, lines }] : [],
+      openItems: items,
+      taxReturn: { action: "remit", returnId: ret.id, entityId: ret.entityId, carriedReturnIds: carriedReturnIds.length ? carriedReturnIds : undefined },
     });
     return answerOf(r);
   }
@@ -321,10 +395,14 @@ function docCodeOf(e: TaxEntry): string {
   return `${e.documentId ?? ""}|${e.taxCode}|${e.direction}`;
 }
 
-/** What a person checks on a prepared return: its entries, what it reports, the amount due and the figures. */
+/** What a person checks on a prepared return: its entries, what it reports, the credit it carries, the amount due and the figures. */
 function signature(p: PreparedReturn): string {
   const line = (l: ReturnLine) => [l.entry.id, String(l.functional), l.adjustmentFor ?? ""];
-  return JSON.stringify([p.id, p.lines.map(line), (p.reported ?? []).map(line), String(p.amountDue), p.figures]);
+  return JSON.stringify([p.id, p.lines.map(line), (p.reported ?? []).map(line), (p.carried ?? []).map((c) => [c.returnId, String(c.credit)]), String(p.amountDue), p.figures]);
+}
+
+function sameAuthorities(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((x) => b.includes(x));
 }
 
 /** The engine's result as the service's answer. */

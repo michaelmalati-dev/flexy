@@ -453,8 +453,19 @@ export interface TaxReturn {
    * reported them, so later returns for that authority leave them out.
    */
   reportedEntryIds?: readonly Id[] | undefined;
-  /** The figures as filed, in the entity's currency: tax owed less tax recoverable. */
+  /**
+   * The figures as filed, in the entity's currency: tax owed less tax
+   * recoverable, less any credit carried from earlier returns. Negative
+   * means the authority owes the business: a receivable until its refund is
+   * received or a later return carries it.
+   */
   amountDue: bigint;
+  /**
+   * Earlier returns for the same authorities that were owed back and whose
+   * credit this return carried (LED-16). A credit is carried once. Settling
+   * this return settles them with it.
+   */
+  carriedReturnIds?: readonly Id[] | undefined;
   figures: Readonly<Record<string, string>>;
   filedBy: Id;
   filedOn: IsoDate;
@@ -462,10 +473,17 @@ export interface TaxReturn {
   remittancePostingId?: Id | undefined;
 }
 
-/** File a return, or record that its remittance was released, in a posting's commit. */
+/**
+ * File a return, or record that it was settled, in a posting's commit. A
+ * return is settled by its remittance, by the authority's refund when it was
+ * owed back, or with nothing to pay when it came to nil. Settling it settles
+ * every return whose credit it carried, directly or through another: the
+ * request names them all (`carriedReturnIds`) so they are locked with it,
+ * and the engine checks the list against what was filed.
+ */
 export type TaxReturnEvent =
   | { action: "file"; taxReturn: TaxReturn }
-  | { action: "remit"; returnId: Id };
+  | { action: "remit"; returnId: Id; entityId?: Id | undefined; carriedReturnIds?: readonly Id[] | undefined };
 
 export interface DraftJournal {
   entityId: Id;

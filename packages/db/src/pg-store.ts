@@ -199,6 +199,13 @@ export class PgLedgerStore implements LedgerStore {
         for (const r of reported) reportedTo.set(str(r.entry_id), (reportedTo.get(str(r.entry_id)) ?? new Set<string>()).add(str(r.authority)));
       }
       const returns = new Map((await loadTaxReturns(client, this.orgId, "and id = any($2::uuid[]) for update", [plan.taxReturnIds ?? []])).map((r) => [r.id, r]));
+      // Which return carried each of those returns' credit, read after their rows are locked.
+      const carriedInto = new Map<Id, Id>();
+      if (plan.taxReturnIds?.length) {
+        const { rows } = await client.query(
+          "select carried_return_id, return_id from tax_return_carried where org_id = $1 and carried_return_id = any($2::uuid[])", [this.orgId, plan.taxReturnIds]);
+        for (const r of rows) carriedInto.set(str(r.carried_return_id), str(r.return_id));
+      }
       const commands = new Map<string, AuditEntry>();
       if (plan.commandKey) {
         const [prior] = await loadAudit(client, this.orgId, "and key_scope = $2 and request_key = $3",
@@ -305,8 +312,13 @@ export class PgLedgerStore implements LedgerStore {
         taxEntryExists: (entryId: Id) => existingEntries.has(entryId),
         taxEntryEntity: (entryId: Id) => entryEntity.get(entryId),
         taxReturn: (id: Id) => returns.get(id),
+        carriedInto: (returnId: Id) => carriedInto.get(returnId),
         addTaxReturn: (r: TaxReturn) => {
           if (returns.has(r.id)) throw new Error("Unique violation: tax return already filed");
+          for (const c of r.carriedReturnIds ?? []) {
+            if (carriedInto.has(c)) throw new Error("Unique violation: that return's credit is already carried");
+            carriedInto.set(c, r.id);
+          }
           for (const e of r.entryIds) {
             if (filedEntries.has(e)) throw new Error("Unique violation: tax entry already filed");
             filedEntries.set(e, r.id);
@@ -375,6 +387,9 @@ export class PgLedgerStore implements LedgerStore {
           [r.id, this.orgId, r.entityId, [...r.authorities], r.from, r.to, String(r.amountDue), JSON.stringify(r.figures), r.filedBy, r.filedOn, r.reference ?? null]);
         for (const e of r.entryIds) {
           await client.query("insert into tax_return_entry (entry_id, return_id, org_id) values ($1, $2, $3)", [e, r.id, this.orgId]);
+        }
+        for (const c of r.carriedReturnIds ?? []) {
+          await client.query("insert into tax_return_carried (carried_return_id, return_id, org_id) values ($1, $2, $3)", [c, r.id, this.orgId]);
         }
 
       }
@@ -788,13 +803,15 @@ export async function loadTaxReturns(c: SqlClient, orgId: Id, where: string, par
     `select id, entity_id, to_json(authorities) as authorities, period_from::text, period_to::text, status, amount_due, figures::text as figures,
             filed_by, filed_on::text, reference, remittance_posting_id,
             (select to_json(coalesce(array_agg(entry_id order by entry_id), '{}')) from tax_return_entry e where e.return_id = tax_return.id) as entry_ids,
-            (select to_json(coalesce(array_agg(distinct entry_id order by entry_id), '{}')) from tax_return_reported e where e.return_id = tax_return.id) as reported_ids
+            (select to_json(coalesce(array_agg(distinct entry_id order by entry_id), '{}')) from tax_return_reported e where e.return_id = tax_return.id) as reported_ids,
+            (select to_json(coalesce(array_agg(carried_return_id order by carried_return_id), '{}')) from tax_return_carried e where e.return_id = tax_return.id) as carried_ids
        from tax_return where org_id = $1 ${where}`, [orgId, ...params]);
   return rows.map((r): TaxReturn => ({
     id: str(r.id), entityId: str(r.entity_id), authorities: r.authorities as string[], from: str(r.period_from), to: str(r.period_to),
     status: r.status as TaxReturn["status"], entryIds: r.entry_ids as string[],
     reportedEntryIds: (r.reported_ids as string[]).length ? (r.reported_ids as string[]) : undefined, amountDue: big(r.amount_due), figures: fromJson(str(r.figures)),
     filedBy: str(r.filed_by), filedOn: str(r.filed_on), reference: opt(r.reference), remittancePostingId: opt(r.remittance_posting_id),
+    carriedReturnIds: (r.carried_ids as string[]).length ? (r.carried_ids as string[]) : undefined,
   }));
 }
 

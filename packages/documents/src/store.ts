@@ -63,6 +63,8 @@ export interface DocumentStore {
   /** Zero-rated and exempt entries filed returns reported without locking, with the authorities each was reported to. */
   reportedTaxEntries(entityId: Id): Promise<Map<Id, Set<string>>>;
   loadTaxReturn(id: Id): Promise<TaxReturn | undefined>;
+  /** Every return filed for an entity, by period end. */
+  taxReturnsForEntity(entityId: Id): Promise<TaxReturn[]>;
   /** An account's net balance in the entity's own currency, debit positive. */
   accountBalance(entityId: Id, accountId: Id): Promise<bigint>;
 }
@@ -163,6 +165,9 @@ export class InMemoryDocumentStore implements DocumentStore {
     return out;
   }
   async loadTaxReturn(id: Id) { return this.ledger.taxReturn(id); }
+  async taxReturnsForEntity(entityId: Id) {
+    return this.ledger.allTaxReturns().filter((r) => r.entityId === entityId).sort((a, b) => (a.to + a.id < b.to + b.id ? -1 : 1));
+  }
   async accountBalance(entityId: Id, accountId: Id) {
     return this.ledger.balanceRows().filter((r) => r.entityId === entityId && r.accountId === accountId)
       .reduce((t, r) => t + r.functionalDebit - r.functionalCredit, 0n);

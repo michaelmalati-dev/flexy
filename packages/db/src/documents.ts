@@ -162,6 +162,10 @@ export class PgDocumentStore implements DocumentStore {
     return this.tx(async (c) => (await loadTaxReturns(c, this.orgId, "and id = $2", [id]))[0], true);
   }
 
+  taxReturnsForEntity(entityId: Id): Promise<TaxReturn[]> {
+    return this.tx((c) => loadTaxReturns(c, this.orgId, "and entity_id = $2 order by period_to, id", [entityId]), true);
+  }
+
   accountBalance(entityId: Id, accountId: Id): Promise<bigint> {
     return this.tx(async (c) => {
       const { rows } = await c.query(

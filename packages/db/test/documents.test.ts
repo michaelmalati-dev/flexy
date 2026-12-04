@@ -493,6 +493,73 @@ if (!DATABASE_URL) {
       await expect(insert("GBP", "-1")).rejects.toThrow(/TAX_ENTRY_MISMATCH/);
     });
 
+    it("carries tax owed back into the next return on Postgres, once, and settles both with one remittance; a refund closes another (#36 M3)", async () => {
+      const o = await newOrg(db.pool);
+      await withParties(o);
+      const tax = randomUUID();
+      const run = async (key: string, command: SetupCommand) => {
+        const r = await o.commands.execute({ key, principalId: o.ids.michael!, command });
+        if (r.status !== "done") throw new Error(JSON.stringify(r));
+      };
+      await run("acct-tax", { type: "account.create", account: { id: tax, code: "2200", name: "Sales tax payable", type: "liability", statistical: false, activeFrom: "2020-01-01", dimensionRules: {} } });
+      await run("tc", { type: "taxCode.create", code: "STATE", name: "State", kind: "taxable", components: [
+        { id: "state", name: "State", authority: "State", accountId: tax, rates: [{ from: "2026-01-01", rate: "0.0825" }] }] });
+      const docs = new PgDocumentStore(db.pool, o.orgId);
+      const service = new DocumentService(docs, o.engine);
+      const returns = new TaxReturnService(docs, o.engine);
+      const sell = async (kind: "invoice" | "credit_note", date: string, amount: string) => {
+        const d = await service.saveDraft({ kind, direction: "sales", principalId: o.ids.michael!, header: { entityId: o.ids.us!, partyId: ids.acme, documentDate: date }, lines: [{ accountId: o.ids.software!, description: "Work", quantity: "1", unitPrice: amount, taxCode: "STATE" }] });
+        if (d.status !== "saved") throw new Error(JSON.stringify(d));
+        expect((await service.approve(d.documentId, 1, o.ids.michael!)).status).toBe("saved");
+      };
+      const prep = async (from: string, to: string) => {
+        const p = await returns.prepare({ entityId: o.ids.us!, authorities: ["State"], from, to });
+        if (p.status !== "prepared") throw new Error(JSON.stringify(p));
+        return p;
+      };
+      const file = async (p: Awaited<ReturnType<typeof prep>>) => (await returns.file({ prepared: p, principalId: o.ids.michael!, filedOn: "2026-12-31" })).status;
+      const taxBalance = () => docs.accountBalance(o.ids.us!, tax);
+      const statusOf = async (id: string) => (await docs.loadTaxReturn(id))!.status;
+
+      await sell("credit_note", "2026-12-02", "100.00");
+      const credit = await prep("2026-12-01", "2026-12-05");
+      expect([credit.amountDue, await file(credit), await taxBalance()]).toEqual([-825n, "filed", 825n]);
+      await sell("invoice", "2026-12-07", "1000.00");
+      await sell("invoice", "2026-12-12", "1000.00");
+      // Two returns prepared at once both see the credit; filed at once, only one carries it.
+      const [a, b] = [await prep("2026-12-06", "2026-12-10"), await prep("2026-12-06", "2026-12-15")];
+      expect([a.carried, a.amountDue, b.amountDue]).toEqual([[{ returnId: credit.id, credit: 825n }], 7425n, 15675n]);
+      expect((await Promise.all([file(a), file(b)])).sort()).toEqual(["filed", "refused"]);
+      const { rows } = await db.pool.query("select carried_return_id, return_id from tax_return_carried where org_id = $1", [o.orgId]);
+      expect(rows.length).toBe(1);
+      const winner = String(rows[0]!.return_id) === a.id ? a : b;
+      expect([(await docs.loadTaxReturn(winner.id))!.carriedReturnIds, (await prep("2026-12-16", "2026-12-31")).carried]).toEqual([[credit.id], []]);
+      // The winner's remittance pays its amount due and clears the credit's entries with its own.
+      const remit = await returns.remit({ key: "remit", principalId: o.ids.michael!, returnId: winner.id, date: "2026-12-31", viaAccountId: o.ids.cash! });
+      expect(remit.status).toBe("posted");
+      const [c, w] = [(await docs.loadTaxReturn(credit.id))!, (await docs.loadTaxReturn(winner.id))!];
+      expect([c.status, w.status, c.remittancePostingId === w.remittancePostingId]).toEqual(["paid", "paid", true]);
+      // What is left on the tax account is exactly what no return has settled yet.
+      const rest = await prep("2026-12-06", "2026-12-31");
+      expect([rest.problems, -(await taxBalance())]).toEqual([[], rest.amountDue]);
+
+      // A refund closes a return that is owed back; then there is nothing to carry.
+      expect(await file(rest)).toBe("filed");
+      expect((await returns.remit({ key: "remit-rest", principalId: o.ids.michael!, returnId: rest.id, date: "2026-12-31", viaAccountId: o.ids.cash! })).status).toBe("posted");
+      await sell("credit_note", "2026-12-20", "200.00");
+      const owed = await prep("2026-12-16", "2026-12-31");
+      expect([owed.amountDue, await file(owed)]).toEqual([-1650n, "filed"]);
+      const refund = { key: "refund", principalId: o.ids.michael!, returnId: owed.id, date: "2026-12-31", viaAccountId: o.ids.cash! };
+      const [r1, r2] = await Promise.all([returns.refund(refund), returns.refund({ ...refund, key: "refund-twin" })]);
+      expect([r1.status, r2.status].sort()).toEqual(["posted", "refused"]);
+      // The winner's retry replays its answer.
+      expect(await returns.refund(r1.status === "posted" ? refund : { ...refund, key: "refund-twin" })).toEqual(r1.status === "posted" ? r1 : r2);
+      expect([await statusOf(owed.id), await taxBalance()]).toEqual(["paid", 0n]);
+      const reader = await o.store.reader();
+      const setup = await o.store.setup();
+      expect(checkInvariants(Object.assign(reader, { account: (id: string) => setup.account(id) }))).toEqual([]);
+    });
+
     it("keeps base groups and reported zero-rated sales on Postgres: State and City file separately, each counting a base once", async () => {
       const o = await newOrg(db.pool);
       await withParties(o);
