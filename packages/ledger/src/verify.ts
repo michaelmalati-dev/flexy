@@ -35,6 +35,13 @@ export interface ChainVerification {
   problems: { entityId: Id; sequenceNo: number; problem: string }[];
 }
 
+/** Adds a row to its group. Appending in place keeps grouping linear: copying the group for each row made it quadratic. */
+function appendTo<K, V>(groups: Map<K, V[]>, key: K, value: V): void {
+  const group = groups.get(key);
+  if (group) group.push(value);
+  else groups.set(key, [value]);
+}
+
 interface ChainRow {
   id: Id;
   sequenceNo: number;
@@ -96,7 +103,7 @@ function checkChain<T extends ChainRow>(
 export function verifyChains(journals: readonly PostedJournal[], heads: readonly EntityChainHead[]): ChainVerification {
   const problems: ChainVerification["problems"] = [];
   const byEntity = new Map<Id, PostedJournal[]>();
-  for (const j of journals) byEntity.set(j.entityId, [...(byEntity.get(j.entityId) ?? []), j]);
+  for (const j of journals) appendTo(byEntity, j.entityId, j);
   const headOf = new Map(heads.map((h) => [h.entityId, h]));
   for (const entityId of new Set([...byEntity.keys(), ...headOf.keys()])) {
     checkChain(byEntity.get(entityId) ?? [], headOf.get(entityId), ({ hash: _hash, ...rest }) => journalHash(rest), "journal",
@@ -267,7 +274,7 @@ export function trialBalance(reader: LedgerReader, q: TrialBalanceQuery = {}): T
 export function verifyAuditChains(entries: readonly AuditEntry[], heads: readonly AuditChainHead[]): ChainVerification {
   const problems: ChainVerification["problems"] = [];
   const byScope = new Map<string, AuditEntry[]>();
-  for (const a of entries) byScope.set(a.scopeEntityId ?? "", [...(byScope.get(a.scopeEntityId ?? "") ?? []), a]);
+  for (const a of entries) appendTo(byScope, a.scopeEntityId ?? "", a);
   const headOf = new Map(heads.map((h) => [h.scopeEntityId ?? "", h]));
   for (const scope of new Set([...byScope.keys(), ...headOf.keys()])) {
     checkChain(byScope.get(scope) ?? [], headOf.get(scope), ({ hash: _hash, ...rest }) => auditHash(rest), "entry",
