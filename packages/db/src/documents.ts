@@ -5,8 +5,9 @@
 
 import type { Id, LedgerSetup, PostedJournal, Settlement, TaxEntry, TaxReturn } from "@flexy/ledger";
 import type {
-  DocumentRecord, DocumentStatus, DocumentStore, DocumentVersion, OpenItemBalance, OpenItemFilter,
+  DocumentRecord, DocumentStatus, DocumentStore, DocumentVersion, ExpectedState, OpenItemBalance, OpenItemFilter,
 } from "@flexy/documents";
+import { beginAppTransaction } from "./app-role";
 import { fromJson, toJson } from "./json";
 import {
   OPEN_ITEM_COLUMNS, loadItemBalances, loadJournals, loadSettlements, loadSetup, loadTaxEntries, loadTaxReturns, toOpenItem, type SqlClient, type SqlPool,
@@ -52,7 +53,7 @@ export class PgDocumentStore implements DocumentStore {
     }, true);
   }
 
-  saveVersion(record: DocumentRecord, version: DocumentVersion, expected: number | null): Promise<void> {
+  saveVersion(record: DocumentRecord, version: DocumentVersion, expected: ExpectedState | null): Promise<void> {
     return this.tx(async (c) => {
       if (expected === null) {
         await c.query(
@@ -61,10 +62,12 @@ export class PgDocumentStore implements DocumentStore {
           [record.id, this.orgId, record.kind, record.direction, record.entityId, record.status, record.number ?? null,
            record.currentVersion, JSON.stringify(record.flags), record.createdBy, record.createdAt]);
       } else {
-        // Only the save built on the current version moves it forward.
+        // Only the save built on the current state moves it forward: approve, unapprove and void
+        // change the status and event count without a new version, so all three are compared.
         const { rowCount } = await c.query(
-          "update document set current_version = $3, status = $4 where org_id = $1 and id = $2 and current_version = $5",
-          [this.orgId, record.id, record.currentVersion, record.status, expected]);
+          `update document set current_version = $3, status = $4
+            where org_id = $1 and id = $2 and current_version = $5 and status = $6 and event_count = $7`,
+          [this.orgId, record.id, record.currentVersion, record.status, expected.version, expected.status, expected.eventCount]);
         if (rowCount !== 1) throw new Error("Stale version: the document was saved by someone else");
       }
       await c.query(
@@ -165,20 +168,20 @@ export class PgDocumentStore implements DocumentStore {
 
   private async tx<T>(work: (c: SqlClient) => Promise<T>, readOnly = false): Promise<T> {
     const c = await this.pool.connect();
+    let broken = false;
     try {
-      await c.query(readOnly ? "begin read only" : "begin");
-      await c.query("select set_config('app.org_id', $1, true)", [this.orgId]);
+      await beginAppTransaction(c, this.orgId, readOnly);
       const result = await work(c);
       await c.query("commit");
       return result;
     } catch (e) {
-      try { await c.query("rollback"); } catch { /* connection gone */ }
+      try { await c.query("rollback"); } catch { broken = true; }
       if (e instanceof Error && "code" in e && (e as { code?: string }).code === "23505") {
         throw new Error("Stale version: the document was saved by someone else");
       }
       throw e;
     } finally {
-      c.release();
+      c.release(broken ? true : undefined);
     }
   }
 }

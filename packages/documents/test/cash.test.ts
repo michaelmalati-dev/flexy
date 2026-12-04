@@ -92,6 +92,14 @@ describe("transfers", () => {
     expect([a.record.number, ...journalOf(w, a)]).toEqual(["TRF-000001", [SAVINGS, "USD", 50000n], [A.cash, "USD", -50000n]]);
   });
 
+  it("posts a corrected amount or account: a transfer has no lines, so its header is what posts (LED-2)", async () => {
+    const w = await banks();
+    const d = saved(await w.service.saveDraft(doc("transfer", "purchase", { bankAccountId: A.cash, toBankAccountId: SAVINGS, amount: "500.00" })));
+    saved(await w.service.approve(d.documentId, 1, MICHAEL));
+    const r = saved(await w.service.correct({ ...doc("transfer", "purchase", { bankAccountId: A.cash, toBankAccountId: SAVINGS, amount: "450.00" }), documentId: d.documentId, expectedVersion: 1 }));
+    expect([r.record.eventCount, net(w, SAVINGS), net(w, A.cash)]).toEqual([2, 45000n, -45000n]);
+  });
+
   it("records both amounts across currencies; their ratio is the rate", async () => {
     const w = await banks();
     // US entity: 1,060.00 dollars leave, 1,000.00 euros arrive, so the euros are booked at 1.06.

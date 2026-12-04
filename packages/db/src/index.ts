@@ -4,3 +4,4 @@ export { createOrganization } from "./organization";
 export type { CreatedOrganization, NewOrganization } from "./organization";
 export { fromJson, toJson } from "./json";
 export { PgDocumentStore, allocateNumber } from "./documents";
+export { APP_ROLE, appTransaction, beginAppTransaction } from "./app-role";
