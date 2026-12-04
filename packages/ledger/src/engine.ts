@@ -25,6 +25,8 @@ const MANUAL_SOURCES = ["manual_journal"];
  */
 export const BALANCE_LOAD_SOURCES: Readonly<Partial<Record<JournalType, string>>> = { opening: "opening_balances", migration: "migration" };
 export const BALANCE_LOAD_ROLES: readonly string[] = ["admin", "import_balances"];
+/** Who may release a proposal. Permission keys replace role strings in M3 (CTL-1). */
+export const APPROVAL_ROLES: readonly string[] = ["approve_journals", "admin"];
 
 export interface EngineOptions {
   /** Injectable clock for tests. Returns an ISO timestamp in UTC. */
@@ -132,14 +134,10 @@ export class PostingEngine {
     if (!proposal || proposal.status !== "waiting") {
       return refused({ code: "PROPOSAL_NOT_WAITING", message: "No waiting proposal with that ID" });
     }
-    if (approver.kind === "ai_agent") return refused({ code: "AI_PROPOSE_ONLY", message: "An AI agent can never approve" });
-    // Agents' work is released by people (AI-6), not by rules, jobs or apps.
-    if (approver.kind !== "person") return refused({ code: "APPROVER_NOT_PERSON", message: "Only a person can release a proposal" });
+    // Who may release: one check, repeated under the locks in commit().
+    const problems = approverProblems(setup, proposal, approverId);
+    if (problems.length > 0) return { status: "refused", errors: problems };
     const proposer = setup.principal(proposal.proposedBy);
-    const responsible = new Set([proposal.proposedBy, proposer?.ownerPrincipalId].filter(Boolean));
-    if (responsible.has(approver.id)) {
-      return refused({ code: "SELF_APPROVAL", message: "The proposer, or an agent's owner, can't approve their own proposal" });
-    }
     // The proposer is authorized again: it may have changed while the proposal waited.
     if (!proposer) return refused({ code: "PRINCIPAL_UNKNOWN", message: "The proposer no longer exists" });
     const unauthorized = authorize(proposer);
@@ -281,10 +279,8 @@ export class PostingEngine {
 
         // Repeat every state-dependent check under the locks.
         const recheck = recheckUnderLock(tx, snapshot, postedBy);
-        // Approvers as of now: each must still be a person (AI-6, CTL-4).
-        for (const id of approvedBy) {
-          if (tx.principal(id)?.kind !== "person") recheck.push({ code: "APPROVER_NOT_PERSON", message: "Only a person can release a proposal" });
-        }
+        // Approvers as of now, by the same check as at approval time (AI-6, CTL-4).
+        if (proposal) for (const id of approvedBy) recheck.push(...approverProblems(tx, proposal, id));
         // The document must still be where the request found it (invariant 12).
         const doc = ev ? tx.documentState(ev.documentId) : undefined;
         if (ev && (!doc || doc.status !== ev.expect.status || doc.version !== ev.expect.version || doc.eventCount !== ev.expect.eventCount
@@ -755,6 +751,32 @@ function authorize(principal: Principal): LedgerError[] {
   return [];
 }
 
+/**
+ * Why this principal can't release this proposal, or nothing if they can
+ * (CTL-4, AI-4, AI-6). approve() asks before validating and commit() asks
+ * again under the locks, so both give the same codes:
+ * - PRINCIPAL_UNKNOWN: no such principal;
+ * - AI_PROPOSE_ONLY: an agent can never approve;
+ * - APPROVER_NOT_PERSON: rules, jobs and apps don't release work either;
+ * - NOT_AUTHORIZED: the person holds none of APPROVAL_ROLES;
+ * - SELF_APPROVAL: they proposed it, or they own the agent that did. An
+ *   agent's proposal counts as its owner's.
+ */
+export function approverProblems(s: LedgerSetup, proposal: Pick<Proposal, "proposedBy">, approverId: Id): LedgerError[] {
+  const approver = s.principal(approverId);
+  if (!approver) return [{ code: "PRINCIPAL_UNKNOWN", message: "Unknown approver" }];
+  if (approver.kind === "ai_agent") return [{ code: "AI_PROPOSE_ONLY", message: "An AI agent can never approve" }];
+  if (approver.kind !== "person") return [{ code: "APPROVER_NOT_PERSON", message: "Only a person can release a proposal" }];
+  if (!approver.roles.some((r) => APPROVAL_ROLES.includes(r))) {
+    return [{ code: "NOT_AUTHORIZED", message: `Releasing a proposal needs the ${APPROVAL_ROLES.join(" or ")} role` }];
+  }
+  const responsible = new Set([proposal.proposedBy, s.principal(proposal.proposedBy)?.ownerPrincipalId].filter(Boolean));
+  if (responsible.has(approver.id)) {
+    return [{ code: "SELF_APPROVAL", message: "The proposer, or an agent's owner, can't approve their own proposal" }];
+  }
+  return [];
+}
+
 /** Step 8's repeat of every check that depends on the state of the ledger. */
 function recheckUnderLock(tx: CommitTx, snapshot: Snapshot, principalId: Id): LedgerError[] {
   const errors: LedgerError[] = [];
@@ -790,11 +812,13 @@ function recheckUnderLock(tx: CommitTx, snapshot: Snapshot, principalId: Id): Le
  * this commit's own lines and earlier settlements in the same request.
  * An item that ends at zero in its own currency must end at zero in home
  * currency too: the currency difference has to post with the settlement.
+ * That last rule holds for every item the commit's lines name, settlements
+ * or not (CLS-11, #64): a line that closes an item at another rate than the
+ * item's own would leave value on the control account with nothing open.
  */
 function checkSettlements(
   tx: CommitTx, snapshot: Snapshot, settlements: readonly SettlementDraft[], opened: ReadonlyMap<Id, OpenItem>,
 ): LedgerError[] {
-  if (settlements.length === 0) return [];
   const errors: LedgerError[] = [];
   const balances = new Map<Id, ItemBalance>();
   const balance = (id: Id): ItemBalance => {
@@ -836,6 +860,7 @@ function checkSettlements(
       }
       // The release reverses what the settlement posted, in the same commit: a bare release would
       // reopen the item with the currency difference, or the tax made due, still booked (LED-2, CLS-11).
+      // A journal reversed before settlements owned their journals has nothing left to reverse.
       const missing = ([["currency difference", orig.differenceJournalId], ["tax", orig.taxJournalId]] as const)
         .filter(([, id]) => id !== undefined && !tx.isReversed(id) && !snapshot.journals.some((j) => j.reversesJournalId === id));
       for (const [what] of missing) bad("SETTLEMENT_RELEASE_INVALID", `A release reverses the settlement's ${what} journal in the same request`);
@@ -855,9 +880,12 @@ function checkSettlements(
     balances.set(d.id, { tx: bd.tx - st.amount, functional: bd.functional - st.functionalAmount });
     balances.set(c.id, { tx: bc.tx + st.amount, functional: bc.functional + st.functionalAmount });
   });
+  // A refused settlement didn't move its items, so their end balances would mislead.
+  if (errors.length > 0) return errors;
+  for (const j of snapshot.journals) for (const l of j.lines) if (l.subledgerRecordId && item(l.subledgerRecordId)) balance(l.subledgerRecordId);
   for (const [id, b] of balances) {
     if (b.tx === 0n && b.functional !== 0n) {
-      errors.push({ code: "SETTLEMENT_UNBALANCED", message: `Item ${id} would be settled with ${b.functional} of home-currency value left; post the currency difference`, field: "settlements" });
+      errors.push({ code: "SETTLEMENT_UNBALANCED", message: `Item ${id} would be at zero in its own currency with ${b.functional} of home-currency value left; post the currency difference`, field: "settlements" });
     }
   }
   return errors;

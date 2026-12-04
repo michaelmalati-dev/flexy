@@ -20,6 +20,7 @@ import {
 } from "@flexy/ledger";
 import { beginAppTransaction } from "./app-role";
 import { fromJson, toJson } from "./json";
+import { loadPartyDetails, savePartyDetails } from "./party-contacts";
 
 /** The part of node-postgres this store uses, so tests can swap the driver. */
 export interface SqlClient {
@@ -71,7 +72,12 @@ export class PgLedgerStore implements LedgerStore {
     return this.withClient((c) => loadAudit(c, this.orgId, "", []));
   }
 
-  /** Every journal, line and cache row, for the invariant checker and reports. */
+  /**
+   * Every journal, line, cache row and settlement, for the invariant checker
+   * and reports. One read-only transaction, so one snapshot: a settlement
+   * committed between two reads would look like an item at zero that still
+   * carries value.
+   */
   async reader(): Promise<LedgerReader> {
     return this.withClient(async (c) => {
       const { rows: ids } = await c.query(
@@ -544,15 +550,15 @@ export async function loadSetup(c: SqlClient, orgId: Id): Promise<InMemoryLedger
     id: str(r.id), calendarId: str(r.calendar_id), fiscalYear: Number(r.fiscal_year), number: Number(r.period_number),
     kind: r.kind as never, start: str(r.start_date), end: str(r.end_date),
   })));
-  for (const r of await q("select entity_id, period_id, module, book_layer_id, status, lock_holder from period_status where org_id = $1")) {
-    s.setPeriodStatus(str(r.entity_id), str(r.period_id), r.status as never, str(r.module), str(r.book_layer_id), opt(r.lock_holder));
+  for (const r of await q("select entity_id, period_id, module, book_layer_id, status, lock_holder, lock_epoch from period_status where org_id = $1")) {
+    s.setPeriodStatus(str(r.entity_id), str(r.period_id), r.status as never, str(r.module), str(r.book_layer_id), opt(r.lock_holder), Number(r.lock_epoch));
   }
-  for (const r of await q(`select id, entity_id, period_id, module, book_layer_id, status, reason, requested_by, lock_holder_id, state, decided_by
+  for (const r of await q(`select id, entity_id, period_id, module, book_layer_id, status, reason, requested_by, lock_holder_id, lock_epoch, state, decided_by
                              from reopen_request where org_id = $1`)) {
     s.addReopenRequest({
       id: str(r.id), entityId: str(r.entity_id), periodId: str(r.period_id), module: str(r.module), layerId: str(r.book_layer_id),
       status: r.status as never, reason: str(r.reason), requestedBy: str(r.requested_by), lockHolderId: str(r.lock_holder_id),
-      state: r.state as never, decidedBy: opt(r.decided_by),
+      lockEpoch: Number(r.lock_epoch), state: r.state as never, decidedBy: opt(r.decided_by),
     });
   }
   for (const r of await q(`select from_currency, to_currency, rate_date::text, rate_type, rate::text, source
@@ -580,9 +586,12 @@ export async function loadSetup(c: SqlClient, orgId: Id): Promise<InMemoryLedger
     });
     roles.set(str(r.party_id), list);
   }
+  const details = await loadPartyDetails(q);
   for (const r of await q("select id, name, tax_id, email, parent_id, archived, version from party where org_id = $1")) {
     s.addParty({
       id: str(r.id), name: str(r.name), roles: roles.get(str(r.id)) ?? [], taxId: opt(r.tax_id), email: opt(r.email),
+      contacts: details.contacts.get(str(r.id)) ?? [], addresses: details.addresses.get(str(r.id)) ?? [],
+      defaultRecipients: details.defaultRecipients.get(str(r.id)) ?? {},
       parentId: opt(r.parent_id), archived: r.archived === true, version: Number(r.version),
     });
   }
@@ -965,20 +974,20 @@ async function applySetup(c: SqlClient, orgId: Id, change: SetupChange): Promise
     }
     case "periodStatus":
       await c.query(
-        `insert into period_status (org_id, entity_id, period_id, module, book_layer_id, status, lock_holder)
-         values ($1, $2, $3, $4, $5, $6, $7)
+        `insert into period_status (org_id, entity_id, period_id, module, book_layer_id, status, lock_holder, lock_epoch)
+         values ($1, $2, $3, $4, $5, $6, $7, $8)
          on conflict (entity_id, period_id, module, book_layer_id)
-         do update set status = excluded.status, lock_holder = excluded.lock_holder, updated_at = now()`,
-        [orgId, change.entityId, change.periodId, change.module, change.layerId, change.status, change.lockHolderId ?? null]);
+         do update set status = excluded.status, lock_holder = excluded.lock_holder, lock_epoch = excluded.lock_epoch, updated_at = now()`,
+        [orgId, change.entityId, change.periodId, change.module, change.layerId, change.status, change.lockHolderId ?? null, change.lockEpoch]);
       return;
     case "reopenRequest": {
       const r = change.request;
       await own(c, "reopen_request", `insert into reopen_request (id, org_id, entity_id, period_id, module, book_layer_id, status, reason, requested_by,
-                                     lock_holder_id, state, decided_by)
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                                     lock_holder_id, state, decided_by, lock_epoch)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
          on conflict (id) do update set state = excluded.state, decided_by = excluded.decided_by, decided_at = now()
          where reopen_request.org_id = excluded.org_id`,
-        [r.id, orgId, r.entityId, r.periodId, r.module, r.layerId, r.status, r.reason, r.requestedBy, r.lockHolderId, r.state, r.decidedBy ?? null]);
+        [r.id, orgId, r.entityId, r.periodId, r.module, r.layerId, r.status, r.reason, r.requestedBy, r.lockHolderId, r.state, r.decidedBy ?? null, r.lockEpoch]);
       return;
     }
     case "rate":
@@ -1045,6 +1054,7 @@ async function applySetup(c: SqlClient, orgId: Id, change: SetupChange): Promise
           [p.id, orgId, r.role, r.controlAccountId, r.termsDays, r.currency ?? null, r.defaultAccountId ?? null,
            r.defaultTaxCode ?? null, JSON.stringify(r.defaultDimensions ?? {})]);
       }
+      await savePartyDetails(c, orgId, p);
       return;
     }
     case "item": {

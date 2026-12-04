@@ -34,15 +34,24 @@ export function releaseDraft(st: Settlement, date: IsoDate): SettlementDraft {
   };
 }
 
+/** The seed of a discount settlement that a correction applied again, linked to its payment's settlement as it now stands. */
+export function linkedDiscountSeed(paymentSettlementId: Id): string {
+  return `linked-discount:${paymentSettlementId}`;
+}
+
 /**
  * The early-payment discounts recorded with a payment's settlement, still
  * active. record() derives both IDs from the money item and the
  * application's place in the request, so the link is exact, not a guess from
- * dates or amounts.
+ * dates or amounts. A correction that applies the discount again derives its
+ * new ID from the payment's settlement (linkedDiscountSeed), so the link
+ * survives corrections.
  */
 export async function linkedDiscounts(store: DocumentStore, st: Settlement): Promise<Settlement[]> {
   if (st.type !== "cash") return [];
   const out: Settlement[] = [];
+  const again = await store.loadSettlement(derivedUuid(`settlement:${linkedDiscountSeed(st.id)}`));
+  if (again?.type === "discount" && activeSettlements(await store.settlementsFor(again.debitItemId)).some((x) => x.id === again.id)) out.push(again);
   for (const moneyItemId of [st.debitItemId, st.creditItemId]) {
     const targetItemId = moneyItemId === st.debitItemId ? st.creditItemId : st.debitItemId;
     // The payment's applications are numbered from 0; it has at most as many as its item has settlements.
@@ -64,7 +73,12 @@ export async function linkedDiscounts(store: DocumentStore, st: Settlement): Pro
  * write-off or deposit-application item, and, for a write-off, the journal
  * that took back tax not yet due. `releasing` names every settlement the
  * request releases. Nothing is reversed while another settlement still uses
- * the item, or when the journal is already reversed.
+ * the item, or when the journal is already reversed, in the ledger or by
+ * an earlier release in this request.
+ *
+ * The write-off's tax journal is found by the posting that opened the item,
+ * not the settlement's: a correction may have applied the settlement again,
+ * and its posting holds the document's own journal (review of #72).
  */
 export async function undoPostedItem(
   store: DocumentStore, st: Settlement, date: IsoDate, journals: DraftJournal[], taxEntries: TaxEntryDraft[], releasing: ReadonlySet<Id>,
@@ -77,6 +91,8 @@ export async function undoPostedItem(
   const naming = await store.journalsNaming(posted.item.id);
   const opening = naming.find((j) => j.type !== "reversal" && j.type !== "settlement");
   if (!opening || naming.some((j) => j.reversesJournalId === opening.id)) return;
+  // Two settlements on one such item, released together, reverse its journal once.
+  if (journals.some((j) => j.reversesJournalId === opening.id)) return;
   journals.push(reversalDraft(opening, later(date, opening.effectiveDate)));
 
   // A write-off also reversed the written-off share of tax not yet due, in the same posting.
@@ -87,7 +103,7 @@ export async function undoPostedItem(
   const seen = new Map<Id, PostedJournal | undefined>();
   for (const e of entries) if (!seen.has(e.journalId!)) seen.set(e.journalId!, await store.loadJournal(e.journalId!));
   for (const j of seen.values()) {
-    if (!j || j.postingId !== st.postingId || j.type === "reversal") continue;
+    if (!j || j.postingId !== opening.postingId || j.type === "reversal") continue;
     const own = entries.filter((e) => e.journalId === j.id);
     taxEntries.push(...reversingEntries(own.map(asDraft), journals.length, `release:${st.id}:cancel`).map((e) => ({ ...e, id: derivedUuid(e.id) })));
     journals.push(reversalDraft(j, later(date, j.effectiveDate)));

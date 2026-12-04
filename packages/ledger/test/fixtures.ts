@@ -13,7 +13,7 @@ export const TAXADJ = "layer-tax";
 
 export const MICHAEL = "p-michael"; // owner, holds soft_close
 export const CLERK = "p-clerk";
-export const CONTROLLER = "p-controller";
+export const CONTROLLER = "p-controller"; // holds approve_journals
 export const BOT = "p-bot"; // AI agent owned by Michael
 
 export const DEPT = "dim-dept";
@@ -68,7 +68,7 @@ export function setup(options: { withFunds?: boolean } = {}) {
     .addEntity({ id: UK, code: "UK", name: "UK Ltd", kind: "legal", functionalCurrency: "GBP", calendarId: CAL, roundingAccountId: A.rounding, realizedFxAccountId: A.realizedFx })
     .addPrincipal({ id: MICHAEL, kind: "person", name: "Michael", roles: ["soft_close", "admin"] })
     .addPrincipal({ id: CLERK, kind: "person", name: "Clerk", roles: [] })
-    .addPrincipal({ id: CONTROLLER, kind: "person", name: "Controller", roles: [] })
+    .addPrincipal({ id: CONTROLLER, kind: "person", name: "Controller", roles: ["approve_journals"] })
     .addPrincipal({ id: BOT, kind: "ai_agent", name: "Categorizer", ownerPrincipalId: MICHAEL, roles: [] })
     .addPeriods(buildMonthlyCalendar(CAL, 2026))
     .addPeriods(buildMonthlyCalendar(CAL, 2027))

@@ -397,6 +397,11 @@ if (!DATABASE_URL) {
         "select account_id, sum(functional_amount)::text as v from journal_line where org_id = $1 and account_id = any($2::uuid[]) group by account_id",
         [o.orgId, [o.ids.software, deposits]]);
       expect(Object.fromEntries(rows.map((r) => [r.account_id, r.v]))).toEqual({ [o.ids.software!]: "-83381", [deposits]: "0" });
+      // Released on Postgres (#36 M2): the money is back in customer deposits at its own rate, and the income adjustment is gone.
+      if (applied.status !== "posted") throw new Error(JSON.stringify(applied));
+      const back = await payments.release({ key: "unapply", principalId: o.ids.michael!, settlementId: applied.settlementIds[0]!, date: "2026-12-17" });
+      expect(back.status).toBe("posted");
+      expect([await docs.accountBalance(o.ids.uk!, o.ids.software!), await docs.accountBalance(o.ids.uk!, deposits)]).toEqual([-83330n, -25050n]);
       const reader = await o.store.reader();
       const setup = await o.store.setup();
       expect(checkInvariants(Object.assign(reader, { account: (id: string) => setup.account(id) }))).toEqual([]);
@@ -557,6 +562,26 @@ if (!DATABASE_URL) {
       expect(r.status).toBe("posted");
       expect([await docs.accountBalance(o.ids.us!, pending), await docs.accountBalance(o.ids.us!, vat)]).toEqual([-20000n, 0n]);
       expect((await docs.taxEntriesFor(d.documentId)).filter((e) => e.notYetDue).length).toBe(3);
+
+      // A write-off that a correction applied again, then released (review of #72): only the write-off comes back.
+      const badDebt = randomUUID(), sales = randomUUID();
+      await run("acct-6900", { type: "account.create", account: { id: badDebt, code: "6900", name: "Bad debts", type: "expense", statistical: false, activeFrom: "2020-01-01", dimensionRules: {} } });
+      await run("acct-4000", { type: "account.create", account: { id: sales, code: "4000", name: "Sales", type: "revenue", statistical: false, activeFrom: "2020-01-01", dimensionRules: {} } });
+      const wo = await payments.adjust({ key: "wo", principalId: o.ids.michael!, itemId: item, amount: "1200.00", accountId: badDebt, type: "write_off", date: "2026-12-15", reason: "Customer closed" });
+      if (wo.status !== "posted") throw new Error(JSON.stringify(wo));
+      expect([await docs.accountBalance(o.ids.us!, pending), await docs.accountBalance(o.ids.us!, badDebt)]).toEqual([0n, 100000n]);
+      const recoded = await service.correct({ documentId: d.documentId, expectedVersion: 1, kind: "invoice", direction: "sales", principalId: o.ids.michael!, header: { entityId: o.ids.us!, partyId: ids.acme, documentDate: "2026-12-02" }, lines: [{ accountId: sales, description: "Work", quantity: "1", unitPrice: "1000.00", taxCode: "VAT_CASH" }] });
+      expect(recoded.status).toBe("saved");
+      const all = await docs.settlementsFor(item);
+      const gone = new Set(all.flatMap((x) => (x.releasesSettlementId ? [x.releasesSettlementId] : [])));
+      const again = all.find((x) => x.type === "write_off" && !x.releasesSettlementId && !gone.has(x.id))!;
+      expect(again.id).not.toBe(wo.settlementIds[0]);
+      const undone = await payments.release({ key: "undo-wo", principalId: o.ids.michael!, settlementId: again.id, date: "2026-12-18" });
+      expect(undone.status).toBe("posted");
+      // 1,200.00 is owed again; receivables also holds the 400.00 receipt released above, as a credit.
+      expect([await docs.accountBalance(o.ids.us!, sales), await docs.accountBalance(o.ids.us!, pending), await docs.accountBalance(o.ids.us!, vat), await docs.accountBalance(o.ids.us!, badDebt), await docs.accountBalance(o.ids.us!, o.ids.receivables!)])
+        .toEqual([-100000n, -20000n, 0n, 0n, 80000n]);
+      expect((await docs.openItemsFor(d.documentId)).map((b) => [b.open, b.openFunctional])).toEqual([[120000n, 120000n]]);
       const reader = await o.store.reader();
       const setup = await o.store.setup();
       expect(checkInvariants(Object.assign(reader, { account: (id: string) => setup.account(id) }))).toEqual([]);

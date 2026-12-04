@@ -17,6 +17,7 @@ import { prepareCorrection, type CorrectionKind } from "./corrections";
 import { reversingEntries, taxLines, untaxedReversals } from "./tax";
 import { formatMinor, toMinor } from "./payments";
 import { derivedUuid } from "./ids";
+import { resolveAddresses, type PriorVersion } from "./addresses";
 
 export { derivedUuid };
 
@@ -120,7 +121,9 @@ export class DocumentService {
       }
     }
 
-    const built = build(s, req);
+    // A draft keeps the addresses it has; one that was issued and unapproved never gains any unasked (DOC-25).
+    const last = existing ? await this.store.loadVersion(existing.id, existing.currentVersion) : undefined;
+    const built = build(s, req, last ? { version: last, issued: existing!.number !== undefined } : undefined);
     if (built.errors.length) return { status: "refused", errors: built.errors };
 
     const id = existing?.id ?? uuidv7();
@@ -500,7 +503,7 @@ export function formatNumber(prefix: string, n: number): string {
 // Building a version: defaults first, then exact amounts
 // ---------------------------------------------------------------------------
 
-export function build(s: LedgerSetup, req: SaveDraftRequest): { header: DocumentHeader; lines: DocumentLine[]; errors: DocumentError[] } {
+export function build(s: LedgerSetup, req: SaveDraftRequest, prior?: PriorVersion): { header: DocumentHeader; lines: DocumentLine[]; errors: DocumentError[] } {
   const errors: DocumentError[] = [];
   const fail = (e: DocumentError) => errors.push(e);
   const h = req.header;
@@ -531,6 +534,7 @@ export function build(s: LedgerSetup, req: SaveDraftRequest): { header: Document
     entityId: h.entityId, partyId: h.partyId, documentDate: h.documentDate, dueDate, currency,
     taxMode: h.taxMode ?? "exclusive", reference: h.reference, memo: h.memo,
     bankAccountId: h.bankAccountId, toBankAccountId: h.toBankAccountId, amount: h.amount, toAmount: h.toAmount,
+    ...resolveAddresses(party, req, prior, fail),
   };
   if (req.kind === "cash" || req.kind === "transfer") {
     const bank = (id: Id | undefined, field: string, what: string) => {
