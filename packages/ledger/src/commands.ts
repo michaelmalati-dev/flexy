@@ -6,7 +6,7 @@
 
 import { canonicalJson, hashOf, sha256Hex, uuidv7 } from "./canonical";
 import type {
-  Account, AuditEntry, Entity, Party, FiscalCalendar, FiscalPeriod, ReopenRequest, CommandError, CommandRequest, CommandResult, Id, PeriodStatus, Principal,
+  Account, AuditEntry, Entity, Party, FiscalCalendar, FiscalPeriod, ReopenRequest, CommandError, CommandRequest, CommandResult, Id, IsoDate, PeriodStatus, Principal,
   SetupChange, SetupCommand, TaxCode, TaxComponent,
 } from "./model";
 import { normalizeDecimal, parseDecimal, pow10, RATE_MAX_SCALE, rateProblem } from "./money";
@@ -762,12 +762,25 @@ const ENTITY_CHANGES = ["name", "roundingAccountId", "realizedFxAccountId"] as c
 /**
  * An account the engine posts an entity's own lines to: its conversion
  * rounding, or its realized currency differences (LED-9). Those lines carry
- * the entity's currency and no dimensions, on any day, so the account must
- * take exactly that, or every posting that needs it is refused later for a
- * reason that names something else: an income or expense account that holds
- * money, open to the entity, not a parent, not retired, locked or needing a
- * dimension, and in the entity's currency if it is fixed to one.
+ * the entity's currency and no dimensions, so the account must take exactly
+ * that, or every posting that needs it is refused for a reason that names
+ * something else: an income or expense account that holds money, open to the
+ * entity, not a parent, not retired or locked, needing no dimension, and in
+ * the entity's currency if it is fixed to one. At setup any retirement or lock
+ * date is refused, since the account must serve every day; at use (`on`, the
+ * posting's date) only one that has taken effect.
  */
+export function engineAccountProblem(s: LedgerSetup, entity: Pick<Entity, "id" | "functionalCurrency">, a: Account, on?: IsoDate): string | undefined {
+  return a.controlSubledger || a.statistical || (a.type !== "revenue" && a.type !== "expense") ? "must be an income or expense account that holds money"
+    : s.accountHasChildren(a.id) ? "can't be a parent account"
+    : a.entityIds && !a.entityIds.includes(entity.id) ? "must be open to this entity"
+    : a.activeTo !== undefined && (on === undefined || on > a.activeTo) ? "can't be an account that is retired or set to retire"
+    : a.lockedFrom !== undefined && (on === undefined || on >= a.lockedFrom) ? "can't be a locked account"
+    : Object.values(a.dimensionRules).includes("required") ? "can't require a dimension: the engine's line carries none"
+    : a.fixedCurrency !== undefined && a.fixedCurrency !== entity.functionalCurrency ? `must take ${entity.functionalCurrency}, the entity's currency`
+    : undefined;
+}
+
 function checkEngineAccount(
   s: LedgerSetup, entity: Pick<Entity, "id" | "functionalCurrency">, accountId: Id | undefined, field: "roundingAccountId" | "realizedFxAccountId",
   fail: (code: CommandError["code"], message: string, field?: string) => void,
@@ -776,14 +789,7 @@ function checkEngineAccount(
   const what = field === "roundingAccountId" ? "rounding" : "realized currency gain and loss";
   const a = s.account(accountId);
   if (!a) return fail("ACCOUNT_UNKNOWN", `The ${what} account doesn't exist`, field);
-  const problem = a.controlSubledger || a.statistical || (a.type !== "revenue" && a.type !== "expense") ? "must be an income or expense account that holds money"
-    : s.accountHasChildren(a.id) ? "can't be a parent account"
-    : a.entityIds && !a.entityIds.includes(entity.id) ? "must be open to this entity"
-    : a.activeTo !== undefined ? "can't be an account that is retired or set to retire"
-    : a.lockedFrom !== undefined ? "can't be a locked account"
-    : Object.values(a.dimensionRules).includes("required") ? "can't require a dimension: the engine's line carries none"
-    : a.fixedCurrency !== undefined && a.fixedCurrency !== entity.functionalCurrency ? `must take ${entity.functionalCurrency}, the entity's currency`
-    : undefined;
+  const problem = engineAccountProblem(s, entity, a);
   if (problem) fail("ACCOUNT_INVALID", `The ${what} account ${problem}`, field);
 }
 

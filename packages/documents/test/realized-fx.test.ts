@@ -4,10 +4,11 @@
 // (decision 5).
 
 import { describe, expect, it } from "vitest";
-import { trialBalance, type OpenItem, type SettlementType } from "@flexy/ledger";
+import { trialBalance, type DraftLine, type OpenItem, type PostingRequest, type SettlementType } from "@flexy/ledger";
 import type { DocumentResult, MoneyResult } from "../src";
 import { A, MICHAEL, UK } from "../../ledger/test/fixtures";
-import { ACME, BADDEBT, DEPOSITS, FX, world } from "./world";
+import { prepareCorrection } from "../src/corrections";
+import { ACME, AP, BADDEBT, BOTH, DEPOSITS, FX, world } from "./world";
 
 type World = Awaited<ReturnType<typeof world>>;
 const show = (x: unknown) => JSON.stringify(x, (_, v) => (typeof v === "bigint" ? String(v) : v));
@@ -142,5 +143,112 @@ describe("realized currency differences post to the entity's account (#62)", () 
     const after = posted(await deposit("after", "2026-12-18"));
     posted(await w.payments.applyDeposit({ key: "a2", principalId: MICHAEL, depositItemId: after.itemIds[0]!, targetItemId: item, amount: "100.00", date: "2026-12-18" }));
     expect([net(w, A.software) - income, net(w, FX)]).toEqual([-17n, -67n]);
+  });
+});
+
+describe("round 2 of #83: a deposit is a deposit or advance account's item, moved toward nil", () => {
+  /** A EUR document in the UK entity, approved: its open item. */
+  async function eurDoc(w: World, direction: "sales" | "purchase", party: string, date: string, account: string): Promise<string> {
+    const d = saved(await w.draft("invoice", direction, { header: { entityId: UK, partyId: party, documentDate: date, currency: "EUR" }, lines: [{ accountId: account, description: "Work", quantity: "1", unitPrice: "1000.00" }] }));
+    saved(await w.service.approve(d.documentId, 1, MICHAEL));
+    return (await w.docs.openItemsFor(d.documentId))[0]!.item.id;
+  }
+  /**
+   * A new receivables item opened at 0.835 by a journal with `with` beside it, then settled as a "deposit"
+   * against `item` (EUR 1,000.00 at 0.8333), with the 1.70 gap on `account`.
+   */
+  function moveAndSettle(w: World, key: string, party: string, item: string, account: string, with_: DraftLine[], extra: Partial<PostingRequest> = {}) {
+    const moved: OpenItem = { id: `moved-${key}`, entityId: UK, partyId: party, controlAccountId: A.receivables, subledger: "receivables", currency: "EUR", openedOn: "2026-12-15", kind: "deposit_applied" };
+    return w.engine.submit({
+      mode: "post", key, principalId: MICHAEL, source: { type: "settlement.deposit" }, openItems: [moved],
+      journals: [
+        { entityId: UK, effectiveDate: "2026-12-15", lines: [...with_, { accountId: A.receivables, amount: -100000n, currency: "EUR", rate: "0.835", partyId: party, subledgerRecordId: moved.id }] },
+        { entityId: UK, effectiveDate: "2026-12-15", type: "settlement", lines: [
+          { accountId: account, amount: 0n, functionalAmount: -170n, partyId: party },
+          { accountId: A.receivables, amount: 0n, currency: "EUR", functionalAmount: 170n, partyId: party, subledgerRecordId: item }] },
+      ],
+      settlements: [{ id: `st-${key}`, entityId: UK, type: "deposit", debitItemId: item, creditItemId: moved.id, amount: 100000n, functionalAmount: 83500n, date: "2026-12-15", differenceJournal: 1 }],
+      ...extra,
+    });
+  }
+  const deposit = async (w: World, key: string, party: string) => posted(await w.payments.record({
+    key, principalId: MICHAEL, entityId: UK, partyId: party, role: "customer", direction: "in", date: "2026-12-01", currency: "EUR", amount: "1000.00",
+    via: { accountId: A.eurBank }, depositAccountId: DEPOSITS,
+  })).itemIds[0]!;
+  const line = (accountId: string, amount: bigint, party: string, item?: string): DraftLine => ({ accountId, amount, currency: "EUR", rate: "0.835", partyId: party, subledgerRecordId: item });
+
+  it("a bill moved onto receivables is no deposit: its gap can't go to the invoice's income (the review's case)", async () => {
+    const w = await world();
+    const bill = await eurDoc(w, "purchase", BOTH, "2026-12-01", A.supplies);
+    const inv = await eurDoc(w, "sales", BOTH, "2026-12-15", A.software);
+    expect(codes(await moveAndSettle(w, "ap", BOTH, inv, A.software, [line(AP, 100000n, BOTH, bill)]))).toEqual(["SETTLEMENT_DIFFERENCE_INVALID"]);
+    expect(codes(await moveAndSettle(w, "ap-fx", BOTH, inv, FX, [line(AP, 100000n, BOTH, bill)]))).toEqual([]);
+  });
+
+  it("a journal that adds to a deposit, instead of drawing on it, is no deposit application", async () => {
+    const w = await world();
+    const dep = await deposit(w, "dep", ACME);
+    const inv = await eurDoc(w, "sales", ACME, "2026-12-15", A.software);
+    // Money from the bank, split between more deposit and the new item: the deposit grows.
+    const split = [{ accountId: A.eurBank, amount: 200000n, currency: "EUR", rate: "0.835" }, line(DEPOSITS, -100000n, ACME, dep)];
+    expect(codes(await moveAndSettle(w, "split", ACME, inv, A.software, split))).toEqual(["SETTLEMENT_DIFFERENCE_INVALID"]);
+    // Drawn on, the same deposit earns it.
+    expect(codes(await moveAndSettle(w, "drawn", ACME, inv, A.software, [line(DEPOSITS, 100000n, ACME, dep)]))).toEqual([]);
+  });
+
+  it("another party's deposit is no deposit for this party's invoice", async () => {
+    const w = await world();
+    const theirs = await deposit(w, "dep", BOTH);
+    const inv = await eurDoc(w, "sales", ACME, "2026-12-15", A.software);
+    expect(codes(await moveAndSettle(w, "other", ACME, inv, A.software, [line(DEPOSITS, 100000n, BOTH, theirs)]))).toEqual(["SETTLEMENT_DIFFERENCE_INVALID"]);
+  });
+
+  it("a hand-built document event can't make the gap's own journal the document's", async () => {
+    const w = await world();
+    const dep = await deposit(w, "dep", ACME);
+    const d = saved(await w.draft("invoice", "sales", { header: { entityId: UK, partyId: ACME, documentDate: "2026-12-15", currency: "EUR" }, lines: [{ accountId: A.software, description: "Work", quantity: "1", unitPrice: "1000.00" }] }));
+    saved(await w.service.approve(d.documentId, 1, MICHAEL));
+    const inv = (await w.docs.openItemsFor(d.documentId))[0]!.item.id;
+    const doc = (await w.docs.loadDocument(d.documentId))!;
+    // With no documentJournals, every journal of the request becomes the document's, the gap's included.
+    const event = { documentEvent: { documentId: d.documentId, expect: { status: "approved", version: doc.currentVersion, eventCount: doc.eventCount }, status: "approved" } };
+    expect(codes(await moveAndSettle(w, "evented", ACME, inv, BADDEBT, [line(DEPOSITS, 100000n, ACME, dep)], event))).toEqual(["SETTLEMENT_DIFFERENCE_INVALID"]);
+  });
+
+  it("in a correction, only the replacement is the document's: the old income account on the reversal doesn't count", async () => {
+    const w = await world();
+    const dep = posted(await w.payments.record({ key: "d1", principalId: MICHAEL, entityId: UK, partyId: ACME, role: "customer", direction: "in", date: "2026-12-02", currency: "EUR", amount: "1000.00", via: { accountId: A.eurBank }, depositAccountId: DEPOSITS }));
+    const lines = (unitPrice: string, accountId: string) => [{ accountId, description: "Work", quantity: "1", unitPrice }];
+    const d = saved(await w.draft("invoice", "sales", { header: { entityId: UK, partyId: ACME, documentDate: "2026-12-15", currency: "EUR" }, lines: lines("2000.00", A.software) }));
+    saved(await w.service.approve(d.documentId, 1, MICHAEL));
+    const item = (await w.docs.openItemsFor(d.documentId))[0]!.item.id;
+    posted(await w.payments.applyDeposit({ key: "a1", principalId: MICHAEL, depositItemId: dep.itemIds[0]!, targetItemId: item, amount: "1000.00", date: "2026-12-15" }));
+    // The correction to EUR 1,900.00 on Sales, as the service builds it, then with the gap moved back to Software.
+    const prepared = await prepareCorrection(w.docs, { documentId: d.documentId, expectedVersion: 1, kind: "invoice", direction: "sales", principalId: MICHAEL,
+      header: { entityId: UK, partyId: ACME, documentDate: "2026-12-15", currency: "EUR" }, lines: lines("1900.00", A.sales) }, "2026-12-20T00:00:00.000Z");
+    if (!("request" in prepared) || !prepared.request) throw new Error(show(prepared));
+    const request = prepared.request;
+    const at = request.settlements!.find((x) => x.type === "deposit" && !x.releasesSettlementId)!.differenceJournal!;
+    expect(at).toBeDefined();
+    const moved = { ...request, journals: request.journals.map((j, k) => (k !== at ? j : { ...j, lines: j.lines.map((l) => (l.subledgerRecordId ? l : { ...l, accountId: A.software })) })) };
+    expect(codes(await w.engine.submit(moved))).toEqual(["SETTLEMENT_DIFFERENCE_INVALID"]);
+    expect(codes(await w.engine.submit(request))).toEqual([]);
+  });
+});
+
+describe("round 2 of #83: the entity's realized currency account is checked when a difference needs it", () => {
+  it("made a parent, or locked, after setup: the payment says what is wrong with the entity's account", async () => {
+    const w = await world();
+    const item = await invoice(w);
+    expect((await w.cmd({ type: "account.create", account: { id: "acct-7901", code: "7901", name: "Gains", type: "expense", statistical: false, activeFrom: "2020-01-01", dimensionRules: {}, parentId: FX } })).status).toBe("done");
+    const r = await receipt(w, "r", item);
+    expect([codes(r), r.status === "refused" && r.errors[0]!.message]).toEqual([["REALIZED_FX_ACCOUNT_INVALID"], expect.stringContaining("can't be a parent account")]);
+    // Pointed at the child, it posts, also while a lock date lies ahead of the payment.
+    expect((await w.cmd({ type: "entity.update", entityId: UK, changes: { realizedFxAccountId: "acct-7901" } })).status).toBe("done");
+    expect((await w.cmd({ type: "account.update", accountId: "acct-7901", changes: { lockedFrom: "2027-01-01" } })).status).toBe("done");
+    posted(await receipt(w, "r2", item));
+    expect((await w.cmd({ type: "account.update", accountId: "acct-7901", changes: { lockedFrom: "2026-12-01" } })).status).toBe("done");
+    const other = await invoice(w);
+    expect(codes(await receipt(w, "r3", other))).toEqual(["REALIZED_FX_ACCOUNT_INVALID"]);
   });
 });

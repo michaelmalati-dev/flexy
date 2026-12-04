@@ -160,6 +160,44 @@ if (!DATABASE_URL) {
       expect(checkInvariants(await o.store.reader())).toEqual([]);
     });
 
+    it("a bill moved onto receivables in one request is no deposit in the next: its gap can't go to income (round 2 of #83)", async () => {
+      const o = await newOrg(db.pool);
+      const i = o.ids;
+      const ap = randomUUID(), party = randomUUID();
+      expect((await o.commands.execute({ key: "ap", principalId: i.michael!, command: { type: "account.create", account: { id: ap, code: "2000", name: "Accounts payable", type: "liability", controlSubledger: "payables", statistical: false, activeFrom: "2020-01-01", dimensionRules: {} } } })).status).toBe("done");
+      expect((await o.commands.execute({ key: "party", principalId: i.michael!, command: { type: "party.create", party: { id: party, name: "Northwind", roles: [{ role: "customer", controlAccountId: i.receivables!, termsDays: 30 }, { role: "supplier", controlAccountId: ap, termsDays: 30 }] } } })).status).toBe("done");
+      const docs = new PgDocumentStore(db.pool, o.orgId);
+      const service = new DocumentService(docs, o.engine);
+      const doc = async (direction: "sales" | "purchase", date: string, account: string) => {
+        const d = await service.saveDraft({ kind: "invoice", direction, principalId: i.michael!, header: { entityId: i.uk!, partyId: party, documentDate: date, currency: "EUR" }, lines: [{ accountId: account, description: "Work", quantity: "1", unitPrice: "1000.00" }] });
+        if (d.status !== "saved") throw new Error(JSON.stringify(d));
+        expect((await service.approve(d.documentId, 1, i.michael!)).status).toBe("saved");
+        return (await docs.openItemsFor(d.documentId))[0]!.item.id;
+      };
+      const bill = await doc("purchase", "2026-12-01", i.supplies!);
+      const inv = await doc("sales", "2026-12-15", i.software!);
+      const moved = randomUUID();
+      const move = await o.engine.submit({
+        mode: "post", key: "move", principalId: i.michael!, source: { type: "settlement.deposit" },
+        openItems: [{ id: moved, entityId: i.uk!, partyId: party, controlAccountId: i.receivables!, subledger: "receivables", currency: "EUR", openedOn: "2026-12-15", kind: "deposit_applied" }],
+        journals: [{ entityId: i.uk!, effectiveDate: "2026-12-15", lines: [
+          { accountId: ap, amount: 100000n, currency: "EUR", rate: "0.835", partyId: party, subledgerRecordId: bill },
+          { accountId: i.receivables!, amount: -100000n, currency: "EUR", rate: "0.835", partyId: party, subledgerRecordId: moved }] }],
+      });
+      expect(codes(move)).toEqual([]);
+      // The engine reads the journal that opened the moved item from the ledger: the bill's, on payables.
+      const settle = (key: string, account: string) => o.engine.submit({
+        mode: "post", key, principalId: i.michael!, source: { type: "settlement.deposit" },
+        journals: [{ entityId: i.uk!, effectiveDate: "2026-12-15", type: "settlement", lines: [
+          { accountId: account, amount: 0n, functionalAmount: -170n, partyId: party },
+          { accountId: i.receivables!, amount: 0n, currency: "EUR", functionalAmount: 170n, partyId: party, subledgerRecordId: inv }] }],
+        settlements: [{ id: randomUUID(), entityId: i.uk!, type: "deposit", debitItemId: inv, creditItemId: moved, amount: 100000n, functionalAmount: 83500n, date: "2026-12-15", differenceJournal: 0 }],
+      });
+      expect(codes(await settle("income", i.software!))).toEqual(["SETTLEMENT_DIFFERENCE_INVALID"]);
+      expect(codes(await settle("fx", i.fx!))).toEqual([]);
+      expect(checkInvariants(await o.store.reader())).toEqual([]);
+    });
+
     it("pays a euro invoice through PaymentService with no account option: the loss lands on the entity's account", async () => {
       const o = await newOrg(db.pool);
       const party = await customer(o);

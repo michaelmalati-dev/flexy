@@ -279,6 +279,16 @@ describe("a chargeback on a foreign-currency receipt (#36 L5; LED-9, BNK-8)", ()
     expect(checkInvariants(w.store)).toEqual([]);
   });
 
+  it("checks the entity's account when the chargeback's gap needs it: locked after setup, it says so (round 2 of #83)", async () => {
+    const w = await world();
+    const item = await eurInvoice(w);
+    // Paid at the invoice's own rate, so only the chargeback needs the account.
+    const r = posted(await eurCard(w, item, { accountId: RECEIPTS_TRANSIT, amount: "835.00" }));
+    expect((await w.cmd({ type: "account.update", accountId: FX, changes: { lockedFrom: "2026-12-18" } })).status).toBe("done");
+    expect(codes(await w.payments.chargeback({ key: "cb", principalId: MICHAEL, receiptItemId: r.itemIds[0]!, transitAccountId: RECEIPTS_TRANSIT, transitAmount: "840.00", date: "2026-12-20" }))).toEqual(["REALIZED_FX_ACCOUNT_INVALID"]);
+    posted(await w.payments.chargeback({ key: "cb-same", principalId: MICHAEL, receiptItemId: r.itemIds[0]!, transitAccountId: RECEIPTS_TRANSIT, date: "2026-12-20" }));
+  });
+
   it("refuses with a code when a gap arises and the entity has no realized currency account", async () => {
     const w = await world();
     const item = await eurInvoice(w);
