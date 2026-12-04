@@ -373,7 +373,7 @@ if (!DATABASE_URL) {
       expect(bounce.settlementIds).toHaveLength(2);
       const open = new Map((await docs.openItems({ ids: [item, ...paid.itemIds] })).map((x) => [x.item.id, x.open]));
       expect([item, ...paid.itemIds].map((id) => open.get(id))).toEqual([37500n, -36750n, 0n]);
-      const { rows } = await db.pool.query(
+      const { rows } = await db.owner.query(
         "select account_id, sum(functional_amount)::text as v from journal_line where org_id = $1 and account_id = any($2::uuid[]) group by account_id",
         [o.orgId, [o.ids.supplies, o.ids.receivables]]);
       expect(Object.fromEntries(rows.map((r) => [r.account_id, r.v]))).toEqual({ [o.ids.supplies!]: "0", [o.ids.receivables!]: "750" });

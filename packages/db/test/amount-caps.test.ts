@@ -47,7 +47,7 @@ if (!DATABASE_URL) {
 } else {
   const db = await scratchDatabase();
   afterAll(() => db.drop());
-  const sql = async (text: string, values: unknown[] = []) => (await db.pool.query(text, values)).rows;
+  const sql = async (text: string, values: unknown[] = []) => (await db.owner.query(text, values)).rows;
 
   describe("Postgres amount caps (#28 M4)", () => {
     it("refuses a line above the cap with a coded error, and posts lines at the cap", async () => {
@@ -71,7 +71,7 @@ if (!DATABASE_URL) {
       // Stand in for the 9,222 more full-size lines it takes to fill the row:
       // move the supplies row's debit totals to just under the bigint limit.
       const nearly = BALANCE_MAX - AMOUNT_MAX + 1n;
-      const moved = await db.pool.query(
+      const moved = await db.owner.query(
         `update balance_cache set tx_debit = $3, functional_debit = $3, reporting_debit = $3
           where org_id = $1 and account_id = $2`, [o.orgId, o.ids.supplies, String(nearly)]);
       expect((moved as unknown as { rowCount: number }).rowCount).toBe(1);
@@ -250,7 +250,7 @@ if (!DATABASE_URL) {
       if (small.status !== "posted") throw new Error("setup");
       // One client, so a failed statement can be rolled back before it goes back to the pool.
       const run = async (text: string) => {
-        const c = await db.pool.connect();
+        const c = await db.owner.connect();
         try {
           await c.query(text);
         } catch (e) {
