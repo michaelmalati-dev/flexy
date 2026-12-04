@@ -291,8 +291,9 @@ function decide(s: LedgerSetup, c: SetupCommand, actorId: Id): Decision | { erro
           : "Only the lock holder can reopen this period; send them a reopen request", "status");
       }
       const lockHolderId = c.status === "closed" ? (c.lockHolderId ?? actorId) : undefined;
-      const named = lockHolderId ? s.principal(lockHolderId) : undefined;
-      if (lockHolderId && named?.kind !== "person") {
+      // A holder that is given but empty is refused too: a closed period always has a holder.
+      const named = lockHolderId !== undefined ? s.principal(lockHolderId) : undefined;
+      if (lockHolderId !== undefined && named?.kind !== "person") {
         fail("PRINCIPAL_UNKNOWN", "The lock holder must be a person", "lockHolderId");
       } else if (named && !CAN_HOLD_LOCK.some((role) => named.roles.includes(role))) {
         // A holder who can't reopen or decide requests would lock the period for good.

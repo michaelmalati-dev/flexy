@@ -11,15 +11,16 @@
 -- that doesn't raise the epoch, and an approval of a request whose epoch,
 -- holder or period status no longer match.
 --
--- Requests waiting when this migration runs get epoch -1, which no period
--- has, so they are stale: nothing recorded tells whether their lock has
+-- Requests that exist when this migration runs get epoch -1, which no period
+-- has, so the waiting ones are stale: nothing recorded tells whether their lock has
 -- changed since. The engine decides no stale request; the requester asks again.
 
 begin;
 
 alter table period_status add column lock_epoch integer not null default 0 check (lock_epoch >= 0);
 
-create function period_status_lock_epoch() returns trigger language plpgsql as $$
+create function period_status_lock_epoch() returns trigger language plpgsql
+  set search_path = pg_catalog, public, pg_temp as $$
 begin
   if new.lock_epoch < old.lock_epoch then
     raise exception 'LOCK_EPOCH: a period''s lock epoch never goes down' using errcode = 'P0001';
@@ -39,7 +40,9 @@ alter table reopen_request alter column lock_epoch drop default;
 
 -- Only the decision moves; what was asked, of whom, and against which lock never changes.
 -- An approval needs the period still closed, by the same holder, at the same epoch.
-create or replace function reopen_request_decision_only() returns trigger language plpgsql as $$
+-- The search path is pinned, so a temp table can't stand in for period_status.
+create or replace function reopen_request_decision_only() returns trigger language plpgsql
+  set search_path = pg_catalog, public, pg_temp as $$
 begin
   if tg_op = 'DELETE' or old.state <> 'waiting'
      or (new.entity_id, new.period_id, new.module, new.book_layer_id, new.status, new.reason, new.requested_by, new.lock_holder_id, new.lock_epoch)

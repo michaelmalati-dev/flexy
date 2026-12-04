@@ -4,7 +4,8 @@
 
 import { randomUUID } from "node:crypto";
 import { afterAll, describe, expect, it } from "vitest";
-import type { CommandResult, SetupCommand } from "@flexy/ledger";
+import { CommandEngine, type CommandResult, type SetupCommand } from "@flexy/ledger";
+import { PgLedgerStore } from "../src";
 import { DATABASE_URL, newOrg, scratchDatabase, type Org } from "./support";
 
 function codes(r: CommandResult): string[] {
@@ -124,6 +125,58 @@ if (!DATABASE_URL) {
       expect((await w.as(o.ids.michael!, { type: "principal.setRoles", principalId: o.ids.controller!, roles: [] })).status).toBe("done");
       expect(codes(await w.as(o.ids.controller!, decide(requestId)))).toEqual(["NOT_AUTHORIZED"]);
       expect(await w.holder()).toBe(o.ids.controller);
+    });
+  });
+
+  describe("Postgres: setup commands are authorized again inside the commit (CLS-2, #69 review)", () => {
+    /** Runs `change` once, inside the next commit, before it takes its locks. */
+    function interleave(o: Org, change: () => Promise<unknown>) {
+      const commit = o.store.commit.bind(o.store);
+      let done = false;
+      o.store.commit = async (plan, work) => {
+        if (!done) { done = true; await change(); }
+        return commit(plan, work);
+      };
+    }
+    const decide = (requestId: string): SetupCommand => ({ type: "period.decideReopen", requestId, decision: "approve" });
+
+    it("refuses a decision when the holder's role goes after the first check, and takes it with the role back", async () => {
+      const o = await newOrg(db.pool);
+      const w = await withClosers(o);
+      expect((await w.as(o.ids.controller!, w.close())).status).toBe("done");
+      const requestId = randomUUID();
+      expect((await w.as(w.clerk, { type: "period.requestReopen", requestId, ...w.target, status: "open", reason: "Late bill" })).status).toBe("done");
+      // A second store commits the role change while the decision is between its first check and its commit.
+      const other = new CommandEngine(new PgLedgerStore(db.pool, o.orgId));
+      const setRoles = (key: string, roles: string[]) => other.execute({ key, principalId: o.ids.michael!, command: { type: "principal.setRoles", principalId: o.ids.controller!, roles } });
+      interleave(o, async () => expect((await setRoles("de-role", [])).status).toBe("done"));
+      expect(codes(await w.as(o.ids.controller!, decide(requestId)))).toEqual(["NOT_AUTHORIZED"]);
+      const s = await o.store.setup();
+      expect(s.periodStatus(o.ids.us!, o.ids.dec!, "gl", s.baseLayerId())).toBe("closed");
+      expect(s.reopenRequest(requestId)!.state).toBe("waiting");
+      expect((await setRoles("re-role", ["close_periods"])).status).toBe("done");
+      expect((await w.as(o.ids.controller!, decide(requestId))).status).toBe("done");
+    });
+
+    it("refuses any setup command whose actor loses the role after the first check", async () => {
+      const o = await newOrg(db.pool);
+      const w = await withClosers(o);
+      const other = new CommandEngine(new PgLedgerStore(db.pool, o.orgId));
+      interleave(o, async () => expect((await other.execute({ key: "de-role", principalId: o.ids.michael!, command: { type: "principal.setRoles", principalId: o.ids.controller!, roles: [] } })).status).toBe("done"));
+      // A soft close names no holder, so only the actor's own role stands in the way.
+      expect(codes(await w.as(o.ids.controller!, { type: "period.setStatus", ...w.target, status: "soft_closed" }))).toEqual(["NOT_AUTHORIZED"]);
+      const s = await o.store.setup();
+      expect(s.periodStatus(o.ids.us!, o.ids.dec!, "gl", s.baseLayerId())).toBe("open");
+    });
+  });
+
+  describe("Postgres: an empty lock holder (#69 review)", () => {
+    it("refuses a close that names an empty lock holder, with a code and not an error", async () => {
+      const o = await newOrg(db.pool);
+      const w = await withClosers(o);
+      expect(codes(await w.as(o.ids.controller!, w.close("")))).toEqual(["PRINCIPAL_UNKNOWN"]);
+      const s = await o.store.setup();
+      expect(s.periodStatus(o.ids.us!, o.ids.dec!, "gl", s.baseLayerId())).toBe("open");
     });
   });
 

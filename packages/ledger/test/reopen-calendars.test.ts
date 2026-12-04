@@ -201,6 +201,34 @@ describe("reopen requests (CLS-2)", () => {
     expect((await cmd(close(MICHAEL), CONTROLLER)).status).toBe("done"); // an admin can hold it
   });
 
+  it("refuses a close that names an empty lock holder: a closed period always has one (#69 review)", async () => {
+    const { store, cmd } = withCommands();
+    const r = await cmd(close(""), CONTROLLER);
+    expect(codes(r)).toEqual(["PRINCIPAL_UNKNOWN"]);
+    expect(r.status === "refused" ? r.errors[0]!.field : undefined).toBe("lockHolderId");
+    expect(store.periodStatus(US, DEC, "gl", "layer-base")).toBe("open");
+  });
+
+  it("the memory store refuses a lock epoch that doesn't rise, as the database does (#69 review)", () => {
+    const { store } = withCommands();
+    store.setPeriodStatus(US, DEC, "closed", "gl", "layer-base", CONTROLLER); // no epoch given: it rises by one
+    const epoch = store.periodLockEpoch(US, DEC, "gl", "layer-base");
+    // A change of status or holder at the same epoch.
+    expect(() => store.setPeriodStatus(US, DEC, "open", "gl", "layer-base", undefined, epoch)).toThrow(/^LOCK_EPOCH: a change/);
+    expect(() => store.setPeriodStatus(US, DEC, "closed", "gl", "layer-base", MICHAEL, epoch)).toThrow(/^LOCK_EPOCH: a change/);
+    // An epoch that goes down, even with nothing else changed.
+    expect(() => store.setPeriodStatus(US, DEC, "closed", "gl", "layer-base", CONTROLLER, epoch - 1)).toThrow(/^LOCK_EPOCH: a period's lock epoch never goes down/);
+    expect(store.periodStatus(US, DEC, "gl", "layer-base")).toBe("closed");
+    expect(store.periodLockHolder(US, DEC, "gl", "layer-base")).toBe(CONTROLLER);
+    expect(store.periodLockEpoch(US, DEC, "gl", "layer-base")).toBe(epoch);
+    // Allowed: no change at the same epoch, and a change at a higher one.
+    store.setPeriodStatus(US, DEC, "closed", "gl", "layer-base", CONTROLLER, epoch);
+    store.setPeriodStatus(US, DEC, "open", "gl", "layer-base", undefined, epoch + 1);
+    // A row's first status may carry any epoch: that is how stored rows are loaded.
+    store.setPeriodStatus(US, "cal:2027:3", "open", "gl", "layer-base", undefined, 0);
+    expect(store.periodLockEpoch(US, "cal:2027:3", "gl", "layer-base")).toBe(0);
+  });
+
   it("refuses a request for a period that isn't closed", async () => {
     const { cmd } = withCommands();
     const ask: SetupCommand = { type: "period.requestReopen", requestId: "r1", entityId: US, periodId: DEC, module: "gl", status: "open", reason: "x" };

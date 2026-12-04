@@ -73,7 +73,7 @@ begin
   update reopen_request set state = 'approved', decided_by = '00000000-0000-0000-0000-000000002602' where id = '00000000-0000-0000-0000-0000000026a2';
   update period_status set status = 'open', lock_holder = null, lock_epoch = 4 where entity_id = ent;
 
-  -- 3 again. The period is open now: the other request can't be approved, even at its own epoch.
+  -- 3 again. The period is open now, at epoch 4: the other request, made at 3, can't be approved.
   begin
     update reopen_request set state = 'approved', decided_by = '00000000-0000-0000-0000-000000002602' where id = '00000000-0000-0000-0000-0000000026a3';
     raise exception 'FAILED: a request was approved for a period that is no longer closed';
@@ -82,6 +82,50 @@ begin
   end;
   -- An update that changes neither status nor holder needs no new epoch.
   update period_status set updated_at = now() where entity_id = ent;
+end;
+$$;
+
+
+-- 5. Each condition of an approval on its own: rows that differ from a live
+--    request in one respect only.
+--    ar: an open period, with the request's holder and epoch.
+--    ap: a closed period held by one person at epoch 7.
+insert into period_status (org_id, entity_id, period_id, module, book_layer_id, status, lock_holder, lock_epoch)
+  values (:org, :ent, :per, 'ar', :lay, 'open', :who, 7),
+         (:org, :ent, :per, 'ap', :lay, 'closed', :who, 7);
+insert into reopen_request (id, org_id, entity_id, period_id, module, book_layer_id, status, reason, requested_by, lock_holder_id, lock_epoch, state)
+  values ('00000000-0000-0000-0000-0000000026b1', :org, :ent, :per, 'ar', :lay, 'open', 'not closed', :other, :who, 7, 'waiting'),
+         ('00000000-0000-0000-0000-0000000026b2', :org, :ent, :per, 'ap', :lay, 'open', 'names another holder', :who, :other, 7, 'waiting'),
+         ('00000000-0000-0000-0000-0000000026b3', :org, :ent, :per, 'ap', :lay, 'open', 'live', :other, :who, 7, 'waiting');
+
+do $$
+declare
+  who uuid := '00000000-0000-0000-0000-000000002602';
+  other uuid := '00000000-0000-0000-0000-000000002607';
+begin
+  -- The period isn't closed; holder and epoch match.
+  begin
+    update reopen_request set state = 'approved', decided_by = who where id = '00000000-0000-0000-0000-0000000026b1';
+    raise exception 'FAILED: a request was approved for an open period at its own epoch';
+  exception when others then
+    if sqlerrm not like 'REOPEN_REQUEST_STALE:%' then raise exception 'FAILED: %', sqlerrm; end if;
+  end;
+  -- The request names a holder who doesn't hold the lock; status and epoch match, and that person decides.
+  begin
+    update reopen_request set state = 'approved', decided_by = other where id = '00000000-0000-0000-0000-0000000026b2';
+    raise exception 'FAILED: a request naming someone who is not the holder was approved';
+  exception when others then
+    if sqlerrm not like 'REOPEN_REQUEST_STALE:%' then raise exception 'FAILED: %', sqlerrm; end if;
+  end;
+  -- A live request, approved by someone other than its holder.
+  begin
+    update reopen_request set state = 'approved', decided_by = other where id = '00000000-0000-0000-0000-0000000026b3';
+    raise exception 'FAILED: someone other than the lock holder approved a request';
+  exception when others then
+    if sqlerrm not like 'NOT_LOCK_HOLDER:%' then raise exception 'FAILED: %', sqlerrm; end if;
+  end;
+  -- The same request, approved by its holder: it was live all along.
+  update reopen_request set state = 'approved', decided_by = who where id = '00000000-0000-0000-0000-0000000026b3';
 end;
 $$;
 

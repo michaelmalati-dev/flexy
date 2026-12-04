@@ -91,16 +91,33 @@ export class InMemoryLedgerStore implements LedgerStore {
   addDimensionValue(v: DimensionValue): this { this.dimValues.set(v.id, v); return this; }
   addCalendar(c: FiscalCalendar): this { this.calendars.set(c.id, c); return this; }
   addPeriods(ps: readonly FiscalPeriod[]): this { for (const p of ps) this.periodsById.set(p.id, p); return this; }
-  /** Without a lock epoch, the epoch rises by one if the status or the holder changes. */
+  /**
+   * Without a lock epoch, the epoch rises by one if the status or the holder
+   * changes. A given epoch is checked as the database checks it (migration
+   * 0026): it never goes down, and it rises with any change of status or
+   * holder. A row's first status may carry any epoch, as when rows are loaded.
+   */
   setPeriodStatus(entityId: Id, periodId: Id, status: PeriodStatus, module = "gl", layerId?: Id, lockHolderId?: Id, lockEpoch?: number): this {
     const key = statusKey(entityId, periodId, module, layerId ?? this.baseLayerId());
     const before = this.lockEpochs.get(key) ?? 0;
     const changed = (this.statuses.get(key) ?? "not_yet_open") !== status || this.lockHolders.get(key) !== (lockHolderId || undefined);
+    const problem = this.lockEpochProblem(entityId, periodId, status, module, layerId ?? this.baseLayerId(), lockHolderId, lockEpoch);
+    if (problem) throw new Error(problem);
     this.lockEpochs.set(key, lockEpoch ?? (changed ? before + 1 : before));
     this.statuses.set(key, status);
     if (lockHolderId) this.lockHolders.set(key, lockHolderId);
     else this.lockHolders.delete(key);
     return this;
+  }
+  /** Why the database would refuse this status write for its lock epoch, in the database's words. */
+  private lockEpochProblem(entityId: Id, periodId: Id, status: PeriodStatus, module: string, layerId: Id, lockHolderId: Id | undefined, lockEpoch: number | undefined): string | undefined {
+    const key = statusKey(entityId, periodId, module, layerId);
+    if (lockEpoch === undefined || !this.statuses.has(key)) return undefined;
+    const before = this.lockEpochs.get(key) ?? 0;
+    if (lockEpoch < before) return "LOCK_EPOCH: a period's lock epoch never goes down";
+    const changed = this.statuses.get(key) !== status || this.lockHolders.get(key) !== (lockHolderId || undefined);
+    if (changed && lockEpoch <= before) return "LOCK_EPOCH: a change of a period's status or lock holder starts a new lock epoch";
+    return undefined;
   }
   addReopenRequest(r: ReopenRequest): this { this.reopenRequests.set(r.id, r); return this; }
   addParty(p: Party): this { this.partyMap.set(p.id, p); return this; }
@@ -334,7 +351,14 @@ export class InMemoryLedgerStore implements LedgerStore {
         staged.audit.push(deepFreeze(structuredClone(a)));
         staged.auditHeads.set(a.scopeEntityId ?? "", { sequenceNo: a.sequenceNo, hash: a.hash });
       },
-      applySetup(change: SetupChange) { staged.setup.push(structuredClone(change)); },
+      applySetup(change: SetupChange) {
+        if (change.kind === "periodStatus") {
+          // Refused here, before anything is kept, as the database refuses the row.
+          const problem = store.lockEpochProblem(change.entityId, change.periodId, change.status, change.module, change.layerId, change.lockHolderId, change.lockEpoch);
+          if (problem) throw new Error(problem);
+        }
+        staged.setup.push(structuredClone(change));
+      },
       documentState(id: Id) { return staged.docStates.get(id) ?? store.docStates.get(id); },
       setDocumentState(state: DocumentState) { staged.docStates.set(state.id, structuredClone(state)); },
       addTaxEntry(entry: TaxEntry) {
