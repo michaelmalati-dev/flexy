@@ -2,11 +2,16 @@
 // engine and the revaluation service share. Spec: "Revaluation" in the
 // engine design (SPEC_REVALUATION.md).
 //
-// A run reads every foreign-currency open item on a monetary control account
-// as of the period end (its positions), revalues each at the closing rate
-// against the entity's unrealized currency account, and undoes that on the
-// first day of the next period, so items keep their own rate and a later
-// settlement's realized difference is the payment rate against it.
+// The open-items job reads every foreign-currency open item on a monetary
+// control account as of the period end (its positions), revalues each at the
+// closing rate against the entity's unrealized currency account, and undoes
+// that on the first day of the next period, so items keep their own rate and
+// a later settlement's realized difference is the payment rate against it.
+//
+// The balances job reads every other monetary account's foreign-currency
+// balance (bank accounts, loans) and moves it to its closing-rate value, with
+// no reversal: receipts and payments at different rates leave a residue that
+// only this clears. Tax accounts are left out (see revaluationAccounts).
 //
 // The engine assigns each run the job's next number for the entity and
 // period. Each part is one posting under the natural key job, entity,
@@ -140,7 +145,7 @@ export function revaluationPartKey(job: RevaluationJob, entityId: Id, periodId: 
   return `${job}:${entityId}:${periodId}:run:${runNumber}:part:${part}`;
 }
 
-/** The accounts a job reads for an entity, in ID order: monetary control accounts open to it. */
+/** The accounts a job revalues for an entity, in ID order: the monetary ones in its domain. */
 export function revaluationAccounts(s: LedgerSetup, entityId: Id, job: RevaluationJob): Id[] {
   return jobAccounts(s, entityId, job).filter((a) => isMonetary(a)).map((a) => a.id).sort();
 }
@@ -150,10 +155,34 @@ export function unclassifiedAccounts(s: LedgerSetup, entityId: Id, job: Revaluat
   return jobAccounts(s, entityId, job).filter((a) => unclassified(a)).map((a) => a.id).sort();
 }
 
-/** Asset and liability accounts open to the entity, in the job's domain. */
-function jobAccounts(s: LedgerSetup, entityId: Id, _job: RevaluationJob): Account[] {
-  return s.allAccounts().filter((a) => a.controlSubledger !== undefined && !a.statistical && (a.type === "asset" || a.type === "liability")
-    && (!a.entityIds || a.entityIds.includes(entityId)));
+/**
+ * A job's domain: asset and liability accounts open to the entity. The
+ * open-items job reads control accounts; the balances job every other one
+ * but tax accounts. Tax is owed at the amount fixed on the tax date, in the
+ * authority's currency; the model has no authority currency yet, so every
+ * authority's is the entity's own, and a tax account isn't revalued.
+ */
+function jobAccounts(s: LedgerSetup, entityId: Id, job: RevaluationJob): Account[] {
+  const tax = job === "revaluation.balances" ? taxAccounts(s) : new Set<Id>();
+  return s.allAccounts().filter((a) => !a.statistical && (a.type === "asset" || a.type === "liability") && (!a.entityIds || a.entityIds.includes(entityId))
+    && (job === "revaluation.open_items" ? a.controlSubledger !== undefined : a.controlSubledger === undefined && !tax.has(a.id)));
+}
+
+/** The accounts tax codes post to: tax payable or recoverable, and tax not yet due. */
+export function taxAccounts(s: LedgerSetup): Set<Id> {
+  return new Set(s.allTaxCodes().flatMap((c) => c.components.flatMap((x) => [x.accountId, ...(x.notYetDueAccountId ? [x.notYetDueAccountId] : [])])));
+}
+
+/**
+ * The module a position's revaluation belongs to (CLS-1): its subledger's;
+ * banking for a cash or bank account, by any of the bank detail types
+ * (BANK_DETAIL_TYPES: checking, savings, credit card, petty cash and the
+ * like); or the general ledger.
+ */
+export function positionModule(s: LedgerSetup, p: Pick<RevaluationPosition, "accountId" | "itemId">): string {
+  const a = s.account(p.accountId);
+  if (p.itemId !== undefined) return revaluationModule(a?.controlSubledger);
+  return BANK_DETAIL_TYPES.includes(detailKind(a?.detailType) ?? "") ? "bank" : "gl";
 }
 
 /** The normal period of the same calendar that starts the day after `period` ends. */
@@ -176,12 +205,16 @@ export function closingRate(s: LedgerSetup, from: string, to: string, on: IsoDat
   return best;
 }
 
-/** The closing rate for each currency the positions hold, or an error naming the first one with none. */
+/**
+ * The closing rate for each currency the positions hold, or an error naming
+ * the first one with none. A position with nothing left in its currency
+ * needs none: its home-currency residue goes whatever the rate.
+ */
 export function closingRates(
-  s: LedgerSetup, entity: Pick<Entity, "functionalCurrency">, positions: readonly Pick<RevaluationPosition, "currency">[], on: IsoDate,
+  s: LedgerSetup, entity: Pick<Entity, "functionalCurrency">, positions: readonly Pick<RevaluationPosition, "currency" | "tx">[], on: IsoDate,
 ): { rates: Record<string, Rate> } | { error: LedgerError } {
   const rates: Record<string, Rate> = {};
-  for (const c of [...new Set(positions.map((p) => p.currency))].sort()) {
+  for (const c of [...new Set(positions.filter((p) => p.tx !== 0n).map((p) => p.currency))].sort()) {
     const r = closingRate(s, c, entity.functionalCurrency, on);
     if (!r) {
       return { error: { code: "RATE_MISSING", message: `No spot, daily or manual ${c}→${entity.functionalCurrency} rate on or before ${on} to revalue at`, field: "rates" } };
@@ -191,8 +224,9 @@ export function closingRates(
   return { rates };
 }
 
-/** What the closing rate makes of a position, less what it carries: the line a run posts for it. */
+/** What the closing rate makes of a position, less what it carries: the line a run posts for it. Nothing left in the currency is worth nothing. */
 export function revaluationAmount(s: LedgerSetup, entity: Pick<Entity, "functionalCurrency">, p: RevaluationPosition, rates: Readonly<Record<string, Rate>>): bigint | undefined {
+  if (p.tx === 0n) return -p.functional;
   const r = rates[p.currency];
   const scale = s.currency(p.currency)?.minorScale;
   const fScale = s.currency(entity.functionalCurrency)?.minorScale;
@@ -219,6 +253,59 @@ export interface LeftAlone {
   message: string;
 }
 
+/** The positions a run reads, by its job, and what it leaves alone. */
+export function revaluationPositions(
+  s: LedgerSetup, entity: Pick<Entity, "id" | "functionalCurrency">, asOf: IsoDate, read: RevaluationRead, job: RevaluationJob = "revaluation.open_items",
+): { positions: RevaluationPosition[]; errors: LedgerError[]; skipped: LeftAlone[] } {
+  return job === "revaluation.balances" ? balancePositions(s, entity, asOf, read) : itemPositions(s, entity, asOf, read);
+}
+
+/**
+ * The positions of the balances job: each account's balance in each foreign
+ * currency, per set of balancing values, as of the period end, in account
+ * and currency order. A balance with nothing left in the currency but some
+ * home-currency value is a position too: revaluing it clears the residue.
+ * A position carries its balancing values and any value its account
+ * requires, from the dimension sets still holding the currency; a balance
+ * whose sets don't agree on one is left alone and reported.
+ */
+function balancePositions(
+  s: LedgerSetup, entity: Pick<Entity, "id" | "functionalCurrency">, asOf: IsoDate, read: RevaluationRead,
+): { positions: RevaluationPosition[]; errors: LedgerError[]; skipped: LeftAlone[] } {
+  const balancing = s.dimensions().filter((d) => d.balancing && d.balancingFrom && asOf >= d.balancingFrom).sort((a, b) => cmp(a.id, b.id));
+  const groups = new Map<string, { accountId: Id; currency: string; lines: RevaluationRead["balances"][number][] }>();
+  for (const b of read.balances) {
+    if (b.currency === entity.functionalCurrency) continue;
+    const values = Object.fromEntries(balancing.flatMap((d) => (b.dimensions[d.id] !== undefined ? [[d.id, b.dimensions[d.id]!]] : [])));
+    const key = canonicalJson([b.accountId, b.currency, values]);
+    const g = groups.get(key) ?? { accountId: b.accountId, currency: b.currency, lines: [] };
+    g.lines.push(b);
+    groups.set(key, g);
+  }
+  const positions: RevaluationPosition[] = [];
+  const skipped: LeftAlone[] = [];
+  for (const [, g] of [...groups.entries()].sort(([a], [b]) => cmp(a, b))) {
+    const tx = g.lines.reduce((t, l) => t + l.tx, 0n);
+    const functional = g.lines.reduce((t, l) => t + l.functional, 0n);
+    if (tx === 0n && functional === 0n) continue;
+    const account = s.account(g.accountId);
+    const rules = account?.dimensionRules ?? {};
+    const dims = shared([...g.lines].sort((a, b) => cmp(canonicalJson(a.dimensions), canonicalJson(b.dimensions))));
+    const dimensions = Object.fromEntries(Object.entries(dims).filter(([d]) => rules[d] === "required" || balancing.some((b) => b.id === d)));
+    const lacking = balancing.find((d) => dimensions[d.id] === undefined)?.id
+      ?? Object.entries(rules).find(([d, r]) => r === "required" && dimensions[d] === undefined)?.[0];
+    if (lacking !== undefined) {
+      skipped.push({
+        accountId: g.accountId, currency: g.currency, tx, functional, reason: "dimensions",
+        message: `${account?.code ?? g.accountId} holds ${g.currency} on lines with no single ${s.dimension(lacking)?.code ?? lacking} value, so it can't be revalued; recode it to one value`,
+      });
+      continue;
+    }
+    positions.push({ accountId: g.accountId, dimensions, currency: g.currency, tx, functional, part: 0 });
+  }
+  return { positions, errors: [], skipped };
+}
+
 /**
  * The positions a run of the open-items job reads (LED-9): each foreign item
  * with something open as of the period end, in the order the items opened.
@@ -237,7 +324,7 @@ export interface LeftAlone {
  * value retired since the item opened can't stop a run. An item whose sets
  * don't agree on a needed value is left alone and reported, not revalued.
  */
-export function revaluationPositions(
+function itemPositions(
   s: LedgerSetup, entity: Pick<Entity, "id" | "functionalCurrency">, asOf: IsoDate, read: RevaluationRead,
 ): { positions: RevaluationPosition[]; errors: LedgerError[]; skipped: LeftAlone[] } {
   const balancing = s.dimensions().filter((d) => d.balancing && d.balancingFrom && asOf >= d.balancingFrom).sort((a, b) => cmp(a.id, b.id));
@@ -332,7 +419,7 @@ export function assignParts(
   const byModule = new Map<string, Map<string, number[]>>();
   out.forEach((p, i) => {
     if (revaluationAmount(s, entity, p, rates) === 0n) return;
-    const module = revaluationModule(s.account(p.accountId)?.controlSubledger);
+    const module = positionModule(s, p);
     if (!byModule.has(module)) { byModule.set(module, new Map()); modules.push(module); }
     const items = byModule.get(module)!;
     const key = p.itemId ?? `${p.accountId}|${p.currency}|${canonicalJson(p.dimensions)}`;
@@ -369,8 +456,9 @@ export function revaluationJournals(
   const entity = s.entity(run.entityId);
   const period = s.period(run.periodId);
   if (!entity || !period) return bad("The run's entity or period doesn't exist");
+  const undone = run.job === "revaluation.open_items";
   const next = nextPeriod(s, period);
-  if (!next) return { error: { code: "PERIOD_NOT_FOUND", message: `No period starts the day after ${period.end}, for the day-one journal` } };
+  if (undone && !next) return { error: { code: "PERIOD_NOT_FOUND", message: `No period starts the day after ${period.end}, for the day-one journal` } };
   const account = entity.unrealizedFxAccountId;
   if (!account) return { error: missingAccount() };
   const positions = run.positions.filter((p) => p.part === part);
@@ -390,13 +478,13 @@ export function revaluationJournals(
   const journals: DraftJournal[] = [{
     entityId: run.entityId, effectiveDate: period.end, type, description: `Revaluation run ${run.runNumber}, part ${part}`, lines,
   }];
-  if (run.job === "revaluation.open_items") {
+  if (undone && next) {
     journals.push({
       entityId: run.entityId, effectiveDate: next.start, type, description: `Revaluation run ${run.runNumber}, part ${part}, undone on the first day of the next period`,
       lines: lines.map((l) => ({ ...l, functionalAmount: -l.functionalAmount! })),
     });
   }
-  return { journals, module: revaluationModule(s.account(positions[0]!.accountId)?.controlSubledger) };
+  return { journals, module: positionModule(s, positions[0]!) };
 }
 
 export function missingAccount(): LedgerError {
@@ -477,10 +565,12 @@ export function checkRevaluation(
   const invalid = (message: string): LedgerError[] => [{ code: "REVALUATION_INVALID", message, field: "revaluation" }];
   const entity = tx.entity(event.entityId);
   if (!entity) return invalid("The run's entity doesn't exist");
+  const order = balancesOrder(tx, event);
+  if (order) return [order];
   if (canonicalJson(revaluationAccounts(tx, entity.id, event.job)) !== canonicalJson(scope.accountIds)) {
     return stale("The accounts it revalues changed while it ran");
   }
-  const now = revaluationPositions(tx, entity, scope.asOf, tx.revaluationRead());
+  const now = revaluationPositions(tx, entity, scope.asOf, tx.revaluationRead(), event.job);
   if (now.errors.length) return now.errors;
   const rates = closingRates(tx, entity, now.positions, scope.asOf);
   if ("error" in rates) return [rates.error];
@@ -529,6 +619,37 @@ export function checkRevaluation(
   return [];
 }
 
+/**
+ * Balances carry forward: a later period's run read this period's closing
+ * values, so a run here would leave it off, and a run on top of an earlier
+ * period's unfinished run would read values that are still to change. So
+ * balances runs go in period order: none while a later period has a run,
+ * and none starts while an earlier period's latest run has parts to post
+ * (LED-9; review of #104, S1). To change a period once a later one has run
+ * needs the later runs undone first, which nothing does yet.
+ */
+function balancesOrder(tx: CommitTx, event: RevaluationEvent): LedgerError | undefined {
+  if (event.job !== "revaluation.balances") return undefined;
+  const end = tx.period(event.periodId)?.end;
+  if (!end) return undefined;
+  const others = tx.revaluationRunsElsewhere();
+  const later = others.filter((r) => r.periodEnd > end).sort((a, b) => cmp(a.periodEnd, b.periodEnd));
+  if (later.length) {
+    return {
+      code: "REVALUATION_OUT_OF_ORDER", field: "periodId",
+      message: `A balances run for the period ending ${later.at(-1)!.periodEnd} carries this period's closing values forward; a run here would leave it off. Balances runs go in period order`,
+    };
+  }
+  const unfinished = others.filter((r) => r.periodEnd < end && r.postedParts < r.parts).sort((a, b) => cmp(a.periodEnd, b.periodEnd));
+  if (event.start && unfinished.length) {
+    return {
+      code: "REVALUATION_OUT_OF_ORDER", field: "periodId",
+      message: `The balances run for the period ending ${unfinished[0]!.periodEnd} hasn't posted all its parts; finish it (retry it with its key) or run that period again first`,
+    };
+  }
+  return undefined;
+}
+
 /** How a run splits into parts: each part one module, at most MAX_PART_POSITIONS positions, and only positions with something to post. */
 function partProblems(s: LedgerSetup, entity: Entity, start: RevaluationStart): string[] {
   if (!Number.isInteger(start.parts) || start.parts < 0) return ["A run has a whole number of parts"];
@@ -539,7 +660,7 @@ function partProblems(s: LedgerSetup, entity: Entity, start: RevaluationStart): 
     const zero = revaluationAmount(s, entity, p, start.rates) === 0n;
     if (zero !== (p.part === 0)) return ["A part posts exactly the positions the closing rate moves"];
     if (p.part === 0) continue;
-    modules.set(p.part, (modules.get(p.part) ?? new Set()).add(revaluationModule(s.account(p.accountId)?.controlSubledger)));
+    modules.set(p.part, (modules.get(p.part) ?? new Set()).add(positionModule(s, p)));
     counts.set(p.part, (counts.get(p.part) ?? 0) + 1);
   }
   for (let k = 1; k <= start.parts; k++) {

@@ -73,9 +73,20 @@ export class RevaluationService {
     return this.run("revaluation.open_items", req);
   }
 
+  /**
+   * Moves the foreign-currency balances of other monetary accounts (cash and
+   * bank, loans, accrued liabilities) to their closing-rate value, with no
+   * reversal. Cash and bank accounts revalue under banking, the rest under
+   * the general ledger. Tax accounts are left out. Balances carry forward,
+   * so the runs go in period order (REVALUATION_OUT_OF_ORDER).
+   */
+  revalueBalances(req: RevaluationRequest): Promise<RevaluationResult> {
+    return this.run("revaluation.balances", req);
+  }
+
   private async run(job: RevaluationJob, req: RevaluationRequest): Promise<RevaluationResult> {
     const s = await this.store.setup();
-    const pre = preflight(s, req);
+    const pre = preflight(s, req, job);
     if ("errors" in pre) return { status: "refused", errors: pre.errors };
     const intent = hashOf({ method: job, entityId: req.entityId, periodId: req.periodId });
 
@@ -120,7 +131,7 @@ export class RevaluationService {
       const s = await this.store.setup();
       const scope = { job, entityId: entity.id, periodId: period.id, asOf: period.end, accountIds: revaluationAccounts(s, entity.id, job), runId };
       const read = await this.store.loadRevaluationRead(scope);
-      const found = revaluationPositions(s, entity, period.end, read);
+      const found = revaluationPositions(s, entity, period.end, read, job);
       if (found.errors.length) return { errors: found.errors };
       const rates = closingRates(s, entity, found.positions, period.end);
       if ("error" in rates) return { errors: [rates.error] };
@@ -185,7 +196,7 @@ export class RevaluationService {
     if (!out) {
       const accountIds = revaluationAccounts(s, entity.id, run.job);
       const read = await this.store.loadRevaluationRead({ job: run.job, entityId: entity.id, periodId: period.id, asOf: period.end, accountIds, runId: run.id });
-      out = revaluationPositions(s, entity, period.end, read).skipped;
+      out = revaluationPositions(s, entity, period.end, read, run.job).skipped;
     }
     const code = (id: Id) => s.account(id)?.code ?? id;
     const layer = (id: Id) => s.layer(id)?.code ?? id;
@@ -206,7 +217,7 @@ export class RevaluationService {
 }
 
 /** The checks a run makes before reading anything: who runs it, the entity, the period and the next one, and the account. */
-function preflight(s: LedgerSetup, req: RevaluationRequest): { entity: Entity; period: FiscalPeriod } | { errors: LedgerError[] } {
+function preflight(s: LedgerSetup, req: RevaluationRequest, job: RevaluationJob): { entity: Entity; period: FiscalPeriod } | { errors: LedgerError[] } {
   const principal = s.principal(req.principalId);
   if (!principal) return { errors: [{ code: "PRINCIPAL_UNKNOWN", message: "Unknown principal" }] };
   if (!mayRevalue(principal)) {
@@ -219,12 +230,15 @@ function preflight(s: LedgerSetup, req: RevaluationRequest): { entity: Entity; p
   if (period.kind !== "normal") {
     return { errors: [{ code: "REVALUATION_INVALID", message: "Revaluation runs for a normal period; an adjustment period shares its year end, whose run already revalues it", field: "periodId" }] };
   }
+  // Open items are undone on the next period's first day; balances stay.
   const next = nextPeriod(s, period);
-  if (!next) return { errors: [{ code: "PERIOD_NOT_FOUND", message: `No period starts the day after ${period.end}, where the day-one journal posts`, field: "periodId" }] };
+  if (!next && job === "revaluation.open_items") {
+    return { errors: [{ code: "PERIOD_NOT_FOUND", message: `No period starts the day after ${period.end}, where the day-one journal posts`, field: "periodId" }] };
+  }
   if (!entity.unrealizedFxAccountId) return { errors: [missingAccount()] };
   const account = s.account(entity.unrealizedFxAccountId);
   const problem = account
-    ? engineAccountProblem(s, entity, account, period.end) ?? engineAccountProblem(s, entity, account, next.start)
+    ? engineAccountProblem(s, entity, account, period.end) ?? (next && job === "revaluation.open_items" ? engineAccountProblem(s, entity, account, next.start) : undefined)
     : "doesn't exist";
   if (problem) {
     return { errors: [{ code: "REVALUATION_ACCOUNT_INVALID", message: `The entity's unrealized currency gain and loss account ${problem}; set another on the entity`, field: "unrealizedFxAccountId" }] };

@@ -203,6 +203,7 @@ export class InMemoryLedgerStore implements LedgerStore {
   }
   ratesBetween(from: string, to: string): readonly Rate[] { return this.rates.filter((r) => r.from === from && r.to === to); }
   taxCodeExists(code: string): boolean { return this.taxCodes.has(code); }
+  allTaxCodes(): readonly TaxCode[] { return [...this.taxCodes.values()]; }
   taxCode(code: string): TaxCode | undefined { return this.taxCodes.get(code); }
   allTaxEntries(): readonly TaxEntry[] { return this.taxEntryList; }
   allTaxReturns(): readonly TaxReturn[] { return [...this.taxReturns.values()]; }
@@ -318,11 +319,28 @@ export class InMemoryLedgerStore implements LedgerStore {
   /**
    * What a revaluation run reads as committed (RevaluationRead), as the
    * Postgres store reads it: items with lines on or before the date, their
-   * settlements by then, and only those with something left open.
+   * settlements by then, and only those with something left open; or each
+   * account's foreign-currency lines by then.
    */
   private revaluationReadNow(scope: RevaluationScope): RevaluationRead {
     const currency = this.entity(scope.entityId)?.functionalCurrency;
     const accounts = new Set(scope.accountIds);
+    if (scope.job === "revaluation.balances") {
+      const own = new Set(this.runsOf(scope).map((r) => r.id));
+      const sums = new Map<string, RevaluationRead["balances"][number]>();
+      for (const j of this.allJournals()) {
+        // The base layer only, as for open items.
+        if (j.entityId !== scope.entityId || j.effectiveDate > scope.asOf || j.layerId !== this.baseLayerId()) continue;
+        if (j.source.type === scope.job && j.source.id !== undefined && own.has(j.source.id)) continue;
+        for (const l of j.lines) {
+          if (!accounts.has(l.accountId) || l.txCurrency === currency) continue;
+          const key = `${l.accountId}|${l.txCurrency}|${l.dimensionSetId}`;
+          const b = sums.get(key) ?? { accountId: l.accountId, currency: l.txCurrency, dimensions: l.dimensions, tx: 0n, functional: 0n, moves: false };
+          sums.set(key, { ...b, tx: b.tx + l.txAmount, functional: b.functional + l.functionalAmount, moves: b.moves || l.txAmount !== 0n });
+        }
+      }
+      return { readThrough: this.chainHead(scope.entityId).sequenceNo, items: [], lines: [], settlements: [], balances: [...sums.values()].filter((b) => b.tx !== 0n || b.functional !== 0n) };
+    }
     const candidates = new Map(this.allOpenItems()
       .filter((i) => i.entityId === scope.entityId && accounts.has(i.controlAccountId) && i.currency !== currency).map((i) => [i.id, i]));
     // The job's own runs for the period, and their reversals, which carry the same source.
@@ -360,6 +378,7 @@ export class InMemoryLedgerStore implements LedgerStore {
       items: [...candidates.values()].filter((i) => kept(i.id)),
       lines: [...sums.values()].filter((x) => kept(x.itemId)),
       settlements: [...settled.values()].filter((x) => kept(x.itemId)),
+      balances: [],
     };
   }
   allOpenItems(): readonly OpenItem[] { return [...this.openItemMap.values()].map((i) => this.withDueDate(i)); }
@@ -604,6 +623,19 @@ export class InMemoryLedgerStore implements LedgerStore {
           .map((j) => ({ journalId: j.id, runId: j.source.id! }));
       },
       revaluationRead() { return store.revaluationReadNow(revaluationScope()); },
+      revaluationRunsElsewhere() {
+        const scope = revaluationScope();
+        if (scope.job !== "revaluation.balances") return [];
+        const latest = new Map<Id, RevaluationRun>();
+        for (const r of store.runs) {
+          if (r.job !== scope.job || r.entityId !== scope.entityId || r.periodId === scope.periodId) continue;
+          if ((latest.get(r.periodId)?.runNumber ?? 0) < r.runNumber) latest.set(r.periodId, r);
+        }
+        return [...latest.values()].map((r) => ({
+          periodId: r.periodId, periodEnd: store.period(r.periodId)?.end ?? "", runNumber: r.runNumber, parts: r.parts,
+          postedParts: new Set(store.allJournals().filter((j) => j.type === "revaluation" && j.source.type === r.job && j.source.id === r.id).map((j) => j.postingId)).size,
+        }));
+      },
       addRevaluationRun(run: RevaluationRun) {
         // The table's unique keys, whatever the plan lists.
         const all = [...store.runs, ...staged.runs];

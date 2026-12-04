@@ -304,6 +304,19 @@ export class PgLedgerStore implements LedgerStore {
             and not exists (select 1 from journal x where x.org_id = $1 and x.reverses_journal_id = j.id)`,
         [this.orgId, rv.job, rv.entityId, rv.periodId])).rows.map((r) => ({ journalId: str(r.id), runId: str(r.source_id) })) : [];
       const read = rv ? await loadRevaluationRead(client, this.orgId, rv) : undefined;
+      // A balances run's other periods: the latest run of each, and how many of its parts have posted.
+      const elsewhere = rv?.job === "revaluation.balances" ? (await client.query(
+        `select r.period_id, p.end_date::text as end_date, r.run_number, r.parts,
+                (select count(distinct j.posting_id) from journal j
+                  where j.org_id = r.org_id and j.entity_id = r.entity_id and j.journal_type = 'revaluation'
+                    and j.source_type = r.job and j.source_id = r.id::text) as posted
+           from revaluation_run r join fiscal_period p on p.id = r.period_id and p.org_id = r.org_id
+          where r.org_id = $1 and r.job = $2 and r.entity_id = $3 and r.period_id <> $4
+            and r.run_number = (select max(x.run_number) from revaluation_run x
+                                 where x.org_id = r.org_id and x.job = r.job and x.entity_id = r.entity_id and x.period_id = r.period_id)`,
+        [this.orgId, rv.job, rv.entityId, rv.periodId])).rows.map((r) => ({
+        periodId: str(r.period_id), periodEnd: str(r.end_date), runNumber: Number(r.run_number), parts: Number(r.parts), postedParts: Number(r.posted),
+      })) : [];
       const addedRuns: RevaluationRun[] = [];
       const scoped = (): RevaluationScope => {
         if (!rv) throw new Error("The commit plan has no revaluation scope");
@@ -473,6 +486,7 @@ export class PgLedgerStore implements LedgerStore {
         revaluationRun: (id: Id) => addedRuns.find((r) => r.id === id) ?? (id === scoped().runId ? runs.find((r) => r.id === id) : undefined),
         standingRevaluationJournals: () => { scoped(); return standing; },
         revaluationRead: () => { scoped(); return read!; },
+        revaluationRunsElsewhere: () => { scoped(); return elsewhere; },
         addRevaluationRun: (run: RevaluationRun) => {
           if ([...runs, ...addedRuns].some((r) => r.id === run.id || r.runNumber === run.runNumber)) throw new Error("Unique violation: revaluation run");
           addedRuns.push(run);
@@ -1338,7 +1352,32 @@ async function insertRevaluationRun(c: SqlClient, orgId: Id, run: RevaluationRun
 export async function loadRevaluationRead(c: SqlClient, orgId: Id, scope: RevaluationScope): Promise<RevaluationRead> {
   const { rows: head } = await c.query("select last_sequence_no from entity_chain where org_id = $1 and entity_id = $2", [orgId, scope.entityId]);
   const readThrough = head[0] ? Number(head[0].last_sequence_no) : 0;
-  if (!scope.accountIds.length) return { readThrough, items: [], lines: [], settlements: [] };
+  if (!scope.accountIds.length) return { readThrough, items: [], lines: [], settlements: [], balances: [] };
+  if (scope.job === "revaluation.balances") {
+    // Each account's lines in a currency other than the entity's, per currency and dimension set.
+    const { rows } = await c.query(
+      `select l.account_id, l.tx_currency, l.dimension_set_id, sum(l.tx_amount)::text as tx, sum(l.functional_amount)::text as fn,
+              bool_or(l.tx_amount <> 0) as moves
+         from journal_line l
+         join journal j on j.id = l.journal_id and j.org_id = l.org_id
+         join entity e on e.id = l.entity_id and e.org_id = l.org_id
+         join book_layer b on b.id = l.book_layer_id and b.org_id = l.org_id and b.kind = 'base'
+        where l.org_id = $1 and l.entity_id = $2 and l.account_id = any($3::uuid[]) and l.effective_date <= $4
+          and l.tx_currency <> e.functional_currency
+          and not (j.source_type = $5 and j.source_id in (
+            select r.id::text from revaluation_run r where r.org_id = $1 and r.job = $5 and r.entity_id = $2 and r.period_id = $6))
+        group by l.account_id, l.tx_currency, l.dimension_set_id
+       having sum(l.tx_amount) <> 0 or sum(l.functional_amount) <> 0`,
+      [orgId, scope.entityId, [...scope.accountIds], scope.asOf, scope.job, scope.periodId]);
+    const sets = await loadDimensionSets(c, orgId, rows.map((r) => str(r.dimension_set_id)));
+    return {
+      readThrough, items: [], lines: [], settlements: [],
+      balances: rows.map((r) => ({
+        accountId: str(r.account_id), currency: str(r.tx_currency).trim(), dimensions: sets.get(str(r.dimension_set_id)) ?? {},
+        tx: big(r.tx), functional: big(r.fn), moves: r.moves === true,
+      })),
+    };
+  }
   const { rows } = await c.query(
     `with own as (
        select r.id::text as id from revaluation_run r where r.org_id = $1 and r.job = $5 and r.entity_id = $2 and r.period_id = $6),
@@ -1376,6 +1415,7 @@ export async function loadRevaluationRead(c: SqlClient, orgId: Id, scope: Revalu
       itemId: str(r.item_id), dimensions: sets.get(str(r.dimension_set_id)) ?? {}, tx: big(r.tx), functional: big(r.fn), moves: r.moves === true,
     })),
     settlements: rows.filter((r) => r.kind === "settled").map((r) => ({ itemId: str(r.item_id), tx: big(r.tx), functional: big(r.fn) })),
+    balances: [],
   };
 }
 
