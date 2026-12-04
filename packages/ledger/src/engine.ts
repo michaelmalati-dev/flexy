@@ -303,6 +303,7 @@ export class PostingEngine {
         }));
         recheck.push(...checkSettlements(tx, snapshot, settlements, opened));
         recheck.push(...checkSettlementValues(tx, snapshot, settlements, opened));
+        recheck.push(...checkItemsPastZero(tx, snapshot, settlements, opened));
         recheck.push(...checkTaxEntries(snapshot, request.taxEntries ?? []));
         const tr = request.taxReturn;
         if (tr?.action === "file") {
@@ -837,6 +838,55 @@ function checkSettlements(
     if (b.tx === 0n && b.functional !== 0n) {
       errors.push({ code: "SETTLEMENT_UNBALANCED", message: `Item ${id} would be settled with ${b.functional} of home-currency value left; post the currency difference`, field: "settlements" });
     }
+  }
+  return errors;
+}
+
+/**
+ * Under the locks: no posting takes an open item past zero in its own
+ * currency (CLS-11, DOC-3, BNK-8). An item's side is the sign of its opening
+ * line; after this commit's lines and settlements it may reach zero but not
+ * the other side. Two clears, payouts or chargebacks of one item, or an
+ * unapprove racing a payment, each passed their own pre-checks; this refuses
+ * whichever commits second, and the same holds for deposits and advances
+ * (two applications of one deposit). Home-currency value alone (a currency
+ * difference) never moves an item's side.
+ *
+ * The side comes from the item's first line with a transaction amount, not
+ * from its kind: an item opened by a zero line has no side until a line with
+ * an amount names it, and that line sets it.
+ */
+function checkItemsPastZero(
+  tx: CommitTx, snapshot: Snapshot, settlements: readonly SettlementDraft[], opened: ReadonlyMap<Id, OpenItem>,
+): LedgerError[] {
+  const after = new Map<Id, bigint>();
+  const opening = new Map<Id, bigint>();
+  const start = (id: Id) => {
+    if (after.has(id)) return;
+    after.set(id, opened.has(id) ? 0n : tx.itemBalance(id).tx);
+    const o = opened.has(id) ? 0n : tx.itemOpening(id);
+    if (o !== 0n) opening.set(id, o);
+  };
+  for (const j of snapshot.journals) for (const l of j.lines) {
+    if (!l.subledgerRecordId) continue;
+    start(l.subledgerRecordId);
+    after.set(l.subledgerRecordId, after.get(l.subledgerRecordId)! + l.txAmount);
+    if (!opening.has(l.subledgerRecordId) && l.txAmount !== 0n) opening.set(l.subledgerRecordId, l.txAmount);
+  }
+  for (const st of settlements) {
+    start(st.debitItemId);
+    start(st.creditItemId);
+    after.set(st.debitItemId, after.get(st.debitItemId)! - st.amount);
+    after.set(st.creditItemId, after.get(st.creditItemId)! + st.amount);
+  }
+  const errors: LedgerError[] = [];
+  for (const [id, balance] of after) {
+    const side = opening.get(id);
+    if (side === undefined || balance === 0n || (balance > 0n) === (side > 0n)) continue;
+    errors.push({
+      code: "OPEN_ITEM_PAST_ZERO", field: "subledgerRecordId",
+      message: `This would take item ${id} past zero (to ${balance}); it may already have been cleared, paid or reversed. Reload and try again`,
+    });
   }
   return errors;
 }
