@@ -5,10 +5,10 @@
 
 import { describe, expect, it } from "vitest";
 import {
-  CommandEngine, EMPLOYEE_CLAIMS_SUBLEDGER, approverProblems, standingMileageRates, verifyAuditChains,
+  CommandEngine, EMPLOYEE_CLAIMS_SUBLEDGER, RevaluationService, approverProblems, standingMileageRates, verifyAuditChains,
   type CommandResult, type MileageUnit, type PartyRole, type PostingRequest, type PostingResult, type Proposal, type SetupCommand,
 } from "../src";
-import { A, BOT, CLERK, CONTROLLER, MICHAEL, UK, US, setup } from "./fixtures";
+import { A, BOT, CLERK, CONTROLLER, DEC, MICHAEL, UK, US, journal, line, post, setup } from "./fixtures";
 
 const CLAIMS = "acct-2150";
 const ANN = "party-ann", BOB = "party-bob";
@@ -335,6 +335,31 @@ describe("nobody posts or approves an entry on their own records (CTL-4, DOC-15)
       { accountId: A.cash, amount: -1000n },
     ] }] } } as unknown as Proposal;
     expect(approverProblems(store, paying, CONTROLLER).map((e) => e.code)).toEqual(["SELF_APPROVAL"]);
+  });
+
+  it("lets the employee run revaluation over their own foreign-currency claim, and still refuses them paying it (S5, with #103)", async () => {
+    const { store, engine } = await claimWorld();
+    // Ann signs in as the controller, who also closes periods. Her claim is EUR 1,000.00 in the UK entity, at 0.8350.
+    const UNREALIZED = "acct-7910";
+    store.addPrincipal({ id: CONTROLLER, kind: "person", name: "Controller", roles: ["approve_journals", "close_periods"] });
+    store.addAccount({ id: UNREALIZED, code: "7910", name: "Unrealized currency gains and losses", type: "expense", statistical: false, activeFrom: "1900-01-01", dimensionRules: {}, version: 1 });
+    store.addEntity({ ...store.entity(UK)!, unrealizedFxAccountId: UNREALIZED });
+    store.setPeriodStatus(UK, "cal:2027:1", "open");
+    store.addRate({ from: "EUR", to: "GBP", date: "2026-12-31", type: "daily", rate: "0.8420", source: "test" });
+    const eur = (rate: string) => ({ currency: "EUR", rate, partyId: ANN, subledgerRecordId: "item-eur" });
+    expect((await engine.submit(post("eur", [journal([line(CLAIMS, -100000n, eur("0.8350")), line(A.supplies, 100000n, { currency: "EUR", rate: "0.8350" })], { entityId: UK })], {
+      source: { type: "import" }, module: "payables",
+      openItems: [{ id: "item-eur", entityId: UK, partyId: ANN, controlAccountId: CLAIMS, subledger: EMPLOYEE_CLAIMS_SUBLEDGER, currency: "EUR", openedOn: "2026-12-03" }],
+    }))).status).toBe("posted");
+    // December's revaluation, run by Ann's own login, posts: its line on her claim moves no euros, only 7.00 of home currency.
+    const run = await new RevaluationService(store, engine).revalueOpenItems({ key: "dec", principalId: CONTROLLER, entityId: UK, periodId: DEC });
+    if (run.status !== "posted") throw new Error(JSON.stringify(run));
+    const revalued = store.journal(run.journalIds[0]!)!.lines.find((l) => l.subledgerRecordId === "item-eur")!;
+    expect([revalued.txAmount, revalued.functionalAmount, revalued.partyId]).toEqual([0n, -700n, ANN]);
+    // Paying her claim is still someone else's to do.
+    expect(codes(await engine.submit(post("pay-eur", [journal([line(CLAIMS, 100000n, eur("0.8420")), line(A.eurBank, -100000n, { currency: "EUR", rate: "0.8420" })], { entityId: UK, effectiveDate: "2026-12-31" })], {
+      principalId: CONTROLLER, source: { type: "payment" }, module: "payables",
+    })))).toEqual(["SELF_APPROVAL"]);
   });
 
   /** A sale of 10.00 to a party as a customer, on receivables. */
