@@ -49,6 +49,16 @@ export type RecipientDocumentType = (typeof RECIPIENT_DOCUMENT_TYPES)[number];
 /** Contact IDs per document type, in the order they are addressed. */
 export type DefaultRecipients = Readonly<Partial<Record<RecipientDocumentType, readonly Id[]>>>;
 
+/**
+ * Contact and address IDs are UUIDs, kept in lower case, in the memory store
+ * as in Postgres. Two IDs that differ only in letter case are the same ID.
+ */
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+export function rowId(x: unknown): Id | undefined {
+  const id = typeof x === "string" ? x.toLowerCase() : "";
+  return UUID.test(id) ? id : undefined;
+}
+
 export type PartyDetailErrorCode =
   | "CONTACT_INVALID" | "EMAIL_INVALID" | "PHONE_INVALID" | "ADDRESS_INVALID" | "COUNTRY_UNKNOWN"
   | "RECIPIENT_UNKNOWN" | "RECIPIENT_NO_EMAIL" | "RECIPIENT_INVALID";
@@ -94,10 +104,11 @@ const MAX_TEXT = 200;
 const MAX_ROWS = 200;
 
 const isRecord = (x: unknown): x is Record<string, unknown> => typeof x === "object" && x !== null && !Array.isArray(x);
-/** A trimmed string, undefined when absent or blank, or null when it isn't text or is too long. */
+/** A trimmed string, undefined when absent or blank, or null when it isn't text, is too long or holds control characters. */
 function text(x: unknown): string | undefined | null {
   if (x === undefined || x === null) return undefined;
-  if (typeof x !== "string" || x.length > MAX_TEXT) return null;
+  // eslint-disable-next-line no-control-regex
+  if (typeof x !== "string" || x.length > MAX_TEXT || /[\u0000-\u001f\u007f]/.test(x)) return null;
   return x.trim() || undefined;
 }
 
@@ -117,8 +128,10 @@ function postal(input: unknown, field: string, fail: Fail): PostalAddress | unde
   if (!isRecord(input)) { fail("ADDRESS_INVALID", "An address has street lines and a country", field); return undefined; }
   const rawLines: unknown[] = Array.isArray(input.lines) ? input.lines : [];
   const lines = rawLines.map((l) => text(l));
-  if (!Array.isArray(input.lines) || lines.length < 1 || lines.length > 4 || lines.some((l) => !l)) {
+  if (!Array.isArray(input.lines) || lines.length < 1 || lines.length > 4 || lines.some((l) => l === undefined)) {
     fail("ADDRESS_INVALID", "An address has one to four street lines, none of them blank", `${field}.lines`);
+  } else if (lines.some((l) => l === null)) {
+    fail("ADDRESS_INVALID", `A street line is plain text on one line, up to ${MAX_TEXT} characters`, `${field}.lines`);
   }
   const out: { -readonly [K in keyof PostalAddress]: PostalAddress[K] } = { lines: lines.map((l) => l ?? ""), country: "" };
   for (const k of ["city", "region", "postalCode"] as const) {
@@ -144,18 +157,21 @@ export function checkPartyDetails(
   const fail: Fail = (code, message, field) => errors.push({ code, message, field });
 
   const contacts: PartyContact[] = [];
-  const rawContacts = input.contacts ?? [];
-  if (!Array.isArray(rawContacts) || rawContacts.length > MAX_ROWS) fail("CONTACT_INVALID", `Contacts are a list of up to ${MAX_ROWS} people`, "contacts");
+  // Left out means none; null is refused, so a list is never cleared by accident.
+  const rawContacts = input.contacts === undefined ? [] : input.contacts;
+  const contactsListed = Array.isArray(rawContacts) && rawContacts.length <= MAX_ROWS;
+  if (!contactsListed) fail("CONTACT_INVALID", `Contacts are a list of up to ${MAX_ROWS} people`, "contacts");
   else {
     const ids = new Set<string>();
     rawContacts.forEach((raw: unknown, i) => {
       const at = `contacts[${i}]`;
       if (!isRecord(raw)) { fail("CONTACT_INVALID", "A contact has an ID, a name and roles", at); return; }
-      const id = typeof raw.id === "string" ? raw.id : "";
-      if (!id || ids.has(id)) fail("CONTACT_INVALID", "Each contact needs its own ID", `${at}.id`);
-      ids.add(id);
+      const id = rowId(raw.id);
+      if (!id) fail("CONTACT_INVALID", "A contact's ID is a UUID", `${at}.id`);
+      else if (ids.has(id)) fail("CONTACT_INVALID", "Each contact needs its own ID", `${at}.id`);
+      if (id) ids.add(id);
       const name = text(raw.name);
-      if (!name) fail("CONTACT_INVALID", "A contact needs a name", `${at}.name`);
+      if (!name) fail("CONTACT_INVALID", `A contact needs a name: plain text, up to ${MAX_TEXT} characters`, `${at}.name`);
       const email = text(raw.email);
       if (email === null || (email !== undefined && !isEmail(email))) fail("EMAIL_INVALID", "That doesn't look like an email address", `${at}.email`);
       const phone = text(raw.phone);
@@ -164,12 +180,12 @@ export function checkPartyDetails(
       if (!Array.isArray(raw.roles) || roles.some((r) => !CONTACT_ROLES.includes(r as ContactRole))) {
         fail("CONTACT_INVALID", `A contact's roles are any of: ${CONTACT_ROLES.join(", ")}`, `${at}.roles`);
       } else if (new Set(roles).size !== roles.length) fail("CONTACT_INVALID", "A role is listed twice", `${at}.roles`);
-      contacts.push({ id, name: name ?? "", email: email ?? undefined, phone: phone ?? undefined, roles: roles as ContactRole[] });
+      contacts.push({ id: id ?? "", name: name ?? "", email: email ?? undefined, phone: phone ?? undefined, roles: roles as ContactRole[] });
     });
   }
 
   const addresses: PartyAddress[] = [];
-  const rawAddresses = input.addresses ?? [];
+  const rawAddresses = input.addresses === undefined ? [] : input.addresses;
   if (!Array.isArray(rawAddresses) || rawAddresses.length > MAX_ROWS) fail("ADDRESS_INVALID", `Addresses are a list of up to ${MAX_ROWS}`, "addresses");
   else {
     const ids = new Set<string>();
@@ -178,9 +194,10 @@ export function checkPartyDetails(
       const at = `addresses[${i}]`;
       const p = postal(raw, at, fail);
       if (!p || !isRecord(raw)) return;
-      const id = typeof raw.id === "string" ? raw.id : "";
-      if (!id || ids.has(id)) fail("ADDRESS_INVALID", "Each address needs its own ID", `${at}.id`);
-      ids.add(id);
+      const id = rowId(raw.id);
+      if (!id) fail("ADDRESS_INVALID", "An address's ID is a UUID", `${at}.id`);
+      else if (ids.has(id)) fail("ADDRESS_INVALID", "Each address needs its own ID", `${at}.id`);
+      if (id) ids.add(id);
       const kind = raw.kind === "billing" || raw.kind === "shipping" ? raw.kind : undefined;
       if (!kind) fail("ADDRESS_INVALID", "An address is a billing or a shipping address", `${at}.kind`);
       const label = text(raw.label);
@@ -188,14 +205,14 @@ export function checkPartyDetails(
       if (raw.isDefault !== undefined && typeof raw.isDefault !== "boolean") fail("ADDRESS_INVALID", "The default mark is true or false", `${at}.isDefault`);
       if (kind === "billing" && ++billing > 1) fail("ADDRESS_INVALID", "A party has one billing address", `${at}.kind`);
       if (kind === "shipping" && raw.isDefault === true && ++defaults > 1) fail("ADDRESS_INVALID", "Only one shipping address is the default", `${at}.isDefault`);
-      addresses.push({ id, kind: kind ?? "shipping", label: label ?? undefined, ...p, isDefault: kind === "billing" ? true : raw.isDefault === true });
+      addresses.push({ id: id ?? "", kind: kind ?? "shipping", label: label ?? undefined, ...p, isDefault: kind === "billing" ? true : raw.isDefault === true });
     });
     const firstShipping = addresses.find((a) => a.kind === "shipping");
     if (defaults === 0 && firstShipping) firstShipping.isDefault = true;
   }
 
   const defaultRecipients: Partial<Record<RecipientDocumentType, readonly Id[]>> = {};
-  const rawRecipients = input.defaultRecipients ?? {};
+  const rawRecipients = input.defaultRecipients === undefined ? {} : input.defaultRecipients;
   if (!isRecord(rawRecipients)) fail("RECIPIENT_INVALID", "Default recipients are contacts listed by document type", "defaultRecipients");
   else {
     for (const [type, list] of Object.entries(rawRecipients)) {
@@ -207,14 +224,17 @@ export function checkPartyDetails(
       if (list === undefined) continue;
       const idsIn: unknown[] = Array.isArray(list) ? list : [];
       if (!Array.isArray(list) || idsIn.some((x) => typeof x !== "string")) { fail("RECIPIENT_INVALID", "Recipients are a list of contact IDs", at); continue; }
-      if (new Set(idsIn).size !== idsIn.length) fail("RECIPIENT_INVALID", "A recipient is listed twice", at);
-      for (const id of idsIn as string[]) {
+      const wanted = (idsIn as string[]).map((x) => x.toLowerCase());
+      if (new Set(wanted).size !== wanted.length) fail("RECIPIENT_INVALID", "A recipient is listed twice", at);
+      for (const id of wanted) {
         const contact = contacts.find((c) => c.id === id);
+        // With no readable contact list, the list's own error says enough.
+        if (!contactsListed) continue;
         if (!contact) fail("RECIPIENT_UNKNOWN", "A default recipient must be one of this party's contacts", at);
         else if (!contact.email) fail("RECIPIENT_NO_EMAIL", `${contact.name} has no email address to send to`, at);
       }
       // A type with nobody listed is the same as a type left out.
-      if (idsIn.length) defaultRecipients[type as RecipientDocumentType] = idsIn as string[];
+      if (wanted.length) defaultRecipients[type as RecipientDocumentType] = wanted;
     }
   }
   return { details: { contacts, addresses, defaultRecipients }, errors };

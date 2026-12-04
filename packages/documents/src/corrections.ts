@@ -60,7 +60,7 @@ export async function prepareCorrection(
   const s = await store.setup();
   const old = (await store.loadVersion(record.id, record.currentVersion))!;
   // The issued version's addresses stay unless the correction names new ones (DOC-25).
-  const built = build(s, req, old);
+  const built = build(s, req, { version: old, issued: true });
   if (built.errors.length) return { result: { status: "refused", errors: built.errors } };
   const next: DocumentVersion = {
     documentId: record.id, version: record.currentVersion + 1, header: built.header, lines: built.lines,

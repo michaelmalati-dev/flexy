@@ -47,12 +47,15 @@ export interface DocumentHeader {
    * The addresses the document carries, as copies (DOC-25): a later change to
    * the party never changes a saved version. On a sales document, bill-to and
    * ship-to are the customer's. On a purchase document they are ours, and the
-   * supplier's own address is supplierAddress. The ship-to will drive
-   * destination sales-tax sourcing once tax jurisdictions exist.
+   * supplier's own address is supplierAddress. Null means deliberately none;
+   * absent means never set. The ship-to will drive destination sales-tax
+   * sourcing once tax jurisdictions exist.
    */
-  billTo?: PostalAddress | undefined;
-  shipTo?: PostalAddress | undefined;
-  supplierAddress?: PostalAddress | undefined;
+  billTo?: PostalAddress | null | undefined;
+  shipTo?: PostalAddress | null | undefined;
+  supplierAddress?: PostalAddress | null | undefined;
+  /** The customer's shipping address the ship-to was copied from, when one was chosen. The copy is what counts. */
+  shipToAddressId?: Id | undefined;
   /** Where each filled header field came from, as lines record theirs. Only addresses so far. */
   sources?: Readonly<Record<string, FieldSource>> | undefined;
 }
@@ -127,7 +130,7 @@ export interface SaveDraftRequest {
   kind: DocumentKind;
   direction: Direction;
   principalId: Id;
-  header: Omit<DocumentHeader, "currency" | "taxMode" | "billTo" | "shipTo" | "supplierAddress" | "sources">
+  header: Omit<DocumentHeader, "currency" | "taxMode" | "billTo" | "shipTo" | "supplierAddress" | "shipToAddressId" | "sources">
     & { currency?: string | undefined; taxMode?: DocumentHeader["taxMode"] | undefined } & AddressInputs;
   lines: readonly DraftLineInput[];
 }

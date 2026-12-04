@@ -72,7 +72,7 @@ if (!DATABASE_URL) {
       const o = await newOrg(db.pool);
       const x = await customer(o);
       const moved = { ...x.dock, lines: ["1 New Port Rd"], isDefault: true };
-      const command: SetupCommand = { type: "party.update", partyId: x.acme, changes: { contacts: [x.jo], addresses: [x.hq, moved], defaultRecipients: { invoice: [x.jo.id] } } };
+      const command: SetupCommand = { type: "party.update", partyId: x.acme, expectedVersion: 1, changes: { contacts: [x.jo], addresses: [x.hq, moved], defaultRecipients: { invoice: [x.jo.id] } } };
       const a = await o.commands.execute({ key: "move", principalId: o.ids.michael!, command });
       const b = await o.commands.execute({ key: "move", principalId: o.ids.michael!, command });
       expect(a).toMatchObject({ status: "done", replay: false });
@@ -91,7 +91,7 @@ if (!DATABASE_URL) {
     it("a refused change writes nothing", async () => {
       const o = await newOrg(db.pool);
       const x = await customer(o);
-      const r = await o.commands.execute({ key: "bad", principalId: o.ids.michael!, command: { type: "party.update", partyId: x.acme, changes: {
+      const r = await o.commands.execute({ key: "bad", principalId: o.ids.michael!, command: { type: "party.update", partyId: x.acme, expectedVersion: 1, changes: {
         contacts: [{ ...x.jo, email: "nope" }], addresses: [{ ...x.hq, country: "ZZ" }], defaultRecipients: { invoice: [randomUUID()] } } } });
       expect(r.status === "refused" && r.errors.map((e) => e.code)).toEqual(["EMAIL_INVALID", "COUNTRY_UNKNOWN", "RECIPIENT_UNKNOWN"]);
       const p = (await o.store.setup()).party(x.acme)!;
@@ -123,7 +123,7 @@ if (!DATABASE_URL) {
           .toMatch(/row-level security|foreign key/);
       }
       // B's own party.update naming A's party is refused, and A's rows are as they were.
-      const r = await b.commands.execute({ key: "steal", principalId: b.ids.michael!, command: { type: "party.update", partyId: x.acme, changes: { contacts: [] } } });
+      const r = await b.commands.execute({ key: "steal", principalId: b.ids.michael!, command: { type: "party.update", partyId: x.acme, expectedVersion: 1, changes: { contacts: [] } } });
       expect(r.status === "refused" && r.errors.map((e) => e.code)).toEqual(["PARTY_UNKNOWN"]);
       expect((await b.store.setup()).party(x.acme)).toBeUndefined();
       expect((await a.store.setup()).party(x.acme)).toMatchObject({ contacts: [x.sam, x.jo], addresses: [x.hq, x.dock, x.yard] });
@@ -160,7 +160,7 @@ if (!DATABASE_URL) {
       expect((await service.approve(d.documentId, 1, me)).status).toBe("saved");
 
       // The customer moves after the invoice is issued.
-      const moved = await o.commands.execute({ key: "move", principalId: me, command: { type: "party.update", partyId: x.acme, changes: { addresses: [{ ...x.hq, lines: ["500 Tower Blvd"] }, { ...x.yard, lines: ["1 Elsewhere"] }] } } });
+      const moved = await o.commands.execute({ key: "move", principalId: me, command: { type: "party.update", partyId: x.acme, expectedVersion: 1, changes: { addresses: [{ ...x.hq, lines: ["500 Tower Blvd"] }, { ...x.yard, lines: ["1 Elsewhere"] }] } } });
       expect(moved.status).toBe("done");
       expect((await docs.loadVersion(d.documentId, 1))!.header.billTo).toEqual(postal(x.hq));
       expect((await docs.loadVersion(d.documentId, 1))!.header.shipTo).toEqual(postal(x.yard));
@@ -176,6 +176,74 @@ if (!DATABASE_URL) {
       // The bill-to it was issued with stays, though the party's has changed.
       expect(v2.header).toMatchObject({ shipTo: typed, billTo: postal(x.hq), sources: { shipTo: "entered", billTo: "party" } });
       expect((await docs.loadVersion(d.documentId, 1))!.header.shipTo).toEqual(postal(x.yard));
+    });
+
+    it("IDs that Postgres would reject are refused with a code, never thrown (review #66)", async () => {
+      const o = await newOrg(db.pool);
+      const x = await customer(o);
+      const run = (changes: object) => o.commands.execute({ key: randomUUID(), principalId: o.ids.michael!, command: { type: "party.update", partyId: x.acme, expectedVersion: 1, changes } as SetupCommand });
+      const codes = async (changes: object) => { const r = await run(changes); return r.status === "refused" ? r.errors.map((e) => e.code) : [r.status]; };
+      expect(await codes({ contacts: [{ ...x.jo, id: "contact-1" }], defaultRecipients: {} })).toEqual(["CONTACT_INVALID"]);
+      expect(await codes({ contacts: [{ ...x.jo, id: "  " }], defaultRecipients: {} })).toEqual(["CONTACT_INVALID"]);
+      expect(await codes({ contacts: [x.jo, { ...x.sam, id: x.jo.id.toUpperCase() }], defaultRecipients: {} })).toEqual(["CONTACT_INVALID"]);
+      expect(await codes({ addresses: [{ ...x.hq, id: "addr-1" }] })).toEqual(["ADDRESS_INVALID"]);
+      expect(await codes({ addresses: [x.dock, { ...x.yard, id: x.dock.id.toUpperCase() }] })).toEqual(["ADDRESS_INVALID"]);
+      expect(await codes({ id: randomUUID() })).toEqual(["PARTY_INVALID"]);
+      const { rows } = await db.pool.query("select count(*)::int as n from party where org_id = $1", [o.orgId]);
+      expect(rows[0]!.n).toBe(1);
+      // Capitals come back in lower case, the same as from the memory store.
+      expect(await codes({ contacts: [{ ...x.jo, id: x.jo.id.toUpperCase() }], addresses: [{ ...x.hq, id: x.hq.id.toUpperCase() }], defaultRecipients: { invoice: [x.jo.id.toUpperCase()] } })).toEqual(["done"]);
+      expect((await o.store.setup()).party(x.acme)).toMatchObject({ contacts: [x.jo], addresses: [x.hq], defaultRecipients: { invoice: [x.jo.id] } });
+    });
+
+    it("of several people saving contacts at once from one version, one wins and the rest are told (review #66)", async () => {
+      const o = await newOrg(db.pool);
+      const x = await customer(o);
+      const added = Array.from({ length: 8 }, (_, i) => ({ id: randomUUID(), name: `Person ${i}`, roles: [] }));
+      const results = await Promise.all(added.map((p, i) => o.commands.execute({
+        key: `race-${i}`, principalId: o.ids.michael!, command: { type: "party.update", partyId: x.acme, expectedVersion: 1, changes: { contacts: [x.sam, x.jo, p] } } })));
+      const done = results.flatMap((r, i) => (r.status === "done" ? [i] : []));
+      expect(done).toHaveLength(1);
+      expect(results.flatMap((r) => (r.status === "refused" ? r.errors.map((e) => e.code) : []))).toEqual(Array.from({ length: 7 }, () => "VERSION_STALE"));
+      const p = (await o.store.setup()).party(x.acme)!;
+      expect(p.version).toBe(2);
+      expect(p.contacts).toEqual([x.sam, x.jo, added[done[0]!]]);
+      // A change that doesn't say where it started is refused before anything is replaced.
+      const blind = await o.commands.execute({ key: "blind", principalId: o.ids.michael!, command: { type: "party.update", partyId: x.acme, changes: { contacts: [] } } });
+      expect(blind.status === "refused" && blind.errors.map((e) => e.code)).toEqual(["VERSION_REQUIRED"]);
+    });
+
+    it("unapprove, edit and approve again keeps the issued addresses; a draft keeps its chosen ship-to and 'no bill-to' (review #66)", async () => {
+      const o = await newOrg(db.pool);
+      const x = await customer(o);
+      const docs = new PgDocumentStore(db.pool, o.orgId);
+      const service = new DocumentService(docs, o.engine);
+      const me = o.ids.michael!;
+      const header = { entityId: o.ids.us!, partyId: x.acme, documentDate: "2026-12-03" };
+      const lines = [{ accountId: o.ids.software!, description: "Work", quantity: "1", unitPrice: "500.00" }];
+      const d = await service.saveDraft({ kind: "invoice", direction: "sales", principalId: me, header: { ...header, shipToAddressId: x.dock.id, billTo: null }, lines });
+      if (d.status !== "saved") throw new Error(JSON.stringify(d));
+      const moved = await o.commands.execute({ key: "move", principalId: me, command: { type: "party.update", partyId: x.acme, expectedVersion: 1, changes: { addresses: [{ ...x.hq, lines: ["500 Tower Blvd"] }, { ...x.dock, lines: ["1 New Port"] }, x.yard] } } });
+      expect(moved.status).toBe("done");
+      // Saved again as a draft, with nothing said about addresses: null and the chosen dock survive the round trip through jsonb.
+      const d2 = await service.saveDraft({ documentId: d.documentId, expectedVersion: 1, kind: "invoice", direction: "sales", principalId: me, header, lines });
+      if (d2.status !== "saved") throw new Error(JSON.stringify(d2));
+      const v2 = (await docs.loadVersion(d.documentId, 2))!.header;
+      expect(v2.billTo).toBeNull();
+      expect(v2.shipTo).toEqual(postal(x.dock));
+      expect(v2.shipToAddressId).toBe(x.dock.id);
+      const issued = await service.approve(d.documentId, 2, me);
+      if (issued.status !== "saved") throw new Error(JSON.stringify(issued));
+      expect((await service.unapprove(d.documentId, 2, me)).status).toBe("saved");
+      const d3 = await service.saveDraft({ documentId: d.documentId, expectedVersion: 2, kind: "invoice", direction: "sales", principalId: me, header: { ...header, memo: "Per call" }, lines });
+      if (d3.status !== "saved") throw new Error(JSON.stringify(d3));
+      const again = await service.approve(d.documentId, 3, me);
+      if (again.status !== "saved") throw new Error(JSON.stringify(again));
+      expect(again.record.number).toBe(issued.record.number);
+      const v3 = (await docs.loadVersion(d.documentId, 3))!.header;
+      expect(v3.billTo).toBeNull();
+      expect(v3.shipTo).toEqual(postal(x.dock));
+      expect(v3.memo).toBe("Per call");
     });
   });
 }

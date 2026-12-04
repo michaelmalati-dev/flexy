@@ -709,7 +709,13 @@ export type SetupCommand =
   | { type: "principal.create"; principal: Principal }
   | { type: "principal.setRoles"; principalId: Id; roles: readonly string[] }
   | { type: "party.create"; party: Omit<Party, "version" | "archived"> }
-  | { type: "party.update"; partyId: Id; changes: Partial<Pick<Party, "name" | "roles" | "taxId" | "email" | "parentId" | "archived" | "contacts" | "addresses" | "defaultRecipients">> }
+  /**
+   * `expectedVersion` is the party version the editor started from. It is
+   * required when contacts, addresses or default recipients change, because
+   * each is replaced as a whole list: a stale change is refused
+   * (VERSION_STALE) instead of dropping someone else's edit.
+   */
+  | { type: "party.update"; partyId: Id; expectedVersion?: number | undefined; changes: Partial<Pick<Party, "name" | "roles" | "taxId" | "email" | "parentId" | "archived" | "contacts" | "addresses" | "defaultRecipients">> }
   | { type: "item.create"; item: Omit<Item, "version" | "archived"> }
   | { type: "item.update"; itemId: Id; changes: Partial<Omit<Item, "id" | "version">> };
 
@@ -770,7 +776,7 @@ export type CommandErrorCode =
   | "LOCK_HOLDER_APPROVAL_REQUIRED" | "NOT_LOCK_HOLDER" | "REOPEN_REQUEST_STALE" | "PERIOD_NOT_CLOSED" | "REOPEN_REQUEST_EXISTS"
   | "REOPEN_REQUEST_UNKNOWN" | "REOPEN_NOT_WAITING" | "SELF_APPROVAL" | "CALENDAR_INVALID"
   | "PARTY_EXISTS" | "PARTY_UNKNOWN" | "PARTY_INVALID" | "ITEM_EXISTS" | "ITEM_UNKNOWN" | "ITEM_INVALID"
-  | "ID_IN_USE" | PartyDetailErrorCode;
+  | "ID_IN_USE" | "VERSION_STALE" | "VERSION_REQUIRED" | PartyDetailErrorCode;
 
 export interface CommandError {
   code: CommandErrorCode;

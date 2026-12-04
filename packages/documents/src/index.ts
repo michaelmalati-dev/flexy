@@ -16,4 +16,4 @@ export type { TaxResult } from "./tax";
 export { TaxReturnService } from "./tax-returns";
 export type { FileRequest, PrepareRequest, PreparedReturn, RemitRequest, ReturnLine } from "./tax-returns";
 export { ADDRESS_FIELDS } from "./addresses";
-export type { AddressField, AddressInputs } from "./addresses";
+export type { AddressField, AddressInputs, PriorVersion } from "./addresses";
