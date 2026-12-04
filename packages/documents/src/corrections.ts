@@ -79,7 +79,17 @@ export async function prepareCorrection(
   }
   // A correction keeps the document on its side: an invoice corrected below zero is a credit note.
   if (oldControl !== 0n && newControl !== 0n && (newControl > 0n) !== (oldControl > 0n)) {
-    return refused({ code: "TOTAL_CHANGES_SIDE", message: "A correction can't take the total below zero; issue a credit note for the difference instead", field: "lines" });
+    // The remedy is the opposite document in the same direction; expense claims have none.
+    const opposite = record.kind === "credit_note" ? "invoice" : record.kind === "invoice" ? "credit_note" : undefined;
+    const remedy = opposite ? DOCUMENT_TYPES[opposite][record.direction]?.label : undefined;
+    const label = DOCUMENT_TYPES[record.kind][record.direction]?.label.toLowerCase() ?? "document";
+    return refused({
+      code: "TOTAL_CHANGES_SIDE",
+      message: remedy
+        ? `A correction can't take this ${label}'s total past zero; issue a ${remedy.toLowerCase()} for the difference instead`
+        : `A correction can't take this ${label}'s total past zero; void it and enter the right document instead`,
+      field: "lines",
+    });
   }
   if (kind === "coding" && newControl !== oldControl) kind = "amount";
   if (record.kind === "cash" || record.kind === "transfer") return cashCorrection(store, record, next, kind, plan, req.principalId);
