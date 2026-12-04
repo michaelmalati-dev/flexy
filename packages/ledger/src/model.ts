@@ -52,6 +52,12 @@ export interface Entity {
    * currency difference.
    */
   realizedFxAccountId?: Id | undefined;
+  /**
+   * Where period-end revaluation posts its unrealized currency gains and
+   * losses (LED-9): an income or expense account. Without one, the entity
+   * can't revalue.
+   */
+  unrealizedFxAccountId?: Id | undefined;
 }
 
 export interface BookLayer {
@@ -83,6 +89,16 @@ export interface Account {
   entityIds?: readonly Id[] | undefined;
   /** Keyed by dimension ID. A dimension not listed is optional (DIM-3). */
   dimensionRules: Readonly<Record<Id, DimensionRule>>;
+  /**
+   * Whether a foreign-currency balance on the account revalues at period
+   * end (LED-9), when someone set it on purpose. Unset, the account's kind
+   * decides (isMonetary): cash and bank, receivables, payables, loans and
+   * notes, accrued liabilities, money in transit and refundable deposits are
+   * monetary; fixed assets, inventory, prepaid expenses, deferred revenue,
+   * intangibles, equity, advances and non-refundable deposits are not; an
+   * account its kind doesn't decide isn't, and runs report its balances.
+   */
+  monetary?: boolean | undefined;
   version: number;
 }
 
@@ -556,6 +572,83 @@ export type TaxReturnEvent =
   }
   | { action: "remit"; returnId: Id; entityId?: Id | undefined; carriedReturnIds?: readonly Id[] | undefined };
 
+// ---------------------------------------------------------------------------
+// Period-end revaluation (LED-9; SPEC_REVALUATION "Revaluation")
+// ---------------------------------------------------------------------------
+
+/** The period-end revaluation jobs. Open items reverse on the next period's first day; balances don't. */
+export type RevaluationJob = "revaluation.open_items" | "revaluation.balances";
+
+/** One balance a revaluation run read, as of its period end. */
+export interface RevaluationPosition {
+  /** The open item it revalues. */
+  itemId?: Id | undefined;
+  accountId: Id;
+  partyId?: Id | undefined;
+  /** The values its lines carry: each balancing dimension's, and any other value every line shares. */
+  dimensions: Readonly<Record<Id, Id>>;
+  currency: string;
+  /** What is open as of the period end, in its own currency and in the entity's. */
+  tx: bigint;
+  functional: bigint;
+  /** The run's part that posts it, from 1; 0 when the closing rate leaves nothing to post. */
+  part: number;
+}
+
+/** What a run read and computed when it started (RevaluationEvent.start). */
+export interface RevaluationStart {
+  /** The entity's last journal sequence number when the run read the ledger. */
+  readThrough: number;
+  /** The closing rate used for each currency, to the entity's currency. */
+  rates: Readonly<Record<string, Rate>>;
+  positions: readonly RevaluationPosition[];
+  /** How many postings the run splits into. */
+  parts: number;
+}
+
+/**
+ * A run of a revaluation job for one entity and period, written once by the
+ * posting that starts it. The engine gives it the job's next run number for
+ * the entity and period, under the entity's lock.
+ */
+export interface RevaluationRun extends RevaluationStart {
+  id: Id;
+  job: RevaluationJob;
+  entityId: Id;
+  periodId: Id;
+  runNumber: number;
+  /** The posting that started it, under its caller's request key. */
+  postingId: Id;
+  principalId: Id;
+  startedAt: string;
+}
+
+/**
+ * What a posting does for a revaluation run: start it, with what it read,
+ * or post one of its parts. The engine rechecks both under the locks.
+ */
+export interface RevaluationEvent {
+  job: RevaluationJob;
+  entityId: Id;
+  periodId: Id;
+  runId: Id;
+  start?: RevaluationStart | undefined;
+  part?: number | undefined;
+}
+
+/** What a revaluation run's posting is checked against under the locks: the snapshot's view of the run's scope. */
+export interface RevaluationScope {
+  job: RevaluationJob;
+  entityId: Id;
+  periodId: Id;
+  /** The period's last day: what the run reads is as of it. */
+  asOf: IsoDate;
+  /** The accounts the run reads, in ID order. */
+  accountIds: readonly Id[];
+  /** The run the commit posts for, whose positions the store loads. */
+  runId: Id;
+}
+
 export interface DraftJournal {
   entityId: Id;
   /** Defaults to the organization's base layer. */
@@ -600,6 +693,8 @@ export interface PostingRequest {
   taxEntries?: readonly TaxEntryDraft[] | undefined;
   /** A tax return filed, or paid, in the same commit. */
   taxReturn?: TaxReturnEvent | undefined;
+  /** A revaluation run started, or one of its parts posted, in the same commit (LED-9). */
+  revaluation?: RevaluationEvent | undefined;
   /**
    * A hash of what the caller asked for, set by a service that builds the
    * posting from the ledger's state (LED-12). When present it is the request
@@ -636,6 +731,8 @@ export interface PostingRequest {
 export interface PostingResponse {
   itemIds?: readonly Id[] | undefined;
   settlementIds?: readonly Id[] | undefined;
+  /** The revaluation run a posting started. */
+  runId?: Id | undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -690,6 +787,8 @@ export interface Snapshot {
   journals: SnapshotJournal[];
   /** Versions of setup rows the snapshot relied on, rechecked at commit. */
   setupVersions: Record<string, number>;
+  /** A revaluation run's scope, which the commit reads under its locks (PostingRequest.revaluation). */
+  revaluation?: RevaluationScope | undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -773,7 +872,9 @@ export type ErrorCode =
   | "SUBLEDGER_RECORD_MISSING" | "SUBLEDGER_RECORD_UNEXPECTED" | "SUBLEDGER_MISMATCH" | "DOCUMENT_STALE"
   | "SETTLEMENT_INVALID" | "SETTLEMENT_EXCEEDS_OPEN" | "SETTLEMENT_UNBALANCED" | "SETTLEMENT_RELEASE_INVALID" | "TAX_ENTRY_MISMATCH" | "SETTLEMENT_VALUE_MISMATCH" | "SETTLEMENT_DIFFERENCE_INVALID"
   | "TAX_ENTRY_FILED" | "TAX_ENTRY_REPORTED" | "TAX_ENTRY_UNKNOWN" | "TAX_RETURN_INVALID" | "TAX_RETURN_STALE" | "OPEN_ITEM_PAST_ZERO" | "DUPLICATE_RECORD"
-  | "JOURNAL_OWNED_BY_SETTLEMENT" | "REALIZED_FX_ACCOUNT_MISSING";
+  | "JOURNAL_OWNED_BY_SETTLEMENT" | "REALIZED_FX_ACCOUNT_MISSING"
+  | "REVALUATION_ACCOUNT_MISSING" | "REVALUATION_ACCOUNT_INVALID" | "REVALUATION_INVALID" | "REVALUATION_STALE"
+  | "REVALUATION_SUPERSEDED" | "REVALUATION_OVERLAP" | "REVALUATION_POSITION_SPLIT";
 
 export interface LedgerError {
   code: ErrorCode;
@@ -795,7 +896,7 @@ export type PostingResult =
 // ---------------------------------------------------------------------------
 
 export type AccountChanges = Partial<Pick<Account,
-  "name" | "parentId" | "lockedFrom" | "activeTo" | "fixedCurrency" | "entityIds" | "dimensionRules" | "detailType">>;
+  "name" | "parentId" | "lockedFrom" | "activeTo" | "fixedCurrency" | "entityIds" | "dimensionRules" | "detailType" | "monetary">>;
 
 export type SetupCommand =
   | { type: "account.create"; account: Omit<Account, "version"> }
@@ -835,7 +936,7 @@ export type SetupCommand =
   /** Week-based years default to starting the day after the last year ends, with 52 weeks. */
   | { type: "calendar.addYear"; calendarId: Id; fiscalYear: number; start?: IsoDate | undefined; weeks?: 52 | 53 | undefined }
   | { type: "entity.create"; entity: Entity }
-  | { type: "entity.update"; entityId: Id; changes: Partial<Pick<Entity, "name" | "roundingAccountId" | "realizedFxAccountId">> }
+  | { type: "entity.update"; entityId: Id; changes: Partial<Pick<Entity, "name" | "roundingAccountId" | "realizedFxAccountId" | "unrealizedFxAccountId">> }
   | { type: "layer.create"; layer: BookLayer }
   | { type: "book.create"; book: Book }
   | { type: "principal.create"; principal: Principal }
@@ -872,7 +973,7 @@ export type SetupChange =
   | { kind: "period"; period: FiscalPeriod }
   | { kind: "entity"; entity: Entity }
   /** entity.update: an existing entity's name and engine accounts, nothing else. */
-  | { kind: "entitySettings"; entityId: Id; name: string; roundingAccountId: Id; realizedFxAccountId?: Id | undefined }
+  | { kind: "entitySettings"; entityId: Id; name: string; roundingAccountId: Id; realizedFxAccountId?: Id | undefined; unrealizedFxAccountId?: Id | undefined }
   | { kind: "layer"; layer: BookLayer }
   | { kind: "book"; book: Book }
   | { kind: "principal"; principal: Principal }

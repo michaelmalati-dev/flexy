@@ -11,7 +11,7 @@
 
 The same goes for `keyScope: "natural"` on `CommandRequest`.
 
-These four are the fields added for the services' own replay and races. The rest of a `PostingRequest` is trusted in the same way: `documentEvent` (a caller who could send it could set any document's status, version, number or due date), `openItems`, `settlements`, `taxEntries`, `taxReturn` and `correctionId`. So a boundary should not be written as "reject these four".
+These four are the fields added for the services' own replay and races. The rest of a `PostingRequest` is trusted in the same way: `documentEvent` (a caller who could send it could set any document's status, version, number or due date), `openItems`, `settlements`, `taxEntries`, `taxReturn` and `correctionId`. So a boundary should not be written as "reject these four". `revaluation` belongs to the revaluation service too: the engine rechecks a run against the ledger under the locks, but only that service starts runs.
 
 ## Rule for any API boundary
 
