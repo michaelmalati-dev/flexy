@@ -18,7 +18,7 @@ import {
 } from "@flexy/ledger";
 import type { DocumentError, DocumentRecord, DocumentResult, DocumentVersion, SaveDraftRequest } from "./model";
 import { DOCUMENT_TYPES } from "./model";
-import { laterOf, pair, type Working } from "./payments";
+import { formatMinor, laterOf, pair, type Working } from "./payments";
 import { asDraft, build, derivedUuid, postingPlan, type Plan } from "./service";
 import { reversingEntries } from "./tax";
 import { moveTaxDue, undoSettlementPostings } from "./tax-due";
@@ -181,11 +181,11 @@ export async function prepareCorrection(
     const it = others.get(id)!.item;
     const what = it.kind === "discount" ? "the discount" : it.kind === "write_off" ? "the write-off" : `the ${it.openedOn} ${it.kind ?? "payment"}`;
     const becomes = it.kind === "discount" || it.kind === "write_off" ? "is released" : `becomes a credit with ${party}`;
-    return `${formatMinor(a)} ${it.currency} of ${what} ${becomes}.`;
+    return `${formatMinor(a, s.currency(it.currency)?.minorScale ?? 2)} ${it.currency} of ${what} ${becomes}.`;
   });
   if (kind !== "party") {
     const owes = target.tx < 0n ? -target.tx : target.tx;
-    releaseSentences.push(owes === 0n ? `Nothing will be left open on ${record.number}.` : `${formatMinor(owes)} ${next.header.currency} will be left open on ${record.number}.`);
+    releaseSentences.push(owes === 0n ? `Nothing will be left open on ${record.number}.` : `${formatMinor(owes, s.currency(next.header.currency)?.minorScale ?? 2)} ${next.header.currency} will be left open on ${record.number}.`);
   }
 
   const type = DOCUMENT_TYPES[record.kind][record.direction]!;
@@ -263,7 +263,3 @@ function functionalOf(s: LedgerSetup, amount: bigint, currency: string, fc: stri
   return r ? convert(amount, from, r.rate, to) : undefined;
 }
 
-function formatMinor(v: bigint, scale = 2): string {
-  const d = 10n ** BigInt(scale);
-  return `${(v / d).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",")}.${(v % d).toString().padStart(scale, "0")}`;
-}

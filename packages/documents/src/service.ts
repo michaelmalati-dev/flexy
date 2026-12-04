@@ -15,7 +15,7 @@ import {
 import { expectedStateOf, type DocumentStore, type OpenItemBalance } from "./store";
 import { prepareCorrection, type CorrectionKind } from "./corrections";
 import { reversingEntries, taxLines } from "./tax";
-import { toMinor } from "./payments";
+import { formatMinor, toMinor } from "./payments";
 
 /** A stored tax entry as a draft again, for reversing it. */
 export function asDraft(e: TaxEntry): TaxEntryDraft {
@@ -79,7 +79,7 @@ export class DocumentService {
     const sentences = changes.map(({ accountId, functional }) => {
       const a = s.account(accountId)!;
       const up = a.type === "asset" || a.type === "expense" ? functional > 0n : functional < 0n;
-      return `${a.name} ${up ? "up" : "down"} ${formatMinor(functional < 0n ? -functional : functional)} ${fc}.`;
+      return `${a.name} ${up ? "up" : "down"} ${formatMinor(functional < 0n ? -functional : functional, s.currency(fc)?.minorScale ?? 2)} ${fc}.`;
     });
     sentences.push(...c.releaseSentences);
     if (!sentences.length) sentences.push("Only the coding moves; totals and payments stay as they are.");
@@ -441,10 +441,6 @@ export interface CorrectionPreview {
   sentences: string[];
 }
 
-function formatMinor(v: bigint, scale = 2): string {
-  const d = 10n ** BigInt(scale);
-  return `${(v / d).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",")}.${(v % d).toString().padStart(scale, "0")}`;
-}
 
 /** The display number for a sequence value, such as INV-000042. */
 export function formatNumber(prefix: string, n: number): string {
