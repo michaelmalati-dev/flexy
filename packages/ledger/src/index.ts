@@ -12,7 +12,7 @@ export type { ReopenWindow } from "./verify";
 export { CommandEngine, auditHash, engineAccountProblem, normalizeTaxComponents } from "./commands";
 export {
   CLOSING_RATE_TYPES, MAX_PART_POSITIONS, NON_MONETARY_SUBLEDGERS, REVALUATION_JOBS, REVALUATION_ROLES, closingRate, isMonetary, mayRevalue, nextPeriod,
-  revaluationAccounts, revaluationModule, revaluationPartKey, revaluationPositions,
+  revaluationAccounts, revaluationJournals, revaluationModule, revaluationPartKey, revaluationPositions,
 } from "./revaluation";
 export { RevaluationService } from "./revaluation-service";
 export type { RevaluationRequest, RevaluationResult, RevaluationServiceOptions } from "./revaluation-service";

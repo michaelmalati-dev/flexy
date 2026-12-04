@@ -333,7 +333,7 @@ export function revaluationJournalProblems(principal: Principal, snapshot: Snaps
  * exactly what its run computed. Returns the errors, or the run a start adds.
  */
 export function checkRevaluation(
-  tx: CommitTx, snapshot: Snapshot, request: Pick<PostingRequest, "revaluation" | "journals">,
+  tx: CommitTx, snapshot: Snapshot, request: Pick<PostingRequest, "revaluation" | "journals" | "key" | "keyScope">,
 ): LedgerError[] {
   const event = request.revaluation;
   const scope = snapshot.revaluation;
@@ -375,6 +375,10 @@ export function checkRevaluation(
   if (!same(run)) return stale("Something it read changed since it read it: a posting dated on or before the period end on an item or account it read");
   const part = event.part ?? 0;
   if (part < 1 || part > run.parts) return invalid(`The run has no part ${part}`);
+  // Under its natural key, so a part posts once however it is sent (LED-12).
+  if (request.keyScope !== "natural" || request.key !== revaluationPartKey(run.job, run.entityId, run.periodId, run.runNumber, part)) {
+    return invalid("A run's part posts under its natural key: job, entity, period, run and part");
+  }
   const expected = revaluationJournals(tx, run, part);
   if ("error" in expected) return [expected.error];
   if (canonicalJson(expected.journals) !== canonicalJson(request.journals) || expected.module !== snapshot.module) {

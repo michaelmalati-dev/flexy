@@ -6,7 +6,7 @@
 
 import { describe, expect, it } from "vitest";
 import {
-  CommandEngine, RevaluationService, checkInvariants, isMonetary, revaluationPartKey, trialBalance, verifyChains,
+  CommandEngine, RevaluationService, checkInvariants, isMonetary, revaluationJournals, revaluationPartKey, trialBalance, verifyChains,
   type Account, type DraftLine, type Id, type PostingRequest, type PostingResult, type RevaluationResult, type SetupCommand,
 } from "../src";
 import { A, BOT, CLERK, CONTROLLER, DEC, DEPT, FUND, GRANT, MICHAEL, OPERATING, OPS_DEPT, SALES_DEPT, UK, US, journal, line, post, setup } from "./fixtures";
@@ -488,12 +488,42 @@ describe("runs: numbers, keys, parts, retries and reruns (LED-9, LED-12)", () =>
     expect(checkInvariants(w.store, w.store.dimensions())).toEqual([]);
   });
 
+  it("a posting that lands between the read and the start makes the run read again, so the run holds it", async () => {
+    const w = world();
+    await openItem(w, "a", { amount: 100000n });
+    let late = "";
+    // The run starts under the caller's key; just before that commit, a December item arrives.
+    interleave(w, (k) => k === "dec", async () => { late = await openItem(w, "late", { amount: 5000n, date: "2026-12-30" }); });
+    const r = done(await w.run("dec"));
+    const [run] = await w.store.loadRevaluationRuns(JOB, UK, DEC);
+    expect([r.runNumber, run!.positions.map((p) => p.itemId)]).toEqual([1, ["item-a", late]]);
+    // EUR 50.00 at 0.8420 is 42.10; it opened at the day's 0.8333, for 41.67.
+    expect(itemBalance(w, late, "2026-12-31").functional).toBe(4210n);
+  });
+
   it("a new item dated in the period, landing before a part commits, refuses that part: the run read its account", async () => {
     const w = world();
     await openItem(w, "a", { amount: 100000n });
     interleave(w, (k) => k === revaluationPartKey(JOB, UK, DEC, 1, 1), () => openItem(w, "late", { amount: 5000n, date: "2026-12-30" }));
     expect(codes(await w.run("dec"))).toEqual(["REVALUATION_STALE"]);
     expect(revaluations(w)).toEqual([]);
+  });
+
+  it("a part can't post while an earlier run's journals still stand; once they are reversed, it can", async () => {
+    const w = world();
+    const item = await openItem(w, "inv", { amount: 100000n });
+    done(await w.run("first"));
+    // The rerun's step that reverses the first run is lost on the way to the engine.
+    const submit = w.engine.submit.bind(w.engine);
+    w.engine.submit = async (req: PostingRequest): Promise<PostingResult> =>
+      (req.key.endsWith(":reversal") ? { status: "posted", postingId: "lost", journalIds: [], token: "", replay: false } : submit(req));
+    expect(codes(await w.run("second"))).toEqual(["REVALUATION_OVERLAP"]);
+    expect(itemBalance(w, item, "2026-12-31").functional).toBe(84200n);
+    // A retry with the same key reverses the first run, then posts.
+    w.engine.submit = submit;
+    expect(done(await w.run("second")).runNumber).toBe(2);
+    expect(itemBalance(w, item, "2026-12-31").functional).toBe(84200n);
+    expect(checkInvariants(w.store, w.store.dimensions())).toEqual([]);
   });
 
   it("two runs at once: the later one wins, the earlier one's remaining parts are refused, and only one run's journals stand", async () => {
@@ -555,20 +585,29 @@ describe("the engine holds revaluation journals to their run (LED-9)", () => {
     expect(revaluations(w)).toEqual([]);
   });
 
-  it("refuses a part that posts anything but what its run computed", async () => {
+  it("refuses a part that posts anything but what its run computed, or posts it under another key", async () => {
     const w = world();
     const item = await openItem(w, "inv", { amount: 100000n });
-    // A real run with nothing to post (the rate on Dec 31 is the item's own), then hand-built parts against it.
-    w.store.addRate({ from: "EUR", to: "GBP", date: "2026-12-31", type: "manual", rate: "0.8350", source: "test" });
-    const run = done(await w.run("dec"));
-    expect(run.parts).toBe(0);
     const lines = (n: bigint, account: Id = UNREALIZED) => [
       line(A.receivables, 0n, { currency: "EUR", functionalAmount: n, partyId: PARTY, subledgerRecordId: item }),
       line(account, 0n, { functionalAmount: -n, partyId: PARTY }),
     ];
-    expect(codes(await w.engine.submit(handBuilt(run.runId, lines(700n))))).toEqual(["REVALUATION_INVALID"]);
-    expect(codes(await w.engine.submit(handBuilt(run.runId, lines(0n, A.supplies))))).toEqual(["REVALUATION_INVALID"]);
-    expect(revaluations(w)).toEqual([]);
+    const outcomes: string[][] = [];
+    // Before the run's own part 1 commits, hand-built ones try its key with other lines.
+    interleave(w, (k) => k === revaluationPartKey(JOB, UK, DEC, 1, 1), async () => {
+      const [run] = await w.store.loadRevaluationRuns(JOB, UK, DEC);
+      outcomes.push(codes(await w.engine.submit(handBuilt(run!.id, lines(800n)))));
+      outcomes.push(codes(await w.engine.submit(handBuilt(run!.id, lines(700n, A.supplies)))));
+      // Exactly what the run computed, under a key of the caller's own.
+      const exact = revaluationJournals(w.store, run!, 1);
+      if ("error" in exact) throw new Error(show(exact));
+      outcomes.push(codes(await w.engine.submit({ ...handBuilt(run!.id, []), key: "mine", keyScope: undefined, journals: exact.journals })));
+    });
+    const r = done(await w.run("dec"));
+    expect(outcomes).toEqual([["REVALUATION_INVALID"], ["REVALUATION_INVALID"], ["REVALUATION_INVALID"]]);
+    // Only the run's own part posted.
+    expect(revaluations(w).map((j) => j.id)).toEqual(r.journalIds);
+    expect(itemBalance(w, item, "2026-12-31").functional).toBe(84200n);
   });
 
   it("only the revaluation flow's roles may reverse a revaluation journal", async () => {
