@@ -96,7 +96,7 @@ export interface CommitPlan {
   /** Tax entries and returns the commit files or pays, loaded under the locks. */
   taxEntryIds?: readonly Id[] | undefined;
   taxReturnIds?: readonly Id[] | undefined;
-  /** Settlements the commit releases, loaded under the locks. */
+  /** Settlements the commit adds or releases, loaded under the locks. */
   settlementIds?: readonly Id[] | undefined;
   /** Number sequences the commit may draw from, per locked document's entity. */
   numberKeys?: readonly string[] | undefined;
