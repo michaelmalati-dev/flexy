@@ -1,5 +1,5 @@
 import type {
-  Account, AuditEntry, Book, DocumentState, ItemBalance, OpenItem, Settlement, TaxCode, TaxEntry, TaxReturn, BookLayer, Currency, Dimension, DimensionValue, Entity, FiscalCalendar, FiscalPeriod, Id, IsoDate,
+  Account, AuditEntry, Book, DocumentState, ItemBalance, ItemDueDate, OpenItem, Settlement, TaxCode, TaxEntry, TaxReturn, BookLayer, Currency, Dimension, DimensionValue, Entity, FiscalCalendar, FiscalPeriod, Id, IsoDate,
   Item, Organization, Party, PeriodStatus, PostedJournal, PostingRecord, Principal, Proposal, Rate, ReopenRequest, SetupChange,
 } from "./model";
 
@@ -30,6 +30,11 @@ export interface LedgerSetup {
   periodStatus(entityId: Id, periodId: Id, module: string, layerId: Id): PeriodStatus;
   /** Who holds the lock on a closed period (CLS-1, CLS-2). */
   periodLockHolder(entityId: Id, periodId: Id, module: string, layerId: Id): Id | undefined;
+  /**
+   * Counts the changes to a period's status or lock holder; 0 before the
+   * first. A reopen request made at one epoch is stale at any other (CLS-2).
+   */
+  periodLockEpoch(entityId: Id, periodId: Id, module: string, layerId: Id): number;
   reopenRequest(id: Id): ReopenRequest | undefined;
   party(id: Id): Party | undefined;
   parties(): readonly Party[];
@@ -91,8 +96,14 @@ export interface CommitPlan {
   /** Tax entries and returns the commit files or pays, loaded under the locks. */
   taxEntryIds?: readonly Id[] | undefined;
   taxReturnIds?: readonly Id[] | undefined;
-  /** Settlements the commit releases, loaded under the locks. */
+  /** Settlements the commit adds or releases, loaded under the locks. */
   settlementIds?: readonly Id[] | undefined;
+  /**
+   * Items of the commit's deposit settlements that post a difference: the
+   * commit reads their document's accounts (documentAccounts), the journal
+   * that opened them (openingJournal), and the items that journal names.
+   */
+  depositItemIds?: readonly Id[] | undefined;
   /** Number sequences the commit may draw from, per locked document's entity. */
   numberKeys?: readonly string[] | undefined;
 }
@@ -124,6 +135,8 @@ export interface CommitTx extends LedgerSetup {
   allocateNumber(entityId: Id, key: string): number;
   openItem(id: Id): OpenItem | undefined;
   addOpenItem(item: OpenItem): void;
+  /** Records a new due date for an item, as history. The item then reads with this date. */
+  setItemDueDate(change: ItemDueDate): void;
   /** What is open on an item as committed: its lines less its settlements. */
   itemBalance(id: Id): ItemBalance;
   /**
@@ -136,6 +149,24 @@ export interface CommitTx extends LedgerSetup {
   settlement(id: Id): Settlement | undefined;
   /** Whether a release already names this settlement. */
   isReleased(settlementId: Id): boolean;
+  /**
+   * The committed settlements that own a journal as their currency-difference
+   * or tax journal. Answered for every journal the commit reverses, and for
+   * the journal that one reverses in turn.
+   */
+  settlementsOwning(journalId: Id): readonly Settlement[];
+  /**
+   * The accounts on the lines of the current journals of the document that
+   * opened an item, as committed. Empty when the item has no document.
+   * Answered for the plan's depositItemIds.
+   */
+  documentAccounts(itemId: Id): readonly Id[];
+  /**
+   * The journal whose line first named an item, as committed. Answered for
+   * the plan's depositItemIds; openItem and itemOpening then also answer for
+   * every item that journal names.
+   */
+  openingJournal(itemId: Id): PostedJournal | undefined;
   addSettlement(settlement: Settlement): void;
   addTaxEntry(entry: TaxEntry): void;
   /** The return an entry was filed in, if any. */
@@ -164,9 +195,30 @@ export interface LedgerStore {
   /**
    * Runs `work` as one transaction: the organization lock in shared mode,
    * then every entity chain in the plan, held to the end (LED-14). If `work`
-   * throws, nothing it wrote is kept. A duplicate request key or a second
-   * reversal of one journal throws an Error whose message starts with
-   * "Unique violation".
+   * throws, nothing it wrote is kept.
+   *
+   * One request key names one outcome across postings and proposals
+   * (LED-12): the store holds every key in the plan for the whole commit, so
+   * two commits with the same key run one after the other and the second
+   * sees what the first stored.
+   *
+   * A duplicate throws an Error whose message starts with "Unique violation: "
+   * and then says what was duplicated, in these words, so the engine can
+   * refuse by name: "request key", "journal already reversed", "settlement
+   * already released", "settlement", "tax entry already filed", "tax entry
+   * already reported", "tax entry", "tax return", "return already paid",
+   * "document version", "open item", "command key". These words are the
+   * whole contract. A violation of anything else (a chain sequence number,
+   * a journal hash, a document number) means the store's own promises were
+   * broken, not that the caller sent a duplicate: the store throws that
+   * error as it is, and the engine doesn't turn it into a refusal.
+   *
+   * A line above the amount cap throws an Error whose message starts with
+   * "Amount out of range" (LED-9). A balance-cache total that would leave
+   * the signed 64-bit range throws one that starts with "Balance out of
+   * range" (LED-14). That range binds each total the commit leaves, and each
+   * row's sum of the commit's own lines, which Postgres sends as one bigint.
+   * Nothing else is reported as out of range.
    */
   commit<T>(plan: CommitPlan, work: (tx: CommitTx) => T): Promise<T>;
 }

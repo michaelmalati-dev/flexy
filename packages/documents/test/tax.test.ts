@@ -180,3 +180,23 @@ describe("tax follows unapprove, void and corrections", () => {
     expect(w.store.journal(a.record.journalIds[0]!)!.lines.map((l) => [l.txCurrency, l.functionalAmount])).toEqual([["GBP", -6000n], ["GBP", 5000n], ["GBP", 1000n]]);
   });
 });
+
+describe("component rates at the 12-decimal limit (LED-9, #55)", () => {
+  it("approves an invoice whose component rate has 12 decimals, to the cent", async () => {
+    const w = await taxWorld();
+    await w.run({ type: "taxCode.create", code: "FINE", name: "Twelve decimals", kind: "taxable", components: [
+      { id: "fine", name: "Fine", authority: "State", accountId: TAX, rates: [{ from: "2026-01-01", rate: "0.062500000001" }] }] });
+    // 10,000,000,000.00 at 0.062500000001 is 625,000,000.01: the twelfth decimal moves a cent.
+    const { result } = await approve(w, "invoice", "sales", [{ amount: "10000000000.00", taxCode: "FINE" }]);
+    expect(lines(w, result)).toEqual([[A.receivables, 1062500000001n], [A.software, -1000000000000n], [TAX, -62500000001n]]);
+    expect(w.store.allTaxEntries().map((e) => [e.rate, e.tax])).toEqual([["0.062500000001", -62500000001n]]);
+    taxTiesOut(w);
+  });
+
+  it("can't reach approval with 13 decimals: the tax code is refused when it is made", async () => {
+    const w = await taxWorld();
+    const r = await w.cmd({ type: "taxCode.create", code: "TOOFINE", name: "Thirteen decimals", kind: "taxable", components: [
+      { id: "fine", name: "Fine", authority: "State", accountId: TAX, rates: [{ from: "2026-01-01", rate: "0.0625000000001" }] }] });
+    expect(r.status === "refused" ? r.errors.map((e) => e.code) : []).toEqual(["TAX_CODE_INVALID"]);
+  });
+});

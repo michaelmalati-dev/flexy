@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { buildMonthlyCalendar, convert, dimensionSetId, parseDecimal, roundDiv } from "../src";
+import { AMOUNT_MAX, buildMonthlyCalendar, convert, dimensionSetId, parseDecimal, roundDiv, withinAmountCap } from "../src";
 
 describe("money (LED-9)", () => {
   it("parses exact decimals without floating point", () => {
@@ -21,9 +21,18 @@ describe("money (LED-9)", () => {
     expect(convert(12345n, 2, "1", 3)).toBe(123450n);       // USD → KWD-style scale 3
   });
 
-  it("handles amounts far beyond 2^53", () => {
+  it("does the arithmetic exactly beyond 2^53, but stores nothing above the cap", () => {
+    // The arithmetic never loses precision, whatever the size.
     const big = 9_000_000_000_000_000_000n;
     expect(convert(big, 2, "1.5", 2)).toBe(13_500_000_000_000_000_000n);
+    // What may be stored is capped at 10^15 minor units either way (LED-9).
+    // The engine refuses anything more: see amount-caps.test.ts.
+    expect(AMOUNT_MAX).toBe(1_000_000_000_000_000n);
+    expect(withinAmountCap(AMOUNT_MAX)).toBe(true);
+    expect(withinAmountCap(-AMOUNT_MAX)).toBe(true);
+    expect(withinAmountCap(AMOUNT_MAX + 1n)).toBe(false);
+    expect(withinAmountCap(-AMOUNT_MAX - 1n)).toBe(false);
+    expect(withinAmountCap(big)).toBe(false);
   });
 });
 

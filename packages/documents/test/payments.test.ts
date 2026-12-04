@@ -146,6 +146,22 @@ describe("worked example 3: a euro bill paid from a sterling account", () => {
     expect([euros, net(w, AP, UK), net(w, FX, UK), net(w, TRANSIT, UK)]).toEqual([0n, 0n, 1950n, 0n]);
     tiesOut(w);
   });
+
+  it("clears at a gap only to an entity account that can take it: made a parent after setup, the clear says so (round 2 of #83)", async () => {
+    const w = await world();
+    const bill = saved(await w.draft("invoice", "purchase", { header: { entityId: UK, partyId: PAPERCO, documentDate: "2026-12-03", currency: "EUR" }, lines: [{ accountId: A.supplies, description: "Paper", quantity: "1", unitPrice: "1200.00" }] }));
+    saved(await w.service.approve(bill.documentId, 1, MICHAEL));
+    const pay = posted(await w.payments.record({
+      key: "eur-pay", principalId: MICHAEL, entityId: UK, partyId: PAPERCO, role: "supplier", direction: "out",
+      date: "2026-12-10", currency: "EUR", amount: "1200.00", via: { accountId: TRANSIT, amount: "1020.00" },
+      applications: [{ itemId: await invoiceItem(w, bill.documentId), amount: "1200.00" }],
+    }));
+    expect((await w.cmd({ type: "account.create", account: { id: "acct-7901", code: "7901", name: "Gains", type: "expense", statistical: false, activeFrom: "2020-01-01", dimensionRules: {}, parentId: FX } })).status).toBe("done");
+    const transit = pay.itemIds.find((id) => w.store.openItemById(id)!.kind === "in_transit")!;
+    const refused = await w.payments.clear({ key: "bank-eur", principalId: MICHAEL, itemId: transit, bankAccountId: A.cash, bankAmount: "1021.50", date: "2026-12-12" });
+    expect(refused.status === "refused" && refused.errors.map((e) => [e.code, e.field])).toEqual([["REALIZED_FX_ACCOUNT_INVALID", "differenceAccountId"]]);
+    posted(await w.payments.clear({ key: "bank-eur-2", principalId: MICHAEL, itemId: transit, bankAccountId: A.cash, bankAmount: "1021.50", date: "2026-12-12", differenceAccountId: "acct-7901" }));
+  });
 });
 
 describe("settling later, releasing and refusing", () => {
@@ -169,6 +185,23 @@ describe("settling later, releasing and refusing", () => {
     const a = posted(await w.payments.apply({ key: "apply-1", principalId: MICHAEL, targetItemId: item, sourceItemId: money, amount: "375.00", date: "2026-12-06" }));
     expect(a.journalIds).toEqual([]);
     expect(w.store.allJournals().length).toBe(journalsBefore);
+    expect((await w.service.settlementState(inv.documentId))!.state).toBe("paid");
+    tiesOut(w);
+  });
+
+  it("pays a future-dated invoice in one call: the settlement takes the later date, as apply() does (#36 L3, DOC-13)", async () => {
+    const w = await world();
+    const inv = saved(await w.draft("invoice", "sales", { header: { entityId: US, partyId: ACME, documentDate: "2026-12-10" } }));
+    saved(await w.service.approve(inv.documentId, 1, MICHAEL));
+    const item = await invoiceItem(w, inv.documentId);
+    // Paid on Dec 5, before the invoice's own date, with its early-payment discount.
+    const r = posted(await w.payments.record({
+      key: "early", principalId: MICHAEL, entityId: US, partyId: ACME, role: "customer", direction: "in", date: "2026-12-05", currency: "USD", amount: "367.50",
+      via: { accountId: A.cash }, applications: [{ itemId: item, amount: "367.50", discount: "7.50" }], discountAccountId: DISCOUNTS,
+    }));
+    expect(r.settlementIds.map((id) => w.store.settlement(id)!.date)).toEqual(["2026-12-10", "2026-12-10"]);
+    // The money moved on Dec 5; the discount posts with its settlement.
+    expect(r.journalIds.map((id) => w.store.journal(id)!.effectiveDate)).toEqual(["2026-12-05", "2026-12-10"]);
     expect((await w.service.settlementState(inv.documentId))!.state).toBe("paid");
     tiesOut(w);
   });
@@ -207,10 +240,18 @@ describe("settling later, releasing and refusing", () => {
       applications: [{ itemId: item, amount: "367.50", discount: "7.50" }], discountAccountId: DISCOUNTS,
     }));
     expect((await w.service.settlementState(inv.documentId))!.state).toBe("paid");
-    const [cash] = r.settlementIds;
-    posted(await w.payments.release({ key: "bounce", principalId: MICHAEL, settlementId: cash!, date: "2026-12-09" }));
-    expect(w.store.itemBalance(item).tx).toBe(36750n);
+    expect(net(w, DISCOUNTS)).toBe(750n);
+    const [cash, discount] = r.settlementIds;
+    const bounce = posted(await w.payments.release({ key: "bounce", principalId: MICHAEL, settlementId: cash!, date: "2026-12-09" }));
+    // The bounced payment's invoice is back at its full amount: the discount was conditional on that payment (#36 M2).
+    expect(w.store.itemBalance(item)).toEqual({ tx: 37500n, functional: 37500n });
     expect(w.store.itemBalance(r.itemIds[0]!).tx).toBe(-36750n);
+    expect(net(w, DISCOUNTS)).toBe(0n);
+    // No stray credit on receivables: only the invoice and the unapplied receipt hold anything.
+    const holding = w.store.allOpenItems().filter((i) => w.store.itemBalance(i.id).tx !== 0n || w.store.itemBalance(i.id).functional !== 0n).map((i) => i.id).sort();
+    expect(holding).toEqual([item, r.itemIds[0]!].sort());
+    expect(bounce.settlementIds).toHaveLength(2);
+    expect([w.store.isReleased(cash!), w.store.isReleased(discount!)]).toEqual([true, true]);
     expect(codes(await w.payments.release({ key: "bounce-again", principalId: MICHAEL, settlementId: cash!, date: "2026-12-09" }))).toEqual(["SETTLEMENT_RELEASE_INVALID"]);
     tiesOut(w);
   });

@@ -16,9 +16,18 @@ import type { SqlClient, SqlPool } from "./pg-store";
 
 export const APP_ROLE = "flexy_app";
 
-/** Begin a transaction on `c` as the application role, scoped to `orgId`. */
+/**
+ * Begin a transaction on `c` as the application role, scoped to `orgId`.
+ *
+ * Read-only work runs at REPEATABLE READ, so every statement in it reads one
+ * snapshot ("readers use one snapshot"; LED-14, #23 L1). At the default READ
+ * COMMITTED each statement sees whatever committed just before it: the
+ * invariant reader could load the journals, then a balance cache that
+ * already includes a posting those journals don't. A read-only transaction
+ * at this level takes no extra locks and can't fail to serialize.
+ */
 export async function beginAppTransaction(c: SqlClient, orgId: Id, readOnly = false): Promise<void> {
-  await c.query(readOnly ? "begin read only" : "begin");
+  await c.query(readOnly ? "begin isolation level repeatable read read only" : "begin");
   await c.query(`set local role ${APP_ROLE}`);
   await c.query("select set_config('app.org_id', $1, true)", [orgId]);
 }
