@@ -8,9 +8,9 @@
 import { canonicalJson, hashOf, randomSalt, sha256Hex, uuidv7 } from "./canonical";
 import type {
   DraftJournal, DraftLine, Id, ItemBalance, JournalType, LedgerError, ErrorCode, OpenItem, SettlementDraft, TaxEntryDraft, TaxReturn, PostedJournal, PostedLine, PostingRequest,
-  PostingResult, Principal, Proposal, Rate, Snapshot, SnapshotJournal, SnapshotLine,
+  PostingResult, Principal, Proposal, Rate, Snapshot, SnapshotJournal, SnapshotLine, TaxReturnEvent,
 } from "./model";
-import { abs, convert, normalizeDecimal, parseDecimal, pow10, rateProblem, ratio, roundDiv, sum } from "./money";
+import { AMOUNT_MAX, QUANTITY_MAX_SCALE, RATE_MAX_SCALE, abs, convert, isFraction, normalizeDecimal, parseDecimal, pow10, rateProblem, ratio, roundDiv, sum, withinAmountCap } from "./money";
 import { dimensionSetId, isActiveOn } from "./setup";
 import type { CommitPlan, CommitTx, LedgerSetup, LedgerStore, TaxEntryScope } from "./store";
 
@@ -27,6 +27,8 @@ export const BALANCE_LOAD_SOURCES: Readonly<Partial<Record<JournalType, string>>
 export const BALANCE_LOAD_ROLES: readonly string[] = ["admin", "import_balances"];
 /** Who may release a proposal. Permission keys replace role strings in M3 (CTL-1). */
 export const APPROVAL_ROLES: readonly string[] = ["approve_journals", "admin"];
+/** A source version is kept in an integer column (LED-9). */
+const SOURCE_VERSION_MAX = 2 ** 31 - 1;
 
 export interface EngineOptions {
   /** Injectable clock for tests. Returns an ISO timestamp in UTC. */
@@ -48,6 +50,8 @@ interface ReversalFact {
 interface RequestFacts {
   /** The request's settlements: each settlement journal belongs to exactly one. */
   settlements: readonly SettlementDraft[];
+  taxEntries: readonly TaxEntryDraft[];
+  taxReturn?: TaxReturnEvent | undefined;
 }
 
 export class PostingEngine {
@@ -259,6 +263,7 @@ export class PostingEngine {
       ])].sort(),
       // Each settlement's own ID too: the commit checks it isn't already taken.
       settlementIds: [...new Set(settlements.flatMap((x) => (x.releasesSettlementId ? [x.id, x.releasesSettlementId] : [x.id])))],
+      depositItemIds: [...new Set(settlements.flatMap((x) => (x.type === "deposit" && x.differenceJournal !== undefined ? [x.debitItemId, x.creditItemId] : [])))].sort(),
       taxEntryIds: [
         ...(request.taxReturn?.action === "file" ? [...request.taxReturn.taxReturn.entryIds, ...(request.taxReturn.taxReturn.reportedEntryIds ?? [])] : []),
         // The stored entries that this posting's entries undo, read under the locks.
@@ -313,8 +318,10 @@ export class PostingEngine {
             recheck.push({ code: "SUBLEDGER_MISMATCH", message: "The line's item belongs to another control account or entity", journal: ji, line: l.lineNo });
           }
         }));
+        recheck.push(...checkOwnedJournalReversals(tx, snapshot, settlements));
         recheck.push(...checkSettlements(tx, snapshot, settlements, opened));
         recheck.push(...checkSettlementValues(tx, snapshot, settlements, opened));
+        recheck.push(...checkDifferenceAccounts(tx, snapshot, settlements, opened, ev));
         recheck.push(...checkItemsPastZero(tx, snapshot, settlements, opened));
         recheck.push(...checkTaxEntries(snapshot, request.taxEntries ?? []));
         const functionalBases = functionalBasesOf(tx, snapshot, request.taxEntries ?? [], recheck);
@@ -442,6 +449,8 @@ export class PostingEngine {
     } catch (e) {
       const answer = await this.afterUniqueViolation(e, keyScope, request.key, requestHash);
       if (answer) return answer;
+      const tooLarge = outOfRange(e);
+      if (tooLarge) return refused(tooLarge);
       throw e;
     }
   }
@@ -634,7 +643,10 @@ function buildSnapshot(s: LedgerSetup, request: PostingRequest): { snapshot: Sna
   });
 
   return {
-    snapshot: { source: request.source, module, correctionId: request.correctionId, journals, setupVersions },
+    snapshot: {
+      source: request.source, module, ...(request.otherModules?.length ? { otherModules: [...request.otherModules] } : {}),
+      correctionId: request.correctionId, journals, setupVersions,
+    },
     errors,
   };
 }
@@ -810,9 +822,9 @@ function validate(s: LedgerSetup, snapshot: Snapshot, principal: Principal, reve
     if (!s.layer(j.layerId)) at({ code: "LAYER_UNKNOWN", message: "Unknown book layer", field: "layerId" });
     if (j.lines.length === 0) at({ code: "JOURNAL_EMPTY", message: "A journal needs at least one line" });
 
-    // Period: the module's own status and the general ledger's (CLS-1).
+    // Period: the module's own status and the general ledger's, and any other module the posting touches (CLS-1).
     if (j.periodId) {
-      for (const module of new Set([j.module, "gl"])) {
+      for (const module of modulesOf(s, snapshot, j)) {
         const status = moduleStatus(s, j.entityId, j.periodId, module, j.layerId);
         if (status === "closed") at({ code: "PERIOD_CLOSED", message: `The ${module} period is closed`, field: "effectiveDate" });
         else if (status === "not_yet_open") at({ code: "PERIOD_NOT_OPEN", message: `The ${module} period is not yet open`, field: "effectiveDate" });
@@ -877,6 +889,14 @@ function validate(s: LedgerSetup, snapshot: Snapshot, principal: Principal, reve
         if (l.quantity === undefined) lat({ code: "STATISTICAL_NEEDS_QUANTITY", message: "A statistical account needs a quantity and unit", field: "quantity" });
         if (l.txAmount !== 0n || l.functionalAmount !== 0n) lat({ code: "STATISTICAL_HAS_AMOUNT", message: "A statistical account holds quantities, not money", field: "amount" });
       }
+      // Every stored amount fits the cap, so sums stay inside 64-bit columns (LED-9).
+      // One error per line, naming the first amount that is too large.
+      const tooLarge = ([["amount", l.txAmount], ["functionalAmount", l.functionalAmount], ["reportingAmount", l.reportingAmount], ["quantity", l.quantity ?? 0n]] as const)
+        .find(([, v]) => !withinAmountCap(v));
+      if (tooLarge) lat({ code: "AMOUNT_TOO_LARGE", message: `An amount or quantity can't be more than ${AMOUNT_MAX} minor units`, field: tooLarge[0] });
+      if (l.quantityScale !== undefined && !(Number.isInteger(l.quantityScale) && l.quantityScale >= 0 && l.quantityScale <= QUANTITY_MAX_SCALE)) {
+        lat({ code: "QUANTITY_INVALID", message: `A quantity has a whole number of decimals, from 0 to ${QUANTITY_MAX_SCALE}`, field: "quantity.scale" });
+      }
       if (!s.taxCodeExists(l.taxCode)) lat({ code: "TAX_CODE_UNKNOWN", message: `Unknown tax code ${l.taxCode}`, field: "taxCode" });
 
       // Dimensions (DIM-3, DIM-7).
@@ -924,6 +944,31 @@ function validate(s: LedgerSetup, snapshot: Snapshot, principal: Principal, reve
       }
     }
   });
+
+  // Settlements and tax entries are stored in 64-bit columns too.
+  request.settlements.forEach((st, i) => {
+    if (!withinAmountCap(st.amount) || !withinAmountCap(st.functionalAmount)) {
+      errors.push({ code: "AMOUNT_TOO_LARGE", message: `An amount can't be more than ${AMOUNT_MAX} minor units`, field: `settlements.${i}` });
+    }
+  });
+  request.taxEntries.forEach((e, i) => {
+    if (!withinAmountCap(e.base) || !withinAmountCap(e.tax) || !withinAmountCap(e.nonRecoverable ?? 0n) || !withinAmountCap(e.functionalBase ?? 0n)) {
+      errors.push({ code: "AMOUNT_TOO_LARGE", message: `An amount can't be more than ${AMOUNT_MAX} minor units`, field: `taxEntries.${i}` });
+    }
+    // The rate a tax code gave it, held to the same rule as the code's rates.
+    if (e.rate !== undefined && !isFraction(e.rate)) {
+      errors.push({ code: "RATE_INVALID", message: `A tax entry's rate is a decimal fraction with at most ${RATE_MAX_SCALE} decimals, such as 0.0625`, field: `taxEntries.${i}` });
+    }
+  });
+  // The other numbers a posting stores, checked here so that no store meets
+  // one its column can't hold, and every store refuses it alike (LED-9).
+  const version = snapshot.source.version;
+  if (version !== undefined && !(Number.isInteger(version) && version >= 1 && version <= SOURCE_VERSION_MAX)) {
+    errors.push({ code: "SOURCE_INVALID", message: `A source version is a whole number from 1 to ${SOURCE_VERSION_MAX}`, field: "source.version" });
+  }
+  if (request.taxReturn?.action === "file" && !withinAmountCap(request.taxReturn.taxReturn.amountDue)) {
+    errors.push({ code: "AMOUNT_TOO_LARGE", message: `A return's amount due can't be more than ${AMOUNT_MAX} minor units`, field: "taxReturn.amountDue" });
+  }
 
   return errors;
 }
@@ -977,7 +1022,7 @@ function recheckUnderLock(tx: CommitTx, snapshot: Snapshot, principalId: Id): Le
     }
   }
   snapshot.journals.forEach((j, ji) => {
-    for (const module of new Set([j.module, "gl"])) {
+    for (const module of modulesOf(tx, snapshot, j)) {
       const status = moduleStatus(tx, j.entityId, j.periodId, module, j.layerId);
       if (status === "closed" || status === "not_yet_open") {
         errors.push({ code: "PERIOD_CLOSED", message: `The ${module} period closed while posting`, journal: ji });
@@ -997,11 +1042,13 @@ function recheckUnderLock(tx: CommitTx, snapshot: Snapshot, principalId: Id): Le
  * this commit's own lines and earlier settlements in the same request.
  * An item that ends at zero in its own currency must end at zero in home
  * currency too: the currency difference has to post with the settlement.
+ * That last rule holds for every item the commit's lines name, settlements
+ * or not (CLS-11, #64): a line that closes an item at another rate than the
+ * item's own would leave value on the control account with nothing open.
  */
 function checkSettlements(
   tx: CommitTx, snapshot: Snapshot, settlements: readonly SettlementDraft[], opened: ReadonlyMap<Id, OpenItem>,
 ): LedgerError[] {
-  if (settlements.length === 0) return [];
   const errors: LedgerError[] = [];
   const balances = new Map<Id, ItemBalance>();
   const balance = (id: Id): ItemBalance => {
@@ -1041,6 +1088,13 @@ function checkSettlements(
         || st.amount !== -orig.amount || st.functionalAmount !== -orig.functionalAmount || st.entityId !== orig.entityId) {
         return bad("SETTLEMENT_RELEASE_INVALID", "A release must undo one settlement exactly, once");
       }
+      // The release reverses what the settlement posted, in the same commit: a bare release would
+      // reopen the item with the currency difference, or the tax made due, still booked (LED-2, CLS-11).
+      // A journal reversed before settlements owned their journals has nothing left to reverse.
+      const missing = ([["currency difference", orig.differenceJournalId], ["tax", orig.taxJournalId]] as const)
+        .filter(([, id]) => id !== undefined && !tx.isReversed(id) && !snapshot.journals.some((j) => j.reversesJournalId === id));
+      for (const [what] of missing) bad("SETTLEMENT_RELEASE_INVALID", `A release reverses the settlement's ${what} journal in the same request`);
+      if (missing.length > 0) return;
     } else {
       if (st.amount <= 0n) return bad("SETTLEMENT_INVALID", "A settlement moves a positive amount");
       if (d.entityId !== st.entityId || c.entityId !== st.entityId) return bad("SETTLEMENT_INVALID", "Both items must belong to the settlement's entity");
@@ -1056,11 +1110,45 @@ function checkSettlements(
     balances.set(d.id, { tx: bd.tx - st.amount, functional: bd.functional - st.functionalAmount });
     balances.set(c.id, { tx: bc.tx + st.amount, functional: bc.functional + st.functionalAmount });
   });
+  // A refused settlement didn't move its items, so their end balances would mislead.
+  if (errors.length > 0) return errors;
+  for (const j of snapshot.journals) for (const l of j.lines) if (l.subledgerRecordId && item(l.subledgerRecordId)) balance(l.subledgerRecordId);
   for (const [id, b] of balances) {
     if (b.tx === 0n && b.functional !== 0n) {
-      errors.push({ code: "SETTLEMENT_UNBALANCED", message: `Item ${id} would be settled with ${b.functional} of home-currency value left; post the currency difference`, field: "settlements" });
+      errors.push({ code: "SETTLEMENT_UNBALANCED", message: `Item ${id} would be at zero in its own currency with ${b.functional} of home-currency value left; post the currency difference`, field: "settlements" });
     }
   }
+  return errors;
+}
+
+/**
+ * Under the locks: a journal a settlement owns, as its currency difference
+ * or the tax it made due, is reversed only by the request that releases that
+ * settlement (LED-2, CLS-11). Reversed on its own, the item would stay
+ * settled while its home-currency value came back. Once released, those
+ * reversals stand: reversing one would post the difference or the tax again
+ * with no settlement behind it; settle again instead.
+ */
+function checkOwnedJournalReversals(tx: CommitTx, snapshot: Snapshot, settlements: readonly SettlementDraft[]): LedgerError[] {
+  const errors: LedgerError[] = [];
+  const releasing = new Set(settlements.flatMap((x) => (x.releasesSettlementId ? [x.releasesSettlementId] : [])));
+  snapshot.journals.forEach((j, ji) => {
+    if (!j.reversesJournalId) return;
+    const owners = tx.settlementsOwning(j.reversesJournalId);
+    if (owners.some((o) => !releasing.has(o.id))) {
+      errors.push({
+        code: "JOURNAL_OWNED_BY_SETTLEMENT", journal: ji, field: "reversesJournalId",
+        message: "That journal belongs to a settlement (its currency difference or its tax); release the settlement to reverse it",
+      });
+    }
+    const target = tx.journal(j.reversesJournalId);
+    if (target?.reversesJournalId && tx.settlementsOwning(target.reversesJournalId).length > 0) {
+      errors.push({
+        code: "JOURNAL_OWNED_BY_SETTLEMENT", journal: ji, field: "reversesJournalId",
+        message: "That journal reversed a released settlement's posting; settle the items again instead of reversing it",
+      });
+    }
+  });
   return errors;
 }
 
@@ -1225,6 +1313,21 @@ function functionalBasesOf(tx: CommitTx, snapshot: Snapshot, entries: readonly T
       .find((l) => l.txCurrency === e.currency && l.functionalRate)?.functionalRate ?? tx.rate(e.currency, home, e.taxDate);
     return rate ? convert(e.base, fromScale, rate.rate, toScale) : bad(`No ${e.currency}→${home} rate to state the tax base in ${home}`);
   });
+}
+
+/**
+ * The close modules a journal needs open (CLS-1): its own, any other the
+ * request names, the subledger of each control account it posts to, and the
+ * general ledger. "A netting needs both receivables and payables open", and
+ * so does its reversal, which names only the module it was posted under:
+ * the accounts say what it touches, so nothing is stored or hashed for it.
+ */
+function modulesOf(s: LedgerSetup, snapshot: Snapshot, j: SnapshotJournal): Set<string> {
+  const control = j.lines.flatMap((l) => {
+    const sub = s.account(l.accountId)?.controlSubledger;
+    return sub ? [sub] : [];
+  });
+  return new Set([j.module, ...(snapshot.otherModules ?? []), ...control, "gl"]);
 }
 
 /**
@@ -1393,12 +1496,111 @@ function checkSettlementValues(
   return errors;
 }
 
+/**
+ * Under the locks: where a settlement's currency difference posts is set up,
+ * not chosen by the caller (LED-9). It posts to the entity's realized
+ * currency gain and loss account; an entity without one can't settle at a
+ * difference. One exception, earned from the ledger and not from the
+ * settlement's type: a deposit or advance paid on or before the document
+ * keeps its own rate, and the gap adjusts one of the document's own income or
+ * expense accounts instead (decision 5). A deposit paid after the document is
+ * a currency difference like any payment's.
+ */
+function checkDifferenceAccounts(
+  tx: CommitTx, snapshot: Snapshot, settlements: readonly SettlementDraft[], opened: ReadonlyMap<Id, OpenItem>,
+  documentEvent: PostingRequest["documentEvent"],
+): LedgerError[] {
+  const errors: LedgerError[] = [];
+  settlements.forEach((st, i) => {
+    if (st.releasesSettlementId || st.differenceJournal === undefined) return;
+    const own = snapshot.journals[st.differenceJournal]?.lines.filter((l) => l.engineLine === undefined) ?? [];
+    const itemLine = own.find((l) => l.subledgerRecordId !== undefined);
+    const gain = own.find((l) => l.subledgerRecordId === undefined);
+    if (!itemLine || !gain) return; // not a settlement journal's shape: refused in validation
+    const bad = (code: ErrorCode, message: string) => errors.push({ code, message, field: `settlements.${i}` });
+    const targetId = itemLine.subledgerRecordId!;
+    const target = opened.get(targetId) ?? tx.openItem(targetId);
+    const deposit = st.type === "deposit" ? depositBehind(tx, snapshot, opened, targetId === st.debitItemId ? st.creditItemId : st.debitItemId) : undefined;
+    if (target && deposit && deposit.openedOn <= target.openedOn) {
+      // The document's accounts as this commit leaves them: a correction's replacement, or what is posted.
+      // A settlement journal is never the document's, so a gap can't qualify its own account.
+      const accounts = documentEvent && target.documentId === documentEvent.documentId
+        ? (documentEvent.documentJournals ?? snapshot.journals.map((_, k) => k))
+          .flatMap((k) => (snapshot.journals[k]?.type === "settlement" ? [] : snapshot.journals[k]?.lines.map((l) => l.accountId) ?? []))
+        : tx.documentAccounts(targetId);
+      // Validation already holds the gain line to an income or expense account.
+      if (!accounts.includes(gain.accountId)) {
+        bad("SETTLEMENT_DIFFERENCE_INVALID", "A deposit paid before the document keeps its own rate: the gap posts to one of the document's own income or expense accounts");
+      }
+      return;
+    }
+    const fx = tx.entity(st.entityId)?.realizedFxAccountId;
+    if (gain.accountId === fx) return;
+    if (fx === undefined) {
+      bad("REALIZED_FX_ACCOUNT_MISSING", "This settlement has a currency difference, and the entity has no realized currency gain and loss account; set one on the entity");
+    } else {
+      bad("SETTLEMENT_DIFFERENCE_INVALID", "A currency difference posts to the entity's realized currency gain and loss account");
+    }
+  });
+  return errors;
+}
+
+/**
+ * Control accounts that hold deposits and advances, by the subledger that
+ * owns them (DOC-14): customer deposits, refundable customer deposits and
+ * supplier advances. A deposit keeps the rate of the day it was paid
+ * (decision 5), so a settlement against one is told apart (depositBehind).
+ */
+export const DEPOSIT_SUBLEDGERS = ["customer_deposits", "customer_deposits_refundable", "supplier_advances"] as const;
+
+/**
+ * The deposit or advance behind a settlement's source item, if it is one. A
+ * deposit application opens the item with a journal that also draws on an
+ * earlier item of the same party, in the same currency, on a deposit or
+ * advance account (DEPOSIT_SUBLEDGERS): its line moves that item toward nil.
+ * Anything else, such as a receipt straight from the bank or in transit, a
+ * bill moved onto receivables, a netting that opens both its items, or a
+ * journal that adds to a deposit, has no deposit behind it.
+ */
+function depositBehind(tx: CommitTx, snapshot: Snapshot, opened: ReadonlyMap<Id, OpenItem>, sourceId: Id): OpenItem | undefined {
+  const source = opened.get(sourceId) ?? tx.openItem(sourceId);
+  if (!source) return undefined;
+  const lines: readonly { subledgerRecordId?: Id | undefined; txAmount: bigint }[] | undefined = opened.has(sourceId)
+    ? snapshot.journals.find((j) => j.lines.some((l) => l.subledgerRecordId === sourceId))?.lines
+    : tx.openingJournal(sourceId)?.lines;
+  for (const l of lines ?? []) {
+    const id = l.subledgerRecordId;
+    if (!id || id === sourceId || opened.has(id) || l.txAmount === 0n) continue;
+    const d = tx.openItem(id);
+    const side = tx.itemOpening(id);
+    if (d && DEPOSIT_SUBLEDGERS.includes(tx.account(d.controlAccountId)?.controlSubledger as never) && d.partyId === source.partyId
+      && d.entityId === source.entityId && d.currency === source.currency && side !== 0n && (l.txAmount > 0n) !== (side > 0n)) return d;
+  }
+  return undefined;
+}
+
 function factsOf(request: PostingRequest): RequestFacts {
-  return { settlements: request.settlements ?? [] };
+  return { settlements: request.settlements ?? [], taxEntries: request.taxEntries ?? [], taxReturn: request.taxReturn };
 }
 
 function refused(error: LedgerError): PostingResult {
   return { status: "refused", errors: [error] };
+}
+
+/**
+ * What a store's "out of range" becomes (LED-9, LED-14). The commit wrote
+ * nothing. A line above the cap can't reach a store through validate(), so
+ * that one is a backstop.
+ */
+function outOfRange(e: unknown): LedgerError | undefined {
+  if (!(e instanceof Error)) return undefined;
+  if (e.message.startsWith("Balance out of range")) {
+    return { code: "BALANCE_TOO_LARGE", message: "An account's total for the period would be too large to store" };
+  }
+  if (e.message.startsWith("Amount out of range")) {
+    return { code: "AMOUNT_TOO_LARGE", message: `An amount or quantity can't be more than ${AMOUNT_MAX} minor units` };
+  }
+  return undefined;
 }
 
 function isUniqueViolation(e: unknown): boolean {
@@ -1455,9 +1657,11 @@ function intentRequestHash(intentHash: string): string {
 export function requestHashOf(request: PostingRequest, s: Pick<LedgerSetup, "entity" | "baseLayerId">): string {
   // A service's intent stands for the request: what it builds depends on state that moves.
   if (request.intentHash != null) return intentRequestHash(request.intentHash);
-  const { mode: _mode, token: _token, ...content } = request;
+  const { mode: _mode, token: _token, otherModules, ...content } = request;
   return hashOf({
     ...content,
+    // Named only when it names a module: an empty list is none, and a request with none hashes as before the field.
+    ...(otherModules?.length ? { otherModules } : {}),
     keyScope: content.keyScope ?? "caller",
     module: content.module ?? "gl",
     openItems: content.openItems ?? [],

@@ -125,6 +125,12 @@ export interface CommitPlan {
   taxEntryScopes?: readonly TaxEntryScope[] | undefined;
   /** Settlements the commit adds or releases, loaded under the locks. */
   settlementIds?: readonly Id[] | undefined;
+  /**
+   * Items of the commit's deposit settlements that post a difference: the
+   * commit reads their document's accounts (documentAccounts), the journal
+   * that opened them (openingJournal), and the items that journal names.
+   */
+  depositItemIds?: readonly Id[] | undefined;
   /** Number sequences the commit may draw from, per locked document's entity. */
   numberKeys?: readonly string[] | undefined;
 }
@@ -168,6 +174,24 @@ export interface CommitTx extends LedgerSetup {
   settlement(id: Id): Settlement | undefined;
   /** Whether a release already names this settlement. */
   isReleased(settlementId: Id): boolean;
+  /**
+   * The committed settlements that own a journal as their currency-difference
+   * or tax journal. Answered for every journal the commit reverses, and for
+   * the journal that one reverses in turn.
+   */
+  settlementsOwning(journalId: Id): readonly Settlement[];
+  /**
+   * The accounts on the lines of the current journals of the document that
+   * opened an item, as committed. Empty when the item has no document.
+   * Answered for the plan's depositItemIds.
+   */
+  documentAccounts(itemId: Id): readonly Id[];
+  /**
+   * The journal whose line first named an item, as committed. Answered for
+   * the plan's depositItemIds; openItem and itemOpening then also answer for
+   * every item that journal names.
+   */
+  openingJournal(itemId: Id): PostedJournal | undefined;
   addSettlement(settlement: Settlement): void;
   addTaxEntry(entry: TaxEntry): void;
   /** The return an entry was filed in, if any. */
@@ -219,6 +243,13 @@ export interface LedgerStore {
    * a journal hash, a document number) means the store's own promises were
    * broken, not that the caller sent a duplicate: the store throws that
    * error as it is, and the engine doesn't turn it into a refusal.
+   *
+   * A line above the amount cap throws an Error whose message starts with
+   * "Amount out of range" (LED-9). A balance-cache total that would leave
+   * the signed 64-bit range throws one that starts with "Balance out of
+   * range" (LED-14). That range binds each total the commit leaves, and each
+   * row's sum of the commit's own lines, which Postgres sends as one bigint.
+   * Nothing else is reported as out of range.
    */
   commit<T>(plan: CommitPlan, work: (tx: CommitTx) => T): Promise<T>;
 }

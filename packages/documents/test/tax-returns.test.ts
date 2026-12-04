@@ -662,8 +662,9 @@ describe("return bases in the entity's currency (LED-16, #36 M5)", () => {
       kind: "zero_rated", currency: "EUR", base: 100000n, tax: 0n, taxDate: "2026-12-15", reverses: [original.id] };
     // Nothing stated: refused, not taken as nil.
     expect(await codes(undo)).toEqual(["TAX_ENTRY_MISMATCH"]);
-    // The other sign from the base: refused.
+    // The other sign from the base: refused. Past the cap on amounts (#73): refused.
     expect(await codes({ ...undo, functionalBase: -83330n })).toEqual(["TAX_ENTRY_MISMATCH"]);
+    expect(await codes({ ...undo, functionalBase: 10n ** 16n })).toEqual(["AMOUNT_TOO_LARGE"]);
     expect(ukEntries(w).length).toBe(1);
     expect(await codes({ ...undo, functionalBase: 83330n })).toEqual(["posted"]);
     expect(ukEntries(w).map((e) => e.functionalBase)).toEqual([undefined, 83330n]);
