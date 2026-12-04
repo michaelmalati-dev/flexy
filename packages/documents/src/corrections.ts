@@ -14,14 +14,15 @@
 
 import {
   convert, reversalDraft,
-  type DraftJournal, type Id, type LedgerSetup, type OpenItem, type PostingRequest, type Settlement, type SettlementDraft, type TaxEntryDraft,
+  type DraftJournal, type DraftLine, type Id, type LedgerSetup, type OpenItem, type PostingRequest, type Settlement, type SettlementDraft, type TaxEntryDraft,
 } from "@flexy/ledger";
 import type { DocumentError, DocumentRecord, DocumentResult, DocumentVersion, SaveDraftRequest } from "./model";
 import { DOCUMENT_TYPES } from "./model";
-import { formatMinor, laterOf, pair, type Working } from "./payments";
+import { DEPOSIT_SUBLEDGERS, formatMinor, laterOf, pair, type Working } from "./payments";
 import { asDraft, build, correctionIntent, postingPlan, type Plan } from "./service";
 import { derivedUuid } from "./ids";
-import { reversingEntries, untaxedReversals } from "./tax";
+import { reversingEntries, untaxedReversals, withFunctionalBases } from "./tax";
+import { POSTED_ITEM_KINDS, linkedDiscountSeed, linkedDiscounts, undoPostedItem } from "./release";
 import { moveTaxDue, undoSettlementPostings } from "./tax-due";
 import type { DocumentStore } from "./store";
 
@@ -33,8 +34,8 @@ export type PreparedCorrection =
     record: DocumentRecord;
     next: DocumentVersion;
     kind: CorrectionKind;
-    /** Absent when nothing posts. */
-    request?: PostingRequest;
+    /** What the engine commits. With no journals when nothing posts: only the new version is saved. */
+    request: PostingRequest;
     lineMap: (journalLine: number) => number | undefined;
     releaseSentences: string[];
   };
@@ -42,7 +43,7 @@ export type PreparedCorrection =
 const refused = (e: DocumentError): { result: DocumentResult } => ({ result: { status: "refused", errors: [e] } });
 
 export async function prepareCorrection(
-  store: DocumentStore, req: SaveDraftRequest, at: string, realizedFxAccountId: Id | undefined,
+  store: DocumentStore, req: SaveDraftRequest, at: string,
 ): Promise<PreparedCorrection> {
   if (!req.documentId) return refused({ code: "DOCUMENT_UNKNOWN", message: "Name the document to correct", field: "documentId" });
   const record = await store.loadDocument(req.documentId);
@@ -68,19 +69,31 @@ export async function prepareCorrection(
   };
   let kind = classify(old, next);
   const nothingPosts = kind === "words" || record.kind === "quote" || record.kind === "order";
-  if (nothingPosts) return { record, next, kind: "words", lineMap: () => undefined, releaseSentences: [] };
-
-  const plan = postingPlan(s, record, next);
-  if ("errors" in plan) return { result: { status: "refused", errors: plan.errors } };
-  // The total is what the control account takes, tax included: a change of tax code or tax mode can
-  // move it with the subtotal unchanged, and then settlements must give way as for any amount change.
-  const newControl = plan.lines.filter((l) => l.subledgerRecordId).reduce((t, l) => t + l.amount, 0n);
-  let oldControl = 0n;
-  for (const id of record.journalIds) {
-    for (const l of (await store.loadJournal(id))?.lines ?? []) if (l.subledgerRecordId) oldControl += l.txAmount;
+  // A new due date re-ages the item: it reaches the open item in the same commit as the version.
+  const dueDateOf = (item: OpenItem | undefined) =>
+    (item && old.header.dueDate !== next.header.dueDate ? [{ itemId: item.id, dueDate: next.header.dueDate }] : undefined);
+  if (nothingPosts) {
+    const hasItem = record.kind !== "quote" && record.kind !== "order" && record.kind !== "cash" && record.kind !== "transfer";
+    const current = hasItem ? await currentItem(store, record) : undefined;
+    // No journal, and still one keyed commit: the new version is saved under the document's own
+    // request key, so a retry of the same edit replays and a different edit is told the document changed.
+    return {
+      record, next, kind: "words", lineMap: () => undefined, releaseSentences: [],
+      request: {
+        mode: "post", key: `doc:${record.id}:${record.eventCount}:correct`, keyScope: "natural", returnAgentProposal: true, principalId: req.principalId,
+        source: { type: `document.${record.kind}.${record.direction}`, id: record.id, version: next.version },
+        module: moduleOf(record), intentHash: correctionIntent(req), journals: [],
+        documentEvent: {
+          documentId: record.id, expect: { status: "approved", version: record.currentVersion, eventCount: record.eventCount },
+          status: "approved", version: { number: next.version, payload: next }, keepJournals: true,
+          dueDates: dueDateOf(current?.item),
+        },
+      },
+    };
   }
+
   // A correction keeps the document on its side: an invoice corrected below zero is a credit note.
-  if (oldControl !== 0n && newControl !== 0n && (newControl > 0n) !== (oldControl > 0n)) {
+  const changesSide = () => {
     // The remedy is the opposite document in the same direction; expense claims have none.
     const opposite = record.kind === "credit_note" ? "invoice" : record.kind === "invoice" ? "credit_note" : undefined;
     const remedy = opposite ? DOCUMENT_TYPES[opposite][record.direction]?.label : undefined;
@@ -92,10 +105,22 @@ export async function prepareCorrection(
         : `A correction can't take this ${label}'s total past zero; void it and enter the right document instead`,
       field: "lines",
     });
+  };
+  const plan = postingPlan(s, record, next);
+  // The approved version was on the right side, so a new total on the wrong side has crossed zero.
+  if ("errors" in plan && plan.errors.length > 0 && plan.errors.every((e) => e.code === "TOTAL_WRONG_SIGN")) return changesSide();
+  if ("errors" in plan) return { result: { status: "refused", errors: plan.errors } };
+  // The total is what the control account takes, tax included: a change of tax code or tax mode can
+  // move it with the subtotal unchanged, and then settlements must give way as for any amount change.
+  const newControl = plan.lines.filter((l) => l.subledgerRecordId).reduce((t, l) => t + l.amount, 0n);
+  let oldControl = 0n;
+  for (const id of record.journalIds) {
+    for (const l of (await store.loadJournal(id))?.lines ?? []) if (l.subledgerRecordId) oldControl += l.txAmount;
   }
+  if (oldControl !== 0n && newControl !== 0n && (newControl > 0n) !== (oldControl > 0n)) return changesSide();
   if (kind === "coding" && newControl !== oldControl) kind = "amount";
   if (record.kind === "cash" || record.kind === "transfer") return cashCorrection(store, record, next, kind, plan, req.principalId, correctionIntent(req));
-  const [oldBalance] = await store.openItemsFor(record.id).then((items) => items.filter((i) => i.open !== 0n || i.original !== 0n).slice(-1));
+  const oldBalance = await currentItem(store, record);
   if (!oldBalance) return refused({ code: "DOCUMENT_UNKNOWN", message: "This document has no open item to correct" });
   const oldItem = oldBalance.item;
 
@@ -105,7 +130,7 @@ export async function prepareCorrection(
   const date = next.header.documentDate;
   const journals: DraftJournal[] = [];
   const taxEntries: TaxEntryDraft[] = [];
-  const priorEntries = await store.taxEntriesFor(record.id);
+  const priorEntries = await withFunctionalBases(store, s, await store.taxEntriesFor(record.id));
   for (const id of record.journalIds) {
     const j = await store.loadJournal(id);
     if (!j) continue;
@@ -121,9 +146,10 @@ export async function prepareCorrection(
   // Working balances after the reversal and the replacement.
   const entity = s.entity(record.entityId)!;
   const target: Working = { item: oldItem, tx: oldBalance.open, functional: oldBalance.openFunctional };
+  let oldFunctional = 0n;
   for (const id of record.journalIds) {
     for (const l of (await store.loadJournal(id))?.lines ?? []) {
-      if (l.subledgerRecordId === oldItem.id) { target.tx -= l.txAmount; target.functional -= l.functionalAmount; }
+      if (l.subledgerRecordId === oldItem.id) { target.tx -= l.txAmount; target.functional -= l.functionalAmount; oldFunctional += l.functionalAmount; }
     }
   }
   const control = replacement.find((l) => l.subledgerRecordId)!;
@@ -140,8 +166,12 @@ export async function prepareCorrection(
   const reapply: { st: Settlement; amount: bigint }[] = [];
   if (kind === "party") {
     toRelease = active;
-  } else if (kind === "date" || ((kind === "amount" || kind === "coding") && priorEntries.some((e) => e.notYetDue))) {
+  } else if (kind === "date" || ((kind === "amount" || kind === "coding") && priorEntries.some((e) => e.notYetDue))
+    || (oldItem.currency !== entity.functionalCurrency && (kind === "amount" || (kind === "coding" && controlFunctional !== oldFunctional)))) {
     // A date change re-applies at the new rate; with tax due on payment, any change re-applies so the tax moves follow the new document.
+    // A foreign amount change re-applies too: each currency difference was a share of the old amount's value, and
+    // kept as it was it could leave rounding on an item the new amount closes (#64, CLS-11). So does a foreign
+    // coding change whose replacement converts to another value, as when a rate was added for an earlier day.
     toRelease = active;
     let room = newOwed;
     for (const st of active) {
@@ -178,14 +208,57 @@ export async function prepareCorrection(
     d.tx += st.amount; d.functional += st.functionalAmount;
     c.tx -= st.amount; c.functional -= st.functionalAmount;
     target.functional -= await undoSettlementPostings(store, st, date, journals, taxEntries, oldItem.id);
+    // The reversal takes the difference off whichever item it posted to: the other one, when that was the
+    // settlement's target, as for a credit note applied to an invoice (round 2 of #72).
+    for (const l of st.differenceJournalId ? (await store.loadJournal(st.differenceJournalId))?.lines ?? [] : []) {
+      if (l.subledgerRecordId === other.item.id) other.functional -= l.functionalAmount;
+    }
     releasedBy.set(other.item.id, (releasedBy.get(other.item.id) ?? 0n) + st.amount);
   }
+  // A discount, write-off or deposit application that gives way and isn't applied again is
+  // reversed, not left as a credit on the control account (#36 M2). This runs before anything is
+  // applied again: a write-off's tax goes back to not yet due first, so a payment applied again
+  // takes its share of it (review of #72).
+  const releasing = new Set(toRelease.map((x) => x.id));
+  const undone = new Set<Id>();
+  for (const st of toRelease) {
+    if (reapply.some((r) => r.st.id === st.id)) continue;
+    const other = others.get(st.debitItemId === oldItem.id ? st.creditItemId : st.debitItemId)!;
+    if (!POSTED_ITEM_KINDS.includes(other.item.kind ?? "")) continue;
+    await undoPostedItem(store, st, date, journals, taxEntries, releasing);
+    undone.add(other.item.id);
+  }
+
+  // An early-payment discount stays linked to its payment when both are applied again: the
+  // discount's new settlement takes an ID derived from the payment's new one, which release()
+  // looks for. (A payment that keeps its settlement keeps its ID, and a seed from it could repeat.)
+  const paymentOf = new Map<Id, Id>();
+  for (const st of active) {
+    if (st.type !== "cash") continue;
+    for (const d of await linkedDiscounts(store, st)) paymentOf.set(d.id, st.id);
+  }
+  const appliedAs = new Map<Id, Id>();
+
   for (const [i, { st, amount }] of reapply.entries()) {
     const other = others.get(st.debitItemId === oldItem.id ? st.creditItemId : st.debitItemId)!;
     const openBefore = target.tx;
-    const r = pair(s, { realizedFxAccountId }, target, other, amount, st.type, laterOf(date, other.item.openedOn),
-      `correction:${record.id}:${record.eventCount}:${i}`, journals);
+    const payment = appliedAs.get(paymentOf.get(st.id) ?? "");
+    // A deposit paid on or before the document keeps its own rate, and the gap adjusts the
+    // document's own income or expense line, as applyDeposit() posts it (decision 5): the line it
+    // used before if the replacement still has it, otherwise the replacement's largest.
+    let differenceAccountId: Id | undefined;
+    const deposit = st.type === "deposit" && oldItem.currency !== entity.functionalCurrency ? await depositBehind(store, s, other.item.id) : undefined;
+    if (deposit && deposit.openedOn <= oldItem.openedOn) {
+      const was = st.differenceJournalId ? (await store.loadJournal(st.differenceJournalId))?.lines.find((l) => l.subledgerRecordId === undefined)?.accountId : undefined;
+      const lines = incomeOrExpenseLines(s, replacement);
+      differenceAccountId = lines.find((l) => l.accountId === was)?.accountId ?? lines[0]?.accountId;
+      if (!differenceAccountId) return refused({ code: "ACCOUNT_REQUIRED", message: "The document has no income or expense line for the deposit's rate to adjust", field: "lines" });
+    }
+    // A date correction leaves the item's own date as it was, and a settlement can't be dated before either item.
+    const r = pair(s, target, other, amount, st.type, laterOf(date, other.item.openedOn, oldItem.openedOn),
+      payment ? linkedDiscountSeed(payment) : `correction:${record.id}:${record.eventCount}:${i}`, journals, differenceAccountId);
     if ("error" in r) return { result: { status: "refused", errors: [r.error] } };
+    appliedAs.set(st.id, r.settlement.id);
     r.settlement.taxJournal = await moveTaxDue(store, s, target, amount, openBefore, st.type, r.settlement.date, r.settlement.id, journals, taxEntries);
     settlements.push(r.settlement);
     releasedBy.set(other.item.id, (releasedBy.get(other.item.id) ?? 0n) - amount);
@@ -194,8 +267,10 @@ export async function prepareCorrection(
   const party = s.party(oldItem.partyId)?.name ?? "the party";
   const releaseSentences = [...releasedBy].filter(([, a]) => a > 0n).map(([id, a]) => {
     const it = others.get(id)!.item;
-    const what = it.kind === "discount" ? "the discount" : it.kind === "write_off" ? "the write-off" : `the ${it.openedOn} ${it.kind ?? "payment"}`;
-    const becomes = it.kind === "discount" || it.kind === "write_off" ? "is released" : `becomes a credit with ${party}`;
+    const what = it.kind === "discount" ? "the discount" : it.kind === "write_off" ? "the write-off" : `the ${it.openedOn} ${(it.kind ?? "payment").replaceAll("_", " ")}`;
+    // Only what gave way in full is reversed. A part that is kept leaves the rest as a credit on the control account.
+    const becomes = !undone.has(id) ? `becomes a credit with ${party}`
+      : it.kind === "deposit_applied" ? "goes back to the deposit" : "is released";
     return `${formatMinor(a, s.currency(it.currency)?.minorScale ?? 2)} ${it.currency} of ${what} ${becomes}.`;
   });
   if (kind !== "party") {
@@ -205,7 +280,7 @@ export async function prepareCorrection(
 
   const type = DOCUMENT_TYPES[record.kind][record.direction]!;
   const request: PostingRequest = {
-    mode: "post", key: `doc:${record.id}:${record.eventCount}:correct`, keyScope: "natural", principalId: req.principalId,
+    mode: "post", key: `doc:${record.id}:${record.eventCount}:correct`, keyScope: "natural", returnAgentProposal: true, principalId: req.principalId,
     source: { type: `document.${record.kind}.${record.direction}`, id: record.id, version: next.version },
     module: record.direction === "sales" ? "receivables" : "payables",
     correctionId: derivedUuid(`correction:${record.id}:${record.eventCount}`), intentHash: correctionIntent(req),
@@ -214,10 +289,30 @@ export async function prepareCorrection(
       documentId: record.id, expect: { status: "approved", version: record.currentVersion, eventCount: record.eventCount },
       status: "approved", number: { key: type.prefix, prefix: type.prefix }, openItems: newItem ? [newItem] : [],
       version: { number: next.version, payload: next }, documentJournals: [replacementIndex],
+      // A new item (party or currency change) is opened with the new due date already.
+      dueDates: newItem ? undefined : dueDateOf(oldItem),
     },
   };
   // Engine line numbers count within each journal; only the replacement's map to document lines.
   return { record, next, kind, request, lineMap: plan.lineMap, releaseSentences };
+}
+
+/**
+ * The item the document stands on now: the one its current journals name, as
+ * in `settlementState`. Not the last one listed: stores list a document's
+ * items in different orders, and an item that an unapprove or a change of
+ * party closed is still listed.
+ */
+async function currentItem(store: DocumentStore, record: DocumentRecord) {
+  const named = new Set<Id>();
+  for (const id of record.journalIds) {
+    for (const l of (await store.loadJournal(id))?.lines ?? []) if (l.subledgerRecordId) named.add(l.subledgerRecordId);
+  }
+  return (await store.openItemsFor(record.id)).find((i) => named.has(i.item.id));
+}
+
+function moduleOf(r: DocumentRecord): string {
+  return r.kind === "cash" || r.kind === "transfer" ? "bank" : r.direction === "sales" ? "receivables" : "payables";
 }
 
 /** Spend money, receive money and transfers have no open item: a reversal and a replacement, nothing to settle. */
@@ -226,7 +321,7 @@ async function cashCorrection(
 ): Promise<PreparedCorrection> {
   const journals: DraftJournal[] = [];
   const taxEntries: TaxEntryDraft[] = [];
-  const prior = await store.taxEntriesFor(record.id);
+  const prior = await withFunctionalBases(store, await store.setup(), await store.taxEntriesFor(record.id));
   for (const id of record.journalIds) {
     const j = await store.loadJournal(id);
     if (!j) continue;
@@ -242,7 +337,7 @@ async function cashCorrection(
   return {
     record, next, kind, lineMap: plan.lineMap, releaseSentences: [],
     request: {
-      mode: "post", key: `doc:${record.id}:${record.eventCount}:correct`, keyScope: "natural", principalId,
+      mode: "post", key: `doc:${record.id}:${record.eventCount}:correct`, keyScope: "natural", returnAgentProposal: true, principalId,
       source: { type: `document.${record.kind}.${record.direction}`, id: record.id, version: next.version },
       module: "bank", correctionId: derivedUuid(`correction:${record.id}:${record.eventCount}`), intentHash: intent, journals, taxEntries,
       documentEvent: {
@@ -269,6 +364,23 @@ function classify(old: DocumentVersion, next: DocumentVersion): CorrectionKind {
     v.lines.map((l) => [l.accountId, l.itemId, l.amount, l.taxCode, l.dimensions]),
   ], (_, x) => (typeof x === "bigint" ? String(x) : x));
   return coding(old) === coding(next) ? "words" : "coding";
+}
+
+/** The deposit or advance an applied item came from: the item its opening journal closes on a deposit account. */
+async function depositBehind(store: DocumentStore, s: LedgerSetup, appliedItemId: Id): Promise<OpenItem | undefined> {
+  const opening = (await store.journalsNaming(appliedItemId)).find((j) => j.type !== "reversal" && j.type !== "settlement");
+  const line = opening?.lines.find((l) => l.subledgerRecordId !== undefined && l.subledgerRecordId !== appliedItemId
+    && DEPOSIT_SUBLEDGERS.includes(s.account(l.accountId)?.controlSubledger as never));
+  return line ? (await store.openItems({ ids: [line.subledgerRecordId!] }))[0]?.item : undefined;
+}
+
+/** A replacement's income and expense lines, largest first. */
+function incomeOrExpenseLines(s: LedgerSetup, lines: readonly DraftLine[]): DraftLine[] {
+  const size = (l: DraftLine) => (l.amount < 0n ? -l.amount : l.amount);
+  return lines.filter((l) => {
+    const a = s.account(l.accountId);
+    return !l.subledgerRecordId && a !== undefined && !a.controlSubledger && (a.type === "revenue" || a.type === "expense");
+  }).sort((x, y) => (size(y) > size(x) ? 1 : size(y) < size(x) ? -1 : 0));
 }
 
 function functionalOf(s: LedgerSetup, amount: bigint, currency: string, fc: string, date: string): bigint | undefined {

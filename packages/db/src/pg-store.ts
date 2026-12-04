@@ -9,13 +9,18 @@
 //   6. insert what it wrote (a trigger checks and advances each chain head),
 //      update the balance cache, COMMIT
 //
+// Lock order, the same for every commit so none can deadlock another: the
+// organization, then request keys, then each entity's chain by entity ID, then
+// the audit chain, then rows: documents by ID, number sequences by entity and
+// key, the one tax return, then dimension sets by ID.
+//
 // Unique constraints back up the locks: a duplicate request key or a second
 // reversal raises 23505, which this store reports as "Unique violation".
 // Plain Postgres only, so Netlify Database and Supabase both work.
 
 import {
-  InMemoryLedgerStore, normalizeDecimal,
-  type AuditEntry, type BalanceRow, type ChainHead, type CommitPlan, type CommitTx, type DocumentState, type Id, type ItemBalance, type LedgerReader, type OpenItem, type Settlement, type TaxCode, type TaxEntry, type TaxReturn,
+  InMemoryLedgerStore, normalizeDecimal, withinAmountCap,
+  type AuditEntry, type BalanceRow, type ChainHead, type CommitPlan, type CommitTx, type DocumentState, type Id, type ItemBalance, type ItemDueDate, type LedgerReader, type OpenItem, type Settlement, type TaxCode, type TaxEntry, type TaxReturn,
   type LedgerSetup, type LedgerStore, type PostedJournal, type PostedLine, type PostingRecord,
   type PartyRole, type Proposal, type Rate, type SetupChange,
 } from "@flexy/ledger";
@@ -73,7 +78,12 @@ export class PgLedgerStore implements LedgerStore {
     return this.withClient((c) => loadAudit(c, this.orgId, "", []));
   }
 
-  /** Every journal, line and cache row, for the invariant checker and reports. */
+  /**
+   * Every journal, line, cache row and settlement, for the invariant checker
+   * and reports. One read-only transaction, so one snapshot: a settlement
+   * committed between two reads would look like an item at zero that still
+   * carries value.
+   */
   async reader(): Promise<LedgerReader> {
     return this.withClient(async (c) => {
       const { rows: ids } = await c.query(
@@ -93,8 +103,10 @@ export class PgLedgerStore implements LedgerStore {
         reportingDebit: big(r.reporting_debit), reportingCredit: big(r.reporting_credit),
         quantity: big(r.quantity), lineCount: Number(r.line_count),
       }));
-      const sets = await loadDimensionSets(c, cache.map((r) => r.dimensionSetId));
+      const sets = await loadDimensionSets(c, this.orgId, cache.map((r) => r.dimensionSetId));
+      const settlements = await loadSettlements(c, this.orgId, "", []);
       return {
+        allSettlements: () => settlements,
         allJournals: () => journals,
         balanceRows: () => cache,
         dimensionSet: (id: string) => sets.get(id),
@@ -113,6 +125,15 @@ export class PgLedgerStore implements LedgerStore {
       // so no posting can read setup halfway through a change.
       const lockFn = plan.orgLock === "exclusive" ? "pg_advisory_xact_lock" : "pg_advisory_xact_lock_shared";
       await client.query(`select ${lockFn}(hashtextextended($1, 0))`, [`org:${this.orgId}`]);
+
+      // One request key names one outcome across postings and proposals
+      // (LED-12). They sit in two tables, so no one unique constraint covers
+      // both: hold each key for the commit instead. A second commit with the
+      // same key waits here, then reads what the first one stored. Keys are
+      // taken in order, and before the chains, so commits can't deadlock.
+      for (const k of [...new Set(plan.keys.map((x) => JSON.stringify([this.orgId, x.keyScope, x.key])))].sort()) {
+        await client.query("select pg_advisory_xact_lock(hashtextextended($1, 0))", [`key:${k}`]);
+      }
 
       // Lock the chains in entity-ID order so two postings can't deadlock.
       const heads = new Map<Id, ChainHead>();
@@ -140,7 +161,6 @@ export class PgLedgerStore implements LedgerStore {
         if (q) proposals.set(keyOf(keyScope, key), q);
       }
       const journals = new Map((await loadJournals(client, this.orgId, plan.journalIds)).map((j) => [j.id, j]));
-      const reversed = await reversedAmong(client, this.orgId, plan.journalIds);
       // Documents the commit moves, locked, and the number sequences they draw from (invariant 12).
       const documents = new Map<Id, DocumentState>();
       if (plan.documentIds?.length) {
@@ -174,12 +194,49 @@ export class PgLedgerStore implements LedgerStore {
       const released = new Set((await client.query(
         "select releases_settlement_id from settlement where org_id = $1 and releases_settlement_id = any($2::uuid[])",
         [this.orgId, plan.settlementIds ?? []])).rows.map((r) => str(r.releases_settlement_id)));
+      // Which settlements own the journals this commit reverses, or the journals those reversed in turn.
+      const ownable = [...new Set([...plan.journalIds, ...[...journals.values()].flatMap((j) => (j.reversesJournalId ? [j.reversesJournalId] : []))])];
+      const owners = ownable.length === 0 ? [] : await loadSettlements(client, this.orgId,
+        "and (difference_journal_id = any($2::uuid[]) or tax_journal_id = any($2::uuid[]))", [ownable]);
+      // Whether a journal is reversed: the ones this commit reverses, and the ones its released settlements own.
+      const reversed = await reversedAmong(client, this.orgId, [...new Set([...plan.journalIds,
+        ...[...settlements.values()].flatMap((x) => [x.differenceJournalId, x.taxJournalId].filter((id): id is Id => id !== undefined))])]);
+      // For each deposit settlement's items (LED-9): the accounts on the document behind it, and the
+      // journal that opened it, with the items that journal names, to tell a deposit application.
+      const documentAccounts = new Map<Id, Id[]>();
+      const openingJournals = new Map<Id, PostedJournal>();
+      const alsoLoaded = new Set<Id>();
+      if (plan.depositItemIds?.length) {
+        const { rows } = await client.query(
+          `select distinct i.id as item_id, l.account_id
+             from open_item i join document d on d.id = i.document_id and d.org_id = i.org_id
+             join journal_line l on l.journal_id = any(d.journal_ids) and l.org_id = i.org_id
+            where i.org_id = $1 and i.id = any($2::uuid[])`, [this.orgId, plan.depositItemIds]);
+        for (const r of rows) documentAccounts.set(str(r.item_id), [...(documentAccounts.get(str(r.item_id)) ?? []), str(r.account_id)]);
+        const { rows: first } = await client.query(
+          `select distinct on (l.subledger_record_id) l.subledger_record_id as item_id, l.journal_id
+             from journal_line l join journal j on j.id = l.journal_id and j.org_id = l.org_id
+            where l.org_id = $1 and l.subledger_record_id = any($2::uuid[])
+            order by l.subledger_record_id, j.sequence_no, l.line_no`, [this.orgId, plan.depositItemIds]);
+        const loaded = new Map((await loadJournals(client, this.orgId, [...new Set(first.map((r) => str(r.journal_id)))])).map((j) => [j.id, j]));
+        for (const r of first) {
+          const j = loaded.get(str(r.journal_id));
+          if (j) openingJournals.set(str(r.item_id), j);
+        }
+        const named = [...new Set([...loaded.values()].flatMap((j) => j.lines.flatMap((l) => (l.subledgerRecordId ? [l.subledgerRecordId] : []))))]
+          .filter((id) => !(plan.openItemIds ?? []).includes(id));
+        for (const item of await loadOpenItems(client, this.orgId, named)) openItems.set(item.id, item);
+        for (const [id, o] of await loadItemOpenings(client, this.orgId, named)) itemOpenings.set(id, o);
+        for (const id of named) alsoLoaded.add(id);
+      }
       // Tax entries a return files, and returns a commit files or pays, read under the entity lock.
       const filedEntries = new Map<Id, Id>();
       const existingEntries = new Set<Id>();
       const entryEntity = new Map<Id, Id>();
       const reportedTo = new Map<Id, Set<string>>();
+      const storedEntries = new Map<Id, TaxEntry>();
       if (plan.taxEntryIds?.length) {
+        for (const e of await loadTaxEntries(client, this.orgId, "and id = any($2::uuid[])", [plan.taxEntryIds])) storedEntries.set(e.id, e);
         const { rows } = await client.query(
           `select e.id, e.entity_id, r.return_id from tax_entry e left join tax_return_entry r on r.entry_id = e.id
             where e.org_id = $1 and e.id = any($2::uuid[])`, [this.orgId, plan.taxEntryIds]);
@@ -193,6 +250,13 @@ export class PgLedgerStore implements LedgerStore {
         for (const r of reported) reportedTo.set(str(r.entry_id), (reportedTo.get(str(r.entry_id)) ?? new Set<string>()).add(str(r.authority)));
       }
       const returns = new Map((await loadTaxReturns(client, this.orgId, "and id = any($2::uuid[]) for update", [plan.taxReturnIds ?? []])).map((r) => [r.id, r]));
+      // Which return carried each of those returns' credit, read after their rows are locked.
+      const carriedInto = new Map<Id, Id>();
+      if (plan.taxReturnIds?.length) {
+        const { rows } = await client.query(
+          "select carried_return_id, return_id from tax_return_carried where org_id = $1 and carried_return_id = any($2::uuid[])", [this.orgId, plan.taxReturnIds]);
+        for (const r of rows) carriedInto.set(str(r.carried_return_id), str(r.return_id));
+      }
       const commands = new Map<string, AuditEntry>();
       if (plan.commandKey) {
         const [prior] = await loadAudit(client, this.orgId, "and key_scope = $2 and request_key = $3",
@@ -211,6 +275,7 @@ export class PgLedgerStore implements LedgerStore {
         documents: new Map<Id, DocumentState>(),
         versions: [] as { documentId: Id; version: number; payload: unknown }[],
         openItems: [] as OpenItem[],
+        dueDates: [] as ItemDueDate[],
         settlements: [] as Settlement[],
         taxEntries: [] as TaxEntry[],
         returns: [] as TaxReturn[],
@@ -235,6 +300,9 @@ export class PgLedgerStore implements LedgerStore {
           const head = heads.get(j.entityId);
           if (!head || j.sequenceNo !== head.sequenceNo + 1 || j.prevHash !== head.hash) {
             throw new Error("Chain violation: journal does not extend the entity's chain");
+          }
+          if (j.lines.some((l) => ![l.txAmount, l.functionalAmount, l.reportingAmount, l.quantity ?? 0n].every(withinAmountCap))) {
+            throw new Error("Amount out of range: a line is above the amount cap");
           }
           if (j.reversesJournalId) {
             if (reversed.has(j.reversesJournalId)) throw new Error("Unique violation: journal already reversed");
@@ -279,28 +347,42 @@ export class PgLedgerStore implements LedgerStore {
         },
         openItem: (id: Id) => openItems.get(id),
         addOpenItem: (item: OpenItem) => {
-          if (openItems.has(item.id)) throw new Error("Unique violation: open item already exists");
+          if (openItems.has(item.id)) throw new Error("Unique violation: open item");
           openItems.set(item.id, item);
           writes.openItems.push(item);
+        },
+        setItemDueDate: (change: ItemDueDate) => {
+          const item = openItems.get(change.itemId);
+          if (!item?.documentId || !documents.has(item.documentId)) throw new Error("That item's document was not locked for this commit");
+          writes.dueDates.push(change);
         },
         itemBalance: (id: Id): ItemBalance => {
           if (!(plan.openItemIds ?? []).includes(id)) throw new Error("That open item was not loaded for this commit");
           return { ...(itemTotals.get(id) ?? { tx: 0n, functional: 0n }) };
         },
         itemOpening: (id: Id): bigint => {
-          if (!(plan.openItemIds ?? []).includes(id)) throw new Error("That open item was not loaded for this commit");
+          if (!(plan.openItemIds ?? []).includes(id) && !alsoLoaded.has(id)) throw new Error("That open item was not loaded for this commit");
           return itemOpenings.get(id) ?? 0n;
         },
         settlement: (id: Id) => settlements.get(id),
         isReleased: (id: Id) => released.has(id),
+        documentAccounts: (itemId: Id) => documentAccounts.get(itemId) ?? [],
+        openingJournal: (itemId: Id) => openingJournals.get(itemId),
+        settlementsOwning: (journalId: Id) => owners.filter((x) => x.differenceJournalId === journalId || x.taxJournalId === journalId),
         addTaxEntry: (e: TaxEntry) => { writes.taxEntries.push(e); existingEntries.add(e.id); entryEntity.set(e.id, e.entityId); },
         filedIn: (entryId: Id) => filedEntries.get(entryId),
         reportedTo: (entryId: Id) => reportedTo.get(entryId) ?? new Set<string>(),
         taxEntryExists: (entryId: Id) => existingEntries.has(entryId),
+        taxEntry: (entryId: Id) => storedEntries.get(entryId) ?? writes.taxEntries.find((e) => e.id === entryId),
         taxEntryEntity: (entryId: Id) => entryEntity.get(entryId),
         taxReturn: (id: Id) => returns.get(id),
+        carriedInto: (returnId: Id) => carriedInto.get(returnId),
         addTaxReturn: (r: TaxReturn) => {
           if (returns.has(r.id)) throw new Error("Unique violation: tax return already filed");
+          for (const c of r.carriedReturnIds ?? []) {
+            if (carriedInto.has(c)) throw new Error("Unique violation: that return's credit is already carried");
+            carriedInto.set(c, r.id);
+          }
           for (const e of r.entryIds) {
             if (filedEntries.has(e)) throw new Error("Unique violation: tax entry already filed");
             filedEntries.set(e, r.id);
@@ -351,15 +433,18 @@ export class PgLedgerStore implements LedgerStore {
           [i.id, this.orgId, i.entityId, i.partyId, i.controlAccountId, i.subledger, i.currency, i.documentId ?? null,
            i.dueDate ?? null, i.openedOn, i.kind ?? null, i.reference ?? null]);
       }
+      // Rows two commits can share go in by ID, after the organization and chain locks.
+      await insertDimensionSets(client, this.orgId, writes.journals);
       for (const j of writes.journals) await insertJournal(client, this.orgId, j);
       for (const e of writes.taxEntries) {
         await client.query(
           `insert into tax_entry (id, org_id, entity_id, document_id, posting_id, journal_id, line_no, tax_code, component_id, authority,
-                                  direction, kind, rate, currency, base, tax, non_recoverable, tax_date, boxes, not_yet_due, base_group)
-           values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19::jsonb, $20, $21)`,
+                                  direction, kind, rate, currency, base, tax, non_recoverable, tax_date, boxes, not_yet_due, base_group, functional_base)
+           values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19::jsonb, $20, $21, $22)`,
           [e.id, this.orgId, e.entityId, e.documentId ?? null, e.postingId, e.journalId ?? null, e.journalId ? e.lineNo ?? null : null, e.taxCode,
            e.componentId ?? null, e.authority ?? null, e.direction, e.kind, e.rate ?? null, e.currency, String(e.base), String(e.tax),
-           e.nonRecoverable === undefined ? null : String(e.nonRecoverable), e.taxDate, e.boxes ? toJson(e.boxes) : null, e.notYetDue === true, e.baseGroup ?? null]);
+           e.nonRecoverable === undefined ? null : String(e.nonRecoverable), e.taxDate, e.boxes ? toJson(e.boxes) : null, e.notYetDue === true, e.baseGroup ?? null,
+           e.functionalBase === undefined ? null : String(e.functionalBase)]);
       }
       for (const r of writes.returns) {
         await client.query(
@@ -368,6 +453,9 @@ export class PgLedgerStore implements LedgerStore {
           [r.id, this.orgId, r.entityId, [...r.authorities], r.from, r.to, String(r.amountDue), JSON.stringify(r.figures), r.filedBy, r.filedOn, r.reference ?? null]);
         for (const e of r.entryIds) {
           await client.query("insert into tax_return_entry (entry_id, return_id, org_id) values ($1, $2, $3)", [e, r.id, this.orgId]);
+        }
+        for (const c of r.carriedReturnIds ?? []) {
+          await client.query("insert into tax_return_carried (carried_return_id, return_id, org_id) values ($1, $2, $3)", [c, r.id, this.orgId]);
         }
 
       }
@@ -393,6 +481,13 @@ export class PgLedgerStore implements LedgerStore {
         }
       }
       for (const v of writes.versions) await insertDocumentVersion(client, this.orgId, v.documentId, v.version, v.payload);
+      // After the versions they name. The primary key refuses a second change for one version.
+      for (const d of writes.dueDates) {
+        await client.query(
+          `insert into open_item_due_date (item_id, document_id, document_version, org_id, due_date, posting_id, recorded_at)
+           values ($1, $2, $3, $4, $5, $6, $7)`,
+          [d.itemId, openItems.get(d.itemId)!.documentId, d.documentVersion, this.orgId, d.dueDate ?? null, d.postingId, d.recordedAt]);
+      }
       for (const d of writes.documents.values()) {
         await client.query(
           `update document set status = $3, number = $4, journal_ids = $5::uuid[], event_count = $6, current_version = $7
@@ -400,7 +495,14 @@ export class PgLedgerStore implements LedgerStore {
       }
       // The chain heads move with each journal and audit row: a trigger checks the
       // sequence and the previous hash, then advances the head (0022).
-      await upsertBalances(client, this.orgId, writes.journals);
+      try {
+        await upsertBalances(client, this.orgId, writes.journals);
+      } catch (e) {
+        // Only here is a number out of range (22003) a balance total past what
+        // a bigint holds (LED-14). Anywhere else it is raised as it is.
+        if (isPgError(e) && e.code === "22003") throw new Error(`Balance out of range: ${e.message}`, { cause: e });
+        throw e;
+      }
       for (const p of writes.proposals) await saveProposal(client, this.orgId, p);
       for (const change of writes.setup) await applySetup(client, this.orgId, change);
       for (const a of writes.audit) await insertAudit(client, this.orgId, a);
@@ -410,7 +512,17 @@ export class PgLedgerStore implements LedgerStore {
     } catch (e) {
       try { await client.query("rollback"); } catch { broken = true; }
       if (isPgError(e) && e.code === "23505") {
-        throw new Error(`Unique violation: ${e.constraint ?? e.message}`);
+        // A constraint with no name here guards the store's own promises (a chain
+        // sequence number, a journal hash, a document number). That isn't a
+        // duplicate the caller sent: raise it as it is.
+        const what = e.constraint ? UNIQUE_SUBJECTS[e.constraint] : undefined;
+        if (what === undefined) throw e;
+        throw new Error(`Unique violation: ${what}`, { cause: e });
+      }
+      // A line above the cap (0018); the check in appendJournal refuses it first.
+      // The transaction is rolled back, so nothing is left behind (LED-9).
+      if (isPgError(e) && e.code === "23514" && e.constraint === "journal_line_amount_cap") {
+        throw new Error(`Amount out of range: ${e.message}`, { cause: e });
       }
       throw e;
     } finally {
@@ -459,28 +571,28 @@ export async function loadSetup(c: SqlClient, orgId: Id): Promise<InMemoryLedger
     s.addLayer({ id: str(r.id), code: str(r.code), kind: r.kind as never });
   }
   for (const r of await q(`select b.id, b.code, coalesce(json_agg(m.layer_id) filter (where m.layer_id is not null), '[]') as layers
-                             from book b left join book_layer_member m on m.book_id = b.id
+                             from book b left join book_layer_member m on m.org_id = b.org_id and m.book_id = b.id
                             where b.org_id = $1 group by b.id, b.code`)) {
     s.addBook({ id: str(r.id), code: str(r.code), layerIds: r.layers as string[] });
   }
-  for (const r of await q(`select id, code, name, kind, functional_currency, fiscal_calendar_id, rounding_account_id
+  for (const r of await q(`select id, code, name, kind, functional_currency, fiscal_calendar_id, rounding_account_id, realized_fx_account_id
                              from entity where org_id = $1`)) {
     s.addEntity({
       id: str(r.id), code: str(r.code), name: str(r.name), kind: r.kind as never,
       functionalCurrency: str(r.functional_currency), calendarId: str(r.fiscal_calendar_id),
-      roundingAccountId: str(r.rounding_account_id ?? ""),
+      roundingAccountId: str(r.rounding_account_id ?? ""), realizedFxAccountId: opt(r.realized_fx_account_id),
     });
   }
   const rules = new Map<string, Record<string, "required" | "optional" | "not_allowed">>();
   for (const r of await q(`select r.account_id, r.dimension_id, r.rule from account_dimension_rule r
-                             join account a on a.id = r.account_id where a.org_id = $1 and r.entity_id is null`)) {
+                             join account a on a.org_id = r.org_id and a.id = r.account_id where r.org_id = $1 and r.entity_id is null`)) {
     const m = rules.get(str(r.account_id)) ?? {};
     m[str(r.dimension_id)] = r.rule as never;
     rules.set(str(r.account_id), m);
   }
   for (const r of await q(`select a.id, a.code, a.name, a.account_type, a.parent_id, a.control_subledger, a.fixed_currency,
                                   a.statistical, a.detail_type, a.active_from::text, a.active_to::text, a.locked_from::text, a.version,
-                                  (select json_agg(e.entity_id) from account_entity e where e.account_id = a.id) as entity_ids
+                                  (select json_agg(e.entity_id) from account_entity e where e.org_id = a.org_id and e.account_id = a.id) as entity_ids
                              from account a where a.org_id = $1`)) {
     s.addAccount({
       id: str(r.id), code: str(r.code), name: str(r.name), type: r.account_type as never,
@@ -510,15 +622,15 @@ export async function loadSetup(c: SqlClient, orgId: Id): Promise<InMemoryLedger
     id: str(r.id), calendarId: str(r.calendar_id), fiscalYear: Number(r.fiscal_year), number: Number(r.period_number),
     kind: r.kind as never, start: str(r.start_date), end: str(r.end_date),
   })));
-  for (const r of await q("select entity_id, period_id, module, book_layer_id, status, lock_holder from period_status where org_id = $1")) {
-    s.setPeriodStatus(str(r.entity_id), str(r.period_id), r.status as never, str(r.module), str(r.book_layer_id), opt(r.lock_holder));
+  for (const r of await q("select entity_id, period_id, module, book_layer_id, status, lock_holder, lock_epoch from period_status where org_id = $1")) {
+    s.setPeriodStatus(str(r.entity_id), str(r.period_id), r.status as never, str(r.module), str(r.book_layer_id), opt(r.lock_holder), Number(r.lock_epoch));
   }
-  for (const r of await q(`select id, entity_id, period_id, module, book_layer_id, status, reason, requested_by, lock_holder_id, state, decided_by
+  for (const r of await q(`select id, entity_id, period_id, module, book_layer_id, status, reason, requested_by, lock_holder_id, lock_epoch, state, decided_by
                              from reopen_request where org_id = $1`)) {
     s.addReopenRequest({
       id: str(r.id), entityId: str(r.entity_id), periodId: str(r.period_id), module: str(r.module), layerId: str(r.book_layer_id),
       status: r.status as never, reason: str(r.reason), requestedBy: str(r.requested_by), lockHolderId: str(r.lock_holder_id),
-      state: r.state as never, decidedBy: opt(r.decided_by),
+      lockEpoch: Number(r.lock_epoch), state: r.state as never, decidedBy: opt(r.decided_by),
     });
   }
   for (const r of await q(`select from_currency, to_currency, rate_date::text, rate_type, rate::text, source
@@ -628,13 +740,13 @@ async function reversedAmong(c: SqlClient, orgId: Id, ids: readonly Id[]): Promi
   return new Set(rows.map((r) => str(r.reverses_journal_id)));
 }
 
-async function loadDimensionSets(c: SqlClient, ids: readonly string[]): Promise<Map<string, Record<Id, Id>>> {
+async function loadDimensionSets(c: SqlClient, orgId: Id, ids: readonly string[]): Promise<Map<string, Record<Id, Id>>> {
   const sets = new Map<string, Record<Id, Id>>();
   const unique = [...new Set(ids)];
   for (const id of unique) sets.set(id, {});
   if (unique.length === 0) return sets;
   const { rows } = await c.query(
-    "select set_id, dimension_id, value_id from dimension_set_member where set_id = any($1::char(64)[])", [unique]);
+    "select set_id, dimension_id, value_id from dimension_set_member where org_id = $1 and set_id = any($2::char(64)[])", [orgId, unique]);
   for (const r of rows) sets.get(str(r.set_id))![str(r.dimension_id)] = str(r.value_id);
   return sets;
 }
@@ -656,7 +768,7 @@ export async function loadJournals(c: SqlClient, orgId: Id, ids: readonly Id[]):
             reporting_scale, reporting_amount, tax_code, quantity, quantity_scale, unit, description_digest, engine_line,
             subledger_kind, subledger_record_id
        from journal_line where org_id = $1 and journal_id = any($2::uuid[]) order by journal_id, line_no`, [orgId, ids]);
-  const sets = await loadDimensionSets(c, lineRows.map((r) => str(r.dimension_set_id)));
+  const sets = await loadDimensionSets(c, orgId, lineRows.map((r) => str(r.dimension_set_id)));
   const byJournal = new Map<Id, PostedLine[]>();
   const head = new Map(heads.map((h) => [str(h.id), h]));
   for (const r of lineRows) {
@@ -707,7 +819,15 @@ async function insertDocumentVersion(c: SqlClient, orgId: Id, documentId: Id, ve
     [documentId, version, orgId, toJson(v.header), toJson(v.lines), String(v.subtotal), v.savedBy, v.savedAt]);
 }
 
-export const OPEN_ITEM_COLUMNS = `id, entity_id, party_id, control_account_id, subledger, currency, document_id, due_date::text,
+/**
+ * For `select ... from open_item` with no alias. The due date is the latest
+ * change in open_item_due_date, or the date the item was opened with.
+ */
+export const OPEN_ITEM_COLUMNS = `id, entity_id, party_id, control_account_id, subledger, currency, document_id,
+                                  (select d.due_date from (
+                                     select h.due_date, h.document_version from open_item_due_date h where h.item_id = open_item.id
+                                     union all select open_item.due_date, 0
+                                   ) d order by d.document_version desc limit 1)::text as due_date,
                                   opened_on::text, kind, reference`;
 
 /** Open items by ID. */
@@ -759,7 +879,7 @@ export async function loadItemOpenings(c: SqlClient, orgId: Id, ids: readonly Id
 export async function loadTaxEntries(c: SqlClient, orgId: Id, where: string, params: unknown[]): Promise<TaxEntry[]> {
   const { rows } = await c.query(
     `select id, entity_id, document_id, posting_id, journal_id, line_no, tax_code, component_id, authority, direction, kind,
-            rate::text as rate, currency, base, tax, non_recoverable, tax_date::text, boxes::text as boxes, not_yet_due, base_group
+            rate::text as rate, currency, base, tax, non_recoverable, tax_date::text, boxes::text as boxes, not_yet_due, base_group, functional_base
        from tax_entry where org_id = $1 ${where} order by tax_date, id`, [orgId, ...params]);
   return rows.map((r): TaxEntry => ({
     id: str(r.id), entityId: str(r.entity_id), documentId: opt(r.document_id), postingId: str(r.posting_id), journalId: opt(r.journal_id),
@@ -767,7 +887,7 @@ export async function loadTaxEntries(c: SqlClient, orgId: Id, where: string, par
     direction: r.direction as TaxEntry["direction"], kind: r.kind as TaxEntry["kind"], rate: r.rate === null ? undefined : normalizeDecimal(str(r.rate)),
     currency: str(r.currency).trim(), base: big(r.base), tax: big(r.tax), nonRecoverable: r.non_recoverable === null ? undefined : big(r.non_recoverable),
     taxDate: str(r.tax_date), boxes: r.boxes === null ? undefined : fromJson(str(r.boxes)), notYetDue: r.not_yet_due === true ? true : undefined,
-    baseGroup: opt(r.base_group),
+    baseGroup: opt(r.base_group), functionalBase: r.functional_base === null ? undefined : big(r.functional_base),
   }));
 }
 
@@ -776,13 +896,15 @@ export async function loadTaxReturns(c: SqlClient, orgId: Id, where: string, par
     `select id, entity_id, to_json(authorities) as authorities, period_from::text, period_to::text, status, amount_due, figures::text as figures,
             filed_by, filed_on::text, reference, remittance_posting_id,
             (select to_json(coalesce(array_agg(entry_id order by entry_id), '{}')) from tax_return_entry e where e.return_id = tax_return.id) as entry_ids,
-            (select to_json(coalesce(array_agg(distinct entry_id order by entry_id), '{}')) from tax_return_reported e where e.return_id = tax_return.id) as reported_ids
+            (select to_json(coalesce(array_agg(distinct entry_id order by entry_id), '{}')) from tax_return_reported e where e.return_id = tax_return.id) as reported_ids,
+            (select to_json(coalesce(array_agg(carried_return_id order by carried_return_id), '{}')) from tax_return_carried e where e.return_id = tax_return.id) as carried_ids
        from tax_return where org_id = $1 ${where}`, [orgId, ...params]);
   return rows.map((r): TaxReturn => ({
     id: str(r.id), entityId: str(r.entity_id), authorities: r.authorities as string[], from: str(r.period_from), to: str(r.period_to),
     status: r.status as TaxReturn["status"], entryIds: r.entry_ids as string[],
     reportedEntryIds: (r.reported_ids as string[]).length ? (r.reported_ids as string[]) : undefined, amountDue: big(r.amount_due), figures: fromJson(str(r.figures)),
     filedBy: str(r.filed_by), filedOn: str(r.filed_on), reference: opt(r.reference), remittancePostingId: opt(r.remittance_posting_id),
+    carriedReturnIds: (r.carried_ids as string[]).length ? (r.carried_ids as string[]) : undefined,
   }));
 }
 
@@ -801,15 +923,29 @@ export async function loadSettlements(c: SqlClient, orgId: Id, where: string, pa
   }));
 }
 
-async function insertJournal(c: SqlClient, orgId: Id, j: PostedJournal): Promise<void> {
-  for (const l of j.lines) {
-    await c.query("insert into dimension_set (id, org_id) values ($1, $2) on conflict (id) do nothing", [l.dimensionSetId, orgId]);
-    for (const [dimensionId, valueId] of Object.entries(l.dimensions)) {
+/**
+ * Writes the dimension sets a commit's lines use, before any journal, in set-ID
+ * order (#87). Sets are the one kind of row two postings to DIFFERENT entities
+ * of an organization can both create: they hold different chain locks, so they
+ * run side by side. Inserting in line order let one take set X then wait for Y
+ * while the other held Y and waited for X, and Postgres aborted one (40P01).
+ * In one order for every commit, the second simply waits for the first.
+ * The set ID is the same in every organization; each owns its own row (0020).
+ */
+async function insertDimensionSets(c: SqlClient, orgId: Id, journals: readonly PostedJournal[]): Promise<void> {
+  const sets = new Map<string, Record<Id, Id>>();
+  for (const j of journals) for (const l of j.lines) sets.set(l.dimensionSetId, l.dimensions);
+  for (const setId of [...sets.keys()].sort()) {
+    await c.query("insert into dimension_set (id, org_id) values ($1, $2) on conflict (org_id, id) do nothing", [setId, orgId]);
+    for (const [dimensionId, valueId] of Object.entries(sets.get(setId)!).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
       await c.query(
-        "insert into dimension_set_member (set_id, dimension_id, value_id) values ($1, $2, $3) on conflict do nothing",
-        [l.dimensionSetId, dimensionId, valueId]);
+        "insert into dimension_set_member (org_id, set_id, dimension_id, value_id) values ($1, $2, $3, $4) on conflict do nothing",
+        [orgId, setId, dimensionId, valueId]);
     }
   }
+}
+
+async function insertJournal(c: SqlClient, orgId: Id, j: PostedJournal): Promise<void> {
   await c.query(
     `insert into journal (id, org_id, posting_id, entity_id, book_layer_id, sequence_no, effective_date, period_id,
                           recorded_at, journal_type, module, source_type, source_id, source_version, posting_group_id,
@@ -882,6 +1018,23 @@ async function upsertBalances(c: SqlClient, orgId: Id, journals: readonly Posted
 // Setup changes and the audit log
 // ---------------------------------------------------------------------------
 
+/**
+ * Replaces a party's roles with the given list. Both statements name the
+ * organization, so the SQL is right on its own and doesn't lean on row-level
+ * security: called for another organization's party, it removes nothing.
+ */
+export async function savePartyRoles(c: SqlClient, orgId: Id, p: { id: Id; roles: readonly PartyRole[] }): Promise<void> {
+  await c.query("delete from party_role where org_id = $1 and party_id = $2", [orgId, p.id]);
+  for (const r of p.roles) {
+    await c.query(
+      `insert into party_role (party_id, org_id, role, control_account_id, terms_days, currency, default_account_id,
+                               default_tax_code, default_dimensions)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb)`,
+      [p.id, orgId, r.role, r.controlAccountId, r.termsDays, r.currency ?? null, r.defaultAccountId ?? null,
+       r.defaultTaxCode ?? null, JSON.stringify(r.defaultDimensions ?? {})]);
+  }
+}
+
 async function applySetup(c: SqlClient, orgId: Id, change: SetupChange): Promise<void> {
   switch (change.kind) {
     case "account": {
@@ -896,13 +1049,13 @@ async function applySetup(c: SqlClient, orgId: Id, change: SetupChange): Promise
          where account.org_id = excluded.org_id`,
         [a.id, orgId, a.code, a.name, a.type, a.detailType ?? null, a.parentId ?? null, a.controlSubledger ?? null,
          a.fixedCurrency ?? null, a.statistical, a.activeFrom, a.activeTo ?? null, a.lockedFrom ?? null, a.version]);
-      await c.query("delete from account_entity where account_id = $1", [a.id]);
+      await c.query("delete from account_entity where org_id = $1 and account_id = $2", [orgId, a.id]);
       for (const e of a.entityIds ?? []) {
-        await c.query("insert into account_entity (account_id, entity_id) values ($1, $2)", [a.id, e]);
+        await c.query("insert into account_entity (org_id, account_id, entity_id) values ($1, $2, $3)", [orgId, a.id, e]);
       }
-      await c.query("delete from account_dimension_rule where account_id = $1 and entity_id is null", [a.id]);
+      await c.query("delete from account_dimension_rule where org_id = $1 and account_id = $2 and entity_id is null", [orgId, a.id]);
       for (const [dimensionId, rule] of Object.entries(a.dimensionRules)) {
-        await c.query("insert into account_dimension_rule (account_id, dimension_id, rule) values ($1, $2, $3)", [a.id, dimensionId, rule]);
+        await c.query("insert into account_dimension_rule (org_id, account_id, dimension_id, rule) values ($1, $2, $3, $4)", [orgId, a.id, dimensionId, rule]);
       }
       return;
     }
@@ -934,20 +1087,20 @@ async function applySetup(c: SqlClient, orgId: Id, change: SetupChange): Promise
     }
     case "periodStatus":
       await c.query(
-        `insert into period_status (org_id, entity_id, period_id, module, book_layer_id, status, lock_holder)
-         values ($1, $2, $3, $4, $5, $6, $7)
+        `insert into period_status (org_id, entity_id, period_id, module, book_layer_id, status, lock_holder, lock_epoch)
+         values ($1, $2, $3, $4, $5, $6, $7, $8)
          on conflict (entity_id, period_id, module, book_layer_id)
-         do update set status = excluded.status, lock_holder = excluded.lock_holder, updated_at = now()`,
-        [orgId, change.entityId, change.periodId, change.module, change.layerId, change.status, change.lockHolderId ?? null]);
+         do update set status = excluded.status, lock_holder = excluded.lock_holder, lock_epoch = excluded.lock_epoch, updated_at = now()`,
+        [orgId, change.entityId, change.periodId, change.module, change.layerId, change.status, change.lockHolderId ?? null, change.lockEpoch]);
       return;
     case "reopenRequest": {
       const r = change.request;
       await own(c, "reopen_request", `insert into reopen_request (id, org_id, entity_id, period_id, module, book_layer_id, status, reason, requested_by,
-                                     lock_holder_id, state, decided_by)
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                                     lock_holder_id, state, decided_by, lock_epoch)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
          on conflict (id) do update set state = excluded.state, decided_by = excluded.decided_by, decided_at = now()
          where reopen_request.org_id = excluded.org_id`,
-        [r.id, orgId, r.entityId, r.periodId, r.module, r.layerId, r.status, r.reason, r.requestedBy, r.lockHolderId, r.state, r.decidedBy ?? null]);
+        [r.id, orgId, r.entityId, r.periodId, r.module, r.layerId, r.status, r.reason, r.requestedBy, r.lockHolderId, r.state, r.decidedBy ?? null, r.lockEpoch]);
       return;
     }
     case "rate":
@@ -979,9 +1132,17 @@ async function applySetup(c: SqlClient, orgId: Id, change: SetupChange): Promise
     case "entity": {
       const e = change.entity;
       await c.query(
-        `insert into entity (id, org_id, code, name, kind, functional_currency, fiscal_calendar_id, rounding_account_id)
-         values ($1, $2, $3, $4, $5, $6, $7, $8)`,
-        [e.id, orgId, e.code, e.name, e.kind, e.functionalCurrency, e.calendarId, e.roundingAccountId]);
+        `insert into entity (id, org_id, code, name, kind, functional_currency, fiscal_calendar_id, rounding_account_id, realized_fx_account_id)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+        [e.id, orgId, e.code, e.name, e.kind, e.functionalCurrency, e.calendarId, e.roundingAccountId, e.realizedFxAccountId ?? null]);
+      return;
+    }
+    case "entitySettings": {
+      // entity.update changes only the name and the two accounts of an entity that exists; it never creates one.
+      const { rowCount } = await c.query(
+        "update entity set name = $3, rounding_account_id = $4, realized_fx_account_id = $5 where org_id = $1 and id = $2",
+        [orgId, change.entityId, change.name, change.roundingAccountId, change.realizedFxAccountId ?? null]);
+      if (rowCount !== 1) throw new Error(`Entity ${change.entityId} doesn't exist`);
       return;
     }
     case "layer":
@@ -991,7 +1152,7 @@ async function applySetup(c: SqlClient, orgId: Id, change: SetupChange): Promise
     case "book":
       await c.query("insert into book (id, org_id, code, name) values ($1, $2, $3, $3)", [change.book.id, orgId, change.book.code]);
       for (const layerId of change.book.layerIds) {
-        await c.query("insert into book_layer_member (book_id, layer_id) values ($1, $2)", [change.book.id, layerId]);
+        await c.query("insert into book_layer_member (org_id, book_id, layer_id) values ($1, $2, $3)", [orgId, change.book.id, layerId]);
       }
       return;
     case "party": {
@@ -1001,15 +1162,7 @@ async function applySetup(c: SqlClient, orgId: Id, change: SetupChange): Promise
            parent_id = excluded.parent_id, archived = excluded.archived, version = excluded.version
          where party.org_id = excluded.org_id`,
         [p.id, orgId, p.name, p.taxId ?? null, p.email ?? null, p.parentId ?? null, p.archived, p.version]);
-      await c.query("delete from party_role where party_id = $1", [p.id]);
-      for (const r of p.roles) {
-        await c.query(
-          `insert into party_role (party_id, org_id, role, control_account_id, terms_days, currency, default_account_id,
-                                   default_tax_code, default_dimensions)
-           values ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb)`,
-          [p.id, orgId, r.role, r.controlAccountId, r.termsDays, r.currency ?? null, r.defaultAccountId ?? null,
-           r.defaultTaxCode ?? null, JSON.stringify(r.defaultDimensions ?? {})]);
-      }
+      await savePartyRoles(c, orgId, p);
       await savePartyDetails(c, orgId, p);
       return;
     }
@@ -1124,6 +1277,23 @@ function big(v: unknown): bigint {
 function stripUndefined<T extends object>(o: T): T {
   return Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined)) as T;
 }
+
+/** What each unique constraint guards, in the words LedgerStore.commit promises. */
+export const UNIQUE_SUBJECTS: Readonly<Record<string, string>> = {
+  posting_org_id_key_scope_request_key_key: "request key",
+  proposal_live_key: "request key",
+  journal_reverses_journal_id_key: "journal already reversed",
+  settlement_releases_settlement_id_key: "settlement already released",
+  settlement_pkey: "settlement",
+  tax_return_entry_pkey: "tax entry already filed",
+  tax_return_reported_pkey: "tax entry already reported",
+  tax_return_reported_org_id_entry_id_authority_key: "tax entry already reported",
+  tax_entry_pkey: "tax entry",
+  tax_return_pkey: "tax return",
+  document_version_pkey: "document version",
+  open_item_pkey: "open item",
+  audit_log_command_key: "command key",
+};
 
 function isPgError(e: unknown): e is Error & { code?: string; constraint?: string } {
   return e instanceof Error && "code" in e;

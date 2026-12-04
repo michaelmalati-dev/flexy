@@ -1,0 +1,24 @@
+# Service-only fields on `PostingRequest`
+
+`PostingRequest` (`packages/ledger/src/model.ts`) is the engine's input. Today only our own services build it: the document, payment and tax services. Four of its fields exist for those services and must never come from outside.
+
+| Field | What the engine does with it | What an outside caller could do with it |
+| --- | --- | --- |
+| `intentHash` | Uses it as the request hash, in place of a hash of the content (LED-12). | Replay someone else's posting by sending its key and intent with any content, or dodge IDEMPOTENCY_CONFLICT. |
+| `response` | Stores it with the posting and returns it on every replay. | Store an answer of their choosing (item and settlement IDs) that later replays repeat. |
+| `keyScope: "natural"` | Scopes the key to the organization, not to the principal. | Take or collide with keys the services derive, such as `doc:<id>:<n>:approve`, and block or replay document events. |
+| `returnAgentProposal` | Lets a person's posting return an AI agent's waiting proposal under the same key and go ahead. | Throw away an agent's proposal that a person was meant to decide on. |
+
+The same goes for `keyScope: "natural"` on `CommandRequest`.
+
+These four are the fields added for the services' own replay and races. The rest of a `PostingRequest` is trusted in the same way: `documentEvent` (a caller who could send it could set any document's status, version, number or due date), `openItems`, `settlements`, `taxEntries`, `taxReturn` and `correctionId`. So a boundary should not be written as "reject these four".
+
+## Rule for any API boundary
+
+When an HTTP or RPC layer first accepts a posting from a client, it must build the `PostingRequest` itself from a short list of fields it accepts (for a manual journal: `mode`, `key`, `token`, `source`, `module` and `journals`), and leave everything else unset. Accepting a short list fails closed when a new trusted field is added; rejecting a list of named fields does not.
+
+If a boundary ever does pass a client's object through, it must at least **reject** a request where `intentHash`, `response` or `returnAgentProposal` is present, or `keyScope` is anything but `"caller"` or absent, and tell the client.
+
+The services keep setting them after that boundary. Requests to the services themselves (`MoneyRequest`, `SaveDraftRequest` and so on) don't carry these fields, so nothing needs stripping there.
+
+There is no such boundary yet (`apps/demo` calls the services in process). Add a test with the boundary: a client-sent `intentHash`, `response`, `returnAgentProposal`, `keyScope: "natural"` or `documentEvent` never reaches the engine.

@@ -6,10 +6,10 @@
 
 import { canonicalJson, hashOf, sha256Hex, uuidv7 } from "./canonical";
 import type {
-  Account, AuditEntry, Party, FiscalCalendar, FiscalPeriod, ReopenRequest, CommandError, CommandRequest, CommandResult, Id, PeriodStatus, Principal,
+  Account, AuditEntry, Entity, Party, FiscalCalendar, FiscalPeriod, ReopenRequest, CommandError, CommandRequest, CommandResult, Id, IsoDate, PeriodStatus, Principal,
   SetupChange, SetupCommand, TaxCode, TaxComponent,
 } from "./model";
-import { normalizeDecimal, parseDecimal, pow10, RATE_MAX_SCALE, rateProblem } from "./money";
+import { isFraction, normalizeDecimal, parseDecimal, RATE_MAX_SCALE, rateProblem } from "./money";
 import { checkPartyDetails } from "./party-contacts";
 import { buildMonthlyCalendar, buildWeekCalendar } from "./setup";
 import type { CommitPlan, CommitTx, LedgerSetup, LedgerStore } from "./store";
@@ -24,14 +24,17 @@ const ROLE_FOR: Record<SetupCommand["type"], string | null> = {
   "dimensionValue.update": "manage_chart",
   "period.setStatus": "close_periods",
   "period.requestReopen": "close_periods",
-  // The lock holder decides by identity, whatever their roles: often an outside accountant.
-  "period.decideReopen": null,
+  // The lock holder decides, and must still hold the role when they do (CLS-2).
+  "period.decideReopen": "close_periods",
+  // Taking a lock from its holder is for admins only, and only for people (CLS-2).
+  "period.reassignLock": "admin",
   "rate.add": "manage_rates",
   "taxCode.create": "manage_chart",
   "taxCode.addRate": "manage_chart",
   "calendar.create": "manage_organization",
   "calendar.addYear": "manage_organization",
   "entity.create": "manage_organization",
+  "entity.update": "manage_organization",
   "layer.create": "manage_organization",
   "book.create": "manage_organization",
   "principal.create": "manage_access",
@@ -98,7 +101,11 @@ export class CommandEngine {
       return await this.store.commit(plan, (tx) => {
         const again = tx.findCommand(keyScope, request.key);
         if (again) return replayOf(again, requestHash);
-        // Decide again under the locks: setup may have changed since.
+        // Authorize and decide again under the locks: roles and setup may have changed since.
+        const actor = tx.principal(principal.id);
+        if (!actor) return refused({ code: "PRINCIPAL_UNKNOWN", message: "Unknown principal" });
+        const authNow = authorize(actor, request.command);
+        if (authNow.length > 0) return { status: "refused", errors: authNow } as const;
         const d = decide(tx, request.command, principal.id);
         if ("errors" in d) return { status: "refused", errors: d.errors } as const;
         for (const c of d.changes) tx.applySetup(c);
@@ -159,7 +166,7 @@ function replayOf(prior: AuditEntry, requestHash: string): CommandResult {
 
 /** Period status sits on the entity's chain; everything else on the organization's. */
 function auditScope(c: SetupCommand, s: LedgerSetup): Id | undefined {
-  if (c.type === "period.setStatus" || c.type === "period.requestReopen") return c.entityId;
+  if (c.type === "period.setStatus" || c.type === "period.requestReopen" || c.type === "period.reassignLock") return c.entityId;
   // A decision changes the period's status, so it takes that entity's lock and chain.
   if (c.type === "period.decideReopen") return s.reopenRequest(c.requestId)?.entityId;
   return undefined;
@@ -174,6 +181,9 @@ function authorize(principal: Principal, c: SetupCommand): CommandError[] {
   const isAdmin = principal.roles.includes("admin");
   if (role !== null && !principal.roles.includes(role) && !isAdmin) {
     return [{ code: "NOT_AUTHORIZED", message: `Changing this needs the ${role} role` }];
+  }
+  if (c.type === "period.reassignLock" && principal.kind !== "person") {
+    return [{ code: "NOT_AUTHORIZED", message: "Only a person with the admin role can reassign a period's lock" }];
   }
   // Only an admin can make another admin.
   const grants = c.type === "principal.create" ? c.principal.roles : c.type === "principal.setRoles" ? c.roles : [];
@@ -287,12 +297,20 @@ function decide(s: LedgerSetup, c: SetupCommand, actorId: Id): Decision | { erro
           : "Only the lock holder can reopen this period; send them a reopen request", "status");
       }
       const lockHolderId = c.status === "closed" ? (c.lockHolderId ?? actorId) : undefined;
-      if (lockHolderId && s.principal(lockHolderId)?.kind !== "person") {
+      // A holder that is given but empty is refused too: a closed period always has a holder.
+      const named = lockHolderId !== undefined ? s.principal(lockHolderId) : undefined;
+      if (lockHolderId !== undefined && named?.kind !== "person") {
         fail("PRINCIPAL_UNKNOWN", "The lock holder must be a person", "lockHolderId");
+      } else if (named && !CAN_HOLD_LOCK.some((role) => named.roles.includes(role))) {
+        // A holder who can't reopen or decide requests would lock the period for good.
+        fail("NOT_AUTHORIZED", "The lock holder needs the close_periods role, to reopen the period or decide requests", "lockHolderId");
       }
       if (errors.length) return { errors };
+      // Any change of status or holder starts a new lock epoch: requests made against the old one go stale.
+      const epoch = s.periodLockEpoch(c.entityId, c.periodId, c.module, layerId);
+      const lockEpoch = old !== c.status || holder !== lockHolderId ? epoch + 1 : epoch;
       return {
-        changes: [{ kind: "periodStatus", entityId: c.entityId, periodId: c.periodId, module: c.module, layerId, status: c.status, lockHolderId }],
+        changes: [{ kind: "periodStatus", entityId: c.entityId, periodId: c.periodId, module: c.module, layerId, status: c.status, lockHolderId, lockEpoch }],
         targetType: "periodStatus", targetId: statusTarget(c.entityId, c.periodId, c.module, layerId),
         oldValue: { status: old, lockHolderId: holder }, newValue: { status: c.status, lockHolderId },
       };
@@ -308,7 +326,8 @@ function decide(s: LedgerSetup, c: SetupCommand, actorId: Id): Decision | { erro
       }
       const request: ReopenRequest = {
         id: c.requestId, entityId: c.entityId, periodId: c.periodId, module: c.module, layerId,
-        status: c.status, reason: c.reason, requestedBy: actorId, lockHolderId: holder, state: "waiting",
+        status: c.status, reason: c.reason, requestedBy: actorId, lockHolderId: holder,
+        lockEpoch: s.periodLockEpoch(c.entityId, c.periodId, c.module, layerId), state: "waiting",
       };
       return { changes: [{ kind: "reopenRequest", request }], targetType: "reopenRequest", targetId: request.id, newValue: request };
     }
@@ -317,13 +336,15 @@ function decide(s: LedgerSetup, c: SetupCommand, actorId: Id): Decision | { erro
       const r = s.reopenRequest(c.requestId);
       if (!r) return { errors: [{ code: "REOPEN_REQUEST_UNKNOWN", message: "No such reopen request", field: "requestId" }] };
       if (r.state !== "waiting") return { errors: [{ code: "REOPEN_NOT_WAITING", message: `This request was already ${r.state}`, field: "requestId" }] };
-      // The request went to whoever held the lock when it was filed. If the lock
-      // has changed hands since, neither the former holder nor the new one
-      // decides it: it is stale, and the requester asks the new holder (CLS-2).
-      if (s.periodLockHolder(r.entityId, r.periodId, r.module, r.layerId) !== r.lockHolderId) {
-        return { errors: [{ code: "REOPEN_REQUEST_STALE", message: "The period's lock has changed hands since this request was made; ask the current lock holder", field: "requestId" }] };
+      // The request was made against one lock: the holder and the lock epoch
+      // when it was filed. Any change of the period's status or holder since
+      // (a hand-off, a hand-back, a reopen and re-close) makes it stale. Nobody
+      // decides a stale request; the requester asks the current holder (CLS-2).
+      const holderNow = s.periodLockHolder(r.entityId, r.periodId, r.module, r.layerId);
+      if (holderNow !== r.lockHolderId || s.periodLockEpoch(r.entityId, r.periodId, r.module, r.layerId) !== r.lockEpoch) {
+        return { errors: [{ code: "REOPEN_REQUEST_STALE", message: "The period's status or lock holder has changed since this request was made; ask the current lock holder", field: "requestId" }] };
       }
-      if (actorId !== r.lockHolderId) return { errors: [{ code: "NOT_LOCK_HOLDER", message: "Only the period's lock holder decides this request" }] };
+      if (actorId !== holderNow) return { errors: [{ code: "NOT_LOCK_HOLDER", message: "Only the period's lock holder decides this request" }] };
       if (actorId === r.requestedBy) return { errors: [{ code: "SELF_APPROVAL", message: "The lock holder can reopen directly instead of approving their own request" }] };
       const decided: ReopenRequest = { ...r, state: c.decision === "approve" ? "approved" : "rejected", decidedBy: actorId };
       if (c.decision === "reject") {
@@ -334,12 +355,46 @@ function decide(s: LedgerSetup, c: SetupCommand, actorId: Id): Decision | { erro
       checkCloseOrder(s, r.entityId, r.periodId, r.module, r.layerId, r.status, fail);
       if (errors.length) return { errors };
       return {
+        // The decision is written first, while the period still stands at the request's epoch.
         changes: [
-          { kind: "periodStatus", entityId: r.entityId, periodId: r.periodId, module: r.module, layerId: r.layerId, status: r.status },
           { kind: "reopenRequest", request: decided },
+          { kind: "periodStatus", entityId: r.entityId, periodId: r.periodId, module: r.module, layerId: r.layerId, status: r.status, lockEpoch: r.lockEpoch + 1 },
         ],
         targetType: "periodStatus", targetId: statusTarget(r.entityId, r.periodId, r.module, r.layerId),
         oldValue: { status: "closed", lockHolderId: r.lockHolderId }, newValue: { status: r.status, reopenRequestId: r.id },
+      };
+    }
+
+    case "period.reassignLock": {
+      const entity = s.entity(c.entityId);
+      if (!entity) return { errors: [{ code: "ENTITY_UNKNOWN", message: "No such entity", field: "entityId" }] };
+      const layerId = c.layerId ?? s.baseLayerId();
+      if (!s.layer(layerId)) return { errors: [{ code: "LAYER_UNKNOWN", message: "No such book layer", field: "layerId" }] };
+      const period = s.period(c.periodId);
+      if (!period || period.calendarId !== entity.calendarId) {
+        return { errors: [{ code: "PERIOD_NOT_FOUND", message: "That period isn't on this entity's calendar", field: "periodId" }] };
+      }
+      if (typeof c.reason !== "string" || !c.reason.trim()) fail("REASON_REQUIRED", "Say why the lock is being reassigned; the reason is kept in the audit log", "reason");
+      // Only the holder changes. A period that isn't closed has no lock to move.
+      if (s.periodStatus(c.entityId, c.periodId, c.module, layerId) !== "closed") {
+        fail("PERIOD_NOT_CLOSED", "Only a closed period has a lock to reassign", "periodId");
+      }
+      const holder = s.periodLockHolder(c.entityId, c.periodId, c.module, layerId);
+      const named = s.principal(c.lockHolderId);
+      if (named?.kind !== "person") {
+        fail("PRINCIPAL_UNKNOWN", "The lock holder must be a person", "lockHolderId");
+      } else if (!CAN_HOLD_LOCK.some((role) => named.roles.includes(role))) {
+        fail("NOT_AUTHORIZED", "The lock holder needs the close_periods or admin role, to reopen the period or decide requests", "lockHolderId");
+      } else if (named.id === holder) {
+        fail("LOCK_HOLDER_UNCHANGED", "That person already holds this period's lock", "lockHolderId");
+      }
+      if (errors.length) return { errors };
+      // A new lock epoch: requests made against the old holder go stale.
+      const lockEpoch = s.periodLockEpoch(c.entityId, c.periodId, c.module, layerId) + 1;
+      return {
+        changes: [{ kind: "periodStatus", entityId: c.entityId, periodId: c.periodId, module: c.module, layerId, status: "closed", lockHolderId: c.lockHolderId, lockEpoch }],
+        targetType: "periodStatus", targetId: statusTarget(c.entityId, c.periodId, c.module, layerId),
+        oldValue: { status: "closed", lockHolderId: holder }, newValue: { status: "closed", lockHolderId: c.lockHolderId, reason: c.reason.trim() },
       };
     }
 
@@ -413,9 +468,38 @@ function decide(s: LedgerSetup, c: SetupCommand, actorId: Id): Decision | { erro
       if (s.entity(e.id) || s.entities().some((x) => x.code === e.code)) fail("ENTITY_EXISTS", `Entity ${e.code} exists`, "code");
       if (!s.currency(e.functionalCurrency)) fail("CURRENCY_UNKNOWN", `Unknown currency ${e.functionalCurrency}`, "functionalCurrency");
       if (!s.calendar(e.calendarId)) fail("CALENDAR_UNKNOWN", "No such calendar", "calendarId");
-      if (!s.account(e.roundingAccountId)) fail("ACCOUNT_UNKNOWN", "The rounding account doesn't exist", "roundingAccountId");
+      checkEngineAccount(s, e, e.roundingAccountId, "roundingAccountId", fail);
+      checkEngineAccount(s, e, e.realizedFxAccountId, "realizedFxAccountId", fail);
       if (errors.length) return { errors };
       return { changes: [{ kind: "entity", entity: e }], targetType: "entity", targetId: e.id, newValue: e };
+    }
+
+    case "entity.update": {
+      const old = s.entity(c.entityId);
+      if (!old) return { errors: [{ code: "ENTITY_UNKNOWN", message: "No such entity", field: "entityId" }] };
+      // Only these change; code, kind, home currency and calendar are fixed when the entity is created.
+      const keys = Object.keys(c.changes);
+      const fixed = keys.filter((k) => !ENTITY_CHANGES.includes(k as never));
+      if (fixed.length) fail("ENTITY_FIELD_FIXED", `An entity's ${fixed.join(", ")} can't be changed; only its name, rounding account and realized currency account can`, fixed[0]);
+      if (!keys.length) fail("ENTITY_INVALID", "Name what to change", "changes");
+      const { name, roundingAccountId, realizedFxAccountId } = c.changes;
+      if ("name" in c.changes && (typeof name !== "string" || !name.trim())) fail("ENTITY_INVALID", "An entity needs a name", "name");
+      if ("roundingAccountId" in c.changes) {
+        if (roundingAccountId === undefined) fail("ACCOUNT_UNKNOWN", "An entity needs a rounding account", "roundingAccountId");
+        else checkEngineAccount(s, old, roundingAccountId, "roundingAccountId", fail);
+      }
+      if ("realizedFxAccountId" in c.changes) checkEngineAccount(s, old, realizedFxAccountId, "realizedFxAccountId", fail);
+      if (errors.length) return { errors };
+      const entity: Entity = {
+        ...old,
+        ...("name" in c.changes ? { name: name! } : {}),
+        ...("roundingAccountId" in c.changes ? { roundingAccountId: roundingAccountId! } : {}),
+        ...("realizedFxAccountId" in c.changes ? { realizedFxAccountId } : {}),
+      };
+      return {
+        changes: [{ kind: "entitySettings", entityId: old.id, name: entity.name, roundingAccountId: entity.roundingAccountId, realizedFxAccountId: entity.realizedFxAccountId }],
+        targetType: "entity", targetId: old.id, oldValue: pick(old, keys), newValue: pick(entity, keys),
+      };
     }
 
     case "layer.create": {
@@ -555,7 +639,7 @@ function decide(s: LedgerSetup, c: SetupCommand, actorId: Id): Decision | { erro
       const components = c.components ?? [];
       const errors = checkComponents(s, kind, components);
       if (errors.length) return { errors };
-      const taxCode: TaxCode = { code: c.code, name: c.name, kind, components: normalizedComponents(components), version: 1 };
+      const taxCode: TaxCode = { code: c.code, name: c.name, kind, components: normalizeTaxComponents(components), version: 1 };
       return { changes: [{ kind: "taxCode", code: c.code, name: c.name, taxCode }], targetType: "taxCode", targetId: c.code, newValue: taxCode };
     }
 
@@ -644,28 +728,29 @@ function checkAccountRefs(
   }
 }
 
+/** Who can be named a period's lock holder: they must be able to reopen it (CLS-2). */
+const CAN_HOLD_LOCK: readonly string[] = ["close_periods", "admin"];
+
 const RANK: Record<PeriodStatus, number> = { not_yet_open: 0, open: 1, soft_closed: 2, closed: 3 };
 function rank(s: PeriodStatus): number {
   return RANK[s];
 }
 
 /**
- * A decimal fraction from 0 to 1, such as "0.0625": digits only, no
- * whitespace, and at most RATE_MAX_SCALE decimals once trailing zeros go, the
- * same limit as exchange rates.
+ * Tax-code components with their rates and recoverable shares in normalized
+ * text ("0.06250" becomes "0.0625"), so every store holds the same strings
+ * (LED-9). The commands store them this way, and a store applies it again
+ * when it loads setup, for rows written before they did. Text that isn't a
+ * decimal is left as it is.
  */
-function isFraction(text: string): boolean {
-  if (!/^\d+(\.\d+)?$/.test(text)) return false;
-  const d = parseDecimal(normalizeDecimal(text));
-  return d.scale <= RATE_MAX_SCALE && d.digits <= pow10(d.scale);
-}
-
-/** Tax-code components with their rates and recoverable shares stored normalized. */
-function normalizedComponents(components: readonly TaxComponent[]): TaxComponent[] {
+export function normalizeTaxComponents(components: readonly TaxComponent[]): TaxComponent[] {
+  const norm = (text: string): string => {
+    try { return normalizeDecimal(text); } catch { return text; }
+  };
   return components.map((x) => ({
     ...x,
-    rates: x.rates.map((r) => ({ ...r, rate: normalizeDecimal(r.rate) })),
-    ...(x.recoverable !== undefined ? { recoverable: normalizeDecimal(x.recoverable) } : {}),
+    rates: x.rates.map((r) => ({ ...r, rate: norm(r.rate) })),
+    ...(x.recoverable !== undefined ? { recoverable: norm(x.recoverable) } : {}),
   }));
 }
 
@@ -696,6 +781,43 @@ function checkComponents(s: LedgerSetup, kind: TaxCode["kind"], components: read
     }
   }
   return errors;
+}
+
+/** What entity.update may change. */
+const ENTITY_CHANGES = ["name", "roundingAccountId", "realizedFxAccountId"] as const;
+
+/**
+ * An account the engine posts an entity's own lines to: its conversion
+ * rounding, or its realized currency differences (LED-9). Those lines carry
+ * the entity's currency and no dimensions, so the account must take exactly
+ * that, or every posting that needs it is refused for a reason that names
+ * something else: an income or expense account that holds money, open to the
+ * entity, not a parent, not retired or locked, needing no dimension, and in
+ * the entity's currency if it is fixed to one. At setup any retirement or lock
+ * date is refused, since the account must serve every day; at use (`on`, the
+ * posting's date) only one that has taken effect.
+ */
+export function engineAccountProblem(s: LedgerSetup, entity: Pick<Entity, "id" | "functionalCurrency">, a: Account, on?: IsoDate): string | undefined {
+  return a.controlSubledger || a.statistical || (a.type !== "revenue" && a.type !== "expense") ? "must be an income or expense account that holds money"
+    : s.accountHasChildren(a.id) ? "can't be a parent account"
+    : a.entityIds && !a.entityIds.includes(entity.id) ? "must be open to this entity"
+    : a.activeTo !== undefined && (on === undefined || on > a.activeTo) ? "can't be an account that is retired or set to retire"
+    : a.lockedFrom !== undefined && (on === undefined || on >= a.lockedFrom) ? "can't be a locked account"
+    : Object.values(a.dimensionRules).includes("required") ? "can't require a dimension: the engine's line carries none"
+    : a.fixedCurrency !== undefined && a.fixedCurrency !== entity.functionalCurrency ? `must take ${entity.functionalCurrency}, the entity's currency`
+    : undefined;
+}
+
+function checkEngineAccount(
+  s: LedgerSetup, entity: Pick<Entity, "id" | "functionalCurrency">, accountId: Id | undefined, field: "roundingAccountId" | "realizedFxAccountId",
+  fail: (code: CommandError["code"], message: string, field?: string) => void,
+): void {
+  if (accountId === undefined) return;
+  const what = field === "roundingAccountId" ? "rounding" : "realized currency gain and loss";
+  const a = s.account(accountId);
+  if (!a) return fail("ACCOUNT_UNKNOWN", `The ${what} account doesn't exist`, field);
+  const problem = engineAccountProblem(s, entity, a);
+  if (problem) fail("ACCOUNT_INVALID", `The ${what} account ${problem}`, field);
 }
 
 function pick<T extends object>(o: T, keys: string[]): Partial<T> {

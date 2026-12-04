@@ -1,0 +1,145 @@
+// Admin takeover of a period's lock (CLS-2; Michael's decision of Dec 3, 2026).
+// period.reassignLock changes the holder of a closed period and nothing else.
+// Only an admin person may run it, with a reason, and it starts a new lock
+// epoch, so requests made against the old holder go stale.
+
+import { describe, expect, it } from "vitest";
+import { CommandEngine, verifyAuditChains, type CommandResult, type SetupCommand } from "../src";
+import { BOT, CLERK, CONTROLLER, DEC, MICHAEL, US, setup } from "./fixtures";
+
+const BASE = "layer-base";
+function codes(r: CommandResult): string[] {
+  return r.status === "refused" ? r.errors.map((e) => e.code) : [];
+}
+function world() {
+  const s = setup();
+  const commands = new CommandEngine(s.store, { now: () => "2026-12-03T20:00:00.000Z" });
+  let n = 0;
+  const cmd = (command: SetupCommand, principalId = MICHAEL) => commands.execute({ key: `c${n++}`, principalId, command });
+  s.store.addPrincipal({ id: CONTROLLER, kind: "person", name: "Controller", roles: ["close_periods"] });
+  s.store.addPrincipal({ id: CLERK, kind: "person", name: "Clerk", roles: ["close_periods"] });
+  s.store.addPrincipal({ id: "p-new", kind: "person", name: "New closer", roles: ["close_periods"] });
+  return { ...s, cmd };
+}
+const target = { entityId: US, periodId: DEC, module: "gl" };
+const close = (lockHolderId?: string): SetupCommand => ({ type: "period.setStatus", ...target, status: "closed", lockHolderId });
+const take = (lockHolderId: string, reason = "The controller has left the company"): SetupCommand => ({ type: "period.reassignLock", ...target, lockHolderId, reason });
+const ask = (requestId: string): SetupCommand => ({ type: "period.requestReopen", requestId, ...target, status: "open", reason: "Late bill" });
+const decide = (requestId: string): SetupCommand => ({ type: "period.decideReopen", requestId, decision: "approve" });
+
+describe("period.reassignLock (CLS-2)", () => {
+  it("moves the lock to the new holder, changes no status, and logs the reason with both holders", async () => {
+    const { store, cmd } = world();
+    await cmd(close(), CONTROLLER);
+    const epoch = store.periodLockEpoch(US, DEC, "gl", BASE);
+    const r = await cmd(take("p-new"));
+    expect(r.status).toBe("done");
+    expect(store.periodStatus(US, DEC, "gl", BASE)).toBe("closed");
+    expect(store.periodLockHolder(US, DEC, "gl", BASE)).toBe("p-new");
+    expect(store.periodLockEpoch(US, DEC, "gl", BASE)).toBe(epoch + 1);
+    const entry = store.allAuditEntries().at(-1)!;
+    expect(entry).toMatchObject({
+      command: "period.reassignLock", principalId: MICHAEL, targetType: "periodStatus", scopeEntityId: US,
+      oldValue: { status: "closed", lockHolderId: CONTROLLER },
+      newValue: { status: "closed", lockHolderId: "p-new", reason: "The controller has left the company" },
+    });
+    expect(verifyAuditChains(store.allAuditEntries()).ok).toBe(true);
+    // The new holder reopens directly; the old one can't.
+    expect(codes(await cmd({ type: "period.setStatus", ...target, status: "open" }, CONTROLLER))).toEqual(["LOCK_HOLDER_APPROVAL_REQUIRED"]);
+    expect((await cmd({ type: "period.setStatus", ...target, status: "open" }, "p-new")).status).toBe("done");
+  });
+
+  it("refuses anyone but an admin person", async () => {
+    const { store, cmd } = world();
+    await cmd(close(), CONTROLLER);
+    store.addPrincipal({ id: "app-admin", kind: "app", name: "Admin app", roles: ["admin"] });
+    expect(codes(await cmd(take("p-new"), CLERK))).toEqual(["NOT_AUTHORIZED"]); // close_periods isn't enough
+    expect(codes(await cmd(take(CONTROLLER), CONTROLLER))).toEqual(["NOT_AUTHORIZED"]); // nor is being the holder
+    expect(codes(await cmd(take("p-new"), "app-admin"))).toEqual(["NOT_AUTHORIZED"]); // an admin that isn't a person
+    expect(codes(await cmd(take("p-new"), BOT))).toEqual(["AI_PROPOSE_ONLY"]);
+    expect(store.periodLockHolder(US, DEC, "gl", BASE)).toBe(CONTROLLER);
+  });
+
+  it("refuses a blank reason", async () => {
+    const { store, cmd } = world();
+    await cmd(close(), CONTROLLER);
+    for (const reason of ["", "   ", "\t\n"]) {
+      const r = await cmd(take("p-new", reason));
+      expect(codes(r)).toEqual(["REASON_REQUIRED"]);
+      expect(r.status === "refused" ? r.errors[0]!.field : undefined).toBe("reason");
+    }
+    expect(store.periodLockHolder(US, DEC, "gl", BASE)).toBe(CONTROLLER);
+  });
+
+  it("refuses a new holder who isn't a person with close_periods or admin, or who holds the lock already", async () => {
+    const { store, cmd } = world();
+    await cmd(close(), CONTROLLER);
+    store.addPrincipal({ id: "p-norole", kind: "person", name: "No role", roles: [] });
+    expect(codes(await cmd(take("p-norole")))).toEqual(["NOT_AUTHORIZED"]);
+    expect(codes(await cmd(take(BOT)))).toEqual(["PRINCIPAL_UNKNOWN"]);
+    expect(codes(await cmd(take("p-nobody")))).toEqual(["PRINCIPAL_UNKNOWN"]);
+    expect(codes(await cmd(take("")))).toEqual(["PRINCIPAL_UNKNOWN"]);
+    expect(codes(await cmd(take(CONTROLLER)))).toEqual(["LOCK_HOLDER_UNCHANGED"]);
+    expect(store.periodLockHolder(US, DEC, "gl", BASE)).toBe(CONTROLLER);
+    expect((await cmd(take(MICHAEL))).status).toBe("done"); // an admin may take it themselves
+  });
+
+  it("refuses while the period isn't closed, and for a period or entity that doesn't exist", async () => {
+    const { store, cmd } = world();
+    expect(codes(await cmd(take("p-new")))).toEqual(["PERIOD_NOT_CLOSED"]); // open
+    await cmd({ type: "period.setStatus", ...target, status: "soft_closed" }, CONTROLLER);
+    expect(codes(await cmd(take("p-new")))).toEqual(["PERIOD_NOT_CLOSED"]);
+    expect(store.periodLockHolder(US, DEC, "gl", BASE)).toBeUndefined();
+    expect(codes(await cmd({ ...take("p-new"), entityId: "nope" } as SetupCommand))).toEqual(["ENTITY_UNKNOWN"]);
+    expect(codes(await cmd({ ...take("p-new"), periodId: "nope" } as SetupCommand))).toEqual(["PERIOD_NOT_FOUND"]);
+  });
+
+  it("makes a request against the old holder stale; the new holder approves a fresh one", async () => {
+    const { store, cmd } = world();
+    await cmd(close(), CONTROLLER);
+    expect((await cmd(ask("r1"), CLERK)).status).toBe("done");
+    expect((await cmd(take("p-new"))).status).toBe("done");
+    expect(codes(await cmd(decide("r1"), CONTROLLER))).toEqual(["REOPEN_REQUEST_STALE"]);
+    expect(codes(await cmd(decide("r1"), "p-new"))).toEqual(["REOPEN_REQUEST_STALE"]);
+    expect(store.reopenRequest("r1")!.state).toBe("waiting");
+    expect(store.periodStatus(US, DEC, "gl", BASE)).toBe("closed");
+    expect((await cmd(ask("r2"), CLERK)).status).toBe("done");
+    expect(store.reopenRequest("r2")!.lockHolderId).toBe("p-new");
+    expect(codes(await cmd(decide("r2"), CONTROLLER))).toEqual(["NOT_LOCK_HOLDER"]);
+    expect((await cmd(decide("r2"), "p-new")).status).toBe("done");
+    expect(store.periodStatus(US, DEC, "gl", BASE)).toBe("open");
+    expect(verifyAuditChains(store.allAuditEntries()).ok).toBe(true);
+  });
+
+  it("is checked again under the locks: the admin de-roled, or the period reopened, after the first check", async () => {
+    for (const [change, code] of [
+      [(s: ReturnType<typeof world>["store"]) => s.addPrincipal({ id: MICHAEL, kind: "person", name: "Michael", roles: [] }), "NOT_AUTHORIZED"],
+      [(s: ReturnType<typeof world>["store"]) => s.setPeriodStatus(US, DEC, "open"), "PERIOD_NOT_CLOSED"],
+      [(s: ReturnType<typeof world>["store"]) => s.addPrincipal({ id: "p-new", kind: "person", name: "New closer", roles: [] }), "NOT_AUTHORIZED"],
+    ] as const) {
+      const { store, cmd } = world();
+      await cmd(close(), CONTROLLER);
+      const commit = store.commit.bind(store);
+      let done = false;
+      store.commit = (plan, work) => {
+        if (!done) { done = true; change(store); }
+        return commit(plan, work);
+      };
+      expect(codes(await cmd(take("p-new")))).toEqual([code]);
+      expect(store.periodLockHolder(US, DEC, "gl", BASE)).not.toBe("p-new");
+    }
+  });
+
+  it("replays a retried takeover, and takes the lock of a closed period that has no holder", async () => {
+    const s = world();
+    const commands = new CommandEngine(s.store);
+    await s.cmd(close(), CONTROLLER);
+    const req = { key: "take-1", principalId: MICHAEL, command: take("p-new") };
+    expect(await commands.execute(req)).toMatchObject({ status: "done", replay: false });
+    expect(await commands.execute(req)).toMatchObject({ status: "done", replay: true });
+    // November was closed by the fixture with no holder recorded.
+    const nov = { ...take("p-new"), periodId: "cal:2026:11" } as SetupCommand;
+    expect((await s.cmd(nov)).status).toBe("done");
+    expect(s.store.periodLockHolder(US, "cal:2026:11", "gl", BASE)).toBe("p-new");
+  });
+});
