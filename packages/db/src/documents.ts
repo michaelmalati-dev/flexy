@@ -5,7 +5,7 @@
 
 import type { Id, LedgerSetup, PostedJournal, Settlement, TaxEntry, TaxReturn } from "@flexy/ledger";
 import type {
-  DocumentRecord, DocumentStatus, DocumentStore, DocumentVersion, ExpectedState, KeyedPosting, OpenItemBalance, OpenItemFilter,
+  DocumentRecord, DocumentStatus, DocumentStore, DocumentVersion, ExpectedState, OpenItemBalance, OpenItemFilter,
 } from "@flexy/documents";
 import { beginAppTransaction } from "./app-role";
 import { fromJson, toJson } from "./json";
@@ -160,37 +160,6 @@ export class PgDocumentStore implements DocumentStore {
 
   settlementsFor(itemId: Id): Promise<Settlement[]> {
     return this.tx((c) => loadSettlements(c, this.orgId, "and (debit_item_id = $2 or credit_item_id = $2)", [itemId]), true);
-  }
-
-  /** The posting committed under a request key, with the items it opened and the settlements it recorded (LED-12). */
-  postingByKey(keyScope: string, key: string): Promise<KeyedPosting | undefined> {
-    return this.tx(async (c) => {
-      const { rows } = await c.query(
-        "select id, principal_id, result from posting where org_id = $1 and key_scope = $2 and request_key = $3", [this.orgId, keyScope, key]);
-      const p = rows[0];
-      if (!p) return undefined;
-      const postingId = String(p.id);
-      const journalIds = (p.result as { journalIds?: string[] }).journalIds ?? [];
-      const journals = journalIds.length ? await loadJournals(c, this.orgId, journalIds) : [];
-      const byId = new Map(journals.map((j) => [j.id, j]));
-      const ordered = journalIds.map((id) => byId.get(id)).filter((j): j is PostedJournal => j !== undefined);
-      // An item this posting opened has its first line in one of its journals.
-      const named = [...new Set(ordered.flatMap((j) => j.lines.flatMap((l) => (l.subledgerRecordId ? [l.subledgerRecordId] : []))))];
-      const opened = new Set<string>();
-      if (named.length) {
-        const { rows: firsts } = await c.query(
-          `select distinct on (l.subledger_record_id) l.subledger_record_id as item_id, j.posting_id
-             from journal_line l join journal j on j.id = l.journal_id
-            where l.org_id = $1 and l.subledger_record_id = any($2::uuid[])
-            order by l.subledger_record_id, j.sequence_no, l.line_no`, [this.orgId, named]);
-        for (const r of firsts) if (String(r.posting_id) === postingId) opened.add(String(r.item_id));
-      }
-      return {
-        postingId, principalId: String(p.principal_id), journalIds, source: ordered[0]?.source,
-        openedItemIds: named.filter((id) => opened.has(id)),
-        settlements: await loadSettlements(c, this.orgId, "and posting_id = $2", [postingId]),
-      };
-    }, true);
   }
 
   allocateNumber(entityId: Id, key: string): Promise<number> {

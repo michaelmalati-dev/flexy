@@ -182,13 +182,20 @@ if (!DATABASE_URL) {
       expect(again.status === "saved" && first !== undefined && (first as typeof again).status === "saved" && again.record.journalIds).toEqual((first as Extract<typeof again, { status: "saved" }>).record.journalIds);
 
       const billItem = (await docs.openItemsFor(bill.documentId))[0]!.item.id;
+      // A second bill, so the payment records two settlements: a replay lists them in the original order.
+      const bill2 = await service.saveDraft({ kind: "invoice", direction: "purchase", principalId: me, header: { entityId: o.ids.us!, partyId: ids.paperco, documentDate: "2026-12-03" }, lines: [{ accountId: o.ids.supplies!, description: "Ink", quantity: "1", unitPrice: "100.00" }] });
+      if (bill2.status !== "saved") throw new Error(JSON.stringify(bill2));
+      expect((await service.approve(bill2.documentId, 1, me)).status).toBe("saved");
+      const bill2Item = (await docs.openItemsFor(bill2.documentId))[0]!.item.id;
       const pay = { key: "pay", principalId: me, entityId: o.ids.us!, partyId: ids.paperco, role: "supplier" as const, direction: "out" as const,
-        date: "2026-12-10", currency: "USD", amount: "300.00", via: { accountId: o.ids.cash! }, applications: [{ itemId: billItem, amount: "300.00" }] };
+        date: "2026-12-10", currency: "USD", amount: "400.00", via: { accountId: o.ids.cash! }, applications: [{ itemId: billItem, amount: "300.00" }, { itemId: bill2Item, amount: "100.00" }] };
       let twin: unknown;
       docs.before.openItems = async () => { twin = await payments.record(pay); };
       const retry = await payments.record(pay);
       expect(retry).toEqual(twin);
       expect(retry.status).toBe("posted");
+      expect(await payments.record(pay)).toEqual(twin);
+      expect((await payments.record({ ...pay, amount: "-1" })).status).toBe("refused");
       expect((await docs.settlementsFor(billItem)).length).toBe(1);
     });
 

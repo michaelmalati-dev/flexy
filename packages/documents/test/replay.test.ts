@@ -90,12 +90,27 @@ describe("money: a retry whose twin committed first replays it", () => {
     expect(checkInvariants(w.store)).toEqual([]);
   });
 
-  it("still refuses a key that posted something else", async () => {
+  const codes = (r: MoneyResult) => (r.status === "refused" ? r.errors.map((e) => e.code) : [r.status]);
+
+  it("refuses a key reused for something else, even when its checks would refuse it anyway", async () => {
     const w = await racy();
     const inv = await invoice(w);
     posted(await receive(w, "pay", "500.00", [{ itemId: inv.item, amount: "500.00" }]));
-    const again = await w.payments.adjust({ key: "pay", principalId: MICHAEL, itemId: inv.item, amount: "1.00", type: "write_off", accountId: A.supplies, reason: "x", date: "2026-12-06" });
-    expect(again.status).toBe("refused");
+    expect(codes(await w.payments.adjust({ key: "pay", principalId: MICHAEL, itemId: inv.item, amount: "1.00", type: "write_off", accountId: A.supplies, reason: "x", date: "2026-12-06" }))).toEqual(["IDEMPOTENCY_CONFLICT"]);
+    // The same key with different content, including an amount that could never post: never the earlier payment.
+    const other = await invoice(w, "300.00");
+    expect(codes(await w.payments.record({
+      key: "pay", principalId: MICHAEL, entityId: US, partyId: ACME, role: "customer", direction: "in", date: "2026-12-07", currency: "USD", amount: "-1",
+      via: { accountId: A.cash }, applications: [{ itemId: other.item, amount: "300.00" }],
+    }))).toEqual(["IDEMPOTENCY_CONFLICT"]);
+    expect(codes(await receive(w, "pay", "300.00", [{ itemId: other.item, amount: "300.00" }]))).toEqual(["IDEMPOTENCY_CONFLICT"]);
+  });
+
+  it("refuses a write-off key reused with a different amount and no reason", async () => {
+    const w = await racy();
+    const inv = await invoice(w);
+    posted(await w.payments.adjust({ key: "wo", principalId: MICHAEL, itemId: inv.item, amount: "10.00", type: "write_off", accountId: A.supplies, reason: "Small", date: "2026-12-06" }));
+    expect(codes(await w.payments.adjust({ key: "wo", principalId: MICHAEL, itemId: inv.item, amount: "20.00", type: "write_off", accountId: A.supplies, reason: "", date: "2026-12-06" }))).toEqual(["IDEMPOTENCY_CONFLICT"]);
   });
 });
 
@@ -137,6 +152,17 @@ describe("documents: a retry whose twin committed first replays it", () => {
     const [v1, v2] = await w.twins("loadDocument", () => w.service.void(d.documentId, 2, MICHAEL));
     expect([v2.status, saved(v2).record]).toEqual(["saved", saved(v1).record]);
     expect(checkInvariants(w.store)).toEqual([]);
+  });
+
+  it("two tabs correcting the same version differently: the second is told the document changed", async () => {
+    const w = await racy();
+    const d = saved(await w.service.saveDraft({ kind: "invoice", direction: "sales", principalId: MICHAEL, header, lines: lines("100.00") }));
+    saved(await w.service.approve(d.documentId, 1, MICHAEL));
+    const edit = (unitPrice: string) => ({ documentId: d.documentId, expectedVersion: 1, kind: "invoice" as const, direction: "sales" as const, principalId: MICHAEL, header, lines: lines(unitPrice) });
+    saved(await w.service.correct(edit("90.00")));
+    const second = await w.service.correct(edit("80.00"));
+    expect(second.status === "refused" && second.errors.map((e) => e.code)).toEqual(["VERSION_STALE"]);
+    expect((await w.docs.loadVersion(d.documentId, 2))!.subtotal).toBe(9000n);
   });
 
   it("unapprove", async () => {

@@ -10,7 +10,7 @@
 // The remittance clears the tax accounts for exactly what was filed.
 
 import {
-  type DraftLine, type Id, type IsoDate, type LedgerSetup, type OpenItem, type PostingEngine, type TaxEntry, type TaxReturn,
+  hashOf, type DraftLine, type Id, type IsoDate, type LedgerSetup, type OpenItem, type PostingEngine, type PostingResult, type TaxEntry, type TaxReturn,
 } from "@flexy/ledger";
 import type { DocumentError } from "./model";
 import { formatMinor, toMinor } from "./payments";
@@ -99,6 +99,12 @@ export class TaxReturnService {
    */
   async file(req: FileRequest): Promise<TaxResultOf<{ status: "filed"; taxReturn: TaxReturn }>> {
     const p = req.prepared;
+    const intent = hashOf({ event: "tax.return.file", req });
+    const key = `tax-return:${p.id}:file`;
+    // A retry is answered from the key first (LED-12).
+    const prior = await this.engine.replayOf("natural", key, intent);
+    if (prior?.status === "posted") return { status: "filed", taxReturn: (await this.store.loadTaxReturn(p.id))! };
+    if (prior) return notPosted(prior);
     if (p.problems.length) return { status: "refused", errors: p.problems.map((message) => ({ code: "TAX_TIE_OUT", message })) };
     const taxReturn: TaxReturn = {
       id: p.id, entityId: p.request.entityId, authorities: p.request.authorities, from: p.request.from, to: p.request.to, status: "filed",
@@ -106,12 +112,11 @@ export class TaxReturnService {
       reference: req.reference,
     };
     const r = await this.engine.submit({
-      mode: "post", key: `tax-return:${p.id}:file`, keyScope: "natural", principalId: req.principalId,
+      mode: "post", key, keyScope: "natural", principalId: req.principalId, intentHash: intent,
       source: { type: "tax.return.file", id: p.id }, module: "tax", journals: [], taxReturn: { action: "file", taxReturn },
     });
     if (r.status === "posted") return { status: "filed", taxReturn };
-    if (r.status === "proposed") return { status: "proposed", proposalId: r.proposalId };
-    return { status: "refused", errors: r.status === "refused" ? r.errors.map((e) => ({ code: e.code, message: e.message })) : [] };
+    return notPosted(r);
   }
 
   /**
@@ -120,18 +125,18 @@ export class TaxReturnService {
    * allowance, which is other income (the design's example).
    */
   async remit(req: RemitRequest): Promise<TaxResultOf<{ status: "posted"; journalIds: Id[] }>> {
-    const r = await this.remitNow(req);
-    if (r.status !== "refused" || this.fromEngine.has(r)) return r;
-    // A retry whose twin paid the return first (LED-12): answer with the twin's remittance.
-    const twin = await this.store.postingByKey(req.principalId, req.key);
-    if (!twin || twin.principalId !== req.principalId || twin.source?.type !== "tax.return.remit" || twin.source.id !== req.returnId) return r;
-    return { status: "posted", journalIds: [...twin.journalIds] };
+    // A retry is answered from its key before the checks below, which a twin that paid first would fail (LED-12).
+    const intent = hashOf({ event: "tax.return.remit", req });
+    const prior = await this.engine.replayOf(req.principalId, req.key, intent);
+    if (prior) return answerOf(prior);
+    const r = await this.remitNow(req, intent);
+    if (r.status !== "refused") return r;
+    // A twin may have paid it between that look and the checks: ask again, exactly.
+    const twin = await this.engine.replayOf(req.principalId, req.key, intent);
+    return twin ? answerOf(twin) : r;
   }
 
-  /** Engine refusals, which stand even when the key already posted. */
-  private readonly fromEngine = new WeakSet<object>();
-
-  private async remitNow(req: RemitRequest): Promise<TaxResultOf<{ status: "posted"; journalIds: Id[] }>> {
+  private async remitNow(req: RemitRequest, intent: string): Promise<TaxResultOf<{ status: "posted"; journalIds: Id[] }>> {
     const s = await this.store.setup();
     const ret = await this.store.loadTaxReturn(req.returnId);
     if (!ret) return refused("TAX_RETURN_INVALID", "No such return", "returnId");
@@ -174,15 +179,11 @@ export class TaxReturnService {
     }
     lines.push(viaLine);
     const r = await this.engine.submit({
-      mode: "post", key: req.key, principalId: req.principalId, source: { type: "tax.return.remit", id: ret.id }, module: "tax",
+      mode: "post", key: req.key, principalId: req.principalId, intentHash: intent, source: { type: "tax.return.remit", id: ret.id }, module: "tax",
       journals: [{ entityId: ret.entityId, effectiveDate: req.date, description: `Tax remittance ${ret.from} to ${ret.to}`, lines }],
       openItems: items, taxReturn: { action: "remit", returnId: ret.id },
     });
-    if (r.status === "posted") return { status: "posted", journalIds: [...r.journalIds] };
-    if (r.status === "proposed") return { status: "proposed", proposalId: r.proposalId };
-    const out = { status: "refused" as const, errors: r.status === "refused" ? r.errors.map((e) => ({ code: e.code, message: e.message })) : [] };
-    this.fromEngine.add(out);
-    return out;
+    return answerOf(r);
   }
 
   private async functionalTax(e: TaxEntry): Promise<bigint> {
@@ -227,6 +228,18 @@ function figuresOf(lines: readonly ReturnLine[]): Record<string, string> {
     if (e.boxes?.tax) add(`box.${e.boxes.tax}`, -functional);
   }
   return Object.fromEntries([...f].sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => [k, String(v)]));
+}
+
+/** The engine's result as the service's answer. */
+function answerOf(r: PostingResult): { status: "posted"; journalIds: Id[] } | NotPosted {
+  return r.status === "posted" ? { status: "posted", journalIds: [...r.journalIds] } : notPosted(r);
+}
+
+type NotPosted = { status: "proposed"; proposalId: Id } | { status: "refused"; errors: DocumentError[] };
+
+function notPosted(r: PostingResult): NotPosted {
+  if (r.status === "proposed") return { status: "proposed", proposalId: r.proposalId };
+  return { status: "refused", errors: r.status === "refused" ? r.errors.map((e) => ({ code: e.code, message: e.message })) : [] };
 }
 
 function roundHalfAway(n: bigint, d: bigint): bigint {

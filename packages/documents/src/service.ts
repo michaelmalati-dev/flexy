@@ -3,7 +3,7 @@
 // its value came from. Approval, posting and open items arrive in slice 2.
 
 import {
-  parseDecimal, pow10, reversalDraft, roundDiv, sha256Hex, uuidv7,
+  hashOf, parseDecimal, pow10, reversalDraft, roundDiv, sha256Hex, uuidv7,
   type DraftLine, type Id, type LedgerError, type LedgerSetup, type OpenItem, type Party, type PartyRole,
   type PostingEngine, type PostingResult, type TaxEntry, type TaxEntryDraft,
 } from "@flexy/ledger";
@@ -46,7 +46,7 @@ export class DocumentService {
     const r = await this.correctNow(req);
     if (!stateRefusal(r) || !req.documentId) return r;
     const expected = req.expectedVersion;
-    return (await this.twinEvent(req.documentId, req.principalId, "correct", (d) => d.status === "approved" && expected !== undefined && d.currentVersion === expected + 1)) ?? r;
+    return (await this.twinEvent(req.documentId, "correct", correctionIntent(req), (d) => d.status === "approved" && expected !== undefined && d.currentVersion === expected + 1)) ?? r;
   }
 
   private async correctNow(req: SaveDraftRequest): Promise<DocumentResult> {
@@ -175,7 +175,7 @@ export class DocumentService {
   async approve(documentId: Id, version: number, principalId: Id): Promise<DocumentResult> {
     const r = await this.approveNow(documentId, version, principalId);
     if (!stateRefusal(r)) return r;
-    return (await this.twinEvent(documentId, principalId, "approve", (d) => d.status === "approved" && d.currentVersion === version)) ?? r;
+    return (await this.twinEvent(documentId, "approve", eventIntent("approve", documentId, version, principalId), (d) => d.status === "approved" && d.currentVersion === version)) ?? r;
   }
 
   private async approveNow(documentId: Id, version: number, principalId: Id): Promise<DocumentResult> {
@@ -192,6 +192,7 @@ export class DocumentService {
 
     const result = await this.engine.submit({
       mode: "post", key: `doc:${documentId}:${r.eventCount}:approve`, keyScope: "natural", principalId,
+      intentHash: eventIntent("approve", documentId, version, principalId),
       source: { type: `document.${r.kind}.${r.direction}`, id: documentId, version },
       module: r.kind === "cash" || r.kind === "transfer" ? "bank" : r.direction === "sales" ? "receivables" : "payables",
       journals: plan.lines.length ? [{ entityId: r.entityId, effectiveDate: v.header.documentDate, description: plan.description, lines: plan.lines }] : [],
@@ -238,22 +239,25 @@ export class DocumentService {
   private async reverse(documentId: Id, version: number, principalId: Id, to: "draft" | "voided", event: string): Promise<DocumentResult> {
     const r = await this.reverseNow(documentId, version, principalId, to, event);
     if (!stateRefusal(r)) return r;
-    return (await this.twinEvent(documentId, principalId, event, (d) => d.status === to && d.currentVersion === version)) ?? r;
+    return (await this.twinEvent(documentId, event, eventIntent(event, documentId, version, principalId), (d) => d.status === to && d.currentVersion === version)) ?? r;
   }
 
   /**
    * A retry whose twin committed first (LED-12). The checks above read the
    * document before the engine sees the request, and the request key counts
    * the document's events, so a twin that committed first both fails them and
-   * moves the key on. If the document's last event is this event by this
-   * person, posted under the key this request would have had, answer with it.
+   * moves the key on. If the document's last event is this event, posted
+   * under the key this request would have had with this same intent (the
+   * same person, version and, for a correction, the same edit), answer with
+   * it. Anything else keeps the refusal: another tab's different correction
+   * is told the document changed.
    */
-  private async twinEvent(documentId: Id, principalId: Id, event: string, landed: (d: DocumentRecord) => boolean): Promise<DocumentResult | undefined> {
+  private async twinEvent(documentId: Id, event: string, intent: string, landed: (d: DocumentRecord) => boolean): Promise<DocumentResult | undefined> {
     const d = await this.store.loadDocument(documentId);
     if (!d || d.eventCount === 0 || !landed(d)) return undefined;
-    const twin = await this.store.postingByKey("natural", `doc:${documentId}:${d.eventCount - 1}:${event}`);
-    if (!twin || twin.principalId !== principalId) return undefined;
-    return this.afterPosting(documentId, { status: "posted", postingId: twin.postingId, journalIds: twin.journalIds, token: "", replay: true }, () => undefined);
+    const twin = await this.engine.replayOf("natural", `doc:${documentId}:${d.eventCount - 1}:${event}`, intent);
+    if (twin?.status !== "posted") return undefined;
+    return this.afterPosting(documentId, twin, () => undefined);
   }
 
   private async reverseNow(documentId: Id, version: number, principalId: Id, to: "draft" | "voided", event: string): Promise<DocumentResult> {
@@ -277,6 +281,7 @@ export class DocumentService {
     }
     const result = await this.engine.submit({
       mode: "post", key: `doc:${documentId}:${r.eventCount}:${event}`, keyScope: "natural", principalId,
+      intentHash: eventIntent(event, documentId, version, principalId),
       source: { type: `document.${r.kind}.${r.direction}`, id: documentId, version },
       module: r.kind === "cash" || r.kind === "transfer" ? "bank" : r.direction === "sales" ? "receivables" : "payables",
       journals, taxEntries,
@@ -458,6 +463,16 @@ function exactRatio(toMinorUnits: bigint, toScale: number, fromMinorUnits: bigin
 }
 
 function abs(x: bigint): bigint { return x < 0n ? -x : x; }
+
+/** What a person asked for when approving, unapproving or voiding: the document, the version they saw, and who. */
+function eventIntent(event: string, documentId: Id, version: number, principalId: Id): string {
+  return hashOf({ event: `document.${event}`, documentId, version, principalId });
+}
+
+/** What a person asked for in a correction: the whole edit, as sent. */
+export function correctionIntent(req: SaveDraftRequest): string {
+  return hashOf({ event: "document.correct", req });
+}
 
 /** A refusal from the service's own reading of the document, which a twin that committed first can cause. */
 function stateRefusal(r: DocumentResult): boolean {
