@@ -184,6 +184,11 @@ export async function prepareCorrection(
     d.tx += st.amount; d.functional += st.functionalAmount;
     c.tx -= st.amount; c.functional -= st.functionalAmount;
     target.functional -= await undoSettlementPostings(store, st, date, journals, taxEntries, oldItem.id);
+    // The reversal takes the difference off whichever item it posted to: the other one, when that was the
+    // settlement's target, as for a credit note applied to an invoice (round 2 of #72).
+    for (const l of st.differenceJournalId ? (await store.loadJournal(st.differenceJournalId))?.lines ?? [] : []) {
+      if (l.subledgerRecordId === other.item.id) other.functional -= l.functionalAmount;
+    }
     releasedBy.set(other.item.id, (releasedBy.get(other.item.id) ?? 0n) + st.amount);
   }
   // A discount, write-off or deposit application that gives way and isn't applied again is
@@ -225,7 +230,8 @@ export async function prepareCorrection(
       differenceAccountId = lines.find((l) => l.accountId === was)?.accountId ?? lines[0]?.accountId;
       if (!differenceAccountId) return refused({ code: "ACCOUNT_REQUIRED", message: "The document has no income or expense line for the deposit's rate to adjust", field: "lines" });
     }
-    const r = pair(s, target, other, amount, st.type, laterOf(date, other.item.openedOn),
+    // A date correction leaves the item's own date as it was, and a settlement can't be dated before either item.
+    const r = pair(s, target, other, amount, st.type, laterOf(date, other.item.openedOn, oldItem.openedOn),
       payment ? linkedDiscountSeed(payment) : `correction:${record.id}:${record.eventCount}:${i}`, journals, differenceAccountId);
     if ("error" in r) return { result: { status: "refused", errors: [r.error] } };
     appliedAs.set(st.id, r.settlement.id);

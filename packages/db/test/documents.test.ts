@@ -587,6 +587,32 @@ if (!DATABASE_URL) {
       expect(checkInvariants(Object.assign(reader, { account: (id: string) => setup.account(id) }))).toEqual([]);
     });
 
+    it("corrects an applied EUR credit note on Postgres: the difference on the invoice comes back before it is applied again (round 2 of #72)", async () => {
+      const o = await newOrg(db.pool);
+      await withParties(o);
+      const docs = new PgDocumentStore(db.pool, o.orgId);
+      const service = new DocumentService(docs, o.engine);
+      const payments = new PaymentService(docs, o.engine);
+      const lines = (unitPrice: string) => [{ accountId: o.ids.software!, description: "Work", quantity: "1", unitPrice }];
+      const doc = async (kind: "invoice" | "credit_note", date: string, price: string) => {
+        const d = await service.saveDraft({ kind, direction: "sales", principalId: o.ids.michael!, header: { entityId: o.ids.uk!, partyId: ids.acme, documentDate: date, currency: "EUR" }, lines: lines(price) });
+        if (d.status !== "saved") throw new Error(JSON.stringify(d));
+        expect((await service.approve(d.documentId, 1, o.ids.michael!)).status).toBe("saved");
+        return { id: d.documentId, item: (await docs.openItemsFor(d.documentId))[0]!.item.id };
+      };
+      // The invoice at 0.8350, the credit note at 0.8333: applied, the 0.17 difference sits on the invoice.
+      const inv = await doc("invoice", "2026-12-03", "1000.00");
+      const cn = await doc("credit_note", "2026-12-16", "100.00");
+      expect((await payments.apply({ key: "a", principalId: o.ids.michael!, targetItemId: inv.item, sourceItemId: cn.item, amount: "100.00", date: "2026-12-16", type: "credit_note" })).status).toBe("posted");
+      const r = await service.correct({ documentId: cn.id, expectedVersion: 1, kind: "credit_note", direction: "sales", principalId: o.ids.michael!, header: { entityId: o.ids.uk!, partyId: ids.acme, documentDate: "2026-12-16", currency: "EUR" }, lines: lines("110.00") });
+      expect(r.status).toBe("saved");
+      const balance = async (id: string) => (await docs.openItems({ ids: [id] })).map((b) => [b.open, b.openFunctional])[0];
+      expect([await balance(inv.item), await balance(cn.item)]).toEqual([[90000n, 75150n], [-1000n, -833n]]);
+      const reader = await o.store.reader();
+      const setup = await o.store.setup();
+      expect(checkInvariants(Object.assign(reader, { account: (id: string) => setup.account(id) }))).toEqual([]);
+    });
+
     it("spends money and transfers on Postgres, with numbers and no open items", async () => {
       const o = await newOrg(db.pool);
       await withParties(o);

@@ -120,6 +120,15 @@ export class PgLedgerStore implements LedgerStore {
       const lockFn = plan.orgLock === "exclusive" ? "pg_advisory_xact_lock" : "pg_advisory_xact_lock_shared";
       await client.query(`select ${lockFn}(hashtextextended($1, 0))`, [`org:${this.orgId}`]);
 
+      // One request key names one outcome across postings and proposals
+      // (LED-12). They sit in two tables, so no one unique constraint covers
+      // both: hold each key for the commit instead. A second commit with the
+      // same key waits here, then reads what the first one stored. Keys are
+      // taken in order, and before the chains, so commits can't deadlock.
+      for (const k of [...new Set(plan.keys.map((x) => JSON.stringify([this.orgId, x.keyScope, x.key])))].sort()) {
+        await client.query("select pg_advisory_xact_lock(hashtextextended($1, 0))", [`key:${k}`]);
+      }
+
       // Lock the chains in entity-ID order so two postings can't deadlock.
       const heads = new Map<Id, ChainHead>();
       for (const entityId of [...plan.entityIds].sort()) {
@@ -327,7 +336,7 @@ export class PgLedgerStore implements LedgerStore {
         },
         openItem: (id: Id) => openItems.get(id),
         addOpenItem: (item: OpenItem) => {
-          if (openItems.has(item.id)) throw new Error("Unique violation: open item already exists");
+          if (openItems.has(item.id)) throw new Error("Unique violation: open item");
           openItems.set(item.id, item);
           writes.openItems.push(item);
         },
@@ -469,7 +478,12 @@ export class PgLedgerStore implements LedgerStore {
     } catch (e) {
       try { await client.query("rollback"); } catch { broken = true; }
       if (isPgError(e) && e.code === "23505") {
-        throw new Error(`Unique violation: ${e.constraint ?? e.message}`);
+        // A constraint with no name here guards the store's own promises (a chain
+        // sequence number, a journal hash, a document number). That isn't a
+        // duplicate the caller sent: raise it as it is.
+        const what = e.constraint ? UNIQUE_SUBJECTS[e.constraint] : undefined;
+        if (what === undefined) throw e;
+        throw new Error(`Unique violation: ${what}`, { cause: e });
       }
       throw e;
     } finally {
@@ -1191,6 +1205,23 @@ function big(v: unknown): bigint {
 function stripUndefined<T extends object>(o: T): T {
   return Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined)) as T;
 }
+
+/** What each unique constraint guards, in the words LedgerStore.commit promises. */
+export const UNIQUE_SUBJECTS: Readonly<Record<string, string>> = {
+  posting_org_id_key_scope_request_key_key: "request key",
+  proposal_live_key: "request key",
+  journal_reverses_journal_id_key: "journal already reversed",
+  settlement_releases_settlement_id_key: "settlement already released",
+  settlement_pkey: "settlement",
+  tax_return_entry_pkey: "tax entry already filed",
+  tax_return_reported_pkey: "tax entry already reported",
+  tax_return_reported_org_id_entry_id_authority_key: "tax entry already reported",
+  tax_entry_pkey: "tax entry",
+  tax_return_pkey: "tax return",
+  document_version_pkey: "document version",
+  open_item_pkey: "open item",
+  audit_log_command_key: "command key",
+};
 
 function isPgError(e: unknown): e is Error & { code?: string; constraint?: string } {
   return e instanceof Error && "code" in e;

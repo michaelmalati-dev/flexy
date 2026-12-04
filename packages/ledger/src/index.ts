@@ -11,4 +11,4 @@ export { checkInvariants, postingsWhileReopened, trialBalance, verifyAuditChains
 export type { ReopenWindow } from "./verify";
 export { CommandEngine, auditHash, normalizeTaxComponents } from "./commands";
 export type { CommandEngineOptions } from "./commands";
-export type { ChainVerification, LedgerReader, TrialBalanceQuery, TrialBalanceRow } from "./verify";
+export type { BalancingDimension, ChainVerification, LedgerReader, TrialBalanceQuery, TrialBalanceRow } from "./verify";
