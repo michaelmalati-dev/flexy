@@ -818,9 +818,37 @@ function adjustment(
 
 // ---------------------------------------------------------------------------
 
-/** What the caller asked for, as a hash: the method and its request, nothing read from the ledger. */
+/**
+ * What the caller asked for, as a hash: the method and its request, nothing
+ * read from the ledger. The request is hashed in one canonical form, so a
+ * retry that means the same thing is the same intent (LED-12): "500.00" and
+ * "500" are one amount, and a default left out is the default spelled out.
+ */
 export function intentOf(method: string, req: unknown): string {
-  return hashOf({ method: `payments.${method}`, req });
+  const canonical = canonicalMoney(req) as Record<string, unknown>;
+  for (const [field, value] of Object.entries(INTENT_DEFAULTS[method] ?? {})) canonical[field] ??= value;
+  return hashOf({ method: `payments.${method}`, req: canonical });
+}
+
+/** Request fields that hold an amount of money, at any depth (`via.amount`, `applications[].discount`). */
+const MONEY_FIELDS: ReadonlySet<string> = new Set(["amount", "discount", "bankAmount", "fees", "fee"]);
+
+/** What each method does when a field is left out. Only defaults that read nothing from the ledger or setup. */
+const INTENT_DEFAULTS: Readonly<Record<string, Readonly<Record<string, unknown>>>> = {
+  record: { applications: [] },
+  apply: { type: "cash" },
+};
+
+/** An exact decimal in its shortest form; anything else as sent, so a malformed amount never matches a good one. */
+export function canonicalDecimal(text: string): string {
+  try { return normalizeDecimal(text); } catch { return text; }
+}
+
+function canonicalMoney(value: unknown, field?: string): unknown {
+  if (typeof value === "string") return field !== undefined && MONEY_FIELDS.has(field) ? canonicalDecimal(value) : value;
+  if (Array.isArray(value)) return value.map((v) => canonicalMoney(v, field));
+  if (value === null || typeof value !== "object") return value;
+  return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, canonicalMoney(v, k)]));
 }
 
 function refusedOne(code: string, message: string, field?: string): MoneyResult {

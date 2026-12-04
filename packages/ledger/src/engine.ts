@@ -375,7 +375,7 @@ export class PostingEngine {
         if (ev && doc) {
           number = doc.number ?? (ev.number ? `${ev.number.prefix}-${String(tx.allocateNumber(doc.entityId, ev.number.key)).padStart(6, "0")}` : undefined);
           if (ev.version) tx.saveDocumentVersion(doc.id, ev.version.number, ev.version.payload);
-          const own = ev.documentJournals ? ev.documentJournals.map((i) => journalIds[i]!).filter(Boolean) : journalIds;
+          const own = ev.keepJournals ? doc.journalIds : ev.documentJournals ? ev.documentJournals.map((i) => journalIds[i]!).filter(Boolean) : journalIds;
           tx.setDocumentState({ ...doc, status: ev.status, number, journalIds: own, eventCount: doc.eventCount + 1, version: ev.version?.number ?? doc.version });
         }
         return { status: "posted", postingId, journalIds, token, replay: false, number, response: request.response } as const;

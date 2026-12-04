@@ -294,6 +294,11 @@ export interface DocumentEvent {
    * later unapprove, void or correction. Defaults to all of them.
    */
   documentJournals?: readonly number[] | undefined;
+  /**
+   * The document stays on the journals it already stands on, as when a
+   * correction changes only words and posts nothing. Wins over `documentJournals`.
+   */
+  keepJournals?: boolean | undefined;
 }
 
 export type SettlementType = "cash" | "credit_note" | "deposit" | "discount" | "write_off" | "netting";
@@ -474,7 +479,10 @@ export interface DraftJournal {
 export interface PostingRequest {
   mode: "validate" | "propose" | "post";
   key: string;
-  /** "caller" keys are scoped to the principal; "natural" keys to the organization (LED-12). */
+  /**
+   * "caller" keys are scoped to the principal; "natural" keys to the organization (LED-12).
+   * "natural" is service-only: see `intentHash`.
+   */
   keyScope?: "caller" | "natural" | undefined;
   principalId: Id;
   /** Post exactly a validated snapshot; refused as stale if it no longer matches. */
@@ -500,9 +508,18 @@ export interface PostingRequest {
    * hash: a retry with the same intent replays even though the state it
    * would be built from has moved, and the same key with another intent is
    * IDEMPOTENCY_CONFLICT.
+   *
+   * Service-only, like `response` and `keyScope: "natural"`: the engine
+   * trusts all three. A caller who could set them could replay someone
+   * else's posting, store an answer of their choosing, or take a key in the
+   * organization-wide scope. Any API boundary that accepts a PostingRequest
+   * from outside must strip or reject them (docs/service-only-fields.md).
    */
   intentHash?: string | undefined;
-  /** What the service answered, kept with the posting so a replay answers exactly the same. */
+  /**
+   * What the service answered, kept with the posting so a replay answers
+   * exactly the same. Service-only: see `intentHash`.
+   */
   response?: PostingResponse | undefined;
 }
 
