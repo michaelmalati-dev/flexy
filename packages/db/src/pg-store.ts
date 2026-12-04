@@ -525,15 +525,15 @@ export async function loadSetup(c: SqlClient, orgId: Id): Promise<InMemoryLedger
     id: str(r.id), calendarId: str(r.calendar_id), fiscalYear: Number(r.fiscal_year), number: Number(r.period_number),
     kind: r.kind as never, start: str(r.start_date), end: str(r.end_date),
   })));
-  for (const r of await q("select entity_id, period_id, module, book_layer_id, status, lock_holder from period_status where org_id = $1")) {
-    s.setPeriodStatus(str(r.entity_id), str(r.period_id), r.status as never, str(r.module), str(r.book_layer_id), opt(r.lock_holder));
+  for (const r of await q("select entity_id, period_id, module, book_layer_id, status, lock_holder, lock_epoch from period_status where org_id = $1")) {
+    s.setPeriodStatus(str(r.entity_id), str(r.period_id), r.status as never, str(r.module), str(r.book_layer_id), opt(r.lock_holder), Number(r.lock_epoch));
   }
-  for (const r of await q(`select id, entity_id, period_id, module, book_layer_id, status, reason, requested_by, lock_holder_id, state, decided_by
+  for (const r of await q(`select id, entity_id, period_id, module, book_layer_id, status, reason, requested_by, lock_holder_id, lock_epoch, state, decided_by
                              from reopen_request where org_id = $1`)) {
     s.addReopenRequest({
       id: str(r.id), entityId: str(r.entity_id), periodId: str(r.period_id), module: str(r.module), layerId: str(r.book_layer_id),
       status: r.status as never, reason: str(r.reason), requestedBy: str(r.requested_by), lockHolderId: str(r.lock_holder_id),
-      state: r.state as never, decidedBy: opt(r.decided_by),
+      lockEpoch: Number(r.lock_epoch), state: r.state as never, decidedBy: opt(r.decided_by),
     });
   }
   for (const r of await q(`select from_currency, to_currency, rate_date::text, rate_type, rate::text, source
@@ -949,20 +949,20 @@ async function applySetup(c: SqlClient, orgId: Id, change: SetupChange): Promise
     }
     case "periodStatus":
       await c.query(
-        `insert into period_status (org_id, entity_id, period_id, module, book_layer_id, status, lock_holder)
-         values ($1, $2, $3, $4, $5, $6, $7)
+        `insert into period_status (org_id, entity_id, period_id, module, book_layer_id, status, lock_holder, lock_epoch)
+         values ($1, $2, $3, $4, $5, $6, $7, $8)
          on conflict (entity_id, period_id, module, book_layer_id)
-         do update set status = excluded.status, lock_holder = excluded.lock_holder, updated_at = now()`,
-        [orgId, change.entityId, change.periodId, change.module, change.layerId, change.status, change.lockHolderId ?? null]);
+         do update set status = excluded.status, lock_holder = excluded.lock_holder, lock_epoch = excluded.lock_epoch, updated_at = now()`,
+        [orgId, change.entityId, change.periodId, change.module, change.layerId, change.status, change.lockHolderId ?? null, change.lockEpoch]);
       return;
     case "reopenRequest": {
       const r = change.request;
       await own(c, "reopen_request", `insert into reopen_request (id, org_id, entity_id, period_id, module, book_layer_id, status, reason, requested_by,
-                                     lock_holder_id, state, decided_by)
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                                     lock_holder_id, state, decided_by, lock_epoch)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
          on conflict (id) do update set state = excluded.state, decided_by = excluded.decided_by, decided_at = now()
          where reopen_request.org_id = excluded.org_id`,
-        [r.id, orgId, r.entityId, r.periodId, r.module, r.layerId, r.status, r.reason, r.requestedBy, r.lockHolderId, r.state, r.decidedBy ?? null]);
+        [r.id, orgId, r.entityId, r.periodId, r.module, r.layerId, r.status, r.reason, r.requestedBy, r.lockHolderId, r.state, r.decidedBy ?? null, r.lockEpoch]);
       return;
     }
     case "rate":

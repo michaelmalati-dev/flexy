@@ -30,6 +30,11 @@ export interface LedgerSetup {
   periodStatus(entityId: Id, periodId: Id, module: string, layerId: Id): PeriodStatus;
   /** Who holds the lock on a closed period (CLS-1, CLS-2). */
   periodLockHolder(entityId: Id, periodId: Id, module: string, layerId: Id): Id | undefined;
+  /**
+   * Counts the changes to a period's status or lock holder; 0 before the
+   * first. A reopen request made at one epoch is stale at any other (CLS-2).
+   */
+  periodLockEpoch(entityId: Id, periodId: Id, module: string, layerId: Id): number;
   reopenRequest(id: Id): ReopenRequest | undefined;
   party(id: Id): Party | undefined;
   parties(): readonly Party[];
@@ -91,7 +96,7 @@ export interface CommitPlan {
   /** Tax entries and returns the commit files or pays, loaded under the locks. */
   taxEntryIds?: readonly Id[] | undefined;
   taxReturnIds?: readonly Id[] | undefined;
-  /** Settlements the commit releases, loaded under the locks. */
+  /** Settlements the commit adds or releases, loaded under the locks. */
   settlementIds?: readonly Id[] | undefined;
   /** Number sequences the commit may draw from, per locked document's entity. */
   numberKeys?: readonly string[] | undefined;
