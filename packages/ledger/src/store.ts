@@ -30,6 +30,11 @@ export interface LedgerSetup {
   periodStatus(entityId: Id, periodId: Id, module: string, layerId: Id): PeriodStatus;
   /** Who holds the lock on a closed period (CLS-1, CLS-2). */
   periodLockHolder(entityId: Id, periodId: Id, module: string, layerId: Id): Id | undefined;
+  /**
+   * Counts the changes to a period's status or lock holder; 0 before the
+   * first. A reopen request made at one epoch is stale at any other (CLS-2).
+   */
+  periodLockEpoch(entityId: Id, periodId: Id, module: string, layerId: Id): number;
   reopenRequest(id: Id): ReopenRequest | undefined;
   party(id: Id): Party | undefined;
   parties(): readonly Party[];
@@ -91,10 +96,14 @@ export interface CommitPlan {
   /** Tax entries and returns the commit files or pays, loaded under the locks. */
   taxEntryIds?: readonly Id[] | undefined;
   taxReturnIds?: readonly Id[] | undefined;
-  /** Settlements the commit releases, loaded under the locks. */
+  /** Settlements the commit adds or releases, loaded under the locks. */
   settlementIds?: readonly Id[] | undefined;
-  /** Open items whose document's accounts the commit reads (documentAccounts). */
-  documentAccountItemIds?: readonly Id[] | undefined;
+  /**
+   * Items of the commit's deposit settlements that post a difference: the
+   * commit reads their document's accounts (documentAccounts), the journal
+   * that opened them (openingJournal), and the items that journal names.
+   */
+  depositItemIds?: readonly Id[] | undefined;
   /** Number sequences the commit may draw from, per locked document's entity. */
   numberKeys?: readonly string[] | undefined;
 }
@@ -147,9 +156,15 @@ export interface CommitTx extends LedgerSetup {
   /**
    * The accounts on the lines of the current journals of the document that
    * opened an item, as committed. Empty when the item has no document.
-   * Answered for the plan's documentAccountItemIds.
+   * Answered for the plan's depositItemIds.
    */
   documentAccounts(itemId: Id): readonly Id[];
+  /**
+   * The journal whose line first named an item, as committed. Answered for
+   * the plan's depositItemIds; openItem and itemOpening then also answer for
+   * every item that journal names.
+   */
+  openingJournal(itemId: Id): PostedJournal | undefined;
   addSettlement(settlement: Settlement): void;
   addTaxEntry(entry: TaxEntry): void;
   /** The return an entry was filed in, if any. */

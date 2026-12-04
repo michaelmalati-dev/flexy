@@ -20,6 +20,7 @@ import {
 } from "@flexy/ledger";
 import { beginAppTransaction } from "./app-role";
 import { fromJson, toJson } from "./json";
+import { loadPartyDetails, savePartyDetails } from "./party-contacts";
 
 /** The part of node-postgres this store uses, so tests can swap the driver. */
 export interface SqlClient {
@@ -71,7 +72,12 @@ export class PgLedgerStore implements LedgerStore {
     return this.withClient((c) => loadAudit(c, this.orgId, "", []));
   }
 
-  /** Every journal, line and cache row, for the invariant checker and reports. */
+  /**
+   * Every journal, line, cache row and settlement, for the invariant checker
+   * and reports. One read-only transaction, so one snapshot: a settlement
+   * committed between two reads would look like an item at zero that still
+   * carries value.
+   */
   async reader(): Promise<LedgerReader> {
     return this.withClient(async (c) => {
       const { rows: ids } = await c.query(
@@ -188,15 +194,33 @@ export class PgLedgerStore implements LedgerStore {
       // Whether a journal is reversed: the ones this commit reverses, and the ones its released settlements own.
       const reversed = await reversedAmong(client, this.orgId, [...new Set([...plan.journalIds,
         ...[...settlements.values()].flatMap((x) => [x.differenceJournalId, x.taxJournalId].filter((id): id is Id => id !== undefined))])]);
-      // The accounts on the document behind each deposit settlement's items (LED-9).
+      // For each deposit settlement's items (LED-9): the accounts on the document behind it, and the
+      // journal that opened it, with the items that journal names, to tell a deposit application.
       const documentAccounts = new Map<Id, Id[]>();
-      if (plan.documentAccountItemIds?.length) {
+      const openingJournals = new Map<Id, PostedJournal>();
+      const alsoLoaded = new Set<Id>();
+      if (plan.depositItemIds?.length) {
         const { rows } = await client.query(
           `select distinct i.id as item_id, l.account_id
              from open_item i join document d on d.id = i.document_id and d.org_id = i.org_id
              join journal_line l on l.journal_id = any(d.journal_ids) and l.org_id = i.org_id
-            where i.org_id = $1 and i.id = any($2::uuid[])`, [this.orgId, plan.documentAccountItemIds]);
+            where i.org_id = $1 and i.id = any($2::uuid[])`, [this.orgId, plan.depositItemIds]);
         for (const r of rows) documentAccounts.set(str(r.item_id), [...(documentAccounts.get(str(r.item_id)) ?? []), str(r.account_id)]);
+        const { rows: first } = await client.query(
+          `select distinct on (l.subledger_record_id) l.subledger_record_id as item_id, l.journal_id
+             from journal_line l join journal j on j.id = l.journal_id and j.org_id = l.org_id
+            where l.org_id = $1 and l.subledger_record_id = any($2::uuid[])
+            order by l.subledger_record_id, j.sequence_no, l.line_no`, [this.orgId, plan.depositItemIds]);
+        const loaded = new Map((await loadJournals(client, this.orgId, [...new Set(first.map((r) => str(r.journal_id)))])).map((j) => [j.id, j]));
+        for (const r of first) {
+          const j = loaded.get(str(r.journal_id));
+          if (j) openingJournals.set(str(r.item_id), j);
+        }
+        const named = [...new Set([...loaded.values()].flatMap((j) => j.lines.flatMap((l) => (l.subledgerRecordId ? [l.subledgerRecordId] : []))))]
+          .filter((id) => !(plan.openItemIds ?? []).includes(id));
+        for (const item of await loadOpenItems(client, this.orgId, named)) openItems.set(item.id, item);
+        for (const [id, o] of await loadItemOpenings(client, this.orgId, named)) itemOpenings.set(id, o);
+        for (const id of named) alsoLoaded.add(id);
       }
       // Tax entries a return files, and returns a commit files or pays, read under the entity lock.
       const filedEntries = new Map<Id, Id>();
@@ -312,12 +336,13 @@ export class PgLedgerStore implements LedgerStore {
           return { ...(itemTotals.get(id) ?? { tx: 0n, functional: 0n }) };
         },
         itemOpening: (id: Id): bigint => {
-          if (!(plan.openItemIds ?? []).includes(id)) throw new Error("That open item was not loaded for this commit");
+          if (!(plan.openItemIds ?? []).includes(id) && !alsoLoaded.has(id)) throw new Error("That open item was not loaded for this commit");
           return itemOpenings.get(id) ?? 0n;
         },
         settlement: (id: Id) => settlements.get(id),
         isReleased: (id: Id) => released.has(id),
         documentAccounts: (itemId: Id) => documentAccounts.get(itemId) ?? [],
+        openingJournal: (itemId: Id) => openingJournals.get(itemId),
         settlementsOwning: (journalId: Id) => owners.filter((x) => x.differenceJournalId === journalId || x.taxJournalId === journalId),
         addTaxEntry: (e: TaxEntry) => { writes.taxEntries.push(e); existingEntries.add(e.id); entryEntity.set(e.id, e.entityId); },
         filedIn: (entryId: Id) => filedEntries.get(entryId),
@@ -544,15 +569,15 @@ export async function loadSetup(c: SqlClient, orgId: Id): Promise<InMemoryLedger
     id: str(r.id), calendarId: str(r.calendar_id), fiscalYear: Number(r.fiscal_year), number: Number(r.period_number),
     kind: r.kind as never, start: str(r.start_date), end: str(r.end_date),
   })));
-  for (const r of await q("select entity_id, period_id, module, book_layer_id, status, lock_holder from period_status where org_id = $1")) {
-    s.setPeriodStatus(str(r.entity_id), str(r.period_id), r.status as never, str(r.module), str(r.book_layer_id), opt(r.lock_holder));
+  for (const r of await q("select entity_id, period_id, module, book_layer_id, status, lock_holder, lock_epoch from period_status where org_id = $1")) {
+    s.setPeriodStatus(str(r.entity_id), str(r.period_id), r.status as never, str(r.module), str(r.book_layer_id), opt(r.lock_holder), Number(r.lock_epoch));
   }
-  for (const r of await q(`select id, entity_id, period_id, module, book_layer_id, status, reason, requested_by, lock_holder_id, state, decided_by
+  for (const r of await q(`select id, entity_id, period_id, module, book_layer_id, status, reason, requested_by, lock_holder_id, lock_epoch, state, decided_by
                              from reopen_request where org_id = $1`)) {
     s.addReopenRequest({
       id: str(r.id), entityId: str(r.entity_id), periodId: str(r.period_id), module: str(r.module), layerId: str(r.book_layer_id),
       status: r.status as never, reason: str(r.reason), requestedBy: str(r.requested_by), lockHolderId: str(r.lock_holder_id),
-      state: r.state as never, decidedBy: opt(r.decided_by),
+      lockEpoch: Number(r.lock_epoch), state: r.state as never, decidedBy: opt(r.decided_by),
     });
   }
   for (const r of await q(`select from_currency, to_currency, rate_date::text, rate_type, rate::text, source
@@ -580,9 +605,12 @@ export async function loadSetup(c: SqlClient, orgId: Id): Promise<InMemoryLedger
     });
     roles.set(str(r.party_id), list);
   }
+  const details = await loadPartyDetails(q);
   for (const r of await q("select id, name, tax_id, email, parent_id, archived, version from party where org_id = $1")) {
     s.addParty({
       id: str(r.id), name: str(r.name), roles: roles.get(str(r.id)) ?? [], taxId: opt(r.tax_id), email: opt(r.email),
+      contacts: details.contacts.get(str(r.id)) ?? [], addresses: details.addresses.get(str(r.id)) ?? [],
+      defaultRecipients: details.defaultRecipients.get(str(r.id)) ?? {},
       parentId: opt(r.parent_id), archived: r.archived === true, version: Number(r.version),
     });
   }
@@ -965,20 +993,20 @@ async function applySetup(c: SqlClient, orgId: Id, change: SetupChange): Promise
     }
     case "periodStatus":
       await c.query(
-        `insert into period_status (org_id, entity_id, period_id, module, book_layer_id, status, lock_holder)
-         values ($1, $2, $3, $4, $5, $6, $7)
+        `insert into period_status (org_id, entity_id, period_id, module, book_layer_id, status, lock_holder, lock_epoch)
+         values ($1, $2, $3, $4, $5, $6, $7, $8)
          on conflict (entity_id, period_id, module, book_layer_id)
-         do update set status = excluded.status, lock_holder = excluded.lock_holder, updated_at = now()`,
-        [orgId, change.entityId, change.periodId, change.module, change.layerId, change.status, change.lockHolderId ?? null]);
+         do update set status = excluded.status, lock_holder = excluded.lock_holder, lock_epoch = excluded.lock_epoch, updated_at = now()`,
+        [orgId, change.entityId, change.periodId, change.module, change.layerId, change.status, change.lockHolderId ?? null, change.lockEpoch]);
       return;
     case "reopenRequest": {
       const r = change.request;
       await own(c, "reopen_request", `insert into reopen_request (id, org_id, entity_id, period_id, module, book_layer_id, status, reason, requested_by,
-                                     lock_holder_id, state, decided_by)
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                                     lock_holder_id, state, decided_by, lock_epoch)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
          on conflict (id) do update set state = excluded.state, decided_by = excluded.decided_by, decided_at = now()
          where reopen_request.org_id = excluded.org_id`,
-        [r.id, orgId, r.entityId, r.periodId, r.module, r.layerId, r.status, r.reason, r.requestedBy, r.lockHolderId, r.state, r.decidedBy ?? null]);
+        [r.id, orgId, r.entityId, r.periodId, r.module, r.layerId, r.status, r.reason, r.requestedBy, r.lockHolderId, r.state, r.decidedBy ?? null, r.lockEpoch]);
       return;
     }
     case "rate":
@@ -1009,14 +1037,18 @@ async function applySetup(c: SqlClient, orgId: Id, change: SetupChange): Promise
     }
     case "entity": {
       const e = change.entity;
-      // entity.update changes only the name and the two accounts; the rest is fixed at creation.
-      await own(c, "entity",
+      await c.query(
         `insert into entity (id, org_id, code, name, kind, functional_currency, fiscal_calendar_id, rounding_account_id, realized_fx_account_id)
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-         on conflict (id) do update set name = excluded.name, rounding_account_id = excluded.rounding_account_id,
-           realized_fx_account_id = excluded.realized_fx_account_id
-         where entity.org_id = excluded.org_id`,
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
         [e.id, orgId, e.code, e.name, e.kind, e.functionalCurrency, e.calendarId, e.roundingAccountId, e.realizedFxAccountId ?? null]);
+      return;
+    }
+    case "entitySettings": {
+      // entity.update changes only the name and the two accounts of an entity that exists; it never creates one.
+      const { rowCount } = await c.query(
+        "update entity set name = $3, rounding_account_id = $4, realized_fx_account_id = $5 where org_id = $1 and id = $2",
+        [orgId, change.entityId, change.name, change.roundingAccountId, change.realizedFxAccountId ?? null]);
+      if (rowCount !== 1) throw new Error(`Entity ${change.entityId} doesn't exist`);
       return;
     }
     case "layer":
@@ -1045,6 +1077,7 @@ async function applySetup(c: SqlClient, orgId: Id, change: SetupChange): Promise
           [p.id, orgId, r.role, r.controlAccountId, r.termsDays, r.currency ?? null, r.defaultAccountId ?? null,
            r.defaultTaxCode ?? null, JSON.stringify(r.defaultDimensions ?? {})]);
       }
+      await savePartyDetails(c, orgId, p);
       return;
     }
     case "item": {

@@ -82,8 +82,8 @@ async function seed(): Promise<void> {
   proposals = [];
   reopenIds = [];
 
-  await run({ type: "principal.create", principal: { id: "u-dana", kind: "person", name: "Dana Ortiz", roles: ["close_periods", "manage_chart"] } });
-  await run({ type: "principal.create", principal: { id: "u-sam", kind: "person", name: "Sam Lee", roles: ["close_periods"] } });
+  await run({ type: "principal.create", principal: { id: "u-dana", kind: "person", name: "Dana Ortiz", roles: ["close_periods", "manage_chart", "approve_journals"] } });
+  await run({ type: "principal.create", principal: { id: "u-sam", kind: "person", name: "Sam Lee", roles: ["close_periods", "approve_journals"] } });
   await run({ type: "principal.create", principal: { id: "u-ai", kind: "ai_agent", name: "Coding assistant", ownerPrincipalId: "u-michael", roles: [] } });
   await run({ type: "calendar.create", calendar: { id: CAL, name: "Calendar year", kind: "monthly", startMonth: 1 }, fiscalYears: [2026, 2027] });
   await run({ type: "dimension.create", dimension: { id: DEPT, code: "DEPT", name: "Department", balancing: false } });
@@ -273,7 +273,7 @@ function viewJournals(): string {
   }).join("");
 
   const waiting = proposals.map((id) => store.proposal(id)).filter((p) => p && p.status === "waiting");
-  const props = waiting.length ? `<section class="card"><h2>Waiting for approval</h2><p class="sub">An AI agent can only propose. A person other than the agent's owner approves the exact journal it will post.</p>
+  const props = waiting.length ? `<section class="card"><h2>Waiting for approval</h2><p class="sub">An AI agent can only propose. A person with the approval role, other than the agent's owner, approves the exact journal it will post.</p>
     <table><thead><tr><th>Proposed by</th><th>Date</th><th>Description</th><th></th></tr></thead><tbody>
     ${waiting.map((p) => `<tr><td>${esc(userName(p!.proposedBy))}</td><td>${esc(p!.request.journals[0]?.effectiveDate)}</td><td>${esc(p!.request.journals[0]?.description)}</td>
       <td><button class="primary" data-act="approve" data-id="${p!.id}">Approve as ${esc(userName(state.user).split(" ")[0])}</button></td></tr>`).join("")}</tbody></table></section>` : "";
@@ -559,7 +559,7 @@ function docDetail(r: DocumentRecord, v: DocumentVersion): string {
 function proposalsCard(): string {
   const waiting = proposals.map((id) => store.proposal(id)).filter((p) => p && p.status === "waiting");
   if (!waiting.length) return "";
-  return `<section class="card"><h2>Waiting for approval</h2><p class="sub">An AI agent can only propose. A person other than the agent's owner approves the exact entry it will post.</p>
+  return `<section class="card"><h2>Waiting for approval</h2><p class="sub">An AI agent can only propose. A person with the approval role, other than the agent's owner, approves the exact entry it will post.</p>
     <table><thead><tr><th>Proposed by</th><th>Date</th><th>What</th><th></th></tr></thead><tbody>
     ${waiting.map((p) => `<tr><td>${esc(userName(p!.proposedBy))}</td><td>${esc(p!.request.journals[0]?.effectiveDate ?? "")}</td><td>${esc(p!.request.journals[0]?.description ?? p!.request.source.type)}</td>
       <td><button class="primary" data-act="approve" data-id="${p!.id}">Approve as ${esc(userName(state.user).split(" ")[0])}</button></td></tr>`).join("")}</tbody></table></section>`;

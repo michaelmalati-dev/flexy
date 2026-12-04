@@ -25,6 +25,8 @@ const MANUAL_SOURCES = ["manual_journal"];
  */
 export const BALANCE_LOAD_SOURCES: Readonly<Partial<Record<JournalType, string>>> = { opening: "opening_balances", migration: "migration" };
 export const BALANCE_LOAD_ROLES: readonly string[] = ["admin", "import_balances"];
+/** Who may release a proposal. Permission keys replace role strings in M3 (CTL-1). */
+export const APPROVAL_ROLES: readonly string[] = ["approve_journals", "admin"];
 
 export interface EngineOptions {
   /** Injectable clock for tests. Returns an ISO timestamp in UTC. */
@@ -132,14 +134,10 @@ export class PostingEngine {
     if (!proposal || proposal.status !== "waiting") {
       return refused({ code: "PROPOSAL_NOT_WAITING", message: "No waiting proposal with that ID" });
     }
-    if (approver.kind === "ai_agent") return refused({ code: "AI_PROPOSE_ONLY", message: "An AI agent can never approve" });
-    // Agents' work is released by people (AI-6), not by rules, jobs or apps.
-    if (approver.kind !== "person") return refused({ code: "APPROVER_NOT_PERSON", message: "Only a person can release a proposal" });
+    // Who may release: one check, repeated under the locks in commit().
+    const problems = approverProblems(setup, proposal, approverId);
+    if (problems.length > 0) return { status: "refused", errors: problems };
     const proposer = setup.principal(proposal.proposedBy);
-    const responsible = new Set([proposal.proposedBy, proposer?.ownerPrincipalId].filter(Boolean));
-    if (responsible.has(approver.id)) {
-      return refused({ code: "SELF_APPROVAL", message: "The proposer, or an agent's owner, can't approve their own proposal" });
-    }
     // The proposer is authorized again: it may have changed while the proposal waited.
     if (!proposer) return refused({ code: "PRINCIPAL_UNKNOWN", message: "The proposer no longer exists" });
     const unauthorized = authorize(proposer);
@@ -259,8 +257,9 @@ export class PostingEngine {
         ...snapshot.journals.flatMap((j) => j.lines.flatMap((l) => (l.subledgerRecordId ? [l.subledgerRecordId] : []))),
         ...settlements.flatMap((x) => [x.debitItemId, x.creditItemId]),
       ])].sort(),
-      settlementIds: settlements.flatMap((x) => (x.releasesSettlementId ? [x.releasesSettlementId] : [])),
-      documentAccountItemIds: [...new Set(settlements.flatMap((x) => (x.type === "deposit" && x.differenceJournal !== undefined ? [x.debitItemId, x.creditItemId] : [])))].sort(),
+      // Each settlement's own ID too: the commit checks it isn't already taken.
+      settlementIds: [...new Set(settlements.flatMap((x) => (x.releasesSettlementId ? [x.id, x.releasesSettlementId] : [x.id])))],
+      depositItemIds: [...new Set(settlements.flatMap((x) => (x.type === "deposit" && x.differenceJournal !== undefined ? [x.debitItemId, x.creditItemId] : [])))].sort(),
       taxEntryIds: request.taxReturn?.action === "file" ? [...request.taxReturn.taxReturn.entryIds, ...(request.taxReturn.taxReturn.reportedEntryIds ?? [])] : [],
       taxReturnIds: request.taxReturn ? [request.taxReturn.action === "file" ? request.taxReturn.taxReturn.id : request.taxReturn.returnId] : [],
     };
@@ -281,10 +280,8 @@ export class PostingEngine {
 
         // Repeat every state-dependent check under the locks.
         const recheck = recheckUnderLock(tx, snapshot, postedBy);
-        // Approvers as of now: each must still be a person (AI-6, CTL-4).
-        for (const id of approvedBy) {
-          if (tx.principal(id)?.kind !== "person") recheck.push({ code: "APPROVER_NOT_PERSON", message: "Only a person can release a proposal" });
-        }
+        // Approvers as of now, by the same check as at approval time (AI-6, CTL-4).
+        if (proposal) for (const id of approvedBy) recheck.push(...approverProblems(tx, proposal, id));
         // The document must still be where the request found it (invariant 12).
         const doc = ev ? tx.documentState(ev.documentId) : undefined;
         if (ev && (!doc || doc.status !== ev.expect.status || doc.version !== ev.expect.version || doc.eventCount !== ev.expect.eventCount
@@ -305,7 +302,7 @@ export class PostingEngine {
         recheck.push(...checkOwnedJournalReversals(tx, snapshot, settlements));
         recheck.push(...checkSettlements(tx, snapshot, settlements, opened));
         recheck.push(...checkSettlementValues(tx, snapshot, settlements, opened));
-        recheck.push(...checkDifferenceAccounts(tx, snapshot, settlements));
+        recheck.push(...checkDifferenceAccounts(tx, snapshot, settlements, opened, ev));
         recheck.push(...checkItemsPastZero(tx, snapshot, settlements, opened));
         recheck.push(...checkTaxEntries(snapshot, request.taxEntries ?? []));
         const tr = request.taxReturn;
@@ -758,6 +755,32 @@ function authorize(principal: Principal): LedgerError[] {
   return [];
 }
 
+/**
+ * Why this principal can't release this proposal, or nothing if they can
+ * (CTL-4, AI-4, AI-6). approve() asks before validating and commit() asks
+ * again under the locks, so both give the same codes:
+ * - PRINCIPAL_UNKNOWN: no such principal;
+ * - AI_PROPOSE_ONLY: an agent can never approve;
+ * - APPROVER_NOT_PERSON: rules, jobs and apps don't release work either;
+ * - NOT_AUTHORIZED: the person holds none of APPROVAL_ROLES;
+ * - SELF_APPROVAL: they proposed it, or they own the agent that did. An
+ *   agent's proposal counts as its owner's.
+ */
+export function approverProblems(s: LedgerSetup, proposal: Pick<Proposal, "proposedBy">, approverId: Id): LedgerError[] {
+  const approver = s.principal(approverId);
+  if (!approver) return [{ code: "PRINCIPAL_UNKNOWN", message: "Unknown approver" }];
+  if (approver.kind === "ai_agent") return [{ code: "AI_PROPOSE_ONLY", message: "An AI agent can never approve" }];
+  if (approver.kind !== "person") return [{ code: "APPROVER_NOT_PERSON", message: "Only a person can release a proposal" }];
+  if (!approver.roles.some((r) => APPROVAL_ROLES.includes(r))) {
+    return [{ code: "NOT_AUTHORIZED", message: `Releasing a proposal needs the ${APPROVAL_ROLES.join(" or ")} role` }];
+  }
+  const responsible = new Set([proposal.proposedBy, s.principal(proposal.proposedBy)?.ownerPrincipalId].filter(Boolean));
+  if (responsible.has(approver.id)) {
+    return [{ code: "SELF_APPROVAL", message: "The proposer, or an agent's owner, can't approve their own proposal" }];
+  }
+  return [];
+}
+
 /** Step 8's repeat of every check that depends on the state of the ledger. */
 function recheckUnderLock(tx: CommitTx, snapshot: Snapshot, principalId: Id): LedgerError[] {
   const errors: LedgerError[] = [];
@@ -793,11 +816,13 @@ function recheckUnderLock(tx: CommitTx, snapshot: Snapshot, principalId: Id): Le
  * this commit's own lines and earlier settlements in the same request.
  * An item that ends at zero in its own currency must end at zero in home
  * currency too: the currency difference has to post with the settlement.
+ * That last rule holds for every item the commit's lines name, settlements
+ * or not (CLS-11, #64): a line that closes an item at another rate than the
+ * item's own would leave value on the control account with nothing open.
  */
 function checkSettlements(
   tx: CommitTx, snapshot: Snapshot, settlements: readonly SettlementDraft[], opened: ReadonlyMap<Id, OpenItem>,
 ): LedgerError[] {
-  if (settlements.length === 0) return [];
   const errors: LedgerError[] = [];
   const balances = new Map<Id, ItemBalance>();
   const balance = (id: Id): ItemBalance => {
@@ -839,6 +864,7 @@ function checkSettlements(
       }
       // The release reverses what the settlement posted, in the same commit: a bare release would
       // reopen the item with the currency difference, or the tax made due, still booked (LED-2, CLS-11).
+      // A journal reversed before settlements owned their journals has nothing left to reverse.
       const missing = ([["currency difference", orig.differenceJournalId], ["tax", orig.taxJournalId]] as const)
         .filter(([, id]) => id !== undefined && !tx.isReversed(id) && !snapshot.journals.some((j) => j.reversesJournalId === id));
       for (const [what] of missing) bad("SETTLEMENT_RELEASE_INVALID", `A release reverses the settlement's ${what} journal in the same request`);
@@ -858,9 +884,12 @@ function checkSettlements(
     balances.set(d.id, { tx: bd.tx - st.amount, functional: bd.functional - st.functionalAmount });
     balances.set(c.id, { tx: bc.tx + st.amount, functional: bc.functional + st.functionalAmount });
   });
+  // A refused settlement didn't move its items, so their end balances would mislead.
+  if (errors.length > 0) return errors;
+  for (const j of snapshot.journals) for (const l of j.lines) if (l.subledgerRecordId && item(l.subledgerRecordId)) balance(l.subledgerRecordId);
   for (const [id, b] of balances) {
     if (b.tx === 0n && b.functional !== 0n) {
-      errors.push({ code: "SETTLEMENT_UNBALANCED", message: `Item ${id} would be settled with ${b.functional} of home-currency value left; post the currency difference`, field: "settlements" });
+      errors.push({ code: "SETTLEMENT_UNBALANCED", message: `Item ${id} would be at zero in its own currency with ${b.functional} of home-currency value left; post the currency difference`, field: "settlements" });
     }
   }
   return errors;
@@ -1132,12 +1161,16 @@ function checkSettlementValues(
  * Under the locks: where a settlement's currency difference posts is set up,
  * not chosen by the caller (LED-9). It posts to the entity's realized
  * currency gain and loss account; an entity without one can't settle at a
- * difference. A deposit application may instead adjust one of the target
- * document's own income or expense accounts: a deposit paid before the
- * document keeps its own rate, and the gap belongs to the document's income
- * (decision 5).
+ * difference. One exception, earned from the ledger and not from the
+ * settlement's type: a deposit or advance paid on or before the document
+ * keeps its own rate, and the gap adjusts one of the document's own income or
+ * expense accounts instead (decision 5). A deposit paid after the document is
+ * a currency difference like any payment's.
  */
-function checkDifferenceAccounts(tx: CommitTx, snapshot: Snapshot, settlements: readonly SettlementDraft[]): LedgerError[] {
+function checkDifferenceAccounts(
+  tx: CommitTx, snapshot: Snapshot, settlements: readonly SettlementDraft[], opened: ReadonlyMap<Id, OpenItem>,
+  documentEvent: PostingRequest["documentEvent"],
+): LedgerError[] {
   const errors: LedgerError[] = [];
   settlements.forEach((st, i) => {
     if (st.releasesSettlementId || st.differenceJournal === undefined) return;
@@ -1145,31 +1178,55 @@ function checkDifferenceAccounts(tx: CommitTx, snapshot: Snapshot, settlements: 
     const itemLine = own.find((l) => l.subledgerRecordId !== undefined);
     const gain = own.find((l) => l.subledgerRecordId === undefined);
     if (!itemLine || !gain) return; // not a settlement journal's shape: refused in validation
+    const bad = (code: ErrorCode, message: string) => errors.push({ code, message, field: `settlements.${i}` });
+    const targetId = itemLine.subledgerRecordId!;
+    const target = opened.get(targetId) ?? tx.openItem(targetId);
+    const deposit = st.type === "deposit" ? depositBehind(tx, snapshot, opened, targetId === st.debitItemId ? st.creditItemId : st.debitItemId) : undefined;
+    if (target && deposit && deposit.openedOn <= target.openedOn) {
+      // The document's accounts as this commit leaves them: a correction's replacement, or what is posted.
+      const accounts = documentEvent && target.documentId === documentEvent.documentId
+        ? (documentEvent.documentJournals ?? snapshot.journals.map((_, k) => k)).flatMap((k) => snapshot.journals[k]?.lines.map((l) => l.accountId) ?? [])
+        : tx.documentAccounts(targetId);
+      // Validation already holds the gain line to an income or expense account.
+      if (!accounts.includes(gain.accountId)) {
+        bad("SETTLEMENT_DIFFERENCE_INVALID", "A deposit paid before the document keeps its own rate: the gap posts to one of the document's own income or expense accounts");
+      }
+      return;
+    }
     const fx = tx.entity(st.entityId)?.realizedFxAccountId;
     if (gain.accountId === fx) return;
-    if (st.type === "deposit") {
-      const onDocument = tx.documentAccounts(itemLine.subledgerRecordId!).some((id) => {
-        const a = tx.account(id);
-        return id === gain.accountId && a !== undefined && !a.controlSubledger && (a.type === "revenue" || a.type === "expense");
-      });
-      if (onDocument) return;
-      errors.push({
-        code: "SETTLEMENT_DIFFERENCE_INVALID", field: `settlements.${i}`,
-        message: "A deposit's rate difference posts to one of the document's own income or expense accounts, or to the entity's realized currency gain and loss account",
-      });
-    } else if (fx === undefined) {
-      errors.push({
-        code: "REALIZED_FX_ACCOUNT_MISSING", field: `settlements.${i}`,
-        message: "This settlement has a currency difference, and the entity has no realized currency gain and loss account; set one on the entity",
-      });
+    if (fx === undefined) {
+      bad("REALIZED_FX_ACCOUNT_MISSING", "This settlement has a currency difference, and the entity has no realized currency gain and loss account; set one on the entity");
     } else {
-      errors.push({
-        code: "SETTLEMENT_DIFFERENCE_INVALID", field: `settlements.${i}`,
-        message: "A currency difference posts to the entity's realized currency gain and loss account",
-      });
+      bad("SETTLEMENT_DIFFERENCE_INVALID", "A currency difference posts to the entity's realized currency gain and loss account");
     }
   });
   return errors;
+}
+
+/**
+ * The deposit or advance behind a settlement's source item, if it is one. A
+ * deposit application opens the item with a journal that also closes part of
+ * an earlier item of the same party, in the same currency, on another control
+ * account: the deposit's own. Anything else, such as a receipt straight from
+ * the bank or in transit, or a netting that opens both its items, has no
+ * deposit behind it.
+ */
+function depositBehind(tx: CommitTx, snapshot: Snapshot, opened: ReadonlyMap<Id, OpenItem>, sourceId: Id): OpenItem | undefined {
+  const source = opened.get(sourceId) ?? tx.openItem(sourceId);
+  if (!source) return undefined;
+  const lines: readonly { subledgerRecordId?: Id | undefined; txAmount: bigint }[] | undefined = opened.has(sourceId)
+    ? snapshot.journals.find((j) => j.lines.some((l) => l.subledgerRecordId === sourceId))?.lines
+    : tx.openingJournal(sourceId)?.lines;
+  for (const l of lines ?? []) {
+    const id = l.subledgerRecordId;
+    if (!id || id === sourceId || opened.has(id) || l.txAmount === 0n) continue;
+    const d = tx.openItem(id);
+    const side = tx.itemOpening(id);
+    if (d && d.controlAccountId !== source.controlAccountId && d.partyId === source.partyId && d.entityId === source.entityId
+      && d.currency === source.currency && side !== 0n && (l.txAmount > 0n) !== (side > 0n)) return d;
+  }
+  return undefined;
 }
 
 function factsOf(request: PostingRequest): RequestFacts {

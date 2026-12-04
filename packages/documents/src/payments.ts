@@ -624,8 +624,15 @@ export class PaymentService {
     const settlements = await releaseAll(this.store, await withLinkedDiscounts(this.store, active), req.date, journals, taxEntries);
     const amount = -original;
     const foreign = receipt.item.currency !== fc;
-    // The receipt's own home-currency value, once its settlements are released.
-    const value = abs(active.reduce((t, st) => t + (st.debitItemId === receipt.item.id ? st.functionalAmount : -st.functionalAmount), receipt.functional));
+    // The receipt's own home-currency value, once its settlements are released: their amounts come
+    // back, and so does any currency difference they posted to the receipt's own item (review of #83).
+    let differences = 0n;
+    for (const st of active) {
+      for (const l of st.differenceJournalId ? (await this.store.loadJournal(st.differenceJournalId))?.lines ?? [] : []) {
+        if (l.subledgerRecordId === receipt.item.id) differences += l.functionalAmount;
+      }
+    }
+    const value = abs(active.reduce((t, st) => t + (st.debitItemId === receipt.item.id ? st.functionalAmount : -st.functionalAmount), receipt.functional) - differences);
     const rate = foreign ? ratio(value, fScale, abs(amount), scale) : undefined;
     // What the processor takes back, and its home-currency value.
     let transitAmount = abs(amount);

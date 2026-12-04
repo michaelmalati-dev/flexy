@@ -13,7 +13,7 @@ export const TAXADJ = "layer-tax";
 
 export const MICHAEL = "p-michael"; // owner, holds soft_close
 export const CLERK = "p-clerk";
-export const CONTROLLER = "p-controller";
+export const CONTROLLER = "p-controller"; // holds approve_journals
 export const BOT = "p-bot"; // AI agent owned by Michael
 
 export const DEPT = "dim-dept";
@@ -54,7 +54,8 @@ function account(id: string, code: string, name: string, type: Account["type"], 
 }
 
 export function setup(options: { withFunds?: boolean } = {}) {
-  const store = new InMemoryLedgerStore({ id: ORG, name: "Test Org", reportingCurrency: "USD" });
+  // Strict: a commit reads only what its plan lists, as on Postgres (#28 M6).
+  const store = new InMemoryLedgerStore({ id: ORG, name: "Test Org", reportingCurrency: "USD" }, { strict: true });
   store
     .addCurrency({ code: "USD", minorScale: 2 })
     .addCurrency({ code: "GBP", minorScale: 2 })
@@ -68,7 +69,7 @@ export function setup(options: { withFunds?: boolean } = {}) {
     .addEntity({ id: UK, code: "UK", name: "UK Ltd", kind: "legal", functionalCurrency: "GBP", calendarId: CAL, roundingAccountId: A.rounding, realizedFxAccountId: A.realizedFx })
     .addPrincipal({ id: MICHAEL, kind: "person", name: "Michael", roles: ["soft_close", "admin"] })
     .addPrincipal({ id: CLERK, kind: "person", name: "Clerk", roles: [] })
-    .addPrincipal({ id: CONTROLLER, kind: "person", name: "Controller", roles: [] })
+    .addPrincipal({ id: CONTROLLER, kind: "person", name: "Controller", roles: ["approve_journals"] })
     .addPrincipal({ id: BOT, kind: "ai_agent", name: "Categorizer", ownerPrincipalId: MICHAEL, roles: [] })
     .addPeriods(buildMonthlyCalendar(CAL, 2026))
     .addPeriods(buildMonthlyCalendar(CAL, 2027))

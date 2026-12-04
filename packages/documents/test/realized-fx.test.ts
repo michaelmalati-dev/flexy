@@ -74,13 +74,53 @@ describe("realized currency differences post to the entity's account (#62)", () 
     expect((await handBuilt(w, "fx", item, FX, "cash")).status).toBe("posted");
   });
 
-  it("a deposit application may adjust the document's own income account, and no other", async () => {
+  it("saying \"deposit\" earns nothing: a plain receipt's difference can't go to the invoice's income (review of #83)", async () => {
     const w = await world();
     const item = await invoice(w);
+    expect(codes(await handBuilt(w, "income", item, A.software, "deposit"))).toEqual(["SETTLEMENT_DIFFERENCE_INVALID"]);
     expect(codes(await handBuilt(w, "baddebt", item, BADDEBT, "deposit"))).toEqual(["SETTLEMENT_DIFFERENCE_INVALID"]);
-    // Receivables is on the document too, but it isn't an income or expense account; the engine's shape check says so first.
-    expect((await handBuilt(w, "control", item, A.receivables, "deposit")).status).toBe("refused");
-    expect((await handBuilt(w, "income", item, A.software, "deposit")).status).toBe("posted");
+    expect((await handBuilt(w, "fx", item, FX, "deposit")).status).toBe("posted");
+  });
+
+  it("a real deposit application, hand-built: paid first, the gap goes to the document's income only; paid after, to the entity's account only", async () => {
+    const w = await world();
+    const deposit = async (key: string, date: string) => posted(await w.payments.record({
+      key, principalId: MICHAEL, entityId: UK, partyId: ACME, role: "customer", direction: "in", date, currency: "EUR", amount: "1000.00",
+      via: { accountId: A.eurBank }, depositAccountId: DEPOSITS,
+    })).itemIds[0]!;
+    const invoiceOn = async (date: string) => {
+      const d = saved(await w.draft("invoice", "sales", { header: { entityId: UK, partyId: ACME, documentDate: date, currency: "EUR" }, lines: [{ accountId: A.software, description: "Work", quantity: "1", unitPrice: "1000.00" }] }));
+      saved(await w.service.approve(d.documentId, 1, MICHAEL));
+      return (await w.docs.openItemsFor(d.documentId))[0]!.item.id;
+    };
+    /** The deposit moved onto receivables at its own rate, and settled against the invoice with `gap` posted to `account`. */
+    const apply = (key: string, dep: string, item: string, rate: string, value: bigint, gap: bigint, account: string, date: string) => {
+      const moved: OpenItem = { id: `moved-${key}`, entityId: UK, partyId: ACME, controlAccountId: A.receivables, subledger: "receivables", currency: "EUR", openedOn: date, kind: "deposit_applied" };
+      return w.engine.submit({
+        mode: "post", key, principalId: MICHAEL, source: { type: "settlement.deposit" }, openItems: [moved],
+        journals: [
+          { entityId: UK, effectiveDate: date, lines: [
+            { accountId: DEPOSITS, amount: 100000n, currency: "EUR", rate, partyId: ACME, subledgerRecordId: dep },
+            { accountId: A.receivables, amount: -100000n, currency: "EUR", rate, partyId: ACME, subledgerRecordId: moved.id }] },
+          { entityId: UK, effectiveDate: date, type: "settlement", lines: [
+            { accountId: account, amount: 0n, functionalAmount: -gap, partyId: ACME },
+            { accountId: A.receivables, amount: 0n, currency: "EUR", functionalAmount: gap, partyId: ACME, subledgerRecordId: item }] },
+        ],
+        settlements: [{ id: `st-${key}`, entityId: UK, type: "deposit", debitItemId: item, creditItemId: moved.id, amount: 100000n, functionalAmount: value, date, differenceJournal: 1 }],
+      });
+    };
+    // Paid Dec 1 at 0.8350 for an invoice of Dec 15 at 0.8333: 1.70 more income.
+    const first = await deposit("first", "2026-12-01");
+    const later = await invoiceOn("2026-12-15");
+    expect(codes(await apply("f-fx", first, later, "0.835", 83500n, 170n, FX, "2026-12-15"))).toEqual(["SETTLEMENT_DIFFERENCE_INVALID"]);
+    expect(codes(await apply("f-bad", first, later, "0.835", 83500n, 170n, BADDEBT, "2026-12-15"))).toEqual(["SETTLEMENT_DIFFERENCE_INVALID"]);
+    expect((await apply("f-income", first, later, "0.835", 83500n, 170n, A.software, "2026-12-15")).status).toBe("posted");
+    // Paid Dec 16 at 0.8333 for an invoice of Dec 3 at 0.8350: a 1.70 currency loss.
+    const after = await deposit("after", "2026-12-16");
+    const earlier = await invoice(w);
+    expect(codes(await apply("a-income", after, earlier, "0.8333", 83330n, -170n, A.software, "2026-12-16"))).toEqual(["SETTLEMENT_DIFFERENCE_INVALID"]);
+    expect((await apply("a-fx", after, earlier, "0.8333", 83330n, -170n, FX, "2026-12-16")).status).toBe("posted");
+    expect([w.store.itemBalance(later), w.store.itemBalance(earlier)]).toEqual([{ tx: 0n, functional: 0n }, { tx: 0n, functional: 0n }]);
   });
 
   it("applyDeposit still posts a deposit paid first to the document's income, and one paid after to the entity's account", async () => {

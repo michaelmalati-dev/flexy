@@ -1,5 +1,7 @@
 // Domain types for the ledger kernel. Mirrors packages/db/migrations/0001.
 
+import type { DefaultRecipients, PartyAddress, PartyContact, PartyDetailErrorCode } from "./party-contacts";
+
 export type Id = string;
 /** YYYY-MM-DD, compared as strings. */
 export type IsoDate = string;
@@ -136,6 +138,12 @@ export interface ReopenRequest {
   reason: string;
   requestedBy: Id;
   lockHolderId: Id;
+  /**
+   * The period's lock epoch when the request was made. The epoch rises on
+   * every change of the period's status or lock holder, so a request decides
+   * only the lock it was made against (CLS-2).
+   */
+  lockEpoch: number;
   state: "waiting" | "approved" | "rejected";
   decidedBy?: Id | undefined;
 }
@@ -176,6 +184,10 @@ export interface Party {
   taxId?: string | undefined;
   email?: string | undefined;
   parentId?: Id | undefined;
+  /** Contact people, addresses and who receives each document type (DOC-25). A party saved by a command always has all three. */
+  contacts?: readonly PartyContact[] | undefined;
+  addresses?: readonly PartyAddress[] | undefined;
+  defaultRecipients?: DefaultRecipients | undefined;
   archived: boolean;
   version: number;
 }
@@ -718,7 +730,13 @@ export type SetupCommand =
   | { type: "principal.create"; principal: Principal }
   | { type: "principal.setRoles"; principalId: Id; roles: readonly string[] }
   | { type: "party.create"; party: Omit<Party, "version" | "archived"> }
-  | { type: "party.update"; partyId: Id; changes: Partial<Pick<Party, "name" | "roles" | "taxId" | "email" | "parentId" | "archived">> }
+  /**
+   * `expectedVersion` is the party version the editor started from. It is
+   * required when contacts, addresses or default recipients change, because
+   * each is replaced as a whole list: a stale change is refused
+   * (VERSION_STALE) instead of dropping someone else's edit.
+   */
+  | { type: "party.update"; partyId: Id; expectedVersion?: number | undefined; changes: Partial<Pick<Party, "name" | "roles" | "taxId" | "email" | "parentId" | "archived" | "contacts" | "addresses" | "defaultRecipients">> }
   | { type: "item.create"; item: Omit<Item, "version" | "archived"> }
   | { type: "item.update"; itemId: Id; changes: Partial<Omit<Item, "id" | "version">> };
 
@@ -735,13 +753,15 @@ export type SetupChange =
   | { kind: "accountCode"; code: string; accountId: Id; validFrom: IsoDate; validTo?: IsoDate | undefined }
   | { kind: "dimension"; dimension: Dimension }
   | { kind: "dimensionValue"; value: DimensionValue }
-  | { kind: "periodStatus"; entityId: Id; periodId: Id; module: string; layerId: Id; status: PeriodStatus; lockHolderId?: Id | undefined }
+  | { kind: "periodStatus"; entityId: Id; periodId: Id; module: string; layerId: Id; status: PeriodStatus; lockHolderId?: Id | undefined; lockEpoch: number }
   | { kind: "reopenRequest"; request: ReopenRequest }
   | { kind: "rate"; rate: Rate }
   | { kind: "taxCode"; code: string; name: string; taxCode?: TaxCode | undefined }
   | { kind: "calendar"; calendar: FiscalCalendar }
   | { kind: "period"; period: FiscalPeriod }
   | { kind: "entity"; entity: Entity }
+  /** entity.update: an existing entity's name and engine accounts, nothing else. */
+  | { kind: "entitySettings"; entityId: Id; name: string; roundingAccountId: Id; realizedFxAccountId?: Id | undefined }
   | { kind: "layer"; layer: BookLayer }
   | { kind: "book"; book: Book }
   | { kind: "principal"; principal: Principal }
@@ -779,7 +799,7 @@ export type CommandErrorCode =
   | "LOCK_HOLDER_APPROVAL_REQUIRED" | "NOT_LOCK_HOLDER" | "REOPEN_REQUEST_STALE" | "PERIOD_NOT_CLOSED" | "REOPEN_REQUEST_EXISTS"
   | "REOPEN_REQUEST_UNKNOWN" | "REOPEN_NOT_WAITING" | "SELF_APPROVAL" | "CALENDAR_INVALID"
   | "PARTY_EXISTS" | "PARTY_UNKNOWN" | "PARTY_INVALID" | "ITEM_EXISTS" | "ITEM_UNKNOWN" | "ITEM_INVALID"
-  | "ID_IN_USE";
+  | "ID_IN_USE" | "VERSION_STALE" | "VERSION_REQUIRED" | "ENTITY_FIELD_FIXED" | "ENTITY_INVALID" | PartyDetailErrorCode;
 
 export interface CommandError {
   code: CommandErrorCode;
