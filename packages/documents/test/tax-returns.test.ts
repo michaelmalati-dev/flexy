@@ -94,7 +94,7 @@ describe("filing and paying a return like any posting", () => {
     expect((await w.engine.submit({ mode: "post", key: "stray", principalId: MICHAEL, source: { type: "manual_journal" },
       journals: [{ entityId: US, effectiveDate: "2026-12-05", lines: [{ accountId: TAX, amount: 1000n }, { accountId: A.cash, amount: -1000n }] }] })).status).toBe("posted");
     const bad = await prepared(w, "2026-12-01", "2026-12-10");
-    expect(bad.problems).toHaveLength(1);
+    expect(bad.problems).toEqual(["Sales tax payable holds -72.50 USD, but its unremitted tax entries come to -82.50 USD"]);
     expect((await w.returns.file({ prepared: bad, principalId: MICHAEL, filedOn: "2026-12-12" })).status).toBe("refused");
     expect((await w.returns.file({ prepared: p, principalId: BOT, filedOn: "2026-12-12" })).status).toBe("proposed");
   });
