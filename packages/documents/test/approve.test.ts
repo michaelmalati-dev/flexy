@@ -4,9 +4,9 @@
 
 import { describe, expect, it } from "vitest";
 import { checkInvariants, trialBalance, type PostingResult } from "@flexy/ledger";
-import { openItemBalances, type DocumentResult, type DocumentRecord } from "../src";
+import { DocumentService, InMemoryDocumentStore, openItemBalances, type DocumentResult, type DocumentRecord, type DocumentVersion } from "../src";
 import { A, BOT, CONTROLLER, MICHAEL, UK, US, journal, line, post } from "../../ledger/test/fixtures";
-import { ACME, ANN, AP, CONSULT, PAPERCO, WIDGET, world } from "./world";
+import { ACME, ANN, AP, CONSULT, FX, PAPERCO, WIDGET, world } from "./world";
 
 function codes(r: DocumentResult | PostingResult): string[] {
   return r.status === "refused" ? r.errors.map((e) => e.code) : [];
@@ -179,6 +179,49 @@ describe("approval like any posting (CTL-4, AI-4, LED-12)", () => {
     store.addPrincipal({ id: CONTROLLER, kind: "person", name: "Controller", roles: [] });
     expect(codes(await engine.approve(p.status === "proposed" ? p.proposalId : "", CONTROLLER))).toEqual(["DOCUMENT_STALE"]);
     expect(store.allJournals()).toHaveLength(0);
+  });
+});
+
+/** A document store that runs `before` once, just before the next save writes: another person's action landing mid-save. */
+class RacyStore extends InMemoryDocumentStore {
+  before: (() => Promise<unknown>) | undefined;
+  override async saveVersion(...args: Parameters<InMemoryDocumentStore["saveVersion"]>) {
+    const f = this.before;
+    this.before = undefined;
+    if (f) await f();
+    return super.saveVersion(...args);
+  }
+}
+
+describe("a save racing an approval or a void keeps the document's state (DOC-3, invariant 12)", () => {
+  async function racy() {
+    const w = await world();
+    const docs = new RacyStore(w.store);
+    const service = new DocumentService(docs, w.engine, { now: () => "2026-12-03T20:00:00.000Z", realizedFxAccountId: FX });
+    return { ...w, docs, service };
+  }
+  const header = { entityId: US, partyId: ACME, documentDate: "2026-12-03" };
+
+  it("refuses a draft save when the draft was approved while it was being saved", async () => {
+    const w = await racy();
+    const d = saved(await w.service.saveDraft({ kind: "invoice", direction: "sales", principalId: MICHAEL, header, lines: [{ itemId: CONSULT, quantity: "3" }] }));
+    w.docs.before = () => w.service.approve(d.documentId, 1, MICHAEL);
+    const save = await w.service.saveDraft({ documentId: d.documentId, expectedVersion: 1, kind: "invoice", direction: "sales", principalId: MICHAEL, header, lines: [{ itemId: CONSULT, quantity: "4" }] });
+    expect(codes(save)).toEqual(["VERSION_STALE"]);
+    expect(await w.docs.loadDocument(d.documentId)).toMatchObject({ status: "approved", number: "INV-000001", currentVersion: 1, eventCount: 1 });
+    expect(tb(w.store, A.receivables)).toEqual({ accountId: A.receivables, debit: 37500n, credit: 0n });
+  });
+
+  it("refuses a words-only correction when the document was voided while it was being saved", async () => {
+    const w = await racy();
+    const d = saved(await w.service.saveDraft({ kind: "invoice", direction: "sales", principalId: MICHAEL, header, lines: [{ itemId: CONSULT, quantity: "3" }] }));
+    const a = saved(await w.service.approve(d.documentId, 1, MICHAEL));
+    w.docs.before = () => w.service.void(d.documentId, 1, MICHAEL);
+    const v: DocumentVersion = (await w.docs.loadVersion(d.documentId, 1))!;
+    const memo = await w.service.correct({ documentId: d.documentId, expectedVersion: 1, kind: "invoice", direction: "sales", principalId: MICHAEL, header: { ...header, memo: "Per call" }, lines: v.lines.map((l) => ({ itemId: l.itemId, quantity: l.quantity })) });
+    expect(codes(memo)).toEqual(["VERSION_STALE"]);
+    expect(await w.docs.loadDocument(d.documentId)).toMatchObject({ status: "voided", number: a.record.number, eventCount: 2 });
+    expect(tb(w.store, A.receivables)).toEqual({ debit: 0n, credit: 0n });
   });
 });
 

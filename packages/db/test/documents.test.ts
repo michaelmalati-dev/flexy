@@ -136,6 +136,39 @@ if (!DATABASE_URL) {
       expect(rows[0]).toEqual({ ledger: "50000", items: "50000" });
     });
 
+    it("keeps an approval or a void that lands while a draft save or a words-only correction is being written", async () => {
+      const o = await newOrg(db.pool);
+      await withParties(o);
+      /** Runs `before` once, just before the next save writes: another person's action landing mid-save. */
+      class RacyStore extends PgDocumentStore {
+        before: (() => Promise<unknown>) | undefined;
+        override async saveVersion(...args: Parameters<PgDocumentStore["saveVersion"]>) {
+          const f = this.before;
+          this.before = undefined;
+          if (f) await f();
+          return super.saveVersion(...args);
+        }
+      }
+      const docs = new RacyStore(db.pool, o.orgId);
+      const service = new DocumentService(docs, o.engine);
+      const me = o.ids.michael!;
+      const header = { entityId: o.ids.us!, partyId: ids.acme, documentDate: "2026-12-03" };
+      const lines = (q: string) => [{ itemId: ids.consult, quantity: q }];
+      const stale = (r: { status: string; errors?: { code: string }[] }) => (r.status === "refused" ? r.errors!.map((e) => e.code) : r.status);
+
+      const d = await service.saveDraft({ kind: "invoice", direction: "sales", principalId: me, header, lines: lines("3") });
+      if (d.status !== "saved") throw new Error(JSON.stringify(d));
+      docs.before = () => service.approve(d.documentId, 1, me);
+      expect(stale(await service.saveDraft({ documentId: d.documentId, expectedVersion: 1, kind: "invoice", direction: "sales", principalId: me, header, lines: lines("4") }))).toEqual(["VERSION_STALE"]);
+      expect(await docs.loadDocument(d.documentId)).toMatchObject({ status: "approved", number: "INV-000001", currentVersion: 1, eventCount: 1 });
+
+      docs.before = () => service.void(d.documentId, 1, me);
+      expect(stale(await service.correct({ documentId: d.documentId, expectedVersion: 1, kind: "invoice", direction: "sales", principalId: me, header: { ...header, memo: "Per call" }, lines: lines("3") }))).toEqual(["VERSION_STALE"]);
+      expect(await docs.loadDocument(d.documentId)).toMatchObject({ status: "voided", number: "INV-000001", currentVersion: 1, eventCount: 2 });
+      const { rows } = await db.pool.query("select count(*)::int as n from document_version where org_id = $1 and document_id = $2", [o.orgId, d.documentId]);
+      expect(rows[0]!.n).toBe(1);
+    });
+
     it("posts worked example 3 on Postgres: a euro bill paid from sterling, the loss on the bill's item, the bank's rate", async () => {
       const o = await newOrg(db.pool);
       await withParties(o);
