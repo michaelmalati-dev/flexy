@@ -7,8 +7,8 @@
 import { describe, expect, it } from "vitest";
 import { checkInvariants, trialBalance, type SetupCommand } from "@flexy/ledger";
 import type { DocumentResult, MoneyResult } from "../src";
-import { A, MICHAEL, UK, US } from "../../ledger/test/fixtures";
-import { ACME, AP, FX, PAPERCO, TRANSIT, world } from "./world";
+import { A, CLERK, MICHAEL, UK, US } from "../../ledger/test/fixtures";
+import { ACME, AP, BADDEBT, DEPOSITS, DISCOUNTS, FX, PAPERCO, TRANSIT, world } from "./world";
 
 type World = Awaited<ReturnType<typeof world>>;
 const show = (x: unknown) => JSON.stringify(x, (_, v) => (typeof v === "bigint" ? String(v) : v));
@@ -140,5 +140,123 @@ describe("voiding a document with payments applied releases them (#36 M7)", () =
     const r = await w.service.unapprove(inv.id, 1, MICHAEL);
     expect(r.status === "refused" && r.errors.map((e) => e.code)).toEqual(["SETTLED"]);
     expect(active(w)).toHaveLength(1);
+  });
+});
+
+describe("void releases by the same path as a release, on dates that are open (review of #77)", () => {
+  it("a void after a payment was released (it bounced): nothing is released twice", async () => {
+    const w = await world();
+    const inv = await invoice(w, "100.00");
+    const money = posted(await receive(w, "r1", inv.item, "60.00")).itemIds[0]!;
+    posted(await w.payments.release({ key: "bounce", principalId: MICHAEL, settlementId: active(w)[0]!.id, date: "2026-12-08" }));
+    saved(await w.service.void(inv.id, 1, MICHAEL));
+    expect(w.store.allSettlements()).toHaveLength(2);
+    expect([w.store.itemBalance(inv.item).tx, w.store.itemBalance(money).tx]).toEqual([0n, -6000n]);
+    tiesOut(w);
+  });
+
+  // Whatever a release undoes, a void undoes too: voiding leaves the ledger as releasing each
+  // settlement and then voiding does. Today neither reverses the journal that opened a discount,
+  // write-off or deposit item; with #72 both do.
+  const cases: [string, (w: World, item: string) => Promise<unknown>][] = [
+    ["a payment with an early-payment discount", (w, item) => w.payments.record({
+      key: "r1", principalId: MICHAEL, entityId: US, partyId: ACME, role: "customer", direction: "in", date: "2026-12-05", currency: "USD", amount: "367.50",
+      via: { accountId: A.cash }, applications: [{ itemId: item, amount: "367.50", discount: "7.50" }], discountAccountId: DISCOUNTS,
+    })],
+    ["a write-off", (w, item) => w.payments.adjust({ key: "wo", principalId: MICHAEL, itemId: item, amount: "375.00", accountId: BADDEBT, type: "write_off", date: "2026-12-10", reason: "Gone" })],
+    ["a deposit applied", async (w, item) => {
+      const dep = posted(await w.payments.record({ key: "d1", principalId: MICHAEL, entityId: US, partyId: ACME, role: "customer", direction: "in", date: "2026-12-02", currency: "USD", amount: "200.00", via: { accountId: A.cash }, depositAccountId: DEPOSITS }));
+      return w.payments.applyDeposit({ key: "a1", principalId: MICHAEL, depositItemId: dep.itemIds[0]!, targetItemId: item, amount: "200.00", date: "2026-12-05" });
+    }],
+  ];
+  for (const [name, settle] of cases) {
+    it(`${name}: a void leaves what releasing each settlement, then voiding, leaves`, async () => {
+      const after = async (releaseFirst: boolean) => {
+        const w = await world();
+        const inv = await invoice(w, "375.00");
+        expect((await settle(w, inv.item) as MoneyResult).status).toBe("posted");
+        if (releaseFirst) {
+          for (const [i, st] of active(w).entries()) posted(await w.payments.release({ key: `rel-${i}`, principalId: MICHAEL, settlementId: st.id, date: "2026-12-20" }));
+        }
+        saved(await w.service.void(inv.id, 1, MICHAEL));
+        tiesOut(w);
+        const items = w.store.allOpenItems().map((i) => `${i.kind ?? "document"} ${w.store.itemBalance(i.id).tx}`).sort();
+        return { balances: trialBalance(w.store, { entityIds: [US] }), items, active: active(w).length };
+      };
+      const voided = await after(false);
+      expect(voided).toEqual(await after(true));
+      expect(voided.active).toBe(0);
+    });
+  }
+
+  it("a plain receipt in a January closed since: the release moves to the first open day", async () => {
+    const w = await world();
+    for (const p of ["cal:2027:1", "cal:2027:2"]) w.store.setPeriodStatus(US, p, "open");
+    const inv = await invoice(w, "100.00");
+    posted(await w.payments.record({
+      key: "jan", principalId: MICHAEL, entityId: US, partyId: ACME, role: "customer", direction: "in", date: "2027-01-05", currency: "USD", amount: "100.00",
+      via: { accountId: A.cash }, applications: [{ itemId: inv.item, amount: "100.00" }],
+    }));
+    w.store.setPeriodStatus(US, "cal:2027:1", "closed");
+    const v = saved(await w.service.void(inv.id, 1, MICHAEL));
+    expect(w.store.allSettlements().filter((x) => x.releasesSettlementId).map((x) => x.date)).toEqual(["2027-02-01"]);
+    // The document's own reversal keeps its date.
+    expect(v.record.journalIds.map((id) => w.store.journal(id)!.effectiveDate)).toEqual(["2026-12-03"]);
+    tiesOut(w);
+  });
+
+  it("a euro payment whose difference is in a January closed since: the release and its undo move to the first open day", async () => {
+    const w = await world();
+    for (const p of ["cal:2027:1", "cal:2027:2"]) w.store.setPeriodStatus(UK, p, "open");
+    const bill = saved(await w.draft("invoice", "purchase", {
+      header: { entityId: UK, partyId: PAPERCO, documentDate: "2026-12-03", currency: "EUR" },
+      lines: [{ accountId: A.supplies, description: "Paper", quantity: "1", unitPrice: "1200.00" }],
+    }));
+    saved(await w.service.approve(bill.documentId, 1, MICHAEL));
+    const item = (await w.docs.openItemsFor(bill.documentId))[0]!.item.id;
+    posted(await w.payments.record({
+      key: "eur-jan", principalId: MICHAEL, entityId: UK, partyId: PAPERCO, role: "supplier", direction: "out",
+      date: "2027-01-10", currency: "EUR", amount: "1200.00", via: { accountId: TRANSIT, amount: "1020.00" }, applications: [{ itemId: item, amount: "1200.00" }],
+    }));
+    expect(net(w, FX, UK)).toBe(1800n);
+    w.store.setPeriodStatus(UK, "cal:2027:1", "closed");
+    const before = w.store.allJournals().length;
+    saved(await w.service.void(bill.documentId, 1, MICHAEL));
+    expect(w.store.allSettlements().filter((x) => x.releasesSettlementId).map((x) => x.date)).toEqual(["2027-02-01"]);
+    expect(w.store.allJournals().slice(before).map((j) => [j.type, j.effectiveDate])).toEqual([["reversal", "2026-12-03"], ["reversal", "2027-02-01"]]);
+    expect(net(w, FX, UK)).toBe(0n);
+    tiesOut(w);
+  });
+
+  it("soft-closed January: a soft-close holder's void releases there; anyone else's moves to February", async () => {
+    for (const [who, date] of [[MICHAEL, "2027-01-05"], [CLERK, "2027-02-01"]] as const) {
+      const w = await world();
+      for (const p of ["cal:2027:1", "cal:2027:2"]) w.store.setPeriodStatus(US, p, "open");
+      const inv = await invoice(w, "100.00");
+      posted(await w.payments.record({
+        key: "jan", principalId: MICHAEL, entityId: US, partyId: ACME, role: "customer", direction: "in", date: "2027-01-05", currency: "USD", amount: "100.00",
+        via: { accountId: A.cash }, applications: [{ itemId: inv.item, amount: "100.00" }],
+      }));
+      w.store.setPeriodStatus(US, "cal:2027:1", "soft_closed");
+      saved(await w.service.void(inv.id, 1, who));
+      expect([who, w.store.allSettlements().filter((x) => x.releasesSettlementId).map((x) => x.date)]).toEqual([who, [date]]);
+    }
+  });
+
+  it("no open day from the settlement's date on: the void is refused, and says why", async () => {
+    const w = await world();
+    w.store.setPeriodStatus(US, "cal:2027:1", "open");
+    const inv = await invoice(w, "100.00");
+    posted(await w.payments.record({
+      key: "jan", principalId: MICHAEL, entityId: US, partyId: ACME, role: "customer", direction: "in", date: "2027-01-05", currency: "USD", amount: "100.00",
+      via: { accountId: A.cash }, applications: [{ itemId: inv.item, amount: "100.00" }],
+    }));
+    w.store.setPeriodStatus(US, "cal:2027:1", "closed");
+    const r = await w.service.void(inv.id, 1, MICHAEL);
+    expect(r.status === "refused" && r.errors.map((e) => [e.code, e.message])).toEqual([
+      ["PERIOD_CLOSED", "A settlement of this document is dated 2027-01-05, and no period from then on is open to release it in"],
+    ]);
+    expect(active(w)).toHaveLength(1);
+    expect((await w.docs.loadDocument(inv.id))!.status).toBe("approved");
   });
 });

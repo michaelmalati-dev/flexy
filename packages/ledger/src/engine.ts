@@ -321,7 +321,7 @@ export class PostingEngine {
         // A due date changes only on an item of this document, together with the version that says so.
         for (const d of ev?.dueDates ?? []) {
           if (!ev?.version || tx.openItem(d.itemId)?.documentId !== ev.documentId) {
-            recheck.push({ code: "SUBLEDGER_RECORD_MISSING", message: "The due date names an item that isn't this document's" });
+            recheck.push({ code: "SUBLEDGER_RECORD_MISSING", message: "A due date changes only on an item of this document, with a new version" });
           }
         }
         // Every control line names a record of the subledger that owns the account (invariant 10).

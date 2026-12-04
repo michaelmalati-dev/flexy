@@ -12,6 +12,7 @@ import {
 } from "@flexy/ledger";
 import type { DocumentError } from "./model";
 import { derivedUuid } from "./ids";
+import { releaseAll } from "./release";
 import { cancelTaxDue, moveTaxDue, undoSettlementPostings } from "./tax-due";
 import type { DocumentStore, OpenItemBalance } from "./store";
 
@@ -487,11 +488,8 @@ export class PaymentService {
     if (!st || st.releasesSettlementId) return refusedOne("SETTLEMENT_UNKNOWN", "No such settlement", "settlementId");
     const journals: DraftJournal[] = [];
     const taxEntries: TaxEntryDraft[] = [];
-    await undoSettlementPostings(this.store, st, req.date, journals, taxEntries);
-    const release: SettlementDraft = {
-      id: derivedUuid(`release:${st.id}`), entityId: st.entityId, type: st.type, debitItemId: st.debitItemId, creditItemId: st.creditItemId,
-      amount: -st.amount, functionalAmount: -st.functionalAmount, date: laterOf(req.date, st.date), releasesSettlementId: st.id,
-    };
+    // The same path a void takes (service.ts), so the two always undo the same things.
+    const [release] = await releaseAll(this.store, [st], req.date, journals, taxEntries) as [SettlementDraft];
     const [item] = await this.store.openItems({ ids: [st.debitItemId] });
     return this.submit(intentOf("release", req), {
       mode: "post", key: req.key, principalId: req.principalId, source: { type: "settlement.release", id: st.id },

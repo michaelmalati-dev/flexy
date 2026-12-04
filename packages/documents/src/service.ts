@@ -15,7 +15,7 @@ import {
 import { expectedStateOf, type DocumentStore, type OpenItemBalance } from "./store";
 import { prepareCorrection, type CorrectionKind } from "./corrections";
 import { reversingEntries, taxLines, untaxedReversals } from "./tax";
-import { undoSettlementPostings } from "./tax-due";
+import { activeSettlements, firstOpenDay, releaseAll } from "./release";
 import { canonicalDecimal, formatMinor, toMinor } from "./payments";
 import { derivedUuid } from "./ids";
 import { resolveAddresses, type PriorVersion } from "./addresses";
@@ -277,28 +277,35 @@ export class DocumentService {
       journals.push(reversalDraft(j));
     }
     taxEntries.push(...untaxedReversals(await this.store.taxEntriesFor(r.id), `${r.id}:${r.eventCount}:${event}`));
-    // Void is final, so it releases every settlement still applied, in this commit (DOC-3). The money
-    // goes back to its own item as a credit with the party, and what each settlement posted (a
-    // currency difference, tax made due) is reversed. Each release is dated as its settlement was.
-    const settlements: SettlementDraft[] = [];
+    const module = r.kind === "cash" || r.kind === "transfer" ? "bank" : r.direction === "sales" ? "receivables" : "payables";
+    // Void is final, so it releases every settlement still applied, in this commit (DOC-3), by the
+    // same path as a release: the money goes back to its own item as a credit with the party, and
+    // what each settlement posted (a currency difference, tax made due) is reversed. Each release
+    // is dated as its settlement was; a date in a closed period moves to the first open day.
+    let settlements: SettlementDraft[] = [];
     if (event === "void") {
+      const active = new Map<Id, Settlement>();
       for (const { item } of await this.store.openItemsFor(documentId)) {
-        for (const st of await this.activeSettlements(item.id)) {
-          settlements.push({
-            id: derivedUuid(`release:${st.id}`), entityId: st.entityId, type: st.type, debitItemId: st.debitItemId, creditItemId: st.creditItemId,
-            amount: -st.amount, functionalAmount: -st.functionalAmount, date: st.date, releasesSettlementId: st.id,
-          });
-          await undoSettlementPostings(this.store, st, st.date, journals, taxEntries, item.id);
-        }
+        for (const st of activeSettlements(await this.store.settlementsFor(item.id))) active.set(st.id, st);
       }
+      const s = await this.store.setup();
+      const poster = s.principal(principalId);
+      const on = new Map<Id, string>();
+      for (const st of active.values()) {
+        const day = poster && firstOpenDay(s, st.entityId, st.date, module, poster);
+        if (!day) {
+          return refused({ code: "PERIOD_CLOSED", message: `A settlement of this document is dated ${st.date}, and no period from then on is open to release it in` });
+        }
+        on.set(st.id, day);
+      }
+      settlements = await releaseAll(this.store, [...active.values()], (st) => on.get(st.id)!, journals, taxEntries);
     }
     // A person's unapprove or void returns an AI agent's proposal waiting under the key: the person wins.
     const result = await this.submitEvent(r, {
       mode: "post", key: `doc:${documentId}:${r.eventCount}:${event}`, keyScope: "natural", returnAgentProposal: true, principalId,
       intentHash: eventIntent(event, documentId, version, principalId),
       source: { type: `document.${r.kind}.${r.direction}`, id: documentId, version },
-      module: r.kind === "cash" || r.kind === "transfer" ? "bank" : r.direction === "sales" ? "receivables" : "payables",
-      journals, settlements, taxEntries,
+      module, journals, settlements, taxEntries,
       // The document's own journals come first; the rest undo what its settlements posted.
       documentEvent: { documentId, expect: { status: "approved", version, eventCount: r.eventCount }, status: to },
     });
@@ -328,16 +335,9 @@ export class DocumentService {
   /** Whether any item the document opened still has a settlement that hasn't been released. */
   private async hasActiveSettlement(documentId: Id): Promise<boolean> {
     for (const { item } of await this.store.openItemsFor(documentId)) {
-      if ((await this.activeSettlements(item.id)).length) return true;
+      if (activeSettlements(await this.store.settlementsFor(item.id)).length) return true;
     }
     return false;
-  }
-
-  /** The settlements on an item that haven't been released, oldest first. */
-  private async activeSettlements(itemId: Id): Promise<Settlement[]> {
-    const all = await this.store.settlementsFor(itemId);
-    const released = new Set(all.flatMap((x) => (x.releasesSettlementId ? [x.releasesSettlementId] : [])));
-    return all.filter((x) => !x.releasesSettlementId && !released.has(x.id));
   }
 
   /** @internal */
