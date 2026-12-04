@@ -264,6 +264,9 @@ export class DocumentService {
   }
 
   private async reverseNow(documentId: Id, version: number, principalId: Id, to: "draft" | "voided", event: string): Promise<DocumentResult> {
+    // Who asks comes first, as in every other command (CTL-6): an unknown principal is told so, not about the document's periods or settlements.
+    const s = await this.store.setup();
+    if (!s.principal(principalId)) return refused({ code: "PRINCIPAL_UNKNOWN", message: "Unknown principal" });
     const r = await this.store.loadDocument(documentId);
     if (!r) return refused({ code: "DOCUMENT_UNKNOWN", message: "No such document" });
     if (r.status !== "approved") return refused({ code: "NOT_APPROVED", message: `Only an approved document can be ${event === "void" ? "voided" : "unapproved"}; this one is ${r.status}` });
@@ -275,7 +278,7 @@ export class DocumentService {
     }
     const journals = [];
     const taxEntries: TaxEntryDraft[] = [];
-    const prior = await withFunctionalBases(this.store, await this.store.setup(), await this.store.taxEntriesFor(r.id));
+    const prior = await withFunctionalBases(this.store, s, await this.store.taxEntriesFor(r.id));
     for (const id of r.journalIds) {
       const j = await this.store.loadJournal(id);
       if (!j) continue;
@@ -295,7 +298,6 @@ export class DocumentService {
       for (const { item } of await this.store.openItemsFor(documentId)) {
         for (const st of activeSettlements(await this.store.settlementsFor(item.id))) active.set(st.id, st);
       }
-      const s = await this.store.setup();
       const poster = s.principal(principalId);
       const on = new Map<Id, string>();
       for (const st of active.values()) {

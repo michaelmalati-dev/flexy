@@ -98,8 +98,11 @@ begin
   if n <> 0 then raise exception 'FAILED K2: the app role in A changed % of B''s value parents', n; end if;
 
   -- A can't write a row that carries B's org_id, on any of the six tables: the
-  -- policy's WITH CHECK refuses it. Every other value in each row is B's own,
-  -- so nothing but the policy stands in the way.
+  -- policy's WITH CHECK refuses it. Every other value in each row is B's own.
+  -- The book_layer_member and account_entity rows are ones B already has, so
+  -- their primary keys stand in the way too: without the policy those two
+  -- fail on a duplicate key instead of with K2's message (the run still
+  -- fails). For the other four, only the policy stands in the way.
   foreach t in array array[
     $q$insert into book_layer_member (org_id, book_id, layer_id) values ('00000000-0000-0000-0000-000000000052', '00000000-0000-0000-0000-0000000005d2', '00000000-0000-0000-0000-0000000005b2')$q$,
     $q$insert into account_entity (org_id, account_id, entity_id) values ('00000000-0000-0000-0000-000000000052', '00000000-0000-0000-0000-0000000005a2', '00000000-0000-0000-0000-0000000005e2')$q$,

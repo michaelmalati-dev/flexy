@@ -623,4 +623,71 @@ $$;
 select pg_temp.must_refuse('S11 (a 1.00 reversal of a 100.00 journal, with no document)',
   'REVERSAL_MISMATCH: journal % does not mirror the journal it reverses', $q$select pg_temp.plain_partial_reversal()$q$);
 
-\echo 'state guards: all 11 checks passed'
+-- S12. Each part of the commit's mirror check matters when a writer forces
+-- the checks early (review of #81, round 4). S11 adds every line before its
+-- checks run, so the reversal's own check sees the final lines either way.
+-- Here a check runs at the end of the statement that wrote the journal,
+-- and lines come after it. As the application role, as the review probed.
+-- Helper: as state_journal, but the journal and its two lines in ONE
+-- statement, so a check forced IMMEDIATE runs once all of them are there.
+create function pg_temp.statement_journal(j uuid, doc uuid, reverses uuid default null) returns void language sql as $$
+  with h as (
+    insert into journal (id, org_id, posting_id, entity_id, book_layer_id, sequence_no, effective_date, period_id, recorded_at,
+                         journal_type, module, source_type, source_id, posted_by, functional_currency, reporting_currency, prev_hash, hash,
+                         reverses_journal_id)
+    select j, '00000000-0000-0000-0000-000000000081', '00000000-0000-0000-0000-0000000008d1', '00000000-0000-0000-0000-0000000008e1',
+           '00000000-0000-0000-0000-0000000008b1',
+           coalesce((select max(sequence_no) from journal where entity_id = '00000000-0000-0000-0000-0000000008e1'), 0) + 1,
+           '2026-12-03', '00000000-0000-0000-0000-0000000008f1', now(), case when reverses is null then 'standard' else 'reversal' end,
+           'receivables', 'document.invoice.sales', doc::text, '00000000-0000-0000-0000-0000000008a1', 'USD', 'USD',
+           coalesce((select hash from journal where entity_id = '00000000-0000-0000-0000-0000000008e1' order by sequence_no desc limit 1), repeat('0', 64)),
+           md5(j::text) || md5(j::text), reverses
+    returning id)
+  insert into journal_line (id, journal_id, line_no, org_id, entity_id, book_layer_id, period_id, effective_date, account_id,
+                            dimension_set_id, tx_currency, tx_scale, tx_amount, functional_scale, functional_amount,
+                            reporting_scale, reporting_amount, tax_code)
+  select gen_random_uuid(), h.id, n, '00000000-0000-0000-0000-000000000081', '00000000-0000-0000-0000-0000000008e1',
+         '00000000-0000-0000-0000-0000000008b1', '00000000-0000-0000-0000-0000000008f1', '2026-12-03', a,
+         encode(sha256(''::bytea), 'hex'), 'USD', 2, x, 2, x, 2, x, 'OUT_OF_SCOPE'
+    from h, (values (1, '00000000-0000-0000-0000-000000000811'::uuid, 100), (2, '00000000-0000-0000-0000-000000000812'::uuid, -100)) v(n, a, signed),
+         lateral (select case when reverses is null then signed else -signed end as x) neg;
+$$;
+-- The reversal gains lines. Only the journal's own check is forced: it runs
+-- when the reversal is written and passes. Two more lines then go on the
+-- reversal. Only the line-level trigger looks again.
+create function pg_temp.reversal_gains_lines() returns void language plpgsql as $$
+begin
+  set constraints journal_reversal_mirrors immediate;
+  perform pg_temp.statement_journal('00000000-0000-0000-0000-00000000086a', '00000000-0000-0000-0000-000000000842',
+                                    '00000000-0000-0000-0000-000000000855');
+  perform pg_temp.add_lines_from('00000000-0000-0000-0000-000000000855', '00000000-0000-0000-0000-00000000086a');
+  set constraints all immediate;
+end;
+$$;
+-- The original gains lines. Both checks are forced: each runs as its
+-- statement ends, the original's and then the reversal's, and passes. Two
+-- more lines then go on the original. Only the check for "any reversal of
+-- it" looks at the reversal again.
+create function pg_temp.original_gains_lines() returns void language plpgsql as $$
+begin
+  set constraints journal_reversal_mirrors, journal_line_reversal_mirrors immediate;
+  perform pg_temp.statement_journal('00000000-0000-0000-0000-00000000086b', '00000000-0000-0000-0000-000000000845');
+  perform pg_temp.statement_journal('00000000-0000-0000-0000-00000000086c', '00000000-0000-0000-0000-000000000845',
+                                    '00000000-0000-0000-0000-00000000086b');
+  perform pg_temp.add_lines_from('00000000-0000-0000-0000-00000000086b', '00000000-0000-0000-0000-00000000086b');
+  set constraints all immediate;
+end;
+$$;
+do $$
+begin
+  set local role flexy_app;
+  perform set_config('app.org_id', '00000000-0000-0000-0000-000000000081', true);
+  perform pg_temp.must_refuse('S12 (lines added to a reversal after its own check ran)',
+    'REVERSAL_MISMATCH: journal % does not mirror the journal it reverses', $q$select pg_temp.reversal_gains_lines()$q$);
+  perform pg_temp.must_refuse('S12 (lines added to an original after its reversal''s check ran)',
+    'REVERSAL_MISMATCH: journal % does not mirror the journal it reverses', $q$select pg_temp.original_gains_lines()$q$);
+  reset role;
+end;
+$$;
+
+\echo 'state guards: all 12 checks passed'
