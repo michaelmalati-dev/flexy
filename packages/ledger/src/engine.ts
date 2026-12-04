@@ -8,9 +8,9 @@
 import { canonicalJson, hashOf, randomSalt, sha256Hex, uuidv7 } from "./canonical";
 import type {
   DraftJournal, DraftLine, Id, ItemBalance, JournalType, LedgerError, ErrorCode, OpenItem, SettlementDraft, TaxEntryDraft, PostedJournal, PostedLine, PostingRequest,
-  PostingResult, Principal, Proposal, Rate, Snapshot, SnapshotJournal, SnapshotLine,
+  PostingResult, Principal, Proposal, Rate, Snapshot, SnapshotJournal, SnapshotLine, TaxReturnEvent,
 } from "./model";
-import { abs, convert, normalizeDecimal, parseDecimal, pow10, rateProblem, roundDiv, sum } from "./money";
+import { AMOUNT_MAX, QUANTITY_MAX_SCALE, RATE_MAX_SCALE, abs, convert, isFraction, normalizeDecimal, parseDecimal, pow10, rateProblem, roundDiv, sum, withinAmountCap } from "./money";
 import { dimensionSetId, isActiveOn } from "./setup";
 import type { CommitPlan, CommitTx, LedgerSetup, LedgerStore } from "./store";
 
@@ -27,6 +27,8 @@ export const BALANCE_LOAD_SOURCES: Readonly<Partial<Record<JournalType, string>>
 export const BALANCE_LOAD_ROLES: readonly string[] = ["admin", "import_balances"];
 /** Who may release a proposal. Permission keys replace role strings in M3 (CTL-1). */
 export const APPROVAL_ROLES: readonly string[] = ["approve_journals", "admin"];
+/** A source version is kept in an integer column (LED-9). */
+const SOURCE_VERSION_MAX = 2 ** 31 - 1;
 
 export interface EngineOptions {
   /** Injectable clock for tests. Returns an ISO timestamp in UTC. */
@@ -48,6 +50,8 @@ interface ReversalFact {
 interface RequestFacts {
   /** The request's settlements: each settlement journal belongs to exactly one. */
   settlements: readonly SettlementDraft[];
+  taxEntries: readonly TaxEntryDraft[];
+  taxReturn?: TaxReturnEvent | undefined;
 }
 
 export class PostingEngine {
@@ -388,6 +392,8 @@ export class PostingEngine {
     } catch (e) {
       const answer = await this.afterUniqueViolation(e, keyScope, request.key, requestHash);
       if (answer) return answer;
+      const tooLarge = outOfRange(e);
+      if (tooLarge) return refused(tooLarge);
       throw e;
     }
   }
@@ -826,6 +832,14 @@ function validate(s: LedgerSetup, snapshot: Snapshot, principal: Principal, reve
         if (l.quantity === undefined) lat({ code: "STATISTICAL_NEEDS_QUANTITY", message: "A statistical account needs a quantity and unit", field: "quantity" });
         if (l.txAmount !== 0n || l.functionalAmount !== 0n) lat({ code: "STATISTICAL_HAS_AMOUNT", message: "A statistical account holds quantities, not money", field: "amount" });
       }
+      // Every stored amount fits the cap, so sums stay inside 64-bit columns (LED-9).
+      // One error per line, naming the first amount that is too large.
+      const tooLarge = ([["amount", l.txAmount], ["functionalAmount", l.functionalAmount], ["reportingAmount", l.reportingAmount], ["quantity", l.quantity ?? 0n]] as const)
+        .find(([, v]) => !withinAmountCap(v));
+      if (tooLarge) lat({ code: "AMOUNT_TOO_LARGE", message: `An amount or quantity can't be more than ${AMOUNT_MAX} minor units`, field: tooLarge[0] });
+      if (l.quantityScale !== undefined && !(Number.isInteger(l.quantityScale) && l.quantityScale >= 0 && l.quantityScale <= QUANTITY_MAX_SCALE)) {
+        lat({ code: "QUANTITY_INVALID", message: `A quantity has a whole number of decimals, from 0 to ${QUANTITY_MAX_SCALE}`, field: "quantity.scale" });
+      }
       if (!s.taxCodeExists(l.taxCode)) lat({ code: "TAX_CODE_UNKNOWN", message: `Unknown tax code ${l.taxCode}`, field: "taxCode" });
 
       // Dimensions (DIM-3, DIM-7).
@@ -873,6 +887,31 @@ function validate(s: LedgerSetup, snapshot: Snapshot, principal: Principal, reve
       }
     }
   });
+
+  // Settlements and tax entries are stored in 64-bit columns too.
+  request.settlements.forEach((st, i) => {
+    if (!withinAmountCap(st.amount) || !withinAmountCap(st.functionalAmount)) {
+      errors.push({ code: "AMOUNT_TOO_LARGE", message: `An amount can't be more than ${AMOUNT_MAX} minor units`, field: `settlements.${i}` });
+    }
+  });
+  request.taxEntries.forEach((e, i) => {
+    if (!withinAmountCap(e.base) || !withinAmountCap(e.tax) || !withinAmountCap(e.nonRecoverable ?? 0n)) {
+      errors.push({ code: "AMOUNT_TOO_LARGE", message: `An amount can't be more than ${AMOUNT_MAX} minor units`, field: `taxEntries.${i}` });
+    }
+    // The rate a tax code gave it, held to the same rule as the code's rates.
+    if (e.rate !== undefined && !isFraction(e.rate)) {
+      errors.push({ code: "RATE_INVALID", message: `A tax entry's rate is a decimal fraction with at most ${RATE_MAX_SCALE} decimals, such as 0.0625`, field: `taxEntries.${i}` });
+    }
+  });
+  // The other numbers a posting stores, checked here so that no store meets
+  // one its column can't hold, and every store refuses it alike (LED-9).
+  const version = snapshot.source.version;
+  if (version !== undefined && !(Number.isInteger(version) && version >= 1 && version <= SOURCE_VERSION_MAX)) {
+    errors.push({ code: "SOURCE_INVALID", message: `A source version is a whole number from 1 to ${SOURCE_VERSION_MAX}`, field: "source.version" });
+  }
+  if (request.taxReturn?.action === "file" && !withinAmountCap(request.taxReturn.taxReturn.amountDue)) {
+    errors.push({ code: "AMOUNT_TOO_LARGE", message: `A return's amount due can't be more than ${AMOUNT_MAX} minor units`, field: "taxReturn.amountDue" });
+  }
 
   return errors;
 }
@@ -1386,11 +1425,27 @@ function depositBehind(tx: CommitTx, snapshot: Snapshot, opened: ReadonlyMap<Id,
 }
 
 function factsOf(request: PostingRequest): RequestFacts {
-  return { settlements: request.settlements ?? [] };
+  return { settlements: request.settlements ?? [], taxEntries: request.taxEntries ?? [], taxReturn: request.taxReturn };
 }
 
 function refused(error: LedgerError): PostingResult {
   return { status: "refused", errors: [error] };
+}
+
+/**
+ * What a store's "out of range" becomes (LED-9, LED-14). The commit wrote
+ * nothing. A line above the cap can't reach a store through validate(), so
+ * that one is a backstop.
+ */
+function outOfRange(e: unknown): LedgerError | undefined {
+  if (!(e instanceof Error)) return undefined;
+  if (e.message.startsWith("Balance out of range")) {
+    return { code: "BALANCE_TOO_LARGE", message: "An account's total for the period would be too large to store" };
+  }
+  if (e.message.startsWith("Amount out of range")) {
+    return { code: "AMOUNT_TOO_LARGE", message: `An amount or quantity can't be more than ${AMOUNT_MAX} minor units` };
+  }
+  return undefined;
 }
 
 function isUniqueViolation(e: unknown): boolean {
