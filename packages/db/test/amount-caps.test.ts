@@ -197,6 +197,19 @@ if (!DATABASE_URL) {
       expect(await value()).toBe(limit);
     });
 
+    it("adds up a commit's lines on one row: two units into a row one short of the limit are refused", async () => {
+      const o = await newOrg(db.pool);
+      expect((await o.engine.submit(req(o, "first", [simple(o, 1n)]))).status).toBe("posted");
+      await sql("update balance_cache set tx_debit = $3 where org_id = $1 and account_id = $2", [o.orgId, o.ids.supplies, String(BALANCE_MAX - 1n)]);
+      const two: DraftJournal = { entityId: o.ids.us!, effectiveDate: "2026-12-03", lines: [
+        { accountId: o.ids.supplies!, amount: 1n }, { accountId: o.ids.supplies!, amount: 1n }, { accountId: o.ids.cash!, amount: -2n },
+      ] };
+      expect(codes(await o.engine.submit(req(o, "two", [two])))).toEqual(["BALANCE_TOO_LARGE"]);
+      const reader = await o.store.reader();
+      expect(reader.allJournals()).toHaveLength(1);
+      expect(reader.balanceRows().find((r) => r.accountId === o.ids.supplies)!.txDebit).toBe(BALANCE_MAX - 1n);
+    });
+
     // The memory store's twin also refuses a posting whose own quantity for a
     // row is past 64 bits though the stored total would bring it back in
     // range. Here the row's sum of a commit's lines goes to the database as

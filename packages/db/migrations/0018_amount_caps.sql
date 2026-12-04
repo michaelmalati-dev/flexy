@@ -17,7 +17,10 @@
 -- every one after it, for good: the application can't change or delete a
 -- journal line.
 --
--- How and when to validate (optional; nothing in the application needs it):
+-- How and when to validate (optional; nothing in the application needs it).
+-- Run both steps as the owner of journal_line, the role that runs the
+-- migrations. Through flexy_app, row-level security makes the query return
+-- no rows, with no error, and validating fails: "must be owner of table".
 --   1. Look for old lines above the cap. There should be none.
 --        select journal_id, line_no from journal_line
 --         where not (tx_amount between -1000000000000000 and 1000000000000000
@@ -34,8 +37,16 @@
 --   within it.
 -- A dump and restore keeps the constraint NOT VALID: pg_dump adds it after
 -- the data, so an old line can't stop the restore either.
+--
+-- Adding the constraint reads no rows, but it takes journal_line's exclusive
+-- lock for a moment: it waits behind any open transaction on the table, and
+-- every query after it waits too. The lock timeout makes a busy deploy fail
+-- fast instead. Nothing is applied then, and the migration can simply be run
+-- again. It lasts only for this transaction.
 
 begin;
+
+set local lock_timeout = '5s';
 
 alter table journal_line
   add constraint journal_line_amount_cap check (

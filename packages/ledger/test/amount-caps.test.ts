@@ -4,7 +4,7 @@
 
 import { describe, expect, it } from "vitest";
 import {
-  AMOUNT_MAX, BALANCE_MAX, checkInvariants, type BalanceRow, type OpenItem, type PostedLine, type PostingRequest, type PostingResult,
+  AMOUNT_MAX, BALANCE_MAX, checkInvariants, type BalanceRow, type OpenItem, type PostedJournal, type PostedLine, type PostingRequest, type PostingResult,
   type SettlementDraft, type TaxEntryDraft, type TaxReturn,
 } from "../src";
 import { A, CLERK, MICHAEL, UK, US, journal, line, post, setup, simple } from "./fixtures";
@@ -214,24 +214,19 @@ describe("each balance total stops where a 64-bit column does (LED-14)", () => {
     { total: "quantity", field: "quantity", account: A.barrels, sign: 1n, limit: BALANCE_MAX },
     { total: "quantity", field: "quantity", account: A.barrels, sign: -1n, limit: BIGINT_MIN },
   ];
+  type Store = ReturnType<typeof setup>["store"];
+  const valueOf = (store: Store, account: string, total: Total) => (store.balanceRows().find((r) => r.accountId === account) as BalanceRow)[total];
 
-  it.each(cases)("$total reaches $limit and goes no further", async ({ total, field, account, sign, limit }) => {
-    const { store, engine } = setup();
-    // One unit: a cent each way, or one barrel.
-    const unit = (key: string) => engine.submit(post(key, [field === "quantity"
-      ? journal([line(A.barrels, 0n, { quantity: { value: sign, scale: 0, unit: "bbl" } })])
-      : simple(1n)]));
-    const first = await unit("first");
-    if (first.status !== "posted") throw new Error(JSON.stringify(first));
-    const value = () => (store.balanceRows().find((r) => r.accountId === account) as BalanceRow)[total];
-
-    // The fill copies the first posting's line on this row, with only one amount set.
-    const j = store.journal(first.journalIds[0]!)!;
+  /**
+   * Moves one total of an account's row to `target` with lines written
+   * straight to the store: copies of that account's line in journal `j`, with
+   * only `field` set, at most the cap each, signed `sign`.
+   */
+  async function fill(store: Store, j: PostedJournal, account: string, field: Field, sign: bigint, total: Total, target: bigint): Promise<void> {
     const pattern = j.lines.find((l) => l.accountId === account)!;
-    const toward = limit > 0n ? 1n : -1n;
-    const target = limit - toward;
     const lines: PostedLine[] = [];
-    for (let left = (target - value()) * toward; left > 0n;) {
+    const gap = target - valueOf(store, account, total);
+    for (let left = gap < 0n ? -gap : gap; left > 0n;) {
       const step = left < AMOUNT_MAX ? left : AMOUNT_MAX;
       const amounts = { txAmount: 0n, functionalAmount: 0n, reportingAmount: 0n, quantity: field === "quantity" ? 0n : undefined, [field]: sign * step };
       lines.push({ ...pattern, ...amounts, id: `fill-${lines.length}`, lineNo: lines.length + 1 });
@@ -241,7 +236,20 @@ describe("each balance total stops where a 64-bit column does (LED-14)", () => {
     await store.commit({ entityIds: [US], keys: [], journalIds: [] }, (tx) => tx.appendJournal({
       ...j, id: "fill", sequenceNo: head.sequenceNo + 1, prevHash: head.hash, hash: "f".repeat(64), lines,
     }));
-    expect(value()).toBe(target);
+    expect(valueOf(store, account, total)).toBe(target);
+  }
+
+  it.each(cases)("$total reaches $limit and goes no further", async ({ total, field, account, sign, limit }) => {
+    const { store, engine } = setup();
+    // One unit: a cent each way, or one barrel.
+    const unit = (key: string) => engine.submit(post(key, [field === "quantity"
+      ? journal([line(A.barrels, 0n, { quantity: { value: sign, scale: 0, unit: "bbl" } })])
+      : simple(1n)]));
+    const first = await unit("first");
+    if (first.status !== "posted") throw new Error(JSON.stringify(first));
+    const value = () => valueOf(store, account, total);
+    // One unit short of the limit.
+    await fill(store, store.journal(first.journalIds[0]!)!, account, field, sign, total, limit - (limit > 0n ? 1n : -1n));
 
     // Exactly the limit: Postgres stores it, and so does this store.
     expect((await unit("onto")).status).toBe("posted");
@@ -251,6 +259,21 @@ describe("each balance total stops where a 64-bit column does (LED-14)", () => {
     expect(codes(await unit("past"))).toEqual(["BALANCE_TOO_LARGE"]);
     expect(store.allJournals()).toHaveLength(journals);
     expect(value()).toBe(limit);
+  });
+
+  it("adds up a commit's lines on one row before checking: two units into a row one short of the limit are refused", async () => {
+    const { store, engine } = setup();
+    const first = await engine.submit(post("first", [simple(1n)]));
+    if (first.status !== "posted") throw new Error(JSON.stringify(first));
+    await fill(store, store.journal(first.journalIds[0]!)!, A.supplies, "txAmount", 1n, "txDebit", BALANCE_MAX - 1n);
+    // Each line alone would land exactly on the limit; the two together pass it.
+    const journals = store.allJournals().length;
+    expect(codes(await engine.submit(post("two", [journal([line(A.supplies, 1n), line(A.supplies, 1n), line(A.cash, -2n)])])))).toEqual(["BALANCE_TOO_LARGE"]);
+    expect(store.allJournals()).toHaveLength(journals);
+    expect(valueOf(store, A.supplies, "txDebit")).toBe(BALANCE_MAX - 1n);
+    // One of them alone still fits.
+    expect((await engine.submit(post("one", [simple(1n)]))).status).toBe("posted");
+    expect(valueOf(store, A.supplies, "txDebit")).toBe(BALANCE_MAX);
   });
 
   it("refuses a posting whose own quantity for a row is past 64 bits, though the row's total would come back in range", async () => {

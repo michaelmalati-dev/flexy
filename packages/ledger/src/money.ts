@@ -113,3 +113,15 @@ export function rateProblem(text: string): string | undefined {
   if (digits >= pow10(scale) && integerDigits > RATE_MAX_INTEGER_DIGITS) return `A rate has at most ${RATE_MAX_INTEGER_DIGITS} digits before the point`;
   return undefined;
 }
+
+/**
+ * A decimal fraction from 0 to 1, such as "0.0625": digits only, no
+ * whitespace, and at most RATE_MAX_SCALE decimals once trailing zeros go, the
+ * same limit as exchange rates. Tax codes' rates and recoverable shares are held
+ * to it, and so is the rate a tax entry records.
+ */
+export function isFraction(text: string): boolean {
+  if (!/^\d+(\.\d+)?$/.test(text)) return false;
+  const d = parseDecimal(normalizeDecimal(text));
+  return d.scale <= RATE_MAX_SCALE && d.digits <= pow10(d.scale);
+}

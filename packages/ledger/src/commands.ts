@@ -9,7 +9,7 @@ import type {
   Account, AuditEntry, Party, FiscalCalendar, FiscalPeriod, ReopenRequest, CommandError, CommandRequest, CommandResult, Id, PeriodStatus, Principal,
   SetupChange, SetupCommand, TaxCode, TaxComponent,
 } from "./model";
-import { normalizeDecimal, parseDecimal, pow10, RATE_MAX_SCALE, rateProblem } from "./money";
+import { isFraction, normalizeDecimal, parseDecimal, RATE_MAX_SCALE, rateProblem } from "./money";
 import { checkPartyDetails } from "./party-contacts";
 import { buildMonthlyCalendar, buildWeekCalendar } from "./setup";
 import type { CommitPlan, CommitTx, LedgerSetup, LedgerStore } from "./store";
@@ -666,17 +666,6 @@ const CAN_HOLD_LOCK: readonly string[] = ["close_periods", "admin"];
 const RANK: Record<PeriodStatus, number> = { not_yet_open: 0, open: 1, soft_closed: 2, closed: 3 };
 function rank(s: PeriodStatus): number {
   return RANK[s];
-}
-
-/**
- * A decimal fraction from 0 to 1, such as "0.0625": digits only, no
- * whitespace, and at most RATE_MAX_SCALE decimals once trailing zeros go, the
- * same limit as exchange rates. The engine holds a tax entry's rate to it too.
- */
-export function isFraction(text: string): boolean {
-  if (!/^\d+(\.\d+)?$/.test(text)) return false;
-  const d = parseDecimal(normalizeDecimal(text));
-  return d.scale <= RATE_MAX_SCALE && d.digits <= pow10(d.scale);
 }
 
 /**
