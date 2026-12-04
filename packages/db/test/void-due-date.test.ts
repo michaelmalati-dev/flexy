@@ -112,6 +112,22 @@ if (!DATABASE_URL) {
       // A version that doesn't exist, and a second change for one version.
       await expect(insert(inv.item, inv.id, 9)).rejects.toThrow(/foreign key/);
       await expect(insert(inv.item, inv.id, 2)).rejects.toThrow(/duplicate key/);
+
+      // A temp table named open_item, saying the other document opened the item, can't stand in for the real one.
+      const c = await db.pool.connect();
+      try {
+        await c.query("begin");
+        await c.query("create temp table open_item as select * from public.open_item where false");
+        await c.query("insert into pg_temp.open_item select * from public.open_item where id = $1", [inv.item]);
+        await c.query("update pg_temp.open_item set document_id = $2 where id = $1", [inv.item, other.id]);
+        const forged = c.query(
+          `insert into public.open_item_due_date (item_id, document_id, document_version, org_id, due_date, posting_id, recorded_at)
+           select $1, $2, 2, org_id, '2028-01-01', posting_id, now() from public.open_item_due_date where item_id = $1`, [inv.item, other.id]);
+        await expect(forged).rejects.toThrow(/did not open it/);
+      } finally {
+        await c.query("rollback");
+        c.release();
+      }
     });
   });
 }

@@ -27,11 +27,14 @@ create trigger open_item_due_date_no_truncate before truncate on open_item_due_d
   for each statement execute function refuse_change();
 
 -- A due date changes only on an item of the document whose version says so.
-create function check_open_item_due_date() returns trigger language plpgsql as $$
+-- The search path is pinned and the table is named with its schema, so a
+-- temp table called open_item can't stand in for the real one.
+create function check_open_item_due_date() returns trigger language plpgsql
+  set search_path = pg_catalog, public, pg_temp as $$
 declare
   item record;
 begin
-  select document_id, org_id into item from open_item where id = new.item_id;
+  select document_id, org_id into item from public.open_item where id = new.item_id;
   if item.document_id is distinct from new.document_id or item.org_id is distinct from new.org_id then
     raise exception 'Due date for item % names a document that did not open it', new.item_id;
   end if;
