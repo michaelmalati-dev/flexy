@@ -1,4 +1,4 @@
--- 0024_tax_return_carried.sql
+-- 0028_tax_return_carried.sql
 -- Credit carried between tax returns (LED-16; #36 M3). "Tax owed back is a
 -- receivable from the authority. A refund is received against it, or the
 -- credit carries into the next return."
@@ -9,8 +9,6 @@
 -- carried once (primary key). Only a return of the same entity that was
 -- owed back can be carried. When the carrying return is settled, the
 -- returns it carried are marked paid with it, by the same posting.
---
--- This is the second file numbered 0024: the two don't depend on each other.
 
 begin;
 
@@ -22,7 +20,9 @@ create table tax_return_carried (
 );
 create index tax_return_carried_return on tax_return_carried (return_id);
 
-create function tax_return_carried_guard() returns trigger language plpgsql as $$
+-- The search path is pinned so a temp table named "tax_return" can't stand in for the real one.
+create function tax_return_carried_guard() returns trigger language plpgsql
+  set search_path = pg_catalog, public, pg_temp as $$
 declare
   credit tax_return%rowtype;
   carrier tax_return%rowtype;

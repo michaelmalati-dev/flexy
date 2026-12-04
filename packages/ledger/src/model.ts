@@ -1,5 +1,7 @@
 // Domain types for the ledger kernel. Mirrors packages/db/migrations/0001.
 
+import type { DefaultRecipients, PartyAddress, PartyContact, PartyDetailErrorCode } from "./party-contacts";
+
 export type Id = string;
 /** YYYY-MM-DD, compared as strings. */
 export type IsoDate = string;
@@ -170,6 +172,10 @@ export interface Party {
   taxId?: string | undefined;
   email?: string | undefined;
   parentId?: Id | undefined;
+  /** Contact people, addresses and who receives each document type (DOC-25). A party saved by a command always has all three. */
+  contacts?: readonly PartyContact[] | undefined;
+  addresses?: readonly PartyAddress[] | undefined;
+  defaultRecipients?: DefaultRecipients | undefined;
   archived: boolean;
   version: number;
 }
@@ -400,11 +406,25 @@ export interface TaxEntryDraft {
   /**
    * The base in the entity's own currency, which returns add up (LED-16).
    * The engine works it out when the entry is written: at the rate of the
-   * entry's tax line, or of the posting's other lines in that currency, or
-   * the day's rate. Only an entry that undoes an earlier one states it, as
-   * the negation of what that one stored, so the two cancel exactly.
+   * entry's tax line, or of the first rated line in that currency among the
+   * posting's journals (a replacement's own lines; reversal lines carry no
+   * rate), or the day's rate. It converts the entry's whole base once, so it
+   * can differ by rounding from the sum of the lines converted one by one.
+   *
+   * An entry that undoes earlier ones (`reverses`) gets the negation of what
+   * those stored, read under the lock, so the two cancel exactly whatever
+   * the rate is now. A caller states this field only when an entry it undoes
+   * was stored before functional bases were (migration 0024) and so has none:
+   * then the caller works out what that entry stood at and states its negation.
    */
   functionalBase?: bigint | undefined;
+  /**
+   * The stored entries this one undoes: one for a reversal of a tax line, or
+   * every entry of a document's standing zero-rated or exempt group. The
+   * engine checks they belong to the same entity, code and currency and that
+   * their bases sum to the negation of this one.
+   */
+  reverses?: readonly Id[] | undefined;
   /** Tax posted to the tax account, in the document's currency, signed as posted. */
   tax: bigint;
   /** Tax that couldn't be recovered and joined the cost of the lines. */
@@ -427,7 +447,7 @@ export interface TaxEntryDraft {
 }
 
 /** `functionalBase` is missing only on rows written before it was stored; a return then works it out. */
-export interface TaxEntry extends Omit<TaxEntryDraft, "journal"> {
+export interface TaxEntry extends Omit<TaxEntryDraft, "journal" | "reverses"> {
   postingId: Id;
   journalId?: Id | undefined;
 }
@@ -730,7 +750,13 @@ export type SetupCommand =
   | { type: "principal.create"; principal: Principal }
   | { type: "principal.setRoles"; principalId: Id; roles: readonly string[] }
   | { type: "party.create"; party: Omit<Party, "version" | "archived"> }
-  | { type: "party.update"; partyId: Id; changes: Partial<Pick<Party, "name" | "roles" | "taxId" | "email" | "parentId" | "archived">> }
+  /**
+   * `expectedVersion` is the party version the editor started from. It is
+   * required when contacts, addresses or default recipients change, because
+   * each is replaced as a whole list: a stale change is refused
+   * (VERSION_STALE) instead of dropping someone else's edit.
+   */
+  | { type: "party.update"; partyId: Id; expectedVersion?: number | undefined; changes: Partial<Pick<Party, "name" | "roles" | "taxId" | "email" | "parentId" | "archived" | "contacts" | "addresses" | "defaultRecipients">> }
   | { type: "item.create"; item: Omit<Item, "version" | "archived"> }
   | { type: "item.update"; itemId: Id; changes: Partial<Omit<Item, "id" | "version">> };
 
@@ -791,7 +817,7 @@ export type CommandErrorCode =
   | "LOCK_HOLDER_APPROVAL_REQUIRED" | "NOT_LOCK_HOLDER" | "REOPEN_REQUEST_STALE" | "PERIOD_NOT_CLOSED" | "REOPEN_REQUEST_EXISTS"
   | "REOPEN_REQUEST_UNKNOWN" | "REOPEN_NOT_WAITING" | "SELF_APPROVAL" | "CALENDAR_INVALID"
   | "PARTY_EXISTS" | "PARTY_UNKNOWN" | "PARTY_INVALID" | "ITEM_EXISTS" | "ITEM_UNKNOWN" | "ITEM_INVALID"
-  | "ID_IN_USE";
+  | "ID_IN_USE" | "VERSION_STALE" | "VERSION_REQUIRED" | PartyDetailErrorCode;
 
 export interface CommandError {
   code: CommandErrorCode;
