@@ -30,6 +30,11 @@ export interface LedgerSetup {
   periodStatus(entityId: Id, periodId: Id, module: string, layerId: Id): PeriodStatus;
   /** Who holds the lock on a closed period (CLS-1, CLS-2). */
   periodLockHolder(entityId: Id, periodId: Id, module: string, layerId: Id): Id | undefined;
+  /**
+   * Counts the changes to a period's status or lock holder; 0 before the
+   * first. A reopen request made at one epoch is stale at any other (CLS-2).
+   */
+  periodLockEpoch(entityId: Id, periodId: Id, module: string, layerId: Id): number;
   reopenRequest(id: Id): ReopenRequest | undefined;
   party(id: Id): Party | undefined;
   parties(): readonly Party[];
@@ -91,7 +96,7 @@ export interface CommitPlan {
   /** Tax entries and returns the commit files or pays, loaded under the locks. */
   taxEntryIds?: readonly Id[] | undefined;
   taxReturnIds?: readonly Id[] | undefined;
-  /** Settlements the commit releases, loaded under the locks. */
+  /** Settlements the commit adds or releases, loaded under the locks. */
   settlementIds?: readonly Id[] | undefined;
   /** Number sequences the commit may draw from, per locked document's entity. */
   numberKeys?: readonly string[] | undefined;
@@ -164,9 +169,23 @@ export interface LedgerStore {
   /**
    * Runs `work` as one transaction: the organization lock in shared mode,
    * then every entity chain in the plan, held to the end (LED-14). If `work`
-   * throws, nothing it wrote is kept. A duplicate request key or a second
-   * reversal of one journal throws an Error whose message starts with
-   * "Unique violation".
+   * throws, nothing it wrote is kept.
+   *
+   * One request key names one outcome across postings and proposals
+   * (LED-12): the store holds every key in the plan for the whole commit, so
+   * two commits with the same key run one after the other and the second
+   * sees what the first stored.
+   *
+   * A duplicate throws an Error whose message starts with "Unique violation: "
+   * and then says what was duplicated, in these words, so the engine can
+   * refuse by name: "request key", "journal already reversed", "settlement
+   * already released", "settlement", "tax entry already filed", "tax entry
+   * already reported", "tax entry", "tax return", "return already paid",
+   * "document version", "open item", "command key". These words are the
+   * whole contract. A violation of anything else (a chain sequence number,
+   * a journal hash, a document number) means the store's own promises were
+   * broken, not that the caller sent a duplicate: the store throws that
+   * error as it is, and the engine doesn't turn it into a refusal.
    */
   commit<T>(plan: CommitPlan, work: (tx: CommitTx) => T): Promise<T>;
 }

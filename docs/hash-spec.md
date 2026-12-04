@@ -39,7 +39,7 @@ Reference implementation: `journalHash()` in `packages/ledger/src/engine.ts`; ve
 
 ## Audit entries (hash version 1)
 
-Setup commands (CTL-6) write one audit entry each, chained the same way: the organization has one chain for the chart, dimensions, rates and tax codes, and each entity has its own for period status. The hashed content is `v`, `prevHash`, `id`, `scopeEntityId`, `sequenceNo`, `principalId`, `command`, `targetType`, `targetId`, `oldValue`, `newValue`, `recordedAt`, `keyScope`, `key` and `requestHash`, in canonical JSON as above.
+Setup commands (CTL-6) write one audit entry each, chained the same way: the organization has one chain for the chart, dimensions, rates and tax codes, and each entity has its own for period status. A person's posting that returns an AI agent's waiting proposal (`returnAgentProposal`) writes one entry to the organization's chain in the same commit: command `proposal.return`, target the proposal, the person as principal, the agent and the old status in `oldValue`, and the replacing posting and the reason in `newValue`. Its key is `proposal.return:` and the posting's key, in the posting's key scope. The hashed content is `v`, `prevHash`, `id`, `scopeEntityId`, `sequenceNo`, `principalId`, `command`, `targetType`, `targetId`, `oldValue`, `newValue`, `recordedAt`, `keyScope`, `key` and `requestHash`, in canonical JSON as above.
 
 Reference implementation: `auditHash()` in `packages/ledger/src/commands.ts`; verifier: `verifyAuditChains()` in `packages/ledger/src/verify.ts`.
 
@@ -47,3 +47,41 @@ Reference implementation: `auditHash()` in `packages/ledger/src/commands.ts`; ve
 
 - Copying chain heads to an append-only log outside the database, and timestamping them.
 - A standalone verifier script that reads an export.
+
+## Request hashes (form 1)
+
+Every posting and proposal is stored under its request key with a request hash (LED-12). A retry with the same key and the same hash replays the stored answer. The same key with another hash is refused with `IDEMPOTENCY_CONFLICT`. The code is `requestHashOf` in `packages/ledger/src/engine.ts`.
+
+```
+requestHash = SHA-256( canonicalJson(content) )   // lowercase hex
+```
+
+There are two cases.
+
+**A request with an intent hash.** A service that builds its posting from the ledger's state (documents, payments, tax returns) sends `intentHash`: a hash of what its caller asked for. Then `content` is `{ "intentHash": <that hash> }` and nothing else. The journals it built are not hashed, because they depend on state that moves. A `null` intent hash counts as none.
+
+**Any other request.** `content` is the request without `mode` and `token` (so validate, propose and post share one key), with every default filled in, so that a retry which spells a default out hashes the same as one which leaves it out:
+
+| Field | Filled in when left out |
+|---|---|
+| `keyScope` | `"caller"` |
+| `module` | `"gl"` |
+| `openItems`, `settlements`, `taxEntries` | `[]` |
+| journal `layerId` | the organization's base layer |
+| journal `type` | `"reversal"` if it names a journal to reverse, otherwise `"standard"` |
+| line `currency` | the journal's entity's functional currency |
+| line `taxCode` | `"OUT_OF_SCOPE"` |
+| line `dimensions` | `{}` |
+
+A stated line `rate` is written in its shortest form (`"1.06"` for `1.060`), as rates are in the journal hash. A rate that isn't a valid decimal is left as sent; the request is refused anyway.
+
+Not treated as the same: a `periodId` left out and the period the date falls in, because a stated period can name the adjustment period.
+
+An organization has one base layer and an entity's functional currency never changes, so a stored hash stays valid.
+
+### Changing the form
+
+A stored hash is compared with the hash of the retry, so changing this form makes every retry of a key stored under the old form conflict. It fails closed: an honest retry is refused, never posted twice.
+
+- The form changed in #52 (intent hashes) and in #79 (defaults filled in). No production data existed at either change, so neither kept the older form.
+- **Once there is production data, a change of form keeps the old form as a fallback:** on a mismatch, hash the retry in each older form and accept a match. Each form's hash covers the whole request, so this needs no stored version number. It does need the old form to stay in the code, and this section to list every form.

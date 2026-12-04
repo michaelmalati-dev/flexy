@@ -203,7 +203,7 @@ describe("approval like any posting (CTL-4, AI-4, LED-12)", () => {
     const p = await service.approve(d.documentId, 1, BOT);
     expect(p.status).toBe("proposed");
     expect((await docs.loadDocument(d.documentId))!.status).toBe("draft");
-    store.addPrincipal({ id: CONTROLLER, kind: "person", name: "Controller", roles: [] });
+    store.addPrincipal({ id: CONTROLLER, kind: "person", name: "Controller", roles: ["approve_journals"] });
     const released = await engine.approve(p.status === "proposed" ? p.proposalId : "", CONTROLLER);
     expect(released.status === "posted" && released.number).toBe("BILL-000001");
     expect((await docs.loadDocument(d.documentId))).toMatchObject({ status: "approved", number: "BILL-000001" });
@@ -236,7 +236,7 @@ describe("approval like any posting (CTL-4, AI-4, LED-12)", () => {
     const d = saved(await draft("invoice", "purchase"));
     const p = await service.approve(d.documentId, 1, BOT);
     saved(await service.saveDraft({ documentId: d.documentId, expectedVersion: 1, kind: "invoice", direction: "purchase", principalId: MICHAEL, header: { entityId: US, partyId: PAPERCO, documentDate: "2026-12-03" }, lines: [{ itemId: WIDGET, quantity: "1" }] }));
-    store.addPrincipal({ id: CONTROLLER, kind: "person", name: "Controller", roles: [] });
+    store.addPrincipal({ id: CONTROLLER, kind: "person", name: "Controller", roles: ["approve_journals"] });
     expect(codes(await engine.approve(p.status === "proposed" ? p.proposalId : "", CONTROLLER))).toEqual(["DOCUMENT_STALE"]);
     expect(store.allJournals()).toHaveLength(0);
   });

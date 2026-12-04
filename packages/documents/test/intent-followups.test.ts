@@ -5,10 +5,10 @@
 // correction is a keyed commit like any other, so its retry replays.
 
 import { describe, expect, it } from "vitest";
-import { checkInvariants } from "@flexy/ledger";
+import { checkInvariants, verifyAuditChains } from "@flexy/ledger";
 import type { DocumentResult, MoneyResult, SaveDraftRequest } from "../src";
 import { A, BOT, CLERK, CONTROLLER, DEPT, MICHAEL, OPS_DEPT, SALES_DEPT, US } from "../../ledger/test/fixtures";
-import { ACME, CONSULT, DISCOUNTS, FEES, RECEIPTS_TRANSIT, world } from "./world";
+import { ACME, CONSULT, DISCOUNTS, FEES, PAPERCO, RECEIPTS_TRANSIT, world } from "./world";
 
 type World = Awaited<ReturnType<typeof world>>;
 const show = (x: unknown) => JSON.stringify(x, (_, v) => (typeof v === "bigint" ? String(v) : v));
@@ -132,11 +132,12 @@ describe("two tabs racing on one document: the loser is told the document change
     expect(w.store.allJournals()).toHaveLength(2);
   });
 
-  it("a key held by a waiting proposal is still a conflict: the document hasn't changed", async () => {
+  it("a key held by a waiting proposal is still a conflict for another agent: the document hasn't changed", async () => {
     const w = await world();
+    w.store.addPrincipal({ id: "p-bot-2", kind: "ai_agent", name: "Reconciler", ownerPrincipalId: CLERK, roles: [] });
     const d = saved(await w.service.saveDraft({ kind: "invoice", direction: "sales", principalId: MICHAEL, header, lines: [line("100.00")] }));
-    expect((await w.service.approve(d.documentId, 1, "p-bot")).status).toBe("proposed");
-    expect(refusal(await w.service.approve(d.documentId, 1, CLERK)).map((e) => e[0])).toEqual(["IDEMPOTENCY_CONFLICT"]);
+    expect((await w.service.approve(d.documentId, 1, BOT)).status).toBe("proposed");
+    expect(refusal(await w.service.approve(d.documentId, 1, "p-bot-2")).map((e) => e[0])).toEqual(["IDEMPOTENCY_CONFLICT"]);
   });
 });
 
@@ -279,6 +280,41 @@ describe("canonical intents: each default and each money field (#61, review of #
     expect(refusal(await receive("500.5")).map((e) => e[0])).toEqual(["IDEMPOTENCY_CONFLICT"]);
     expect(w.store.itemBalance(first.itemIds[0]!).tx).toBe(-500n);
   });
+
+  it("a currency with three decimals: a BHD receipt of 1.5 retried as 1.500; a fourth decimal is another request", async () => {
+    const w = await world();
+    w.store.addCurrency({ code: "BHD", minorScale: 3 });
+    w.store.addRate({ from: "BHD", to: "USD", date: "2026-12-01", type: "daily", rate: "2.65", source: "test" });
+    const receive = (amount: string) => w.payments.record({
+      key: "dinar", principalId: MICHAEL, entityId: US, partyId: ACME, role: "customer", direction: "in", date: "2026-12-05", currency: "BHD", amount,
+      via: { accountId: A.cash, amount: "3.98" },
+    });
+    const first = posted(await receive("1.5"));
+    expect(await receive("1.500")).toEqual(first);
+    expect(await receive("01.50")).toEqual(first);
+    expect(refusal(await receive("1.501")).map((e) => e[0])).toEqual(["IDEMPOTENCY_CONFLICT"]);
+    expect(refusal(await receive("1.5001")).map((e) => e[0])).toEqual(["IDEMPOTENCY_CONFLICT"]);
+    expect(w.store.itemBalance(first.itemIds[0]!).tx).toBe(-1500n);
+  });
+
+  it("negative zero is zero: a fee of -0.00 replays a fee of 0, and a line priced -0 replays one priced 0", async () => {
+    const w = await world();
+    const inv = await invoice(w);
+    const receipt = posted(await w.payments.record({
+      key: "card", principalId: MICHAEL, entityId: US, partyId: ACME, role: "customer", direction: "in", date: "2026-12-05", currency: "USD", amount: "500.00",
+      via: { accountId: RECEIPTS_TRANSIT }, applications: [{ itemId: inv.item, amount: "500.00" }],
+    }));
+    const payout = (fees?: string) => w.payments.payout({ key: "po", principalId: MICHAEL, entityId: US, itemIds: [receipt.itemIds[1]!], bankAmount: "500.00", bankAccountId: A.cash, fees, date: "2026-12-06" });
+    const paid = posted(await payout("0"));
+    expect(await payout("-0.00")).toEqual(paid);
+    expect(await payout("-0")).toEqual(paid);
+
+    const other = await invoice(w);
+    const withFree = (price: string) => w.service.correct(edit(other.id, { lines: [line("500.00"), { ...line(price), description: "Free extra" }] }));
+    const first = saved(await withFree("0"));
+    expect(saved(await withFree("-0.00")).record).toEqual(first.record);
+    expect(saved(await withFree("-0")).record).toEqual(first.record);
+  });
 });
 
 describe("races between two different events of one document (review of #67, B1)", () => {
@@ -411,5 +447,87 @@ describe("an AI agent's words-only correction waits for a person, and a person's
     const proposalId = proposalOf(await w.service.correct(words(inv.id, BOT, "Agent memo")));
     expect(refusal(await w.service.correct(words(inv.id, BOT, "Another memo"))).map((e) => e[0])).toEqual(["IDEMPOTENCY_CONFLICT"]);
     expect((await w.store.loadProposal(proposalId))!.status).toBe("waiting");
+  });
+});
+
+describe("a person's approve, void or unapprove wins over an AI agent's waiting proposal too (review of #67, round 2)", () => {
+  const proposalOf = (r: DocumentResult) => { if (r.status !== "proposed") throw new Error(show(r)); return r.proposalId; };
+  const returnedFor = (w: World, key: string) => w.store.loadCommand("natural", `proposal.return:${key}`);
+
+  for (const edited of [false, true]) {
+    it(edited
+      ? "an agent proposes approving a draft that is then edited: a person approves the new version, and the proposal goes back"
+      : "an agent proposes approving a draft: a person approves it directly, and the proposal goes back", async () => {
+      const w = await world();
+      const d = saved(await w.service.saveDraft({ kind: "invoice", direction: "sales", principalId: MICHAEL, header, lines: [line("100.00")] }));
+      const proposalId = proposalOf(await w.service.approve(d.documentId, 1, BOT));
+      const version = edited
+        ? saved(await w.service.saveDraft({ documentId: d.documentId, expectedVersion: 1, kind: "invoice", direction: "sales", principalId: MICHAEL, header, lines: [line("120.00")] })).version
+        : 1;
+      const r = saved(await w.service.approve(d.documentId, version, CLERK));
+      expect(r.record).toMatchObject({ status: "approved", number: "INV-000001", currentVersion: version, eventCount: 1 });
+      expect(w.store.journal(r.record.journalIds[0]!)!.postedBy).toBe(CLERK);
+      expect((await w.store.loadProposal(proposalId))!.status).toBe("returned");
+      expect(await returnedFor(w, `doc:${d.documentId}:0:approve`)).toMatchObject({ principalId: CLERK, targetId: proposalId });
+      // The agent's proposal can't be released now, and the person's retry replays.
+      const late = await w.engine.approve(proposalId, CONTROLLER);
+      expect(late.status === "refused" && late.errors.map((e) => e.code)).toEqual(["PROPOSAL_NOT_WAITING"]);
+      expect(saved(await w.service.approve(d.documentId, version, CLERK)).record).toEqual(r.record);
+      expect(w.store.allJournals()).toHaveLength(1);
+      expect(checkInvariants(w.store)).toEqual([]);
+    });
+  }
+
+  for (const event of ["void", "unapprove"] as const) {
+    it(`an agent proposes to ${event} a document: a person's own ${event} goes ahead, and the proposal goes back`, async () => {
+      const w = await world();
+      const inv = await invoice(w);
+      const proposalId = proposalOf(await w.service[event](inv.id, 1, BOT));
+      const r = saved(await w.service[event](inv.id, 1, MICHAEL));
+      expect(r.record).toMatchObject({ status: event === "void" ? "voided" : "draft", eventCount: 2 });
+      expect((await w.store.loadProposal(proposalId))!.status).toBe("returned");
+      expect(await returnedFor(w, `doc:${inv.id}:1:${event}`)).toMatchObject({ principalId: MICHAEL, targetId: proposalId });
+      expect(w.store.allJournals()).toHaveLength(2);
+      expect(verifyAuditChains(w.store.allAuditEntries())).toMatchObject({ ok: true });
+      expect(checkInvariants(w.store)).toEqual([]);
+    });
+  }
+
+  it("spend money: a person's correction returns an agent's waiting proposal", async () => {
+    const w = await world();
+    const spend = (principalId: string, unitPrice: string, memo?: string, extra: Partial<SaveDraftRequest> = {}): SaveDraftRequest => ({
+      kind: "cash", direction: "purchase", principalId,
+      header: { entityId: US, documentDate: "2026-12-03", partyId: PAPERCO, bankAccountId: A.cash, reference: "Card", memo },
+      lines: [{ accountId: A.supplies, description: "Paper", quantity: "1", unitPrice }], ...extra,
+    });
+    const d = saved(await w.service.saveDraft(spend(MICHAEL, "100.00")));
+    saved(await w.service.approve(d.documentId, 1, MICHAEL));
+    const proposalId = proposalOf(await w.service.correct(spend(BOT, "100.00", "Agent memo", { documentId: d.documentId, expectedVersion: 1 })));
+    const r = saved(await w.service.correct(spend(MICHAEL, "90.00", undefined, { documentId: d.documentId, expectedVersion: 1 })));
+    expect(r.record).toMatchObject({ currentVersion: 2, eventCount: 2 });
+    expect((await w.store.loadProposal(proposalId))!.status).toBe("returned");
+    expect(await returnedFor(w, `doc:${d.documentId}:1:correct`)).toMatchObject({ principalId: MICHAEL, targetId: proposalId });
+    expect(checkInvariants(w.store)).toEqual([]);
+  });
+
+  it("an agent's proposal that lands while a person's correction is checked is returned: the person isn't refused", async () => {
+    const w = await world();
+    const inv = await invoice(w);
+    const load = w.store.loadProposalByKey.bind(w.store);
+    let raced = false;
+    let agent: DocumentResult | undefined;
+    // The agent's proposal commits just after the person's first read of the key.
+    w.store.loadProposalByKey = async (scope: string, key: string) => {
+      const before = await load(scope, key);
+      if (!raced && key === `doc:${inv.id}:1:correct`) {
+        raced = true;
+        agent = await w.service.correct(edit(inv.id, { principalId: BOT, header: { ...header, memo: "Agent memo" } }));
+      }
+      return before;
+    };
+    const r = saved(await w.service.correct(edit(inv.id, { lines: [line("450.00")] })));
+    expect(r.record).toMatchObject({ currentVersion: 2, eventCount: 2 });
+    expect((await w.store.loadProposal(proposalOf(agent!)))!.status).toBe("returned");
+    expect(checkInvariants(w.store)).toEqual([]);
   });
 });
