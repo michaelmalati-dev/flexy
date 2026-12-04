@@ -257,7 +257,8 @@ export class PostingEngine {
         ...snapshot.journals.flatMap((j) => j.lines.flatMap((l) => (l.subledgerRecordId ? [l.subledgerRecordId] : []))),
         ...settlements.flatMap((x) => [x.debitItemId, x.creditItemId]),
       ])].sort(),
-      settlementIds: settlements.flatMap((x) => (x.releasesSettlementId ? [x.releasesSettlementId] : [])),
+      // Each settlement's own ID too: the commit checks it isn't already taken.
+      settlementIds: [...new Set(settlements.flatMap((x) => (x.releasesSettlementId ? [x.id, x.releasesSettlementId] : [x.id])))],
       depositItemIds: [...new Set(settlements.flatMap((x) => (x.type === "deposit" && x.differenceJournal !== undefined ? [x.debitItemId, x.creditItemId] : [])))].sort(),
       taxEntryIds: request.taxReturn?.action === "file" ? [...request.taxReturn.taxReturn.entryIds, ...(request.taxReturn.taxReturn.reportedEntryIds ?? [])] : [],
       taxReturnIds: request.taxReturn ? [request.taxReturn.action === "file" ? request.taxReturn.taxReturn.id : request.taxReturn.returnId] : [],
