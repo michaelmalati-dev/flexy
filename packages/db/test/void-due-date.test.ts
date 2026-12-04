@@ -70,11 +70,9 @@ if (!DATABASE_URL) {
     it("a euro invoice paid at another rate: the realized difference is reversed with the release", async () => {
       const o = await newOrg(db.pool);
       const w = await world(o, db.pool);
-      const fx = randomUUID();
-      const made = await o.commands.execute({ key: "vd-fx", principalId: o.ids.michael!, command: { type: "account.create", account: { id: fx, code: "7900", name: "Realized currency gains and losses", type: "expense", statistical: false, activeFrom: "2020-01-01", dimensionRules: {} } } });
-      expect(made.status).toBe("done");
-      const service = new DocumentService(w.docs, o.engine, { now: () => "2026-12-03T20:00:00.000Z", realizedFxAccountId: fx });
-      const payments = new PaymentService(w.docs, o.engine, { realizedFxAccountId: fx });
+      const fx = o.ids.fx!;
+      const service = new DocumentService(w.docs, o.engine, { now: () => "2026-12-03T20:00:00.000Z" });
+      const payments = new PaymentService(w.docs, o.engine);
       const d = saved(await service.saveDraft({ kind: "invoice", direction: "sales", principalId: o.ids.michael!, header: { ...w.header, entityId: o.ids.uk!, currency: "EUR" }, lines: [{ ...w.lines[0]!, unitPrice: "1200.00" }] }));
       saved(await service.approve(d.documentId, 1, o.ids.michael!));
       const [item] = await w.docs.openItemsFor(d.documentId);

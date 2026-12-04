@@ -156,8 +156,8 @@ describe("void releases by the same path as a release, on dates that are open (r
   });
 
   // Whatever a release undoes, a void undoes too: voiding leaves the ledger as releasing each
-  // settlement and then voiding does. Today neither reverses the journal that opened a discount,
-  // write-off or deposit item; with #72 both do.
+  // settlement and then voiding does. Both reverse the journal that opened a discount, write-off
+  // or deposit item (#72).
   const cases: [string, (w: World, item: string) => Promise<unknown>][] = [
     ["a payment with an early-payment discount", (w, item) => w.payments.record({
       key: "r1", principalId: MICHAEL, entityId: US, partyId: ACME, role: "customer", direction: "in", date: "2026-12-05", currency: "USD", amount: "367.50",
@@ -176,7 +176,12 @@ describe("void releases by the same path as a release, on dates that are open (r
         const inv = await invoice(w, "375.00");
         expect((await settle(w, inv.item) as MoneyResult).status).toBe("posted");
         if (releaseFirst) {
-          for (const [i, st] of active(w).entries()) posted(await w.payments.release({ key: `rel-${i}`, principalId: MICHAEL, settlementId: st.id, date: "2026-12-20" }));
+          // Releasing a payment takes its linked discount with it (#72), so release whatever is
+          // still active until nothing is.
+          for (let i = 0; active(w).length > 0; i++) {
+            expect(i).toBeLessThan(5);
+            posted(await w.payments.release({ key: `rel-${i}`, principalId: MICHAEL, settlementId: active(w)[0]!.id, date: "2026-12-20" }));
+          }
         }
         saved(await w.service.void(inv.id, 1, MICHAEL));
         tiesOut(w);

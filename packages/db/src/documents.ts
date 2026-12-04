@@ -91,6 +91,17 @@ export class PgDocumentStore implements DocumentStore {
     return this.tx(async (c) => (await loadJournals(c, this.orgId, [id]))[0], true);
   }
 
+  journalsNaming(itemId: Id): Promise<PostedJournal[]> {
+    return this.tx(async (c) => {
+      const { rows } = await c.query(
+        `select j.id from journal j
+          where j.org_id = $1 and exists (select 1 from journal_line l where l.journal_id = j.id and l.subledger_record_id = $2)
+          order by j.recorded_at, j.sequence_no`, [this.orgId, itemId]);
+      const loaded = new Map((await loadJournals(c, this.orgId, rows.map((r) => String(r.id)))).map((j) => [j.id, j]));
+      return rows.map((r) => loaded.get(String(r.id))!).filter(Boolean);
+    }, true);
+  }
+
   openItemsFor(documentId: Id): Promise<OpenItemBalance[]> {
     return this.openItems({ documentId });
   }
