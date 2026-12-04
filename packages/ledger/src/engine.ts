@@ -900,7 +900,7 @@ function validate(s: LedgerSetup, snapshot: Snapshot, principal: Principal, reve
     }
   });
   request.taxEntries.forEach((e, i) => {
-    if (!withinAmountCap(e.base) || !withinAmountCap(e.tax) || !withinAmountCap(e.nonRecoverable ?? 0n)) {
+    if (!withinAmountCap(e.base) || !withinAmountCap(e.tax) || !withinAmountCap(e.nonRecoverable ?? 0n) || !withinAmountCap(e.functionalBase ?? 0n)) {
       errors.push({ code: "AMOUNT_TOO_LARGE", message: `An amount can't be more than ${AMOUNT_MAX} minor units`, field: `taxEntries.${i}` });
     }
     // The rate a tax code gave it, held to the same rule as the code's rates.
