@@ -71,6 +71,27 @@ if (!DATABASE_URL) {
       expect(await run(o, [eur(100n), { accountId: o.ids.cash!, amount: -84n }], uk)).toMatchObject({ codes: ["posted"], rounding: [0n, 1n] });
       // The stored rates don't agree exactly; on EUR 1,000.00 that is 55 cents, which isn't rounding.
       expect((await run(o, [eur(100000n), { accountId: o.ids.cash!, amount: -83500n }], uk)).codes).toEqual(["UNBALANCED_REPORTING"]);
+      // Zero lines allow nothing: EUR 40.00 is GBP 33.40, but two cents out in USD.
+      const zero = (currency: string): DraftLine => ({ accountId: o.ids.supplies!, amount: 0n, currency });
+      for (const pad of [[], [zero("EUR"), zero("EUR")], [zero("GBP"), zero("GBP")]]) {
+        expect((await run(o, [eur(4000n), { accountId: o.ids.cash!, amount: -3340n }, ...pad], uk)).codes).toEqual(["UNBALANCED_REPORTING"]);
+      }
+      expect(await clean(o)).toEqual([]);
+    });
+
+    it("never rounds away a difference that other lines' rounding hides, in a GBP entity", async () => {
+      const o = await newOrg(db.pool);
+      const uk = { entityId: o.ids.uk! };
+      const eur = (amount: bigint): DraftLine => ({ accountId: o.ids.software!, amount, currency: "EUR" });
+      const gbp = (accountId: string, amount: bigint): DraftLine => ({ accountId, amount });
+      // Euros that net to zero but convert to +1p, beside pounds a penny out: refused. Pounds even: the penny is rounding.
+      const worthless = [eur(3n), eur(3n), eur(-6n)];
+      expect((await run(o, [...worthless, gbp(o.ids.supplies!, 1000n), gbp(o.ids.cash!, -1001n)], uk)).codes).toEqual(["UNBALANCED_REPORTING"]);
+      expect(await run(o, [...worthless, gbp(o.ids.supplies!, 1000n), gbp(o.ids.cash!, -1000n)], uk)).toMatchObject({ codes: ["posted"], rounding: [-1n, 0n] });
+      // Euros two cents out that convert to 0p, beside a zero pound line: refused. Euros that balance: rounded.
+      expect((await run(o, [eur(4n), eur(4n), eur(-3n), eur(-3n), gbp(o.ids.cash!, 0n)], uk)).codes).toEqual(["UNBALANCED_REPORTING"]);
+      expect(await run(o, [eur(3333n), eur(3333n), eur(3334n), eur(-10000n), gbp(o.ids.cash!, 0n)], uk)).toMatchObject({ codes: ["posted"], rounding: [0n, -1n] });
+      expect((await o.store.reader()).allJournals()).toHaveLength(2);
       expect(await clean(o)).toEqual([]);
     });
   });
@@ -92,10 +113,20 @@ if (!DATABASE_URL) {
     it("before the start date the fund is an ordinary dimension, in every step; a mirror reversal posts after it", async () => {
       const o = await newOrg(db.pool);
       const f = await withFunds(o, "2026-12-10");
-      const eur = (accountId: string, amount: bigint): DraftLine => ({ accountId, amount, currency: "EUR", ...f.op });
+      const eur = (accountId: string, amount: bigint, dims = f.op): DraftLine => ({ accountId, amount, currency: "EUR", ...dims });
       const fx = [eur(o.ids.software!, 3333n), eur(o.ids.software!, 3333n), eur(o.ids.software!, 3334n), eur(o.ids.eurBank!, -10000n)];
-      expect(await run(o, fx)).toMatchObject({ codes: ["posted"], rounding: [-1n, -1n] });
-      expect((await run(o, fx, { effectiveDate: "2026-12-10" })).codes).toContain("ROUNDING_WITH_BALANCING_DIMENSION");
+      const roundingDims = async (id: string) => (await o.store.loadJournal(id))!.lines.find((l) => l.engineLine === "rounding")!.dimensions;
+      const before = await run(o, fx);
+      expect(before).toMatchObject({ codes: ["posted"], rounding: [-1n, -1n] });
+      expect(await roundingDims(before.id!)).toEqual({});
+      // From the start date the rounding line takes the journal's one fund.
+      const after = await run(o, fx, { effectiveDate: "2026-12-10" });
+      expect(after).toMatchObject({ codes: ["posted"], rounding: [-1n, -1n] });
+      expect(await roundingDims(after.id!)).toEqual(f.op.dimensions);
+      // Across two funds a rounding line per fund is needed, which isn't built (#95): refused by name.
+      const crossing = [eur(o.ids.software!, 3333n), eur(o.ids.software!, 3333n), eur(o.ids.software!, 3334n, f.grant),
+        eur(o.ids.eurBank!, -6666n), eur(o.ids.eurBank!, -3334n, f.grant)];
+      expect((await run(o, crossing, { effectiveDate: "2026-12-10" })).codes).toContain("ROUNDING_WITH_BALANCING_DIMENSION");
       const uneven = await run(o, [{ accountId: o.ids.supplies!, amount: 10000n, ...f.op }, { accountId: o.ids.cash!, amount: -10000n }]);
       expect(uneven.codes).toEqual(["posted"]);
       const rev = await o.engine.reverse({ journalId: uneven.id!, key: "rev", principalId: o.ids.michael!, effectiveDate: "2026-12-15" });

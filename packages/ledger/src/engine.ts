@@ -632,9 +632,14 @@ function exactRate(rate: string, fromScale: number): ExactRate {
  *   - With none (two foreign currencies facing each other), the exact total
  *     must be within half a minor unit of one of the currencies involved:
  *     one side was worked out from the other and rounded to its own unit.
+ *   - Where the lines already sum to zero as converted, the home-currency
+ *     amount may instead be the sum of the line conversions, but only where
+ *     it faces foreign value: a converted currency that doesn't net to zero.
+ *     Foreign lines that net to zero are worth nothing, so their rounding
+ *     can't make up a difference in the home-currency lines.
  * Zero lines and unconverted lines give no allowance.
  */
-function balancesBeforeRounding(j: SnapshotJournal, conversions: LineConversions): boolean {
+function balancesBeforeRounding(j: SnapshotJournal, conversions: LineConversions, sumsToZero: boolean): boolean {
   let stated = 0n;
   // Converted lines, grouped by currency and rate: each group's net amount and the exact home value of one of its minor units.
   const groups = new Map<string, { net: bigint; rate: ExactRate }>();
@@ -651,6 +656,7 @@ function balancesBeforeRounding(j: SnapshotJournal, conversions: LineConversions
   const scale = j.lines[0]?.functionalScale ?? 2;
   const unit = (g: { rate: ExactRate }) => g.rate.digits * pow10(exp - g.rate.exp) * pow10(scale);
   const total = sum([...groups.values()].map((g) => g.net * unit(g)));
+  if (sumsToZero && stated !== 0n && [...groups.values()].some((g) => g.net !== 0n)) return true;
   if (stated !== 0n) return stated + roundDiv(total, pow10(exp)) === 0n;
   // A group that nets to zero is worth exactly zero, so it wasn't the side that was rounded.
   const coarsest = [...groups.values()].reduce((m, g) => (g.net !== 0n && unit(g) > m ? unit(g) : m), 0n);
@@ -661,10 +667,11 @@ function balancesBeforeRounding(j: SnapshotJournal, conversions: LineConversions
  * Step 4: one rounding line, for rounding only (LED-9). Converting line by
  * line can leave a journal slightly out in home or reporting currency.
  *
- * Home currency. If the lines already sum to zero as converted, home
- * currency needs nothing. Otherwise the residual is rounding only when the
- * journal balances before rounding (see balancesBeforeRounding); anything
- * else is a real imbalance, left for step 5 to refuse.
+ * Home currency. The journal must balance before rounding (see
+ * balancesBeforeRounding), even where its lines already sum to zero as
+ * converted: there, the rounding of some lines can hide a real difference
+ * in others, which would then reach the rounding line as reporting
+ * "rounding". Anything else is a real imbalance, left for step 5 to refuse.
  *
  * Reporting currency. Reporting amounts translate a journal that balances
  * in home currency. Home amounts are already rounded, and the rates to
@@ -672,6 +679,12 @@ function balancesBeforeRounding(j: SnapshotJournal, conversions: LineConversions
  * currency, so there is no exact reporting total to test. The reporting
  * residual is held to the spec's bound instead: half a minor unit for each
  * line converted for either currency.
+ *
+ * Balancing dimensions. From its start date a dimension balances by value
+ * (ENT-4), so the rounding line takes the journal's value when every line
+ * carries the same one. A residual spread over several values needs a
+ * rounding line per value, which isn't built yet (#95): refused by name.
+ * Before the start date the dimension is an ordinary one.
  */
 function addRoundingLine(s: LedgerSetup, j: SnapshotJournal, conversions: LineConversions, roundingAccountId: Id, err: (e: Omit<LedgerError, "journal">) => void): void {
   const f = sum(j.lines.map((l) => l.functionalAmount));
@@ -680,20 +693,24 @@ function addRoundingLine(s: LedgerSetup, j: SnapshotJournal, conversions: LineCo
   const moved = j.lines.filter((l) => l.txAmount !== 0n || l.functionalAmount !== 0n);
   const forHome = BigInt(moved.filter((l) => conversions.get(l)?.toFunctional).length);
   const forEither = BigInt(moved.filter((l) => conversions.get(l)?.toFunctional || conversions.get(l)?.reportingConverted).length);
-  if (f !== 0n) {
-    if (!balancesBeforeRounding(j, conversions)) return; // a real imbalance: step 5 refuses it
-    // A backstop: once the test above holds, the residual can't be larger than this.
-    if (abs(f) * 2n > forHome) return;
-  }
+  if (!balancesBeforeRounding(j, conversions, f === 0n)) return; // a real imbalance: step 5 refuses it
+  // A backstop: once the test above holds, the residual can't be larger than this.
+  if (abs(f) * 2n > forHome) return;
   if (j.reportingCurrency === j.functionalCurrency ? r !== f : abs(r) * 2n > forEither) return;
-  // From its start date, a balancing dimension needs a rounding line per value. Before it, it is an ordinary dimension.
-  if (s.dimensions().some((d) => d.balancing && d.balancingFrom && j.effectiveDate >= d.balancingFrom && j.lines.some((l) => d.id in l.dimensions))) {
-    err({ code: "ROUNDING_WITH_BALANCING_DIMENSION", message: "Rounding per fund value is not built yet (M1 follow-up)" });
-    return;
+  const dimensions: Record<Id, Id> = {};
+  for (const d of s.dimensions()) {
+    if (!d.balancing || !d.balancingFrom || j.effectiveDate < d.balancingFrom) continue;
+    // A line with no value is reported at step 5 (DIMENSION_REQUIRED).
+    const values = new Set(j.lines.map((l) => l.dimensions[d.id]).filter((v) => v !== undefined));
+    if (values.size > 1) {
+      err({ code: "ROUNDING_WITH_BALANCING_DIMENSION", message: `Rounding a journal across more than one ${d.code} value isn't built yet` });
+      return;
+    }
+    for (const v of values) dimensions[d.id] = v;
   }
   j.lines.push({
     lineNo: j.lines.length + 1, accountId: roundingAccountId,
-    dimensionSetId: dimensionSetId({}), dimensions: {},
+    dimensionSetId: dimensionSetId(dimensions), dimensions,
     txCurrency: j.functionalCurrency, txScale: j.lines[0]?.functionalScale ?? 2, txAmount: 0n,
     functionalScale: j.lines[0]?.functionalScale ?? 2, functionalAmount: -f,
     reportingScale: j.lines[0]?.reportingScale ?? 2, reportingAmount: -r,

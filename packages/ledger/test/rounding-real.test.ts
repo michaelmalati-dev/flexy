@@ -96,6 +96,58 @@ describe("a real imbalance never reaches the rounding line (LED-9)", () => {
     ]);
     expect(r.codes).toEqual(UNBALANCED);
   });
+
+  // Round 2 of the review: where home currency balances as converted, the rounding of other lines can
+  // hide a real difference, which then reached the rounding line as reporting "rounding". Two shapes.
+  it("refuses pounds a penny out beside euros that net to zero, where the euros' rounding hides the penny", async () => {
+    // UK entity: GBP home, USD reporting. EUR 0.03 + 0.03 - 0.06 is worth nothing,
+    // but converts line by line to 3 + 3 - 5 = +1p.
+    const euros = [eur(3n), eur(3n), eur(-6n, A.eurBank)];
+    expect((await run([...euros, line(A.supplies, 1000n), line(A.cash, -1001n)], { entityId: UK })).codes).toEqual(["UNBALANCED_REPORTING"]);
+    // With the pounds even, the euros' penny is rounding.
+    expect(await run([...euros, line(A.supplies, 1000n), line(A.cash, -1000n)], { entityId: UK })).toEqual({ codes: ["posted"], rounding: [-1n, 0n] });
+  });
+
+  it("refuses euros out of balance with no home amount, where their lines convert to zero", async () => {
+    // EUR 0.04 + 0.04 - 0.03 - 0.03 is out by EUR 0.02 (1.67p), but converts line by line to 3 + 3 - 3 - 3 = 0p.
+    const euros = [eur(4n), eur(4n), eur(-3n, A.eurBank), eur(-3n, A.eurBank)];
+    // A zero pound line switches off the transaction check; the rounding line mustn't stand in for it.
+    expect((await run([...euros, line(A.cash, 0n)], { entityId: UK })).codes).toEqual(["UNBALANCED_REPORTING"]);
+    expect((await run(euros, { entityId: UK })).codes).toEqual(["UNBALANCED_REPORTING", "UNBALANCED_TRANSACTION"]);
+    // Euros that balance, beside the same zero line, round as usual.
+    const even = [eur(3333n), eur(3333n), eur(3334n), eur(-10000n, A.eurBank), line(A.cash, 0n)];
+    expect(await run(even, { entityId: UK })).toEqual({ codes: ["posted"], rounding: [0n, -1n] });
+  });
+
+  it("never rounds away a difference in either shape (sweeps)", async () => {
+    const r = rng(2968);
+    let refused = 0;
+    for (let n = 0; n < 400; n++) {
+      // Euros that net to zero beside pounds a few pence out, or euros a few cents out
+      // beside pounds that net to zero (or a zero pound line).
+      const worthless = n % 2 === 0;
+      const amounts = Array.from({ length: r.int(1, 4) }, () => BigInt(r.int(1, 9999)) * (r.chance(0.5) ? 1n : -1n));
+      const cents = worthless ? 0n : BigInt(r.pick([1, -1, 2, -2, 3, -3]));
+      const euros = [...amounts.map((a) => eur(a)), eur(cents - amounts.reduce((t, a) => t + a, 0n), A.eurBank)];
+      const pence = worthless ? BigInt(r.pick([1, -1, 2, -2, 3, -3])) : 0n;
+      const g = BigInt(r.int(1, 99999));
+      const pounds = worthless || r.chance(0.5) ? [line(A.supplies, g), line(A.cash, pence - g)] : [line(A.cash, 0n)];
+      const res = await run([...euros, ...pounds], { entityId: UK });
+      // Refused, or posted with nothing to round: the lines happened to convert to zero in both currencies.
+      expect(res.rounding, `EUR ${euros.map((l) => l.amount).join(" ")}; GBP ${pounds.map((l) => l.amount).join(" ")}`).toBeUndefined();
+      if (res.codes[0] !== "posted") refused++;
+    }
+    expect(refused).toBeGreaterThan(390);
+  });
+
+  it("gives zero lines no reporting allowance either", async () => {
+    // UK entity: EUR 40.00 is exactly GBP 33.40, but USD 42.40 against the pounds' 42.42:
+    // two cents, more than half a cent for each of the two converted lines.
+    const lines = [eur(4000n), line(A.cash, -3340n)];
+    expect((await run(lines, { entityId: UK })).codes).toEqual(["UNBALANCED_REPORTING"]);
+    expect((await run([...lines, eur(0n), eur(0n)], { entityId: UK })).codes).toEqual(["UNBALANCED_REPORTING"]);
+    expect((await run([...lines, line(A.supplies, 0n), line(A.supplies, 0n)], { entityId: UK })).codes).toEqual(["UNBALANCED_REPORTING"]);
+  });
 });
 
 describe("a journal out only by conversion rounding posts (LED-9)", () => {
@@ -200,9 +252,9 @@ describe("injected imbalances (the #68 review's probe)", () => {
     return { store, engine: new (w.engine.constructor as new (s: object) => typeof w.engine)(store) };
   }
 
-  it("an imbalance worth at least one home minor unit never moves the home side of a rounding line", async () => {
+  it("an imbalance worth at least one home minor unit never reaches the rounding line", async () => {
     const r = rng(6817);
-    const stats = { injected: 0, posted: 0, reportingOnly: 0 };
+    const stats = { injected: 0, posted: 0 };
     for (let n = 0; n < 700; n++) {
       const rep = r.pick(["USD", "USD", "JPY", "BHD"]);
       const home = r.pick(CODES);
@@ -229,12 +281,10 @@ describe("injected imbalances (the #68 review's probe)", () => {
       const res = await w.engine.submit(post("k", [journal(lines, { entityId: `e-${home}` })]));
       if (res.status !== "posted") continue;
       stats.posted++;
-      // It posted, so home currency balanced line by line: rounding happened to cancel the imbalance
-      // (invariant 1, as before this change). The rounding line may then carry reporting rounding only.
+      // It posted, so the lines' own conversions happened to cancel the imbalance in both currencies
+      // (invariant 1, as before this change). Nothing was left for the rounding line.
       const posted = w.store.journal(res.journalIds[0]!)!;
-      const rounding = posted.lines.find((l) => l.engineLine === "rounding");
-      expect(posted.lines.filter((l) => l.engineLine === undefined).reduce((t, l) => t + l.functionalAmount, 0n)).toBe(0n);
-      if (rounding) { stats.reportingOnly++; expect(rounding.functionalAmount).toBe(0n); expect(home).not.toBe(rep); }
+      expect(posted.lines.filter((l) => l.engineLine !== undefined)).toEqual([]);
     }
     expect(stats.injected).toBeGreaterThan(500);
     // Nearly all are refused outright.

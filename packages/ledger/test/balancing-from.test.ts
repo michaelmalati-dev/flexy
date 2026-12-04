@@ -1,11 +1,12 @@
 // Issue #60 and the review of #68: a balancing dimension balances from its
 // balancingFrom date (ENT-4, invariant 3), in every step alike. Due-to and
 // due-from lines only move value between funds of a journal that balances.
-// An exact mirror of a posted journal may always post (LED-2).
+// A journal in one fund rounds in that fund. An exact mirror of a posted
+// journal may always post (LED-2).
 
 import { describe, expect, it } from "vitest";
 import { checkInvariants, type PostingResult } from "../src";
-import { A, DEPT, FUND, GRANT, MICHAEL, OPERATING, OPS_DEPT, journal, line, post, setup } from "./fixtures";
+import { A, DEPT, FUND, GRANT, MICHAEL, OPERATING, OPS_DEPT, UK, journal, line, post, setup } from "./fixtures";
 
 const FROM = "2026-12-10";
 
@@ -52,12 +53,84 @@ describe("balancing dimensions start on balancingFrom (ENT-4, invariant 3)", () 
   it("the rounding step follows the same date: before it the fund is an ordinary dimension", async () => {
     const { store, engine } = world();
     const r = posted(await engine.submit(post("before", [eurWithFund("2026-12-03")])));
-    expect(store.journal(r.journalIds[0]!)!.lines[4]).toMatchObject({ engineLine: "rounding", functionalAmount: -1n, dimensions: {} });
-    // From the start date a rounding line per fund is needed, which isn't built: refused by name.
-    expect(codes(await engine.submit(post("after", [eurWithFund(FROM)])))).toContain("ROUNDING_WITH_BALANCING_DIMENSION");
+    expect(store.journal(r.journalIds[0]!)!.lines[4]).toMatchObject({ engineLine: "rounding", functionalAmount: -1n });
+    expect(store.journal(r.journalIds[0]!)!.lines[4]!.dimensions).toEqual({});
+    // From the start date the fund balances by value, so the rounding line takes the journal's one fund.
+    const after = posted(await engine.submit(post("after", [eurWithFund(FROM)])));
+    expect(store.journal(after.journalIds[0]!)!.lines[4]).toMatchObject({ engineLine: "rounding", functionalAmount: -1n });
+    expect(store.journal(after.journalIds[0]!)!.lines[4]!.dimensions).toEqual({ [FUND]: OPERATING });
     expect(checkInvariants(store, store.dimensions())).toEqual([]);
   });
 });
+
+describe("rounding inside a fund (ENT-4, LED-9)", () => {
+  /** Posts one journal on a fresh ledger whose funds balance all year; returns the codes and the engine lines. */
+  async function run(lines: Parameters<typeof journal>[0], extra: Parameters<typeof journal>[1] = {}) {
+    const { store, engine } = world("2026-01-01");
+    const r = await engine.submit(post("k", [journal(lines, extra)]));
+    if (r.status !== "posted") return { codes: codes(r), stored: store.allJournals().length };
+    expect(checkInvariants(store, store.dimensions())).toEqual([]);
+    const engineLines = store.journal(r.journalIds[0]!)!.lines.filter((l) => l.engineLine !== undefined)
+      .map((l) => ({ engineLine: l.engineLine, accountId: l.accountId, functionalAmount: l.functionalAmount, reportingAmount: l.reportingAmount, dimensions: l.dimensions }));
+    return { codes: ["posted"], engineLines };
+  }
+
+  it("puts the rounding line in the journal's fund when every line shares one", async () => {
+    // UK entity: GBP 10.01 is USD 12.71 (12.7127), twice, against GBP 20.02 = USD 25.43 (25.4254). Main put the
+    // cent on due-from; it is rounding, in the operating fund.
+    const r = await run([line(A.supplies, 1001n, op), line(A.supplies, 1001n, op), line(A.cash, -2002n, op)], { entityId: UK });
+    expect(r).toEqual({ codes: ["posted"], engineLines: [
+      { engineLine: "rounding", accountId: A.rounding, functionalAmount: 0n, reportingAmount: 1n, dimensions: { [FUND]: OPERATING } },
+    ] });
+  });
+
+  it("posts every journal in one fund that needs only rounding (sweeps)", async () => {
+    const r = rng(95);
+    let rounded = 0;
+    for (let n = 0; n < 300; n++) {
+      const fund = r.pick([op, grant]);
+      // A USD entity's euro bill: two to five expense lines against one bank line. Or a UK entity's
+      // pound journal of two to six lines, whose dollar amounts round line by line.
+      const euros = n % 2 === 0;
+      const amounts = Array.from({ length: euros ? r.int(2, 5) : r.int(1, 5) }, () => BigInt(r.int(1, 500000)));
+      const total = amounts.reduce((a, b) => a + b, 0n);
+      const lines = euros
+        ? [...amounts.map((a) => line(A.software, a, { currency: "EUR", ...fund })), line(A.eurBank, -total, { currency: "EUR", ...fund })]
+        : [...amounts.map((a) => line(A.supplies, a, fund)), line(A.cash, -total, fund)];
+      const res = await run(lines, euros ? {} : { entityId: UK });
+      expect(res.codes, `${euros ? "EUR" : "GBP"} ${amounts.join(" ")}`).toEqual(["posted"]);
+      for (const l of res.engineLines ?? []) expect(l).toMatchObject({ engineLine: "rounding", dimensions: fund.dimensions });
+      if (res.engineLines?.length) rounded++;
+    }
+    expect(rounded).toBeGreaterThan(60);
+  });
+
+  it("refuses by name a journal that crosses funds and needs rounding (#95); due-to/due-from don't take the cent", async () => {
+    // EUR 33.33 + 33.33 in operating and 33.34 in grant, each fund paid from the euro bank: USD 0.01 of rounding.
+    const r = await run([
+      line(A.software, 3333n, { currency: "EUR", ...op }), line(A.software, 3333n, { currency: "EUR", ...op }),
+      line(A.software, 3334n, { currency: "EUR", ...grant }),
+      line(A.eurBank, -6666n, { currency: "EUR", ...op }), line(A.eurBank, -3334n, { currency: "EUR", ...grant }),
+    ]);
+    expect(r).toEqual({ codes: ["ROUNDING_WITH_BALANCING_DIMENSION", "UNBALANCED_FUNCTIONAL", "UNBALANCED_REPORTING", "UNBALANCED_DIMENSION"], stored: 0 });
+    // UK entity, pounds that cross funds: main posted the cent on due-from.
+    const uk = await run([line(A.supplies, 1001n, op), line(A.supplies, 1001n, op), line(A.cash, -2002n, grant)], { entityId: UK });
+    expect(uk.codes).toContain("ROUNDING_WITH_BALANCING_DIMENSION");
+    expect(uk.stored).toBe(0);
+  });
+
+  it("reports a fund missing from a line as missing, not as rounding across funds", async () => {
+    const r = await run([line(A.supplies, 1001n, op), line(A.supplies, 1001n), line(A.cash, -2002n, op)], { entityId: UK });
+    expect(r.codes).toContain("DIMENSION_REQUIRED");
+    expect(r.codes).not.toContain("ROUNDING_WITH_BALANCING_DIMENSION");
+  });
+});
+
+function rng(seed: number) {
+  let s = seed >>> 0;
+  const next = () => { s = (s + 0x6d2b79f5) >>> 0; let t = s; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+  return { int: (lo: number, hi: number) => lo + Math.floor(next() * (hi - lo + 1)), pick: <T>(xs: readonly T[]) => xs[Math.floor(next() * xs.length)]! };
+}
 
 describe("due-to/due-from lines move value between funds; they never make up a difference (ENT-4)", () => {
   it("refuses a journal that is out by 10.00 inside one fund", async () => {
