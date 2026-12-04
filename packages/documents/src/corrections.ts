@@ -46,6 +46,9 @@ const refused = (e: DocumentError): { result: DocumentResult } => ({ result: { s
 export async function prepareCorrection(
   store: DocumentStore, req: SaveDraftRequest, at: string,
 ): Promise<PreparedCorrection> {
+  // Who asks comes first, as in every other command (CTL-6): an unknown principal isn't told about the document (review of #118).
+  const s = await store.setup();
+  if (!s.principal(req.principalId)) return refused({ code: "PRINCIPAL_UNKNOWN", message: "Unknown principal" });
   if (!req.documentId) return refused({ code: "DOCUMENT_UNKNOWN", message: "Name the document to correct", field: "documentId" });
   const record = await store.loadDocument(req.documentId);
   if (!record) return refused({ code: "DOCUMENT_UNKNOWN", message: "No such document", field: "documentId" });
@@ -59,7 +62,6 @@ export async function prepareCorrection(
   if (req.expectedVersion !== record.currentVersion) {
     return refused({ code: "VERSION_STALE", message: "Someone changed this document since you opened it; reopen it to see their changes" });
   }
-  const s = await store.setup();
   const old = (await store.loadVersion(record.id, record.currentVersion))!;
   // Nobody changes a document of their own as an employee, whatever the change (CTL-4, DOC-15): a new receipt or
   // due date posts nothing, so the engine never sees it. The party before and after both count, and a claim

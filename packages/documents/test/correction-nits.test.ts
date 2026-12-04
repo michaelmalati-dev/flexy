@@ -63,3 +63,36 @@ describe("an unknown principal reversing a settled document is told it is unknow
     expect(codes(await w.service.unapprove(d.documentId, 1, MICHAEL))).toEqual(["SETTLED"]);
   });
 });
+
+describe("every document command checks its principal first (review of #118, CTL-6)", () => {
+  it("tells an unknown principal it is unknown when it corrects, previews or approves, before anything about the document", async () => {
+    const w = await world();
+    const header = { entityId: US, partyId: ACME, documentDate: "2026-12-03" };
+    const line = (quantity: string, unitPrice: string) => ({ accountId: A.software, description: "Work", quantity, unitPrice });
+    const quote = saved(await w.draft("quote", "sales", { header, lines: [line("1", "100.00")] }));
+    saved(await w.service.approve(quote.documentId, 1, MICHAEL));
+    const invoice = saved(await w.draft("invoice", "sales", { header, lines: [line("1", "100.00")] }));
+    saved(await w.service.approve(invoice.documentId, 1, MICHAEL));
+    const negative = saved(await w.draft("invoice", "sales", { header, lines: [line("-1", "100.00")] }));
+    const correct = (documentId: string, kind: "quote" | "invoice", principalId: string) =>
+      ({ documentId, expectedVersion: 1, kind, direction: "sales" as const, principalId, header, lines: [line("1", "100.00"), line("-1", "250.00")] });
+    // Below zero: a known person is told about the total; nobody is told nobody is known.
+    expect(codes(await w.service.correct(correct(quote.documentId, "quote", MICHAEL)))).toEqual(["TOTAL_CHANGES_SIDE"]);
+    expect(codes(await w.service.correct(correct(quote.documentId, "quote", "p-nobody")))).toEqual(["PRINCIPAL_UNKNOWN"]);
+    expect(codes(await w.service.correct(correct(invoice.documentId, "invoice", "p-nobody")))).toEqual(["PRINCIPAL_UNKNOWN"]);
+    const preview = await w.service.previewCorrection(correct(invoice.documentId, "invoice", "p-nobody"));
+    expect(preview.status === "refused" && preview.errors.map((e) => e.code)).toEqual(["PRINCIPAL_UNKNOWN"]);
+    expect(codes(await w.service.approve(negative.documentId, 1, MICHAEL))).toEqual(["TOTAL_WRONG_SIGN"]);
+    expect(codes(await w.service.approve(negative.documentId, 1, "p-nobody"))).toEqual(["PRINCIPAL_UNKNOWN"]);
+    expect([(await w.docs.loadDocument(quote.documentId))!.currentVersion, (await w.docs.loadDocument(invoice.documentId))!.currentVersion]).toEqual([1, 1]);
+  });
+
+  it("tells a correction with no lines to add one, not that its total is zero (review of #118)", async () => {
+    const w = await world();
+    const header = { entityId: US, partyId: ACME, documentDate: "2026-12-03" };
+    const d = saved(await w.draft("invoice", "sales", { header, lines: [{ accountId: A.software, description: "Work", quantity: "1", unitPrice: "100.00" }] }));
+    saved(await w.service.approve(d.documentId, 1, MICHAEL));
+    const r = await w.service.correct({ documentId: d.documentId, expectedVersion: 1, kind: "invoice", direction: "sales", principalId: MICHAEL, header, lines: [] });
+    expect([codes(r), messages(r)]).toEqual([["DOCUMENT_EMPTY"], ["Add at least one line with an amount"]]);
+  });
+});

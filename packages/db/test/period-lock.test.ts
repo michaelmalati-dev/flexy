@@ -267,7 +267,10 @@ if (!DATABASE_URL) {
       const o = await newOrg(db.pool);
       const w = await withClosers(o);
       expect((await w.as(o.ids.controller!, w.close())).status).toBe("done");
-      for (const reason of ["\u200b", " \u200b\u200d\ufeff ", "\u2060\u00ad", "\u3164"]) expect(codes(await w.as(o.ids.michael!, take(w, w.clerk, reason)))).toEqual(["REASON_REQUIRED"]);
+      // Invisible characters, marks with no letter to sit on (review of #122), and characters drawn as nothing.
+      for (const reason of ["\u200b", " \u200b\u200d\ufeff ", "\u2060\u00ad", "\u3164", "\u0301\u0301", "\u094d", "\u2800"]) {
+        expect([JSON.stringify(reason), codes(await w.as(o.ids.michael!, take(w, w.clerk, reason)))]).toEqual([JSON.stringify(reason), ["REASON_REQUIRED"]]);
+      }
       expect((await state(o)).holder).toBe(o.ids.controller);
       expect((await w.as(o.ids.michael!, take(w, w.clerk, "  The controller has left \n"))).status).toBe("done");
       const entry = (await o.store.loadAuditChains()).entries.find((a) => a.command === "period.reassignLock")!;

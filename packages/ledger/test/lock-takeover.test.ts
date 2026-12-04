@@ -166,12 +166,16 @@ describe("period.reassignLock (CLS-2)", () => {
     const { store, cmd } = world();
     await cmd(close(), CONTROLLER);
     // A zero-width space; joiners and a byte-order mark among spaces; a word joiner and a soft hyphen; a Hangul filler; a Mongolian vowel separator.
-    for (const reason of ["\u200b", " \u200b\u200d\ufeff ", "\u2060\u00ad", "\u3164", "\u180e"]) {
+    // Marks with no letter to sit on: combining acutes, a combining low line, a virama, an enclosing circle (review of #122).
+    // Characters drawn as nothing: a Braille blank, a musical null notehead.
+    for (const reason of ["\u200b", " \u200b\u200d\ufeff ", "\u2060\u00ad", "\u3164", "\u180e", "\u0301\u0301\u0301", "\u0332", "\u094d", "\u20dd", "\u2800", "\u{1d159}"]) {
       const r = await cmd(take("p-new", reason));
       expect([JSON.stringify(reason), codes(r), r.status === "refused" ? r.errors[0]!.field : undefined]).toEqual([JSON.stringify(reason), ["REASON_REQUIRED"], "reason"]);
     }
     expect(store.periodLockHolder(US, DEC, "gl", BASE)).toBe(CONTROLLER);
+    // A letter with its accent, as one character or two, is visible.
     expect((await cmd(take("p-new", "\u200bLeft\u200b"))).status).toBe("done");
+    expect((await cmd(take(CLERK, "e\u0301"))).status).toBe("done");
   });
 
   it("refuses an admin that is an app, an API client, a rule or a system job, and an admin AI agent", async () => {
