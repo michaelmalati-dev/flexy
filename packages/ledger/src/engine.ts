@@ -134,7 +134,7 @@ export class PostingEngine {
     }
     if (approver.kind === "ai_agent") return refused({ code: "AI_PROPOSE_ONLY", message: "An AI agent can never approve" });
     // Agents' work is released by people (AI-6), not by rules, jobs or apps.
-    if (approver.kind !== "person") return refused({ code: "NOT_AUTHORIZED", message: "Only a person can release a proposal" });
+    if (approver.kind !== "person") return refused({ code: "APPROVER_NOT_PERSON", message: "Only a person can release a proposal" });
     const proposer = setup.principal(proposal.proposedBy);
     const responsible = new Set([proposal.proposedBy, proposer?.ownerPrincipalId].filter(Boolean));
     if (responsible.has(approver.id)) {
@@ -267,6 +267,10 @@ export class PostingEngine {
 
         // Repeat every state-dependent check under the locks.
         const recheck = recheckUnderLock(tx, snapshot, postedBy);
+        // Approvers as of now: each must still be a person (AI-6, CTL-4).
+        for (const id of approvedBy) {
+          if (tx.principal(id)?.kind !== "person") recheck.push({ code: "APPROVER_NOT_PERSON", message: "Only a person can release a proposal" });
+        }
         // The document must still be where the request found it (invariant 12).
         const doc = ev ? tx.documentState(ev.documentId) : undefined;
         if (ev && (!doc || doc.status !== ev.expect.status || doc.version !== ev.expect.version || doc.eventCount !== ev.expect.eventCount
