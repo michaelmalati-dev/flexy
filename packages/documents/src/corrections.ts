@@ -64,12 +64,22 @@ export async function prepareCorrection(
     documentId: record.id, version: record.currentVersion + 1, header: built.header, lines: built.lines,
     subtotal: built.lines.reduce((t, l) => t + l.amount, 0n), savedBy: req.principalId, savedAt: at,
   };
-  const kind = classify(old, next);
+  let kind = classify(old, next);
   const nothingPosts = kind === "words" || record.kind === "quote" || record.kind === "order";
   if (nothingPosts) return { record, next, kind: "words", lineMap: () => undefined, releaseSentences: [] };
 
   const plan = postingPlan(s, record, next);
   if ("errors" in plan) return { result: { status: "refused", errors: plan.errors } };
+  // The total is what the control account takes, tax included: a change of tax code or tax mode can
+  // move it with the subtotal unchanged, and then settlements must give way as for any amount change.
+  if (kind === "coding") {
+    const newControl = plan.lines.filter((l) => l.subledgerRecordId).reduce((t, l) => t + l.amount, 0n);
+    let oldControl = 0n;
+    for (const id of record.journalIds) {
+      for (const l of (await store.loadJournal(id))?.lines ?? []) if (l.subledgerRecordId) oldControl += l.txAmount;
+    }
+    if (newControl !== oldControl) kind = "amount";
+  }
   if (record.kind === "cash" || record.kind === "transfer") return cashCorrection(store, record, next, kind, plan, req.principalId);
   const [oldBalance] = await store.openItemsFor(record.id).then((items) => items.filter((i) => i.open !== 0n || i.original !== 0n).slice(-1));
   if (!oldBalance) return refused({ code: "DOCUMENT_UNKNOWN", message: "This document has no open item to correct" });
@@ -230,14 +240,20 @@ async function cashCorrection(
   };
 }
 
-/** Which of the four kinds of change this is; the strongest wins. */
+/**
+ * Which of the four kinds of change this is; the strongest wins. Anything the
+ * posting is built from (lines, tax codes, tax mode, bank accounts, amounts)
+ * is at least coding; a change of total is settled by the caller.
+ */
 function classify(old: DocumentVersion, next: DocumentVersion): CorrectionKind {
   const a = old.header, b = next.header;
   if (a.partyId !== b.partyId || a.currency !== b.currency) return "party";
   if (a.documentDate !== b.documentDate) return "date";
   if (old.subtotal !== next.subtotal) return "amount";
-  const coding = (v: DocumentVersion) => JSON.stringify(v.lines.map((l) => [l.accountId, l.itemId, l.amount, l.taxCode, l.dimensions]),
-    (_, x) => (typeof x === "bigint" ? String(x) : x));
+  const coding = (v: DocumentVersion) => JSON.stringify([
+    v.header.taxMode, v.header.bankAccountId, v.header.toBankAccountId, v.header.amount, v.header.toAmount,
+    v.lines.map((l) => [l.accountId, l.itemId, l.amount, l.taxCode, l.dimensions]),
+  ], (_, x) => (typeof x === "bigint" ? String(x) : x));
   return coding(old) === coding(next) ? "words" : "coding";
 }
 
