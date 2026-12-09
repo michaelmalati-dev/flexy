@@ -201,3 +201,19 @@ export const projects = {
   addItem: (id: string, workItemId: string) => request<{ project: Project }>("POST", `/api/projects/${id}/items`, { workItemId }).then((r) => r.project),
   removeItem: (id: string, workItemId: string) => request<{ project: Project }>("POST", `/api/projects/${id}/remove-item`, { workItemId }).then((r) => r.project),
 };
+
+export interface ScheduleTask {
+  id: string; number: number; title: string; status: string; assigneeName: string | null; hours: number | null; dependsOn: string[];
+  done: boolean; estimated: boolean; days: number; startsOn: string; finishesOn: string; slackDays: number; critical: boolean;
+}
+export interface ProjectSchedule {
+  projectId: string; projectName: string; today: string; startsOn: string | null; targetOn: string | null; tasks: ScheduleTask[];
+  releaseOn: string | null; baselineReleaseOn: string | null; shiftDays: number; because: string;
+}
+export const schedule = {
+  get: (id: string, slip?: { itemId: string; days: number }) =>
+    request<ProjectSchedule>("GET", `/api/schedule/projects/${id}${qs(slip ? { slip: slip.itemId, days: String(slip.days) } : {})}`),
+  setEstimate: (itemId: string, hours: number | null) => request<{ ok: true }>("POST", `/api/schedule/items/${itemId}/estimate`, { hours }),
+  addLink: (itemId: string, dependsOnId: string) => request<{ ok: true }>("POST", "/api/schedule/links", { itemId, dependsOnId }),
+  removeLink: (itemId: string, dependsOnId: string) => request<{ ok: true }>("POST", "/api/schedule/links/remove", { itemId, dependsOnId }),
+};

@@ -278,6 +278,7 @@ export class DeskProjects {
     const pid = id(projectId, "project"), wid = id(workItemId, "work item");
     return this.tx(async (c) => {
       if (!(await c.query("select 1 from desk_project where id = $1", [pid])).rows[0]) fail("NOT_FOUND", "No such project.");
+      await c.query("delete from desk_work_dependency where item_id = $1 or depends_on_id = $1", [wid]);
       await c.query("update desk_work_item set project_id = null, updated_at = $3, version = version + 1 where id = $1 and project_id = $2", [wid, pid, this.now()]);
       return this.project((await c.query(`${PROJECT_SQL} where p.id = $1 ${GROUP}`, [pid])).rows[0]!);
     });

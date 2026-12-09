@@ -11,7 +11,7 @@ import { randomUUID } from "node:crypto";
 import pg from "pg";
 import { CommandEngine } from "@flexy/ledger";
 import { createOrganization, type SqlPool } from "@flexy/db";
-import { DeskAuth, ensureDeskApp, DeskTickets, DeskProjects, DeskTime, DeskWork, type DeskRole, type DeskUser, type Priority } from "@flexy/desk";
+import { DeskAuth, ensureDeskApp, DeskTickets, DeskProjects, DeskSchedule, DeskTime, DeskWork, type DeskRole, type DeskUser, type Priority } from "@flexy/desk";
 
 const EXAMPLE_PASSWORD = "example-password-123";
 
@@ -129,6 +129,10 @@ await projects.create(priya, { id: pDocs, name: "Documents and payments", ownerI
 await projects.create(priya, { id: pBank, name: "Banking", ownerId: priya.id, status: "planned", startsOn: day(20), targetOn: day(100), budgetHours: 120 });
 await projects.create(priya, { id: randomUUID(), name: "Partner pilot setup", ownerId: mike.id, partyId: ids[0], status: "done", startsOn: day(-90), targetOn: day(-30), budgetHours: 30 });
 for (const w of [w1, w2, w3, w4]) await projects.addItem(priya, pDocs, w.id);
+const schedule = new DeskSchedule(pool, created.orgId);
+for (const [w, h] of [[w1, 24], [w2, 40], [w3, 16], [w4, 8]] as const) await schedule.setEstimate(priya, w.id, h);
+await schedule.addLink(priya, w2.id, w1.id);
+await schedule.addLink(priya, w4.id, w2.id);
 
 // Example time: last week is submitted and approved, this week is still open.
 const time = new DeskTime(pool, created.orgId);

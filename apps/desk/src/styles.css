@@ -128,3 +128,18 @@ label.check { display: inline-flex; flex-direction: row; align-items: center; ga
 .health { font-size: .72rem; font-weight: 600; padding: .1rem .5rem; border-radius: 999px; background: #e5e7eb; white-space: nowrap; }
 .health.on_track { background: #dcfce7; color: #166534; } .health.at_risk { background: #fef3c7; color: #92400e; }
 .health.late { background: #fee2e2; color: #991b1b; } .health.done { background: #e0e7ff; color: #3730a3; }
+
+/* Schedule */
+.gantt { display: grid; gap: .3rem; min-width: 640px; }
+.gantt-axis { position: relative; height: 1.4rem; margin-left: 15rem; font-size: .72rem; color: var(--muted); }
+.gantt-axis span { position: absolute; top: 0; transform: translateX(-2px); }
+.gantt-axis .today { background: #0f172a; color: #fff; border-radius: 4px; padding: 0 .35rem; font-weight: 600; }
+.gantt-row { display: flex; align-items: center; gap: .5rem; border-top: 1px solid var(--line); }
+.gantt-label { flex: 0 0 14.5rem; font-size: .82rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.gantt-track { position: relative; flex: 1; height: 1.9rem; }
+.todayline { position: absolute; top: 0; bottom: 0; width: 2px; background: #0f172a; }
+.bar { position: absolute; top: .3rem; height: 1.3rem; border-radius: 6px; background: var(--indigo); color: #fff; font-size: .72rem; line-height: 1.3rem; padding: 0 .4rem; white-space: nowrap; overflow: hidden; box-sizing: border-box; }
+.bar.critical { background: #d97706; color: #0f172a; }
+.why { margin: .75rem 0; display: grid; gap: .5rem; }
+.why.whatif { background: #fffbeb; border-color: #fde68a; }
+.chip button.link { padding: 0; }
