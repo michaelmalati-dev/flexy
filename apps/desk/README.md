@@ -33,6 +33,26 @@ pnpm --filter @flexy/desk-app dev
 
 Try `mike@taper.example` (owner) and `jo@acme.example` (client admin at Acme Corp).
 
+## Host it on Netlify
+
+The site publishes the app and serves the API as one Netlify Function (`netlify/functions/desk-api.ts`, path `/api/*`), so the page and the API share one origin and the same-site rule holds. `netlify.toml` has the build, the single-page fallback and security headers. Until the two variables below are set, the function answers 503 and sign-in says Desk isn't set up.
+
+```sh
+# 1. Create the API login once, as the owner (docs/database-roles.md), then apply the migrations
+DATABASE_URL=<owner url> pnpm db:migrate
+
+# 2. First owner (no example data). Prints DESK_ORG_ID and a starting password, once.
+DATABASE_URL=<owner url> DESK_OWNER_EMAIL=you@taper.example DESK_OWNER_NAME="Your Name" \
+  pnpm --filter @flexy/desk-app exec tsx server/create-owner.ts
+#    Add DESK_ORG_ID=<id> to put the owner in an organization that already exists.
+
+# 3. In the Netlify site's environment variables:
+#    DESK_DATABASE_URL = the flexy_api login's URL (never the owner's, and not NETLIFY_DATABASE_URL)
+#    DESK_ORG_ID       = the id printed in step 2
+```
+
+Migrations are still applied by hand (step 1), not on deploy. Add team and client logins from Access and Client access.
+
 ## Rules
 
 - The organization comes from `DESK_ORG_ID` in the server's configuration, never from a request.
