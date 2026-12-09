@@ -11,7 +11,7 @@ import { randomUUID } from "node:crypto";
 import pg from "pg";
 import { CommandEngine } from "@flexy/ledger";
 import { createOrganization, type SqlPool } from "@flexy/db";
-import { DeskAuth, type DeskRole } from "@flexy/desk";
+import { DeskAuth, DeskTickets, type DeskRole, type DeskUser, type Priority } from "@flexy/desk";
 
 const EXAMPLE_PASSWORD = "example-password-123";
 
@@ -66,11 +66,38 @@ for (const name of COMPANIES) {
 }
 
 const auth = new DeskAuth(pool, created.orgId);
-for (const [email, name, role] of TEAM) await auth.createUser({ email, name, role, password: EXAMPLE_PASSWORD }, null);
+const users: Record<string, DeskUser> = {};
+for (const [email, name, role] of TEAM) users[email] = await auth.createUser({ email, name, role, password: EXAMPLE_PASSWORD }, null);
 for (const [email, name, role, company] of CLIENTS) {
-  await auth.createUser({ email, name, role, partyId: ids[company]!, password: EXAMPLE_PASSWORD }, null);
+  users[email] = await auth.createUser({ email, name, role, partyId: ids[company]!, password: EXAMPLE_PASSWORD }, null);
 }
 
-console.log(`Seeded ${COMPANIES.length} companies, ${TEAM.length} team logins, ${CLIENTS.length} client logins.`);
+// Example tickets with a short chat, set in the recent past so some are overdue.
+let at = new Date(Date.now() - 30 * 3_600_000);
+const tickets = new DeskTickets(pool, created.orgId, () => at);
+const later = (minutes: number) => { at = new Date(at.getTime() + minutes * 60_000); };
+const u = (email: string) => users[email]!;
+const ticket = async (by: string, subject: string, priority: Priority, body: string) =>
+  (await tickets.create(u(by), { id: randomUUID(), subject, priority, body })).id;
+const say = (by: string, id: string, body: string, visibility: "client" | "internal" = "client") =>
+  tickets.addMessage(u(by), id, { id: randomUUID(), body, visibility });
+
+const t1 = await ticket("jo@acme.example", "Invoices PDF comes out blank", "high", "Since this morning every invoice PDF we download is a blank page. We need to send invoices today.");
+later(40); await say("sam@taper.example", t1, "Thanks Jo, looking into it now. Which browser are you using?");
+later(5); await say("sam@taper.example", t1, "Reproduced. The PDF renderer times out on invoices with more than 40 lines; Acme's are long.", "internal");
+await tickets.update(u("sam@taper.example"), t1, { assigneeId: u("sam@taper.example").id, status: "waiting_on_client" });
+later(20); await say("jo@acme.example", t1, "Chrome, latest version.");
+later(60);
+const t2 = await ticket("ann@acme.example", "Add a second approver for bills", "medium", "Can we require two approvals on bills over $5,000?");
+later(90);
+const t3 = await ticket("bob@globex.example", "Can't sign in after password change", "highest", "I changed my password and now it says it's wrong.");
+later(240);
+await ticket("dan@initech.example", "Question about the December statement", "low", "Our December statement shows a credit we don't recognize.");
+later(30); await say("mike@taper.example", t3, "Bob, I've reset your password and sent it to your admin, Cat.");
+await say("mike@taper.example", t3, "Bob's lockout came from three old browser tabs retrying the old password.", "internal");
+await tickets.update(u("mike@taper.example"), t3, { status: "resolved", assigneeId: u("mike@taper.example").id });
+await tickets.update(u("priya@taper.example"), t2, { assigneeId: u("priya@taper.example").id });
+
+console.log(`Seeded ${COMPANIES.length} companies, ${TEAM.length} team logins, ${CLIENTS.length} client logins and 4 tickets.`);
 console.log(`DESK_ORG_ID=${created.orgId}`);
 await pool.end();

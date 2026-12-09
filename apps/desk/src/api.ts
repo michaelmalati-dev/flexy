@@ -57,3 +57,33 @@ export const customers = {
   list: () => request<{ customers: Customer[] }>("GET", "/api/customers").then((r) => r.customers),
   get: (id: string) => request<{ customer: CustomerDetail }>("GET", `/api/customers/${id}`).then((r) => r.customer),
 };
+
+export type Priority = "highest" | "high" | "medium" | "low";
+export type TicketStatus = "new" | "open" | "waiting_on_client" | "resolved" | "closed";
+export interface Ticket {
+  id: string; number: number; subject: string; priority: Priority; status: TicketStatus;
+  companyName: string; openedBy: string; createdAt: string; updatedAt: string; resolvedAt: string | null;
+  // The team's view only.
+  partyId?: string; assigneeId?: string | null; assigneeName?: string | null;
+  replyDueAt?: string; fixDueAt?: string; firstResponseAt?: string | null; replyOverdue?: boolean; fixOverdue?: boolean;
+}
+export interface TicketMessage { id: string; authorName: string; fromTeam: boolean; mine: boolean; body: string; createdAt: string; visibility?: "client" | "internal" }
+export interface TicketEvent { kind: "status" | "priority" | "assignee"; actorName: string; from: string | null; to: string | null; createdAt: string }
+export interface TicketDetail { kind: "client" | "staff"; ticket: Ticket; messages: TicketMessage[]; events?: TicketEvent[]; team?: { id: string; name: string }[] }
+export interface TargetRow { priority: Priority; replyHours: number; fixHours: number; open: number; awaitingReply: number; replyOverdue: number; fixOverdue: number }
+
+const qs = (q: Record<string, string | undefined>) => {
+  const p = new URLSearchParams();
+  for (const [k, v] of Object.entries(q)) if (v) p.set(k, v);
+  const s = p.toString();
+  return s ? `?${s}` : "";
+};
+
+export const ticketsApi = {
+  list: (q: { view?: string | undefined; company?: string | undefined; mine?: string | undefined }) => request<{ tickets: Ticket[] }>("GET", `/api/tickets${qs(q)}`).then((r) => r.tickets),
+  get: (id: string) => request<TicketDetail>("GET", `/api/tickets/${id}`),
+  create: (t: { id: string; subject: string; body: string; priority: Priority; partyId?: string }) => request<{ ticket: Ticket }>("POST", "/api/tickets", t).then((r) => r.ticket),
+  send: (ticketId: string, m: { id: string; body: string; visibility: "client" | "internal" }) => request<{ message: TicketMessage }>("POST", `/api/tickets/${ticketId}/messages`, m).then((r) => r.message),
+  update: (ticketId: string, patch: { status?: TicketStatus; priority?: Priority; assigneeId?: string | null }) => request<{ ticket: Ticket }>("POST", `/api/tickets/${ticketId}`, patch).then((r) => r.ticket),
+  targets: () => request<{ targets: TargetRow[] }>("GET", "/api/tickets/targets").then((r) => r.targets),
+};

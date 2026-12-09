@@ -7,3 +7,5 @@ export { createApi } from "./api";
 export type { ApiOptions, ApiRequest, ApiResponse } from "./api";
 export { DeskCustomers } from "./customers";
 export type { CustomerDetail, CustomerSummary } from "./customers";
+export { DeskTickets, PRIORITIES, STATUSES, TARGETS } from "./tickets";
+export type { ClientTicket, Priority, StaffTicket, TargetRow, TicketDetail, TicketEvent, TicketFilter, TicketMessage, TicketStatus, Visibility } from "./tickets";
