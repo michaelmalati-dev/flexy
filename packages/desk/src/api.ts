@@ -10,6 +10,7 @@ import { DeskAuth, DeskAuthError } from "./auth";
 import type { DeskCustomers } from "./customers";
 import type { DeskTickets } from "./tickets";
 import type { DeskTime } from "./time";
+import type { DeskProjects } from "./projects";
 import type { DeskWork } from "./work";
 import { actionsOf, can, grantableRoles, roleMatrix, type DeskRole } from "./permissions";
 
@@ -55,10 +56,11 @@ export interface ApiServices {
   tickets?: DeskTickets;
   work?: DeskWork;
   time?: DeskTime;
+  projects?: DeskProjects;
 }
 
 export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServices = {}) {
-  const { customers, tickets, work, time } = services;
+  const { customers, tickets, work, time, projects } = services;
   const setCookie = (token: string, maxAgeSeconds: number) =>
     `${COOKIE}=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAgeSeconds}${options.secureCookies ? "; Secure" : ""}`;
 
@@ -156,6 +158,22 @@ export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServ
             ? json(200, { sprint: await work.startSprint(user, sp[1]!) })
             : json(200, await work.completeSprint(user, sp[1]!, { moveTo: body.moveTo }));
         }
+      }
+      if (projects && req.path.startsWith("/api/projects")) {
+        const q = req.query ?? {};
+        if (method === "GET" && req.path === "/api/projects") return json(200, { projects: await projects.list(user, q.status ? { status: q.status } : {}) });
+        if (method === "POST" && req.path === "/api/projects") {
+          return json(201, { project: await projects.create(user, { id: body.id, name: body.name, description: body.description, ownerId: body.ownerId, partyId: body.partyId, startsOn: body.startsOn, targetOn: body.targetOn, budgetHours: body.budgetHours, status: body.status }) });
+        }
+        const pm = /^\/api\/projects\/([^/]+)(?:\/(items|remove-item))?$/.exec(req.path);
+        if (pm && method === "GET" && !pm[2]) return json(200, await projects.get(pm[1]!, user));
+        if (pm && method === "POST" && !pm[2]) {
+          const patch: Record<string, unknown> = {};
+          for (const k of ["name", "description", "status", "ownerId", "partyId", "startsOn", "targetOn", "budgetHours", "expectedVersion"]) if (k in body) patch[k] = body[k];
+          return json(200, { project: await projects.update(user, pm[1]!, patch) });
+        }
+        if (pm && method === "POST" && pm[2] === "items") return json(200, { project: await projects.addItem(user, pm[1]!, body.workItemId) });
+        if (pm && method === "POST" && pm[2] === "remove-item") return json(200, { project: await projects.removeItem(user, pm[1]!, body.workItemId) });
       }
       if (time && req.path.startsWith("/api/time/")) {
         const q = req.query ?? {};

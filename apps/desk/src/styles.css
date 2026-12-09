@@ -121,3 +121,10 @@ ul.plain { list-style: none; padding: 0; margin: 0 0 .75rem; display: grid; gap:
 .weektable td:last-child, .weektable th:last-child { width: 12rem; text-align: right; }
 .roles { display: flex; flex-wrap: wrap; gap: .25rem .75rem; border: 0; padding: 0; margin: 0; }
 label.check { display: inline-flex; flex-direction: row; align-items: center; gap: .3rem; font-weight: 400; }
+
+/* Projects */
+.pbar { display: inline-block; width: 6rem; height: .5rem; background: #e5e7eb; border-radius: 999px; vertical-align: middle; overflow: hidden; margin-right: .4rem; }
+.pbar > span { display: block; height: 100%; background: var(--indigo); }
+.health { font-size: .72rem; font-weight: 600; padding: .1rem .5rem; border-radius: 999px; background: #e5e7eb; white-space: nowrap; }
+.health.on_track { background: #dcfce7; color: #166534; } .health.at_risk { background: #fef3c7; color: #92400e; }
+.health.late { background: #fee2e2; color: #991b1b; } .health.done { background: #e0e7ff; color: #3730a3; }

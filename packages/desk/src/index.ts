@@ -15,3 +15,5 @@ export { DeskTime, weekStartOf } from "./time";
 export type { PendingSheet, ReportRow, SheetStatus, TimeEntry, TimeReport, TimerState, Week } from "./time";
 export { DESK_APP_NAME, ensureDeskApp, ensurePerson } from "./ledger-link";
 export type { LedgerLink } from "./ledger-link";
+export { DeskProjects, PROJECT_STATUSES, healthOf } from "./projects";
+export type { NewProject, Project, ProjectDetail, ProjectHealth, ProjectItem, ProjectPatch, ProjectStatus } from "./projects";
