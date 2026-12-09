@@ -6,7 +6,7 @@
 // reverses what the first one posted.
 
 import {
-  DEPOSIT_SUBLEDGERS, abs, convert, engineAccountProblem, hashOf, normalizeDecimal, parseDecimal, pow10, roundDiv,
+  DEPOSIT_SUBLEDGERS, abs, convert, engineAccountProblem, hashOf, normalizeDecimal, parseDecimal, pow10, roundDiv, textErrors,
   type DraftJournal, type DraftLine, type Id, type IsoDate, type LedgerError, type LedgerSetup, type OpenItem,
   type PostingEngine, type PostingRequest, type PostingResult, type SettlementDraft, type SettlementType, type TaxEntryDraft,
 } from "@flexy/ledger";
@@ -233,6 +233,9 @@ export class PaymentService {
     // Money requests take the principal's key scope.
     const prior = await this.engine.replayOf(req.principalId, req.key, intent);
     if (prior) return this.answer(prior, [], []);
+    // Every string the request carries, before anything is read or posted with it (#99).
+    const text = textErrors(req);
+    if (text.length) return { status: "refused", errors: text };
     const r = await run();
     if (r.status !== "refused") return r;
     // A twin may have committed between that look and the reads its checks made. Asking

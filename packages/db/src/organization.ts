@@ -4,7 +4,7 @@
 // and the default book, goes through audited commands (CTL-6).
 
 import { randomUUID } from "node:crypto";
-import { CommandEngine, uuidv7, type Id } from "@flexy/ledger";
+import { CommandEngine, textErrors, uuidv7, type Id } from "@flexy/ledger";
 import { beginAppTransaction } from "./app-role";
 import { PgLedgerStore, type SqlPool } from "./pg-store";
 
@@ -23,6 +23,9 @@ export interface CreatedOrganization {
 }
 
 export async function createOrganization(pool: SqlPool, input: NewOrganization): Promise<CreatedOrganization> {
+  // Its text is checked before anything is written, as a command's is (#99).
+  const bad = [...textErrors(input.name, "name"), ...textErrors(input.reportingCurrency, "reportingCurrency"), ...textErrors(input.owner.name, "owner.name")][0];
+  if (bad) throw new Error(`${bad.code}: ${bad.field}: ${bad.message}`);
   const orgId = uuidv7();
   const ownerId = uuidv7();
   const client = await pool.connect();
