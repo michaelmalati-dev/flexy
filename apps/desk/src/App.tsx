@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { ApiError, api, type Me } from "./api";
+import { AccessScreen, AccountDialog, type AccessMode } from "./AccessScreen";
 import { menuFor } from "./nav";
 
 function Logo() {
@@ -49,10 +50,13 @@ function SignIn({ onSignedIn }: { onSignedIn: (me: Me) => void }) {
   );
 }
 
+const accessMode: Record<string, AccessMode> = { "client-access": "client", access: "staff", "my-people": "own" };
+
 function Shell({ me, onSignedOut }: { me: Me; onSignedOut: () => void }) {
   const groups = menuFor(me.user.kind, me.can);
   const first = groups[0]?.items[0];
   const [page, setPage] = useState(first?.id ?? "");
+  const [account, setAccount] = useState(false);
   const current = groups.flatMap((g) => g.items).find((i) => i.id === page);
 
   async function signOut() {
@@ -76,13 +80,19 @@ function Shell({ me, onSignedOut }: { me: Me; onSignedOut: () => void }) {
         <header className="topbar">
           <span>{me.user.kind === "client" ? "Support portal" : "Taper Desk"}</span>
           <span className="who">{me.user.name} · {me.user.role.replace("_", " ")}
+            <button className="link" onClick={() => setAccount(true)}>Password</button>
             <button className="link" onClick={signOut}>Sign out</button>
           </span>
         </header>
         <section className="content">
-          <h1>{current?.label ?? "Welcome"}</h1>
-          <p className="muted">This screen is not built yet. It arrives in a later slice of the plan.</p>
+          {accessMode[page] ? <AccessScreen key={page} me={me} mode={accessMode[page]!} /> : (
+            <>
+              <h1>{current?.label ?? "Welcome"}</h1>
+              <p className="muted">This screen is not built yet. It arrives in a later slice of the plan.</p>
+            </>
+          )}
         </section>
+        {account && <AccountDialog onClose={() => setAccount(false)} />}
       </div>
     </div>
   );

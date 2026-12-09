@@ -24,3 +24,25 @@ export const api = {
   signIn: (email: string, password: string) => request<Me>("POST", "/api/sign-in", { email, password }),
   signOut: () => request<{ ok: true }>("POST", "/api/sign-out", {}),
 };
+
+export interface AccessUser extends DeskUser {
+  status: "invited" | "active" | "disabled";
+  companyName: string | null; lockedUntil: string | null; lastSignIn: string | null;
+}
+export interface RoleInfo { role: string; kind: "staff" | "client"; actions: string[] }
+export interface Policy {
+  minPasswordLength: number; maxFailedAttempts: number; lockoutMinutes: number; sessionHours: number; clientSessionHours: number;
+}
+export interface NewLogin { name: string; email: string; role: string; password: string; partyId?: string }
+
+export const access = {
+  users: () => request<{ users: AccessUser[] }>("GET", "/api/access/users").then((r) => r.users),
+  companies: () => request<{ companies: { id: string; name: string }[] }>("GET", "/api/access/companies").then((r) => r.companies),
+  roles: () => request<{ roles: RoleInfo[]; policy: Policy | null }>("GET", "/api/access/roles"),
+  create: (login: NewLogin) => request<{ user: AccessUser }>("POST", "/api/access/users", login),
+  setRole: (id: string, role: string) => request<{ ok: true }>("POST", `/api/access/users/${id}/role`, { role }),
+  setStatus: (id: string, status: "active" | "disabled") => request<{ ok: true }>("POST", `/api/access/users/${id}/status`, { status }),
+  resetPassword: (id: string, password: string) => request<{ ok: true }>("POST", `/api/access/users/${id}/password`, { password }),
+  savePolicy: (policy: Partial<Policy>) => request<{ policy: Policy }>("POST", "/api/access/policy", policy).then((r) => r.policy),
+  changeMyPassword: (oldPassword: string, newPassword: string) => request<{ ok: true }>("POST", "/api/me/password", { oldPassword, newPassword }),
+};

@@ -47,6 +47,7 @@ export const STAFF_NAV: NavGroup[] = [
 
 export const CLIENT_NAV: NavGroup[] = [
   { label: "Support", items: [{ id: "my-tickets", label: "My tickets", needs: "portal:view_own" }] },
+  { label: "Company", items: [{ id: "my-people", label: "People", needs: "portal:manage_users" }] },
 ];
 
 export function menuFor(kind: "staff" | "client", can: string[]): NavGroup[] {

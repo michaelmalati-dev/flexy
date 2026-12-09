@@ -21,8 +21,12 @@ describe("Taper Desk menu", () => {
   });
 
   it("shows a client only their own tickets, and none of the team's screens", () => {
-    for (const role of ["client_admin", "client_user", "client_viewer"] as const) {
+    for (const role of ["client_user", "client_viewer"] as const) {
       expect(labels("client", role)).toEqual(["my-tickets"]);
     }
+  });
+
+  it("gives a client admin the People screen for their own company, and no team screens", () => {
+    expect(labels("client", "client_admin")).toEqual(["my-tickets", "my-people"]);
   });
 });
