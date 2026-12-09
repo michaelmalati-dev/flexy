@@ -11,7 +11,7 @@ import { randomUUID } from "node:crypto";
 import pg from "pg";
 import { CommandEngine } from "@flexy/ledger";
 import { createOrganization, type SqlPool } from "@flexy/db";
-import { DeskAuth, DeskTickets, type DeskRole, type DeskUser, type Priority } from "@flexy/desk";
+import { DeskAuth, DeskTickets, DeskWork, type DeskRole, type DeskUser, type Priority } from "@flexy/desk";
 
 const EXAMPLE_PASSWORD = "example-password-123";
 
@@ -98,6 +98,29 @@ await say("mike@taper.example", t3, "Bob's lockout came from three old browser t
 await tickets.update(u("mike@taper.example"), t3, { status: "resolved", assigneeId: u("mike@taper.example").id });
 await tickets.update(u("priya@taper.example"), t2, { assigneeId: u("priya@taper.example").id });
 
-console.log(`Seeded ${COMPANIES.length} companies, ${TEAM.length} team logins, ${CLIENTS.length} client logins and 4 tickets.`);
+// Example work: a running sprint, a planned one and a backlog.
+const work = new DeskWork(pool, created.orgId);
+const sam = u("sam@taper.example"), priya = u("priya@taper.example"), mike = u("mike@taper.example");
+const day = (n: number) => new Date(Date.now() + n * 86_400_000).toISOString().slice(0, 10);
+const s1 = randomUUID(), s2 = randomUUID();
+await work.createSprint(sam, { id: s1, name: "Sprint 12", goal: "Tickets and the client chat", startsOn: day(-6), endsOn: day(7) });
+await work.createSprint(sam, { id: s2, name: "Sprint 13", goal: "Time tracking", startsOn: day(8), endsOn: day(21) });
+await work.startSprint(sam, s1);
+const item = async (title: string, extra: Record<string, unknown> = {}) => work.create(sam, { id: randomUUID(), title, ...extra });
+const w1 = await item("Fix blank invoice PDFs for long invoices", { kind: "bug", priority: "high", points: 3, sprintId: s1, assigneeId: sam.id, ticketNumber: 1 });
+const w2 = await item("Client chat: unread badge", { kind: "story", points: 5, sprintId: s1, assigneeId: priya.id });
+const w3 = await item("Targets screen: overdue colours", { points: 2, sprintId: s1, assigneeId: mike.id });
+const w4 = await item("Sign-in lockout message wording", { priority: "low", points: 1, sprintId: s1 });
+await item("Timesheet entry screen", { kind: "story", points: 8, sprintId: s2 });
+await item("Time report by customer", { points: 5, sprintId: s2 });
+await item("Email a copy of each ticket reply", { kind: "story", priority: "high", points: 8 });
+await item("Business-hours response targets", { points: 5 });
+await item("Export tickets to CSV", { priority: "low" });
+await work.update(sam, w1.id, { status: "in_progress" });
+await work.update(priya, w2.id, { status: "review" });
+await work.update(mike, w3.id, { status: "done" });
+void w4;
+
+console.log(`Seeded ${COMPANIES.length} companies, ${TEAM.length} team logins, ${CLIENTS.length} client logins, 4 tickets and 9 work items.`);
 console.log(`DESK_ORG_ID=${created.orgId}`);
 await pool.end();

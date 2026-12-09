@@ -9,6 +9,7 @@ Built so far:
 - **Access** (team): the same for team logins. **People** (client admin): the own company's logins only.
 - **Customers** (team, read-only): a searchable list of the companies, and a page for each with contacts, billing and shipping addresses and that company's portal logins (shown to those who may manage access). Creating or editing a customer will go through the ledger's party commands, not this screen.
 - **Tickets** (team) and **My tickets** (client): the list (open, resolved, all; search; assigned to me), a new ticket, and the ticket page with the chat. The team writes either a reply to the customer or an internal note (shown in yellow) that clients never see; the side panel changes status, priority and assignee, shows the reply and fix targets, and keeps the change history. A client sees only their own company's tickets, writes to the team, and a reply reopens a ticket that was waiting on them or resolved. The page refreshes every 15 seconds.
+- **Board** and **Backlog** (team; viewers read only): work items (task, bug or story, with priority, points, assignee and an optional link to the help ticket they came from) grouped into sprints. The Board shows the active sprint in four columns (To do, In progress, Review, Done); drag a card, or use the select on it. The Backlog lists the sprints and the unscheduled queue, creates items and sprints, starts a sprint (one at a time) and completes it (unfinished items go to the next planned sprint, or back to the backlog). A ticket page has a "Create work item" button. Clients get nothing here, in the code or in the database (migration 0046).
 - **Targets** (team): response targets by priority (Highest 1 hour to reply and 8 to fix, High 4 and 24, Medium 8 and 72, Low 24 and 168) and the open tickets against them.
 - A "Password" link in the top bar changes your own password and ends your other sessions.
 
@@ -20,7 +21,7 @@ Nobody can change their own role or disable themselves here, nobody can change a
 # 1. A database with the migrations applied, and an API login that owns nothing (docs/database-roles.md)
 DATABASE_URL=<owner url> pnpm db:migrate
 
-# 2. Example data: 12 customer companies (each with a contact and a billing address), 4 team logins, 8 client logins, 4 example tickets
+# 2. Example data: 12 customer companies (each with a contact and a billing address), 4 team logins, 8 client logins, 4 example tickets, 2 sprints and 9 work items
 #    (every password is "example-password-123"; development databases only)
 DATABASE_URL=<owner url> pnpm --filter @flexy/desk-app exec tsx server/seed.ts   # prints DESK_ORG_ID
 

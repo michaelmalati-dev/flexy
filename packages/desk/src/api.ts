@@ -9,6 +9,7 @@
 import { DeskAuth, DeskAuthError } from "./auth";
 import type { DeskCustomers } from "./customers";
 import type { DeskTickets } from "./tickets";
+import type { DeskWork } from "./work";
 import { actionsOf, can, grantableRoles, roleMatrix, type DeskRole } from "./permissions";
 
 export interface ApiRequest {
@@ -51,10 +52,11 @@ export interface ApiOptions {
 export interface ApiServices {
   customers?: DeskCustomers;
   tickets?: DeskTickets;
+  work?: DeskWork;
 }
 
 export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServices = {}) {
-  const { customers, tickets } = services;
+  const { customers, tickets, work } = services;
   const setCookie = (token: string, maxAgeSeconds: number) =>
     `${COOKIE}=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAgeSeconds}${options.secureCookies ? "; Secure" : ""}`;
 
@@ -126,6 +128,33 @@ export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServ
           return json(200, { ticket: await tickets.update(user, tm[1]!, patch) });
         }
       }
+      if (work && req.path.startsWith("/api/work/")) {
+        const q = req.query ?? {};
+        if (method === "GET" && req.path === "/api/work/board") return json(200, await work.board(user, { mine: q.mine === "1" }));
+        if (method === "GET" && req.path === "/api/work/items") {
+          return json(200, { items: await work.list(user, { ...(q.sprint ? { sprint: q.sprint } : {}), mine: q.mine === "1" }) });
+        }
+        if (method === "POST" && req.path === "/api/work/items") {
+          return json(201, { item: await work.create(user, { id: body.id, title: body.title, kind: body.kind, description: body.description, priority: body.priority, points: body.points, assigneeId: body.assigneeId, sprintId: body.sprintId, ticketNumber: body.ticketNumber }) });
+        }
+        const wi = /^\/api\/work\/items\/([^/]+)$/.exec(req.path);
+        if (wi && method === "GET") return json(200, await work.get(wi[1]!, user));
+        if (wi && method === "POST") {
+          const patch: Record<string, unknown> = {};
+          for (const k of ["title", "kind", "description", "status", "priority", "points", "assigneeId", "sprintId"]) if (k in body) patch[k] = body[k];
+          return json(200, { item: await work.update(user, wi[1]!, patch) });
+        }
+        if (method === "GET" && req.path === "/api/work/sprints") return json(200, { sprints: await work.sprints(user) });
+        if (method === "POST" && req.path === "/api/work/sprints") {
+          return json(201, { sprint: await work.createSprint(user, { id: body.id, name: body.name, goal: body.goal, startsOn: body.startsOn, endsOn: body.endsOn }) });
+        }
+        const sp = /^\/api\/work\/sprints\/([^/]+)\/(start|complete)$/.exec(req.path);
+        if (sp && method === "POST") {
+          return sp[2] === "start"
+            ? json(200, { sprint: await work.startSprint(user, sp[1]!) })
+            : json(200, await work.completeSprint(user, sp[1]!, { moveTo: body.moveTo }));
+        }
+      }
       if (customers && method === "GET" && req.path === "/api/customers") return json(200, { customers: await customers.list(user) });
       const cm = /^\/api\/customers\/([0-9a-f-]{36})$/.exec(req.path);
       if (customers && method === "GET" && cm) return json(200, { customer: await customers.get(cm[1]!, user) });
@@ -174,7 +203,7 @@ export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServ
         if (e.code === "ACCOUNT_LOCKED") {
           return json(429, { error: e.code, message: e.message }, e.retryAfterSeconds ? { "retry-after": String(e.retryAfterSeconds) } : {});
         }
-        const status = { ROLE_NOT_ALLOWED: 403, NOT_FOUND: 404, EMAIL_TAKEN: 409, SELF_CHANGE: 409, LAST_OWNER: 409, ID_TAKEN: 409, TICKET_CLOSED: 409 }[e.code as string] ?? 400;
+        const status = { ROLE_NOT_ALLOWED: 403, NOT_FOUND: 404, EMAIL_TAKEN: 409, SELF_CHANGE: 409, LAST_OWNER: 409, ID_TAKEN: 409, TICKET_CLOSED: 409, SPRINT_ACTIVE: 409, SPRINT_COMPLETED: 409 }[e.code as string] ?? 400;
         return json(status, { error: e.code, message: e.message });
       }
       return json(500, { error: "SERVER_ERROR", message: "Something went wrong. Try again." });

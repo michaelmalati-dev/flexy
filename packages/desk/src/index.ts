@@ -9,3 +9,5 @@ export { DeskCustomers } from "./customers";
 export type { CustomerDetail, CustomerSummary } from "./customers";
 export { DeskTickets, PRIORITIES, STATUSES, TARGETS } from "./tickets";
 export type { ClientTicket, Priority, StaffTicket, TargetRow, TicketDetail, TicketEvent, TicketFilter, TicketMessage, TicketStatus, Visibility } from "./tickets";
+export { DeskWork, WORK_KINDS, WORK_PRIORITIES, WORK_STATUSES } from "./work";
+export type { Sprint, WorkDetail, WorkEvent, WorkFilter, WorkItem, WorkKind, WorkPriority, WorkStatus } from "./work";

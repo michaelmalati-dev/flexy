@@ -9,7 +9,7 @@
 
 import { createServer } from "node:http";
 import pg from "pg";
-import { DeskAuth, DeskCustomers, DeskTickets, createApi } from "@flexy/desk";
+import { DeskAuth, DeskCustomers, DeskTickets, DeskWork, createApi } from "@flexy/desk";
 import type { SqlPool } from "@flexy/db";
 
 const url = process.env.DATABASE_URL;
@@ -24,7 +24,7 @@ const production = process.env.NODE_ENV === "production";
 // Development: the Vite dev server is another origin. Production is same-site only.
 const allowedOrigins = production ? [] : (process.env.DESK_ALLOWED_ORIGINS ?? "http://localhost:5173").split(",").map((o) => o.trim()).filter(Boolean);
 const api = createApi(new DeskAuth(pool, orgId), { secureCookies: production, allowedOrigins },
-  { customers: new DeskCustomers(pool, orgId), tickets: new DeskTickets(pool, orgId) });
+  { customers: new DeskCustomers(pool, orgId), tickets: new DeskTickets(pool, orgId), work: new DeskWork(pool, orgId) });
 
 createServer(async (req, res) => {
   try {
