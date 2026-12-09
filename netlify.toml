@@ -1,6 +1,10 @@
-# Netlify config for the demo (see docs/BUILD_PLAN.md, "Decisions already made").
-# apps/web and apps/api don't exist yet; they arrive with the first screens.
-# Until then a deploy publishes the placeholder page in apps/placeholder.
+# Netlify config (see docs/BUILD_PLAN.md, "Decisions already made").
+# The site publishes Taper Desk: the React app from apps/desk/dist, with its API
+# as one Netlify Function (apps/desk/netlify/functions/desk-api.ts) serving
+# /api/*. apps/placeholder is kept but no longer published.
+# The function needs two environment variables, set in the Netlify site:
+# DESK_DATABASE_URL (the flexy_api login) and DESK_ORG_ID. Until both are set it
+# answers 503 "isn't set up". See apps/desk/README.md, "Host it on Netlify".
 
 # The install is frozen to the committed pnpm-lock.yaml, as in CI.
 # No tests run here. A Netlify build has no database, so the Postgres suites
@@ -8,8 +12,29 @@
 # M5). GitHub CI is the gate: it runs every suite against Postgres and nothing
 # merges red.
 [build]
-  command = "corepack enable && pnpm install --frozen-lockfile && pnpm typecheck"
-  publish = "apps/placeholder"
+  command = "corepack enable && pnpm install --frozen-lockfile && pnpm typecheck && pnpm --filter @flexy/desk-app build"
+  publish = "apps/desk/dist"
+
+[functions]
+  directory = "apps/desk/netlify/functions"
+  node_bundler = "esbuild"
+
+# Pages are static; any other path opens the app (the client picks the screen).
+# /api/* is claimed by the function's own path, so it never reaches this rule.
+[[redirects]]
+  from = "/*"
+  to = "/index.html"
+  status = 200
+
+# The app holds sign-in cookies and client data: no framing, no sniffing, HTTPS only.
+[[headers]]
+  for = "/*"
+  [headers.values]
+    X-Frame-Options = "DENY"
+    X-Content-Type-Options = "nosniff"
+    Referrer-Policy = "same-origin"
+    Strict-Transport-Security = "max-age=31536000"
+    Content-Security-Policy = "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
 
 [build.environment]
   NODE_VERSION = "22"
