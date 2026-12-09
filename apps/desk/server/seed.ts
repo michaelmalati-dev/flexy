@@ -11,7 +11,7 @@ import { randomUUID } from "node:crypto";
 import pg from "pg";
 import { CommandEngine } from "@flexy/ledger";
 import { createOrganization, type SqlPool } from "@flexy/db";
-import { DeskAuth, DeskTickets, DeskWork, type DeskRole, type DeskUser, type Priority } from "@flexy/desk";
+import { DeskAuth, DeskTickets, DeskTime, DeskWork, type DeskRole, type DeskUser, type Priority } from "@flexy/desk";
 
 const EXAMPLE_PASSWORD = "example-password-123";
 
@@ -121,6 +121,20 @@ await work.update(priya, w2.id, { status: "review" });
 await work.update(mike, w3.id, { status: "done" });
 void w4;
 
-console.log(`Seeded ${COMPANIES.length} companies, ${TEAM.length} team logins, ${CLIENTS.length} client logins, 4 tickets and 9 work items.`);
+// Example time: last week is submitted and approved, this week is still open.
+const time = new DeskTime(pool, created.orgId);
+const lastMonday = day(-(((new Date().getDay() + 6) % 7) + 7));
+const lm = (n: number) => new Date(new Date(`${lastMonday}T12:00:00Z`).getTime() + n * 86_400_000).toISOString().slice(0, 10);
+const logTime = (by: DeskUser, workDate: string, minutes: number, extra: Record<string, unknown> = {}) => time.addEntry(by, { id: randomUUID(), workDate, minutes, ...extra });
+await logTime(sam, lm(0), 240, { partyId: ids[0], workItemId: w1.id, description: "Reproduce the blank PDFs" });
+await logTime(sam, lm(1), 300, { partyId: ids[0], workItemId: w1.id, description: "Fix and test" });
+await logTime(sam, lm(2), 120, { partyId: ids[1], description: "Support call" });
+await logTime(priya, lm(1), 360, { workItemId: w2.id, description: "Unread badge" });
+await time.submitWeek(sam, lm(0));
+await time.submitWeek(priya, lm(0));
+await time.decide(priya, sam.id, lm(0), "approve");
+await logTime(sam, day(0), 90, { partyId: ids[0], workItemId: w1.id, description: "Follow up with Jo" });
+
+console.log(`Seeded ${COMPANIES.length} companies, ${TEAM.length} team logins, ${CLIENTS.length} client logins, 4 tickets, 9 work items and two weeks of time.`);
 console.log(`DESK_ORG_ID=${created.orgId}`);
 await pool.end();

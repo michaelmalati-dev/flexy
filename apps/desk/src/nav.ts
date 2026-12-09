@@ -25,6 +25,8 @@ export const STAFF_NAV: NavGroup[] = [
     { id: "schedule", label: "Schedule", needs: "plan:view" },
     { id: "workload", label: "Workload", needs: "plan:view" },
     { id: "time", label: "Time", needs: "time:track" },
+    { id: "timesheets", label: "Timesheets", needs: "time:approve" },
+    { id: "time-report", label: "Time report", needs: "time:track" },
     { id: "updates", label: "Updates", needs: "plan:view" },
   ] },
   { label: "Product", items: [

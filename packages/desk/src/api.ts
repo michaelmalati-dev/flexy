@@ -9,6 +9,7 @@
 import { DeskAuth, DeskAuthError } from "./auth";
 import type { DeskCustomers } from "./customers";
 import type { DeskTickets } from "./tickets";
+import type { DeskTime } from "./time";
 import type { DeskWork } from "./work";
 import { actionsOf, can, grantableRoles, roleMatrix, type DeskRole } from "./permissions";
 
@@ -53,10 +54,11 @@ export interface ApiServices {
   customers?: DeskCustomers;
   tickets?: DeskTickets;
   work?: DeskWork;
+  time?: DeskTime;
 }
 
 export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServices = {}) {
-  const { customers, tickets, work } = services;
+  const { customers, tickets, work, time } = services;
   const setCookie = (token: string, maxAgeSeconds: number) =>
     `${COOKIE}=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAgeSeconds}${options.secureCookies ? "; Secure" : ""}`;
 
@@ -155,6 +157,29 @@ export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServ
             : json(200, await work.completeSprint(user, sp[1]!, { moveTo: body.moveTo }));
         }
       }
+      if (time && req.path.startsWith("/api/time/")) {
+        const q = req.query ?? {};
+        if (method === "GET" && req.path === "/api/time/choices") return json(200, await time.choices(user));
+        if (method === "GET" && req.path === "/api/time/week") return json(200, { week: await time.week(user, q.week, q.user) });
+        if (method === "POST" && req.path === "/api/time/entries") {
+          return json(201, { entry: await time.addEntry(user, { id: body.id, workDate: body.workDate, minutes: body.minutes, partyId: body.partyId, workItemId: body.workItemId, ticketId: body.ticketId, description: body.description }) });
+        }
+        const te = /^\/api\/time\/entries\/([^/]+)(\/delete)?$/.exec(req.path);
+        if (te && method === "POST" && te[2]) { await time.deleteEntry(user, te[1]!); return json(200, { ok: true }); }
+        if (te && method === "POST") {
+          const patch: Record<string, unknown> = {};
+          for (const k of ["workDate", "minutes", "partyId", "workItemId", "ticketId", "description"]) if (k in body) patch[k] = body[k];
+          return json(200, { entry: await time.updateEntry(user, te[1]!, patch) });
+        }
+        if (method === "POST" && req.path === "/api/time/submit") return json(200, { week: await time.submitWeek(user, body.week) });
+        if (method === "GET" && req.path === "/api/time/pending") return json(200, { sheets: await time.pending(user) });
+        if (method === "POST" && req.path === "/api/time/decide") return json(200, { week: await time.decide(user, body.userId, body.week, body.decision, body.note) });
+        if (method === "GET" && req.path === "/api/time/timer") return json(200, { timer: await time.timer(user) });
+        if (method === "POST" && req.path === "/api/time/timer/start") return json(201, { timer: await time.startTimer(user, { partyId: body.partyId, workItemId: body.workItemId, ticketId: body.ticketId, description: body.description }) });
+        if (method === "POST" && req.path === "/api/time/timer/stop") return json(201, { entry: await time.stopTimer(user, { id: body.id, workDate: body.workDate }) });
+        if (method === "POST" && req.path === "/api/time/timer/discard") { await time.discardTimer(user); return json(200, { ok: true }); }
+        if (method === "GET" && req.path === "/api/time/report") return json(200, { report: await time.report(user, { from: q.from, to: q.to, groupBy: q.groupBy }) });
+      }
       if (customers && method === "GET" && req.path === "/api/customers") return json(200, { customers: await customers.list(user) });
       const cm = /^\/api\/customers\/([0-9a-f-]{36})$/.exec(req.path);
       if (customers && method === "GET" && cm) return json(200, { customer: await customers.get(cm[1]!, user) });
@@ -203,7 +228,7 @@ export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServ
         if (e.code === "ACCOUNT_LOCKED") {
           return json(429, { error: e.code, message: e.message }, e.retryAfterSeconds ? { "retry-after": String(e.retryAfterSeconds) } : {});
         }
-        const status = { ROLE_NOT_ALLOWED: 403, NOT_FOUND: 404, EMAIL_TAKEN: 409, SELF_CHANGE: 409, LAST_OWNER: 409, ID_TAKEN: 409, TICKET_CLOSED: 409, SPRINT_ACTIVE: 409, SPRINT_COMPLETED: 409 }[e.code as string] ?? 400;
+        const status = { ROLE_NOT_ALLOWED: 403, NOT_FOUND: 404, EMAIL_TAKEN: 409, SELF_CHANGE: 409, LAST_OWNER: 409, ID_TAKEN: 409, TICKET_CLOSED: 409, SPRINT_ACTIVE: 409, SPRINT_COMPLETED: 409, TIMESHEET_LOCKED: 409, TIMER_RUNNING: 409, NO_TIMER: 409 }[e.code as string] ?? 400;
         return json(status, { error: e.code, message: e.message });
       }
       return json(500, { error: "SERVER_ERROR", message: "Something went wrong. Try again." });
