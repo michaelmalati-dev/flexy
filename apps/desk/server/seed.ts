@@ -11,7 +11,7 @@ import { randomUUID } from "node:crypto";
 import pg from "pg";
 import { CommandEngine } from "@flexy/ledger";
 import { createOrganization, type SqlPool } from "@flexy/db";
-import { DeskAuth, DeskTickets, DeskTime, DeskWork, type DeskRole, type DeskUser, type Priority } from "@flexy/desk";
+import { DeskAuth, ensureDeskApp, DeskTickets, DeskTime, DeskWork, type DeskRole, type DeskUser, type Priority } from "@flexy/desk";
 
 const EXAMPLE_PASSWORD = "example-password-123";
 
@@ -65,6 +65,7 @@ for (const name of COMPANIES) {
   } });
 }
 
+await ensureDeskApp({ store: created.store, commands });
 const auth = new DeskAuth(pool, created.orgId);
 const users: Record<string, DeskUser> = {};
 for (const [email, name, role] of TEAM) users[email] = await auth.createUser({ email, name, role, password: EXAMPLE_PASSWORD }, null);
