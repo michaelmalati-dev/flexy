@@ -20,6 +20,7 @@ describe.skipIf(!DATABASE_URL)("Taper Desk API", () => {
     const org = await newOrg(db.pool);
     const auth = new DeskAuth(db.pool, org.orgId);
     await auth.createUser({ email: "mike@taper.example", name: "Mike", role: "owner", password: PW }, null);
+    await auth.createUser({ email: "nina@taper.example", name: "Nina", role: "member", password: PW }, null);
     api = createApi(auth, { secureCookies: true });
   });
   afterAll(async () => { await db.drop(); });
@@ -75,8 +76,62 @@ describe.skipIf(!DATABASE_URL)("Taper Desk API", () => {
     expect((await post("not a url")).status).toBe(403);
   });
 
+  it("manages logins through the API, scoped by who is signed in", async () => {
+    // A fresh organization with an owner and one customer company.
+    const org = await newOrg(db.pool);
+    const auth = new DeskAuth(db.pool, org.orgId);
+    const apiX = createApi(auth, { secureCookies: false });
+    const acme = (await import("node:crypto")).randomUUID();
+    await db.owner.query("insert into party (id, org_id, name) values ($1, $2, 'Acme')", [acme, org.orgId]);
+    await db.owner.query("insert into party_role (party_id, org_id, role, control_account_id, terms_days) values ($1, $2, 'customer', $3, 30)", [acme, org.orgId, org.ids.receivables]);
+    await auth.createUser({ email: "boss@taper.example", name: "Boss", role: "owner", password: PW }, null);
+    const send = (cookie: string | undefined, method: string, path: string, body?: unknown) =>
+      apiX({ method, path, body, headers: { host: "x", ...(method === "GET" ? {} : { "content-type": "application/json" }), ...(cookie ? { cookie } : {}) } });
+    const login = async (email: string, password = PW) => cookieFrom(await send(undefined, "POST", "/api/sign-in", { email, password }));
+
+    expect((await send(undefined, "GET", "/api/access/users")).status).toBe(401);
+    const boss = await login("boss@taper.example");
+    const made = await send(boss, "POST", "/api/access/users", { email: "jo@acme.example", name: "Jo", role: "client_admin", partyId: acme, password: PW });
+    expect(made.status).toBe(200);
+    expect((await send(boss, "POST", "/api/access/users", { email: "JO@acme.example", name: "Jo", role: "client_admin", partyId: acme, password: PW })).status).toBe(409);
+    expect(((await send(boss, "GET", "/api/access/users")).body as { users: unknown[] }).users).toHaveLength(2);
+
+    // A client admin adds a person to their own company without naming it, and sees only that company.
+    const jo = await login("jo@acme.example");
+    const ann = await send(jo, "POST", "/api/access/users", { email: "ann@acme.example", name: "Ann", role: "client_user", password: PW });
+    expect((ann.body as { user: { partyId: string } }).user.partyId).toBe(acme);
+    expect(((await send(jo, "GET", "/api/access/users")).body as { users: unknown[] }).users).toHaveLength(3 - 1);
+    expect((await send(jo, "POST", "/api/access/users", { email: "x@taper.example", name: "X", role: "owner", password: PW })).status).toBe(403);
+    expect((await send(jo, "POST", "/api/access/policy", { sessionHours: 2 })).status).toBe(403);
+    const roles = (await send(jo, "GET", "/api/access/roles")).body as { roles: { role: string }[]; policy: unknown };
+    expect(roles.roles.map((r) => r.role)).toEqual(["client_admin", "client_user", "client_viewer"]);
+    expect(roles.policy).toBeNull();
+
+    // The owner changes a role and the security rules; nobody changes themselves.
+    const annId = (ann.body as { user: { id: string } }).user.id;
+    expect((await send(boss, "POST", `/api/access/users/${annId}/role`, { role: "client_viewer" })).status).toBe(200);
+    expect((await send(boss, "POST", `/api/access/users/${annId}/status`, { status: "disabled" })).status).toBe(200);
+    expect((await send(boss, "POST", `/api/access/users/${annId}/status`, { status: "bogus" })).status).toBe(400);
+    expect((await send(boss, "POST", `/api/access/users/${annId}/password`, { password: "a brand new password" })).status).toBe(200);
+    expect((await send(boss, "POST", "/api/access/users/00000000-0000-0000-0000-000000000000/status", { status: "disabled" })).status).toBe(404);
+    const me = ((await send(boss, "GET", "/api/me")).body as { user: { id: string } }).user.id;
+    expect((await send(boss, "POST", `/api/access/users/${me}/status`, { status: "disabled" })).status).toBe(409);
+    expect((await send(boss, "POST", "/api/access/policy", { minPasswordLength: 16 })).status).toBe(200);
+    expect((await send(boss, "POST", "/api/access/policy", { minPasswordLength: 2 })).status).toBe(400);
+
+    // Changing one's own password keeps this session and ends the others.
+    const other = await login("boss@taper.example");
+    expect((await send(boss, "POST", "/api/me/password", { oldPassword: PW, newPassword: "another long password!!" })).status).toBe(200);
+    expect((await send(boss, "GET", "/api/me")).status).toBe(200);
+    expect((await send(other, "GET", "/api/me")).status).toBe(401);
+    expect((await send(boss, "POST", "/api/me/password", { oldPassword: "wrong wrong wrong", newPassword: "yet another long password" })).status).toBe(401);
+  });
+
   it("rejects missing fields and unknown routes", async () => {
     expect((await call("POST", "/api/sign-in", { email: 5 })).status).toBe(400);
-    expect((await call("GET", "/api/nothing")).status).toBe(404);
+    // Signed out, an unknown route looks the same as a protected one.
+    expect((await call("GET", "/api/nothing")).status).toBe(401);
+    const cookie = cookieFrom(await call("POST", "/api/sign-in", { email: "nina@taper.example", password: PW }));
+    expect((await call("GET", "/api/nothing", undefined, { cookie })).status).toBe(404);
   });
 });

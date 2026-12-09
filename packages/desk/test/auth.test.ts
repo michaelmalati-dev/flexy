@@ -117,13 +117,13 @@ describe.skipIf(!DATABASE_URL)("Taper Desk sign-in", () => {
   it("disabling a login ends its sessions at once", async () => {
     const s = await auth.signIn("ann@acme.example", PW);
     const jo = (await auth.signIn("jo@acme.example", PW)).user;
-    await auth.disableUser(s.user.id, jo);
+    await auth.disableUser(s.user.id, jo, jo.id);
     expect(await auth.authenticate(s.token)).toBeNull();
     expect(await code(auth.signIn("ann@acme.example", PW))).toBe("INVALID_CREDENTIALS");
     // A client admin can't disable someone at another company.
     const owner = (await auth.signIn("mike@taper.example", PW)).user;
     const bob = await auth.createUser({ email: "bob@globex.example", name: "Bob", role: "client_user", partyId: globex, password: PW }, owner);
-    expect(await code(auth.disableUser(bob.id, jo))).toBe("ROLE_NOT_ALLOWED");
+    expect(await code(auth.disableUser(bob.id, jo, jo.id))).toBe("ROLE_NOT_ALLOWED");
   });
 
   it("ends other sessions when the password changes", async () => {

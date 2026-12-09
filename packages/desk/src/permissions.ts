@@ -37,6 +37,13 @@ export function actionsOf(actor: Actor): Action[] {
   return [...GRANTS[actor.role]];
 }
 
+/** Every role with what it may do, for the Roles and security screen. */
+export function roleMatrix(): { role: DeskRole; kind: "staff" | "client"; actions: Action[] }[] {
+  return ([...STAFF_ROLES, ...CLIENT_ROLES] as DeskRole[]).map((role) => ({
+    role, kind: (STAFF_ROLES as readonly string[]).includes(role) ? "staff" : "client", actions: [...GRANTS[role]],
+  }));
+}
+
 export interface Actor {
   kind: "staff" | "client";
   role: DeskRole;

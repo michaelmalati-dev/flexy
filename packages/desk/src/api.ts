@@ -7,7 +7,7 @@
 // neither), and answer a wrong password and an unknown email alike.
 
 import { DeskAuth, DeskAuthError } from "./auth";
-import { actionsOf } from "./permissions";
+import { actionsOf, can, grantableRoles, roleMatrix, type DeskRole } from "./permissions";
 
 export interface ApiRequest {
   method: string;
@@ -79,6 +79,57 @@ export function createApi(auth: DeskAuth, options: ApiOptions) {
         if (!user) return json(401, { error: "SIGNED_OUT", message: "Sign in to continue." });
         return json(200, { user, can: actionsOf(user) });
       }
+      // Everything below needs a signed-in login.
+      const token = cookieOf(req.headers, COOKIE);
+      const user = token ? await auth.authenticate(token) : null;
+      if (!user) return json(401, { error: "SIGNED_OUT", message: "Sign in to continue." });
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const str = (k: string) => (typeof body[k] === "string" ? (body[k] as string) : undefined);
+
+      if (method === "POST" && req.path === "/api/me/password") {
+        const o = str("oldPassword"), n = str("newPassword");
+        if (!o || !n) return json(400, { error: "BAD_REQUEST", message: "Both passwords are required." });
+        await auth.changePassword(user.id, o, n, token);
+        return json(200, { ok: true });
+      }
+      if (method === "GET" && req.path === "/api/access/users") return json(200, { users: await auth.listUsers(user) });
+      if (method === "GET" && req.path === "/api/access/companies") return json(200, { companies: await auth.listCompanies(user) });
+      if (method === "GET" && req.path === "/api/access/roles") {
+        if (!can(user, "access:manage") && !can(user, "portal:manage_users")) return json(403, { error: "ROLE_NOT_ALLOWED", message: "You can't see roles." });
+        const allowed = grantableRoles(user);
+        return json(200, { roles: roleMatrix().filter((r) => allowed.includes(r.role)), policy: can(user, "access:manage") ? await auth.policy() : null });
+      }
+      if (method === "POST" && req.path === "/api/access/users") {
+        const email = str("email"), name = str("name"), role = str("role"), password = str("password");
+        if (!email || !name || !role || !password) return json(400, { error: "BAD_REQUEST", message: "Name, email, role and password are required." });
+        const partyId = str("partyId");
+        // A client admin adds people to their own company without naming it.
+        const created = await auth.createUser(
+          { email, name, role: role as DeskRole, password, ...(user.kind === "client" ? { partyId: user.partyId! } : partyId ? { partyId } : {}) }, user);
+        return json(200, { user: created });
+      }
+      if (method === "POST" && req.path === "/api/access/policy") {
+        if (!can(user, "access:manage")) return json(403, { error: "ROLE_NOT_ALLOWED", message: "You can't change the security rules." });
+        return json(200, { policy: await auth.updatePolicy(body as never, user) });
+      }
+      const m = /^\/api\/access\/users\/([0-9a-f-]{36})\/(role|status|password)$/.exec(req.path);
+      if (method === "POST" && m) {
+        const [, id, action] = m as unknown as [string, string, string];
+        if (action === "role") {
+          const role = str("role");
+          if (!role) return json(400, { error: "BAD_REQUEST", message: "A role is required." });
+          await auth.setRole(id, role as DeskRole, user, user.id);
+        } else if (action === "status") {
+          const status = str("status");
+          if (status !== "active" && status !== "disabled") return json(400, { error: "BAD_REQUEST", message: "Status must be active or disabled." });
+          await auth.setStatus(id, status, user, user.id);
+        } else {
+          const password = str("password");
+          if (!password) return json(400, { error: "BAD_REQUEST", message: "A password is required." });
+          await auth.resetPassword(id, password, user, user.id);
+        }
+        return json(200, { ok: true });
+      }
       return json(404, { error: "NOT_FOUND", message: "No such page." });
     } catch (e) {
       if (e instanceof DeskAuthError) {
@@ -86,7 +137,8 @@ export function createApi(auth: DeskAuth, options: ApiOptions) {
         if (e.code === "ACCOUNT_LOCKED") {
           return json(429, { error: e.code, message: e.message }, e.retryAfterSeconds ? { "retry-after": String(e.retryAfterSeconds) } : {});
         }
-        return json(400, { error: e.code, message: e.message });
+        const status = { ROLE_NOT_ALLOWED: 403, NOT_FOUND: 404, EMAIL_TAKEN: 409, SELF_CHANGE: 409, LAST_OWNER: 409 }[e.code as string] ?? 400;
+        return json(status, { error: e.code, message: e.message });
       }
       return json(500, { error: "SERVER_ERROR", message: "Something went wrong. Try again." });
     }
