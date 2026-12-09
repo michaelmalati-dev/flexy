@@ -56,7 +56,13 @@ const ids: string[] = [];
 for (const name of COMPANIES) {
   const id = randomUUID();
   ids.push(id);
-  await run({ type: "party.create", party: { id, name, roles: [{ role: "customer", controlAccountId: receivables, termsDays: 30 }] } });
+  const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, "");
+  await run({ type: "party.create", party: {
+    id, name, email: `billing@${slug}.example`,
+    roles: [{ role: "customer", controlAccountId: receivables, termsDays: 30 }],
+    contacts: [{ id: randomUUID(), name: `${name} accounts payable`, email: `ap@${slug}.example`, phone: "+1 555 0100", roles: ["billing"] }],
+    addresses: [{ id: randomUUID(), kind: "billing", lines: ["100 Example Street"], city: "Tulsa", region: "OK", postalCode: "74103", country: "US", isDefault: true }],
+  } });
 }
 
 const auth = new DeskAuth(pool, created.orgId);

@@ -40,7 +40,7 @@ export function AccessScreen({ me, mode }: { me: Me; mode: AccessMode }) {
   );
 }
 
-function People({ me, mode }: { me: Me; mode: AccessMode }) {
+export function People({ me, mode, companyId }: { me: Me; mode: AccessMode; companyId?: string | undefined }) {
   const [users, setUsers] = useState<AccessUser[] | null>(null);
   const [roles, setRoles] = useState<RoleInfo[]>([]);
   const [companies, setCompanies] = useState<{ id: string; name: string }[]>([]);
@@ -59,7 +59,7 @@ function People({ me, mode }: { me: Me; mode: AccessMode }) {
   useEffect(() => { void reload(); }, [reload]);
 
   const wantKind = mode === "staff" ? "staff" : "client";
-  const shown = (users ?? []).filter((u) => mode === "own" || u.kind === wantKind);
+  const shown = (users ?? []).filter((u) => (mode === "own" || u.kind === wantKind) && (!companyId || u.partyId === companyId));
   const myRoles = roles.filter((r) => r.kind === wantKind);
 
   async function act(work: () => Promise<unknown>, done: string) {
@@ -80,12 +80,12 @@ function People({ me, mode }: { me: Me; mode: AccessMode }) {
       {notice && <p role="status" className="notice">{notice}</p>}
       <div><button className="primary" onClick={() => setAdding(!adding)}>{adding ? "Cancel" : "Add login"}</button></div>
       {adding && (
-        <AddLogin mode={mode} roles={myRoles} companies={companies} minLength={minLength}
+        <AddLogin mode={mode} companyId={companyId} roles={myRoles} companies={companies} minLength={minLength}
           onCreated={(name, password) => { setAdding(false); setNotice(`Login for ${name} created. Password: ${password} — share it securely; they should change it after signing in.`); void reload(); }}
           onError={setError} />
       )}
       <table>
-        <thead><tr><th>Name</th><th>Email</th>{mode !== "staff" && <th>Company</th>}<th>Role</th><th>Status</th><th>Last sign-in</th><th><span className="sr">Actions</span></th></tr></thead>
+        <thead><tr><th>Name</th><th>Email</th>{mode !== "staff" && !companyId && <th>Company</th>}<th>Role</th><th>Status</th><th>Last sign-in</th><th><span className="sr">Actions</span></th></tr></thead>
         <tbody>
           {shown.map((u) => {
             const self = u.id === me.user.id;
@@ -95,7 +95,7 @@ function People({ me, mode }: { me: Me; mode: AccessMode }) {
               <tr key={u.id} className={u.status === "disabled" ? "off" : ""}>
                 <td>{u.name}{self && <span className="muted"> (you)</span>}</td>
                 <td>{u.email}</td>
-                {mode !== "staff" && <td>{u.companyName ?? "Taper"}</td>}
+                {mode !== "staff" && !companyId && <td>{u.companyName ?? "Taper"}</td>}
                 <td>
                   <select aria-label={`Role for ${u.name}`} value={u.role} disabled={self || !sameKindRoles.some((r) => r.role === u.role)}
                     onChange={(e) => void act(() => access.setRole(u.id, e.target.value), `${u.name} is now ${label(e.target.value)}.`)}>
@@ -121,14 +121,14 @@ function People({ me, mode }: { me: Me; mode: AccessMode }) {
   );
 }
 
-function AddLogin({ mode, roles, companies, minLength, onCreated, onError }: {
-  mode: AccessMode; roles: RoleInfo[]; companies: { id: string; name: string }[]; minLength: number;
+function AddLogin({ mode, companyId, roles, companies, minLength, onCreated, onError }: {
+  mode: AccessMode; companyId?: string | undefined; roles: RoleInfo[]; companies: { id: string; name: string }[]; minLength: number;
   onCreated: (name: string, password: string) => void; onError: (m: string) => void;
 }) {
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
   const [role, setRole] = useState(roles[0]?.role ?? "");
-  const [partyId, setPartyId] = useState(companies[0]?.id ?? "");
+  const [partyId, setPartyId] = useState(companyId ?? companies[0]?.id ?? "");
   const [password, setPassword] = useState(generatePassword);
   const [busy, setBusy] = useState(false);
   const needsCompany = mode === "client";

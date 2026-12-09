@@ -50,3 +50,4 @@ select { font: inherit; padding: .35rem .5rem; border: 1px solid #d1d5db; border
 .tab.on { color: var(--indigo); border-bottom-color: var(--indigo); font-weight: 600; }
 .overlay { position: fixed; inset: 0; background: rgba(17, 24, 39, .4); display: grid; place-items: center; padding: 1rem; }
 .sr { position: absolute; left: -9999px; }
+.content h2 { font-size: 1.05rem; margin: .75rem 0 0; }
