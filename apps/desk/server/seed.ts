@@ -11,7 +11,7 @@ import { randomUUID } from "node:crypto";
 import pg from "pg";
 import { CommandEngine } from "@flexy/ledger";
 import { createOrganization, type SqlPool } from "@flexy/db";
-import { DeskAuth, ensureDeskApp, DeskTickets, DeskTime, DeskWork, type DeskRole, type DeskUser, type Priority } from "@flexy/desk";
+import { DeskAuth, ensureDeskApp, DeskTickets, DeskProjects, DeskTime, DeskWork, type DeskRole, type DeskUser, type Priority } from "@flexy/desk";
 
 const EXAMPLE_PASSWORD = "example-password-123";
 
@@ -122,6 +122,14 @@ await work.update(priya, w2.id, { status: "review" });
 await work.update(mike, w3.id, { status: "done" });
 void w4;
 
+// Example projects: one running, one planned, one finished.
+const projects = new DeskProjects(pool, created.orgId);
+const pDocs = randomUUID(), pBank = randomUUID();
+await projects.create(priya, { id: pDocs, name: "Documents and payments", ownerId: sam.id, status: "active", startsOn: day(-60), targetOn: day(55), budgetHours: 200 });
+await projects.create(priya, { id: pBank, name: "Banking", ownerId: priya.id, status: "planned", startsOn: day(20), targetOn: day(100), budgetHours: 120 });
+await projects.create(priya, { id: randomUUID(), name: "Partner pilot setup", ownerId: mike.id, partyId: ids[0], status: "done", startsOn: day(-90), targetOn: day(-30), budgetHours: 30 });
+for (const w of [w1, w2, w3, w4]) await projects.addItem(priya, pDocs, w.id);
+
 // Example time: last week is submitted and approved, this week is still open.
 const time = new DeskTime(pool, created.orgId);
 const lastMonday = day(-(((new Date().getDay() + 6) % 7) + 7));
@@ -136,6 +144,6 @@ await time.submitWeek(priya, lm(0));
 await time.decide(priya, sam.id, lm(0), "approve");
 await logTime(sam, day(0), 90, { partyId: ids[0], workItemId: w1.id, description: "Follow up with Jo" });
 
-console.log(`Seeded ${COMPANIES.length} companies, ${TEAM.length} team logins, ${CLIENTS.length} client logins, 4 tickets, 9 work items and two weeks of time.`);
+console.log(`Seeded ${COMPANIES.length} companies, ${TEAM.length} team logins, ${CLIENTS.length} client logins, 4 tickets, 9 work items, 3 projects and two weeks of time.`);
 console.log(`DESK_ORG_ID=${created.orgId}`);
 await pool.end();

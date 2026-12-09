@@ -174,3 +174,30 @@ export const time = {
   discard: () => request<{ ok: true }>("POST", "/api/time/timer/discard", {}),
   report: (q: { from: string; to: string; groupBy: string }) => request<{ report: TimeReport }>("GET", `/api/time/report${qs(q)}`).then((r) => r.report),
 };
+
+export type ProjectStatus = "planned" | "active" | "done";
+export type ProjectHealth = "on_track" | "at_risk" | "late" | "planned" | "done";
+export interface Project {
+  id: string; name: string; description: string | null; status: ProjectStatus; health: ProjectHealth;
+  ownerId: string | null; ownerName: string | null; partyId: string | null; companyName: string | null;
+  startsOn: string | null; targetOn: string | null; budgetHours: number | null;
+  items: number; doneItems: number; progress: number; hoursUsed: number; version: number;
+}
+export interface ProjectItem { id: string; number: number; title: string; status: string; priority: string; assigneeName: string | null; points: number | null }
+export interface ProjectDetail {
+  project: Project; items: ProjectItem[]; available: ProjectItem[];
+  team: { id: string; name: string }[]; customers: { id: string; name: string }[];
+}
+export interface ProjectInput {
+  name?: string; description?: string | null; status?: ProjectStatus; ownerId?: string | null; partyId?: string | null;
+  startsOn?: string | null; targetOn?: string | null; budgetHours?: number | null; expectedVersion?: number;
+}
+
+export const projects = {
+  list: (status?: string) => request<{ projects: Project[] }>("GET", `/api/projects${qs({ status })}`).then((r) => r.projects),
+  get: (id: string) => request<ProjectDetail>("GET", `/api/projects/${id}`),
+  create: (p: ProjectInput & { id: string; name: string }) => request<{ project: Project }>("POST", "/api/projects", p).then((r) => r.project),
+  update: (id: string, p: ProjectInput) => request<{ project: Project }>("POST", `/api/projects/${id}`, p).then((r) => r.project),
+  addItem: (id: string, workItemId: string) => request<{ project: Project }>("POST", `/api/projects/${id}/items`, { workItemId }).then((r) => r.project),
+  removeItem: (id: string, workItemId: string) => request<{ project: Project }>("POST", `/api/projects/${id}/remove-item`, { workItemId }).then((r) => r.project),
+};
