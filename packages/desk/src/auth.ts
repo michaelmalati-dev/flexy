@@ -16,7 +16,7 @@ import { CLIENT_ROLES, STAFF_ROLES, can, grantableRoles, type Actor, type DeskRo
 export type AuthErrorCode =
   | "INVALID_CREDENTIALS" | "ACCOUNT_LOCKED" | "WEAK_PASSWORD"
   | "EMAIL_TAKEN" | "ROLE_NOT_ALLOWED" | "UNKNOWN_COMPANY" | "BAD_INPUT"
-  | "NOT_FOUND" | "SELF_CHANGE" | "LAST_OWNER" | "ID_TAKEN" | "TICKET_CLOSED";
+  | "NOT_FOUND" | "SELF_CHANGE" | "LAST_OWNER" | "ID_TAKEN" | "TICKET_CLOSED" | "SPRINT_ACTIVE" | "SPRINT_COMPLETED";
 
 export class DeskAuthError extends Error {
   constructor(readonly code: AuthErrorCode, message: string, readonly retryAfterSeconds?: number) {

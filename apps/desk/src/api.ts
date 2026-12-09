@@ -87,3 +87,37 @@ export const ticketsApi = {
   update: (ticketId: string, patch: { status?: TicketStatus; priority?: Priority; assigneeId?: string | null }) => request<{ ticket: Ticket }>("POST", `/api/tickets/${ticketId}`, patch).then((r) => r.ticket),
   targets: () => request<{ targets: TargetRow[] }>("GET", "/api/tickets/targets").then((r) => r.targets),
 };
+
+export type WorkStatus = "todo" | "in_progress" | "review" | "done";
+export type WorkKind = "task" | "bug" | "story";
+export interface WorkItem {
+  id: string; number: number; kind: WorkKind; title: string; description: string | null; status: WorkStatus; priority: Priority;
+  assigneeId: string | null; assigneeName: string | null; sprintId: string | null; sprintName: string | null; points: number | null;
+  ticketId: string | null; ticketNumber: number | null; createdByName: string; createdAt: string; updatedAt: string; doneAt: string | null;
+}
+export interface Sprint {
+  id: string; name: string; goal: string | null; startsOn: string; endsOn: string; status: "planned" | "active" | "completed";
+  items: number; doneItems: number; points: number; donePoints: number;
+}
+export interface WorkEvent { kind: "status" | "priority" | "assignee" | "sprint"; actorName: string; from: string | null; to: string | null; createdAt: string }
+export interface WorkDetail { item: WorkItem; events: WorkEvent[]; team: { id: string; name: string }[]; sprints: Sprint[] }
+export interface WorkPatch {
+  title?: string; kind?: WorkKind; description?: string | null; status?: WorkStatus; priority?: Priority;
+  points?: number | null; assigneeId?: string | null; sprintId?: string | null;
+}
+export interface NewWorkItem {
+  id: string; title: string; kind?: WorkKind; description?: string; priority?: Priority; points?: number | null;
+  assigneeId?: string | null; sprintId?: string | null; ticketNumber?: number;
+}
+
+export const work = {
+  board: (mine: boolean) => request<{ sprint: Sprint | null; items: WorkItem[]; team: { id: string; name: string }[] }>("GET", `/api/work/board${qs({ mine: mine ? "1" : undefined })}`),
+  list: (sprint: string) => request<{ items: WorkItem[] }>("GET", `/api/work/items${qs({ sprint })}`).then((r) => r.items),
+  get: (id: string) => request<WorkDetail>("GET", `/api/work/items/${id}`),
+  create: (i: NewWorkItem) => request<{ item: WorkItem }>("POST", "/api/work/items", i).then((r) => r.item),
+  update: (id: string, patch: WorkPatch) => request<{ item: WorkItem }>("POST", `/api/work/items/${id}`, patch).then((r) => r.item),
+  sprints: () => request<{ sprints: Sprint[] }>("GET", "/api/work/sprints").then((r) => r.sprints),
+  createSprint: (s: { id: string; name: string; goal?: string; startsOn: string; endsOn: string }) => request<{ sprint: Sprint }>("POST", "/api/work/sprints", s).then((r) => r.sprint),
+  start: (id: string) => request<{ sprint: Sprint }>("POST", `/api/work/sprints/${id}/start`, {}).then((r) => r.sprint),
+  complete: (id: string, moveTo: string) => request<{ sprint: Sprint; moved: number }>("POST", `/api/work/sprints/${id}/complete`, { moveTo }),
+};

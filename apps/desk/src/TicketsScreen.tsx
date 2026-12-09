@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
-import { ApiError, customers, ticketsApi, type Me, type Priority, type TargetRow, type Ticket, type TicketDetail, type TicketStatus } from "./api";
+import { ApiError, customers, ticketsApi, work, type Me, type Priority, type TargetRow, type Ticket, type TicketDetail, type TicketStatus } from "./api";
 
 const message = (e: unknown) => (e instanceof ApiError ? e.message : "Can't reach the server. Try again.");
 const PRIORITIES: Priority[] = ["highest", "high", "medium", "low"];
@@ -183,6 +183,13 @@ function TicketPage({ me, id, onBack }: { me: Me; id: string; onBack: () => void
   );
   const t = d.ticket;
   const canEdit = !client && me.can.includes("tickets:reply");
+  async function toWork() {
+    setError(""); setNotice("");
+    try {
+      const w = await work.create({ id: crypto.randomUUID(), title: t.subject, priority: t.priority, ticketNumber: t.number });
+      setNotice(`Created TD-${w.number} in the backlog.`);
+    } catch (e) { setError(message(e)); }
+  }
 
   return (
     <>
@@ -241,6 +248,7 @@ function TicketPage({ me, id, onBack }: { me: Me; id: string; onBack: () => void
                   : <Due iso={t.fixDueAt} />}</dd>
               </dl>
             )}
+            {me.can.includes("work:edit") && <button type="button" className="secondary" onClick={() => void toWork()}>Create work item</button>}
             {(d.events ?? []).length > 0 && (
               <details>
                 <summary>History ({d.events!.length})</summary>
