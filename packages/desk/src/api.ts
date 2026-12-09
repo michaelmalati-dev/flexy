@@ -7,6 +7,7 @@
 // neither), and answer a wrong password and an unknown email alike.
 
 import { DeskAuth, DeskAuthError } from "./auth";
+import type { DeskCustomers } from "./customers";
 import { actionsOf, can, grantableRoles, roleMatrix, type DeskRole } from "./permissions";
 
 export interface ApiRequest {
@@ -43,7 +44,7 @@ export interface ApiOptions {
   allowedOrigins?: string[];
 }
 
-export function createApi(auth: DeskAuth, options: ApiOptions) {
+export function createApi(auth: DeskAuth, options: ApiOptions, customers?: DeskCustomers) {
   const setCookie = (token: string, maxAgeSeconds: number) =>
     `${COOKIE}=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAgeSeconds}${options.secureCookies ? "; Secure" : ""}`;
 
@@ -92,6 +93,9 @@ export function createApi(auth: DeskAuth, options: ApiOptions) {
         await auth.changePassword(user.id, o, n, token);
         return json(200, { ok: true });
       }
+      if (customers && method === "GET" && req.path === "/api/customers") return json(200, { customers: await customers.list(user) });
+      const cm = /^\/api\/customers\/([0-9a-f-]{36})$/.exec(req.path);
+      if (customers && method === "GET" && cm) return json(200, { customer: await customers.get(cm[1]!, user) });
       if (method === "GET" && req.path === "/api/access/users") return json(200, { users: await auth.listUsers(user) });
       if (method === "GET" && req.path === "/api/access/companies") return json(200, { companies: await auth.listCompanies(user) });
       if (method === "GET" && req.path === "/api/access/roles") {

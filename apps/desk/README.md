@@ -7,6 +7,7 @@ Built so far:
 - Sign-in page, and a signed-in shell with the menu from the mockups. Each login sees only what its role allows (a client sees only their own tickets).
 - **Client access** (team): client logins per company, add a login, change a role, disable or re-enable, set a new password, and the **Roles and security** tab (lockout, password length and session rules, and what each role may do).
 - **Access** (team): the same for team logins. **People** (client admin): the own company's logins only.
+- **Customers** (team, read-only): a searchable list of the companies, and a page for each with contacts, billing and shipping addresses and that company's portal logins (shown to those who may manage access). Creating or editing a customer will go through the ledger's party commands, not this screen.
 - A "Password" link in the top bar changes your own password and ends your other sessions.
 
 Nobody can change their own role or disable themselves here, nobody can change a login above their own role, and the last active owner can't be demoted or disabled. A new login's starting password is shown once for you to pass on; there is no email sender yet. Every other screen says it is not built yet.
@@ -17,7 +18,7 @@ Nobody can change their own role or disable themselves here, nobody can change a
 # 1. A database with the migrations applied, and an API login that owns nothing (docs/database-roles.md)
 DATABASE_URL=<owner url> pnpm db:migrate
 
-# 2. Example data: 12 customer companies, 4 team logins, 8 client logins
+# 2. Example data: 12 customer companies (each with a contact and a billing address), 4 team logins, 8 client logins
 #    (every password is "example-password-123"; development databases only)
 DATABASE_URL=<owner url> pnpm --filter @flexy/desk-app exec tsx server/seed.ts   # prints DESK_ORG_ID
 

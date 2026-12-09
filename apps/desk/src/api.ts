@@ -46,3 +46,14 @@ export const access = {
   savePolicy: (policy: Partial<Policy>) => request<{ policy: Policy }>("POST", "/api/access/policy", policy).then((r) => r.policy),
   changeMyPassword: (oldPassword: string, newPassword: string) => request<{ ok: true }>("POST", "/api/me/password", { oldPassword, newPassword }),
 };
+
+export interface Customer { id: string; name: string; email: string | null; termsDays: number; contacts: number; logins: number; activeLogins: number }
+export interface CustomerDetail extends Customer {
+  taxId: string | null;
+  contactList: { id: string; name: string; email: string | null; phone: string | null; roles: string[] }[];
+  addresses: { id: string; kind: "billing" | "shipping"; label: string | null; lines: string[]; city: string | null; region: string | null; postalCode: string | null; country: string; isDefault: boolean }[];
+}
+export const customers = {
+  list: () => request<{ customers: Customer[] }>("GET", "/api/customers").then((r) => r.customers),
+  get: (id: string) => request<{ customer: CustomerDetail }>("GET", `/api/customers/${id}`).then((r) => r.customer),
+};

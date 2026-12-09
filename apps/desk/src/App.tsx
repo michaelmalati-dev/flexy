@@ -1,6 +1,7 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { ApiError, api, type Me } from "./api";
 import { AccessScreen, AccountDialog, type AccessMode } from "./AccessScreen";
+import { CustomersScreen } from "./CustomersScreen";
 import { menuFor } from "./nav";
 
 function Logo() {
@@ -85,7 +86,7 @@ function Shell({ me, onSignedOut }: { me: Me; onSignedOut: () => void }) {
           </span>
         </header>
         <section className="content">
-          {accessMode[page] ? <AccessScreen key={page} me={me} mode={accessMode[page]!} /> : (
+          {accessMode[page] ? <AccessScreen key={page} me={me} mode={accessMode[page]!} /> : page === "customers" ? <CustomersScreen key={page} me={me} /> : (
             <>
               <h1>{current?.label ?? "Welcome"}</h1>
               <p className="muted">This screen is not built yet. It arrives in a later slice of the plan.</p>
