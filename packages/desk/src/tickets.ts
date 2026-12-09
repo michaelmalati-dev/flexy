@@ -346,12 +346,12 @@ export class DeskTickets {
       const t = rows[0];
       if (!t) fail("NOT_FOUND", "No such ticket.");
       const existing = await c.query(
-        `select author_id, ticket_id, created_at, body from desk_ticket_message
+        `select author_id, ticket_id, created_at, body, visibility from desk_ticket_message
           where id = $1 ${staff ? "" : "and visibility = 'client' and party_id = $2"}`, staff ? [mid] : [mid, this.own(by)]);
       if (existing.rows[0]) {
         const e = existing.rows[0];
         if (e.author_id !== by.id || e.ticket_id !== tid) fail("ID_TAKEN", "That message id is already used.");
-        return { id: mid, authorName: by.name, fromTeam: staff, mine: true, body: e.body as string, createdAt: iso(e.created_at), ...(staff ? { visibility } : {}) };
+        return { id: mid, authorName: by.name, fromTeam: staff, mine: true, body: e.body as string, createdAt: iso(e.created_at), ...(staff ? { visibility: e.visibility as Visibility } : {}) };
       }
       if (t!.status === "closed" && visibility === "client") {
         fail("TICKET_CLOSED", staff ? "This ticket is closed. Reopen it to write to the client." : "This ticket is closed. Open a new ticket.");

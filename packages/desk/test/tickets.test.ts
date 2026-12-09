@@ -176,6 +176,8 @@ describe.skipIf(!DATABASE_URL)("Taper Desk tickets", () => {
     // An internal note's id, which the client can't see.
     const note = randomUUID();
     await tickets.addMessage(sam, tid, { id: note, body: "Private", visibility: "internal" });
+    // A retry answers with what was stored, whatever the retry says.
+    expect((await tickets.addMessage(sam, tid, { id: note, body: "Private", visibility: "client" })).visibility).toBe("internal");
     expect(await code(tickets.addMessage(jo, tid, { id: note, body: "Guess" }))).toBe("ID_TAKEN");
     expect(JSON.stringify(await tickets.get(tid, jo))).not.toContain("Private");
   });
