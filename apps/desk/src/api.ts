@@ -49,13 +49,24 @@ export const access = {
 
 export interface Customer { id: string; name: string; email: string | null; termsDays: number; contacts: number; logins: number; activeLogins: number }
 export interface CustomerDetail extends Customer {
+  version: number;
   taxId: string | null;
   contactList: { id: string; name: string; email: string | null; phone: string | null; roles: string[] }[];
   addresses: { id: string; kind: "billing" | "shipping"; label: string | null; lines: string[]; city: string | null; region: string | null; postalCode: string | null; country: string; isDefault: boolean }[];
 }
+export interface CustomerContactInput { id?: string; name: string; email?: string | null; phone?: string | null; roles: string[] }
+export interface BillingAddressInput { lines: string[]; city?: string | null; region?: string | null; postalCode?: string | null; country?: string }
+export interface CustomerFields {
+  name: string; email?: string | null; taxId?: string | null; termsDays: number;
+  contacts: CustomerContactInput[]; billingAddress: BillingAddressInput | null;
+}
 export const customers = {
   list: () => request<{ customers: Customer[] }>("GET", "/api/customers").then((r) => r.customers),
   get: (id: string) => request<{ customer: CustomerDetail }>("GET", `/api/customers/${id}`).then((r) => r.customer),
+  create: (id: string, f: CustomerFields) => request<{ customer: CustomerDetail }>("POST", "/api/customers", { id, ...f }).then((r) => r.customer),
+  update: (id: string, requestId: string, expectedVersion: number, f: CustomerFields) =>
+    request<{ customer: CustomerDetail }>("POST", `/api/customers/${id}`, { requestId, expectedVersion, ...f }).then((r) => r.customer),
+  archive: (id: string, requestId: string, expectedVersion: number) => request<{ ok: true }>("POST", `/api/customers/${id}/archive`, { requestId, expectedVersion }),
 };
 
 export type Priority = "highest" | "high" | "medium" | "low";

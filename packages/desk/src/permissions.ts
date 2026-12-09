@@ -13,14 +13,14 @@ export type Action =
   | "work:view" | "work:edit"
   | "tickets:view_all" | "tickets:reply" | "tickets:internal_notes"
   | "time:track" | "time:approve"
-  | "plan:view" | "plan:edit"
+  | "plan:view" | "plan:edit" | "customers:edit"
   | "books:view" | "books:approve_bill"
   | "access:manage"
   | "portal:view_own" | "portal:create_ticket" | "portal:reply" | "portal:manage_users";
 
 const STAFF_VIEW: Action[] = ["work:view", "tickets:view_all", "plan:view", "books:view"];
 const STAFF_MEMBER: Action[] = [...STAFF_VIEW, "work:edit", "tickets:reply", "tickets:internal_notes", "time:track", "plan:edit"];
-const STAFF_PARTNER: Action[] = [...STAFF_MEMBER, "time:approve", "books:approve_bill"];
+const STAFF_PARTNER: Action[] = [...STAFF_MEMBER, "time:approve", "books:approve_bill", "customers:edit"];
 
 const GRANTS: Record<DeskRole, readonly Action[]> = {
   viewer: STAFF_VIEW,

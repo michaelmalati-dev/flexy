@@ -8,6 +8,7 @@
     ".": "./src/index.ts"
   },
   "dependencies": {
-    "@flexy/db": "workspace:*"
+    "@flexy/db": "workspace:*",
+    "@flexy/ledger": "workspace:*"
   }
 }

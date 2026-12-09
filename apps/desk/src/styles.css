@@ -119,3 +119,5 @@ ul.plain { list-style: none; padding: 0; margin: 0 0 .75rem; display: grid; gap:
 .weektable .dayrow th { background: #f8fafc; font-size: .8rem; text-align: left; }
 .weektable td:nth-child(2), .weektable th:nth-child(2) { width: 5rem; }
 .weektable td:last-child, .weektable th:last-child { width: 12rem; text-align: right; }
+.roles { display: flex; flex-wrap: wrap; gap: .25rem .75rem; border: 0; padding: 0; margin: 0; }
+label.check { display: inline-flex; flex-direction: row; align-items: center; gap: .3rem; font-weight: 400; }

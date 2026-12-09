@@ -7,8 +7,9 @@
 // Until both are set the function answers 503 and says so, and the sign-in page shows that error.
 
 import pg from "pg";
-import { DeskAuth, DeskCustomers, DeskTickets, DeskTime, DeskWork, createApi } from "@flexy/desk";
+import { createApi } from "@flexy/desk";
 import type { SqlPool } from "@flexy/db";
+import { createServices } from "./services";
 import { toWebHandler } from "./web";
 
 type Env = Record<string, string | undefined>;
@@ -23,7 +24,7 @@ export function createDeskFunction(env: Env): (req: Request) => Promise<Response
   }
   // One small pool per warm function instance: a function holds few connections, and the database is shared.
   const pool = new pg.Pool({ connectionString: url, max: 3, idleTimeoutMillis: 10_000 }) as unknown as SqlPool;
-  const api = createApi(new DeskAuth(pool, orgId), { secureCookies: true, allowedOrigins: [] },
-    { customers: new DeskCustomers(pool, orgId), tickets: new DeskTickets(pool, orgId), work: new DeskWork(pool, orgId), time: new DeskTime(pool, orgId) });
+  const { auth, services } = createServices(pool, orgId);
+  const api = createApi(auth, { secureCookies: true, allowedOrigins: [] }, services);
   return toWebHandler(api);
 }

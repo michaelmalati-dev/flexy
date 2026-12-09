@@ -180,6 +180,16 @@ export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServ
         if (method === "POST" && req.path === "/api/time/timer/discard") { await time.discardTimer(user); return json(200, { ok: true }); }
         if (method === "GET" && req.path === "/api/time/report") return json(200, { report: await time.report(user, { from: q.from, to: q.to, groupBy: q.groupBy }) });
       }
+      if (customers && method === "POST" && req.path === "/api/customers") {
+        return json(201, { customer: await customers.create(user, { id: body.id, name: body.name, email: body.email, taxId: body.taxId, termsDays: body.termsDays, contacts: body.contacts, billingAddress: body.billingAddress }) });
+      }
+      const cw = /^\/api\/customers\/([0-9a-f-]{36})(\/archive)?$/.exec(req.path);
+      if (customers && method === "POST" && cw) {
+        if (cw[2]) { await customers.archive(user, cw[1]!, { requestId: body.requestId, expectedVersion: body.expectedVersion }); return json(200, { ok: true }); }
+        const patch: Record<string, unknown> = { requestId: body.requestId, expectedVersion: body.expectedVersion };
+        for (const k of ["name", "email", "taxId", "termsDays", "contacts", "billingAddress"]) if (k in body) patch[k] = body[k];
+        return json(200, { customer: await customers.update(user, cw[1]!, patch as Parameters<typeof customers.update>[2]) });
+      }
       if (customers && method === "GET" && req.path === "/api/customers") return json(200, { customers: await customers.list(user) });
       const cm = /^\/api\/customers\/([0-9a-f-]{36})$/.exec(req.path);
       if (customers && method === "GET" && cm) return json(200, { customer: await customers.get(cm[1]!, user) });
@@ -228,7 +238,7 @@ export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServ
         if (e.code === "ACCOUNT_LOCKED") {
           return json(429, { error: e.code, message: e.message }, e.retryAfterSeconds ? { "retry-after": String(e.retryAfterSeconds) } : {});
         }
-        const status = { ROLE_NOT_ALLOWED: 403, NOT_FOUND: 404, EMAIL_TAKEN: 409, SELF_CHANGE: 409, LAST_OWNER: 409, ID_TAKEN: 409, TICKET_CLOSED: 409, SPRINT_ACTIVE: 409, SPRINT_COMPLETED: 409, TIMESHEET_LOCKED: 409, TIMER_RUNNING: 409, NO_TIMER: 409 }[e.code as string] ?? 400;
+        const status = { ROLE_NOT_ALLOWED: 403, NOT_FOUND: 404, EMAIL_TAKEN: 409, SELF_CHANGE: 409, LAST_OWNER: 409, ID_TAKEN: 409, TICKET_CLOSED: 409, SPRINT_ACTIVE: 409, SPRINT_COMPLETED: 409, TIMESHEET_LOCKED: 409, TIMER_RUNNING: 409, NO_TIMER: 409, VERSION_STALE: 409, NOT_CONFIGURED: 503 }[e.code as string] ?? 400;
         return json(status, { error: e.code, message: e.message });
       }
       return json(500, { error: "SERVER_ERROR", message: "Something went wrong. Try again." });
