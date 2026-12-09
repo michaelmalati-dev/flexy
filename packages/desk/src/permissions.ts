@@ -32,6 +32,11 @@ const GRANTS: Record<DeskRole, readonly Action[]> = {
   client_admin: ["portal:view_own", "portal:create_ticket", "portal:reply", "portal:manage_users"],
 };
 
+/** Every action a role may take, for the screens to show or hide menus. */
+export function actionsOf(actor: Actor): Action[] {
+  return [...GRANTS[actor.role]];
+}
+
 export interface Actor {
   kind: "staff" | "client";
   role: DeskRole;

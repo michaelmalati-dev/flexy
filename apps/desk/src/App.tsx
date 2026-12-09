@@ -1,0 +1,101 @@
+import { useEffect, useState, type FormEvent } from "react";
+import { ApiError, api, type Me } from "./api";
+import { menuFor } from "./nav";
+
+function Logo() {
+  return (
+    <div className="logo" aria-label="Taper">
+      <svg width="22" height="20" viewBox="0 0 22 20" aria-hidden="true"><path d="M11 1 21 19H1z" fill="currentColor" /></svg>
+      <span>TAPER</span>
+    </div>
+  );
+}
+
+function SignIn({ onSignedIn }: { onSignedIn: (me: Me) => void }) {
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  async function submit(e: FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    setError("");
+    try {
+      onSignedIn(await api.signIn(email, password));
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Can't reach the server. Try again.");
+      setPassword("");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <main className="center">
+      <form className="card" onSubmit={submit}>
+        <Logo />
+        <h1>Sign in</h1>
+        <label>Email
+          <input type="email" autoComplete="username" required value={email} onChange={(e) => setEmail(e.target.value)} />
+        </label>
+        <label>Password
+          <input type="password" autoComplete="current-password" required value={password} onChange={(e) => setPassword(e.target.value)} />
+        </label>
+        {error && <p role="alert" className="error">{error}</p>}
+        <button type="submit" disabled={busy}>{busy ? "Signing in…" : "Sign in"}</button>
+      </form>
+    </main>
+  );
+}
+
+function Shell({ me, onSignedOut }: { me: Me; onSignedOut: () => void }) {
+  const groups = menuFor(me.user.kind, me.can);
+  const first = groups[0]?.items[0];
+  const [page, setPage] = useState(first?.id ?? "");
+  const current = groups.flatMap((g) => g.items).find((i) => i.id === page);
+
+  async function signOut() {
+    try { await api.signOut(); } finally { onSignedOut(); }
+  }
+
+  return (
+    <div className="shell">
+      <nav className="sidebar" aria-label="Main">
+        <Logo />
+        {groups.map((g) => (
+          <div key={g.label} className="group">
+            <h2>{g.label}</h2>
+            {g.items.map((i) => (
+              <button key={i.id} className={i.id === page ? "item active" : "item"} onClick={() => setPage(i.id)}>{i.label}</button>
+            ))}
+          </div>
+        ))}
+      </nav>
+      <div className="main">
+        <header className="topbar">
+          <span>{me.user.kind === "client" ? "Support portal" : "Taper Desk"}</span>
+          <span className="who">{me.user.name} · {me.user.role.replace("_", " ")}
+            <button className="link" onClick={signOut}>Sign out</button>
+          </span>
+        </header>
+        <section className="content">
+          <h1>{current?.label ?? "Welcome"}</h1>
+          <p className="muted">This screen is not built yet. It arrives in a later slice of the plan.</p>
+        </section>
+      </div>
+    </div>
+  );
+}
+
+export function App() {
+  const [me, setMe] = useState<Me | null | undefined>(undefined);
+
+  useEffect(() => {
+    api.me().then(setMe, () => setMe(null));
+  }, []);
+
+  if (me === undefined) return <main className="center"><p className="muted">Loading…</p></main>;
+  if (me === null) return <SignIn onSignedIn={setMe} />;
+  return <Shell me={me} onSignedOut={() => setMe(null)} />;
+}
