@@ -121,3 +121,45 @@ export const work = {
   start: (id: string) => request<{ sprint: Sprint }>("POST", `/api/work/sprints/${id}/start`, {}).then((r) => r.sprint),
   complete: (id: string, moveTo: string) => request<{ sprint: Sprint; moved: number }>("POST", `/api/work/sprints/${id}/complete`, { moveTo }),
 };
+
+// ---- Time ---------------------------------------------------------------------------
+
+export interface TimeEntry {
+  id: string; userId: string; userName: string; workDate: string; minutes: number;
+  partyId: string | null; companyName: string | null; workItemId: string | null; workItemNumber: number | null; workItemTitle: string | null;
+  ticketId: string | null; ticketNumber: number | null; description: string | null; costMinor: number; currency: string;
+}
+export type SheetStatus = "open" | "submitted" | "approved" | "rejected";
+export interface Week {
+  weekStart: string; userId: string; userName: string; status: SheetStatus; decidedByName: string | null; decidedAt: string | null; decisionNote: string | null;
+  entries: TimeEntry[]; days: number[]; minutes: number; costMinor: number; currency: string;
+}
+export interface Timer {
+  startedAt: string; partyId: string | null; companyName: string | null; workItemId: string | null; workItemNumber: number | null; workItemTitle: string | null;
+  ticketId: string | null; ticketNumber: number | null; description: string | null;
+}
+export interface PendingSheet { userId: string; userName: string; weekStart: string; submittedAt: string; minutes: number; costMinor: number; currency: string }
+export interface ReportRow { key: string; label: string; minutes: number; approvedMinutes: number; costMinor: number; entries: number }
+export interface TimeReport { from: string; to: string; groupBy: string; rows: ReportRow[]; minutes: number; approvedMinutes: number; costMinor: number; currency: string; everyone: boolean }
+export interface TimeChoices {
+  customers: { id: string; name: string }[]; workItems: { id: string; number: number; title: string }[];
+  tickets: { id: string; number: number; subject: string; companyName: string }[];
+}
+export interface TimeTarget { partyId?: string | null; workItemId?: string | null; ticketId?: string | null; description?: string | null }
+
+export const time = {
+  choices: () => request<TimeChoices>("GET", "/api/time/choices"),
+  week: (week: string, user?: string) => request<{ week: Week }>("GET", `/api/time/week${qs({ week, user })}`).then((r) => r.week),
+  add: (e: TimeTarget & { id: string; workDate: string; minutes: number }) => request<{ entry: TimeEntry }>("POST", "/api/time/entries", e).then((r) => r.entry),
+  update: (id: string, patch: TimeTarget & { workDate?: string; minutes?: number }) => request<{ entry: TimeEntry }>("POST", `/api/time/entries/${id}`, patch).then((r) => r.entry),
+  remove: (id: string) => request<{ ok: true }>("POST", `/api/time/entries/${id}/delete`, {}),
+  submit: (week: string) => request<{ week: Week }>("POST", "/api/time/submit", { week }).then((r) => r.week),
+  pending: () => request<{ sheets: PendingSheet[] }>("GET", "/api/time/pending").then((r) => r.sheets),
+  decide: (userId: string, week: string, decision: "approve" | "reject", note?: string) =>
+    request<{ week: Week }>("POST", "/api/time/decide", { userId, week, decision, note }).then((r) => r.week),
+  timer: () => request<{ timer: Timer | null }>("GET", "/api/time/timer").then((r) => r.timer),
+  start: (t: TimeTarget) => request<{ timer: Timer }>("POST", "/api/time/timer/start", t).then((r) => r.timer),
+  stop: (id: string, workDate: string) => request<{ entry: TimeEntry }>("POST", "/api/time/timer/stop", { id, workDate }).then((r) => r.entry),
+  discard: () => request<{ ok: true }>("POST", "/api/time/timer/discard", {}),
+  report: (q: { from: string; to: string; groupBy: string }) => request<{ report: TimeReport }>("GET", `/api/time/report${qs(q)}`).then((r) => r.report),
+};
