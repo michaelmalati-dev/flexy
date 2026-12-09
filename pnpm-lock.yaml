@@ -56,6 +56,12 @@ importers:
         specifier: ^8.15.0
         version: 8.23.1
 
+  packages/desk:
+    dependencies:
+      '@flexy/db':
+        specifier: workspace:*
+        version: link:../db
+
   packages/documents:
     dependencies:
       '@flexy/ledger':

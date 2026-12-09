@@ -1,0 +1,13 @@
+{
+  "name": "@flexy/desk",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Taper Desk's sign-in, sessions and permissions for staff and client portal logins. Plain Postgres only; no vendor auth.",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@flexy/db": "workspace:*"
+  }
+}
