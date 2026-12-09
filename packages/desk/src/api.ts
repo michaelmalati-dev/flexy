@@ -8,6 +8,7 @@
 
 import { DeskAuth, DeskAuthError } from "./auth";
 import type { DeskCustomers } from "./customers";
+import type { DeskTickets } from "./tickets";
 import { actionsOf, can, grantableRoles, roleMatrix, type DeskRole } from "./permissions";
 
 export interface ApiRequest {
@@ -15,6 +16,8 @@ export interface ApiRequest {
   path: string;
   headers: Record<string, string | undefined>;
   body: unknown;
+  /** The query string's parameters, if any. */
+  query?: Record<string, string>;
 }
 export interface ApiResponse {
   status: number;
@@ -44,7 +47,14 @@ export interface ApiOptions {
   allowedOrigins?: string[];
 }
 
-export function createApi(auth: DeskAuth, options: ApiOptions, customers?: DeskCustomers) {
+/** The screens' services besides sign-in. Each is optional so a test can wire only what it needs. */
+export interface ApiServices {
+  customers?: DeskCustomers;
+  tickets?: DeskTickets;
+}
+
+export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServices = {}) {
+  const { customers, tickets } = services;
   const setCookie = (token: string, maxAgeSeconds: number) =>
     `${COOKIE}=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAgeSeconds}${options.secureCookies ? "; Secure" : ""}`;
 
@@ -92,6 +102,29 @@ export function createApi(auth: DeskAuth, options: ApiOptions, customers?: DeskC
         if (!o || !n) return json(400, { error: "BAD_REQUEST", message: "Both passwords are required." });
         await auth.changePassword(user.id, o, n, token);
         return json(200, { ok: true });
+      }
+      if (tickets && req.path.startsWith("/api/tickets")) {
+        const q = req.query ?? {};
+        if (method === "GET" && req.path === "/api/tickets") {
+          const view = q.view === "done" || q.view === "all" ? q.view : "open";
+          return json(200, { tickets: await tickets.list(user, { view, ...(q.company ? { partyId: q.company } : {}), mine: q.mine === "1" }) });
+        }
+        if (method === "POST" && req.path === "/api/tickets") {
+          return json(201, { ticket: await tickets.create(user, { id: body.id, partyId: body.partyId, subject: body.subject, priority: body.priority, body: body.body }) });
+        }
+        if (method === "GET" && req.path === "/api/tickets/targets") return json(200, { targets: await tickets.targets(user) });
+        const tm = /^\/api\/tickets\/([^/]+)(\/messages)?$/.exec(req.path);
+        if (tm && method === "GET" && !tm[2]) return json(200, await tickets.get(tm[1]!, user));
+        if (tm && method === "POST" && tm[2]) {
+          return json(201, { message: await tickets.addMessage(user, tm[1]!, { id: body.id, body: body.body, visibility: body.visibility }) });
+        }
+        if (tm && method === "POST" && !tm[2]) {
+          const patch: { status?: unknown; priority?: unknown; assigneeId?: unknown } = {};
+          if ("status" in body) patch.status = body.status;
+          if ("priority" in body) patch.priority = body.priority;
+          if ("assigneeId" in body) patch.assigneeId = body.assigneeId;
+          return json(200, { ticket: await tickets.update(user, tm[1]!, patch) });
+        }
       }
       if (customers && method === "GET" && req.path === "/api/customers") return json(200, { customers: await customers.list(user) });
       const cm = /^\/api\/customers\/([0-9a-f-]{36})$/.exec(req.path);
@@ -141,7 +174,7 @@ export function createApi(auth: DeskAuth, options: ApiOptions, customers?: DeskC
         if (e.code === "ACCOUNT_LOCKED") {
           return json(429, { error: e.code, message: e.message }, e.retryAfterSeconds ? { "retry-after": String(e.retryAfterSeconds) } : {});
         }
-        const status = { ROLE_NOT_ALLOWED: 403, NOT_FOUND: 404, EMAIL_TAKEN: 409, SELF_CHANGE: 409, LAST_OWNER: 409 }[e.code as string] ?? 400;
+        const status = { ROLE_NOT_ALLOWED: 403, NOT_FOUND: 404, EMAIL_TAKEN: 409, SELF_CHANGE: 409, LAST_OWNER: 409, ID_TAKEN: 409, TICKET_CLOSED: 409 }[e.code as string] ?? 400;
         return json(status, { error: e.code, message: e.message });
       }
       return json(500, { error: "SERVER_ERROR", message: "Something went wrong. Try again." });

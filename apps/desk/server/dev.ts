@@ -9,7 +9,7 @@
 
 import { createServer } from "node:http";
 import pg from "pg";
-import { DeskAuth, DeskCustomers, createApi } from "@flexy/desk";
+import { DeskAuth, DeskCustomers, DeskTickets, createApi } from "@flexy/desk";
 import type { SqlPool } from "@flexy/db";
 
 const url = process.env.DATABASE_URL;
@@ -23,7 +23,8 @@ const pool = new pg.Pool({ connectionString: url, max: 10 }) as unknown as SqlPo
 const production = process.env.NODE_ENV === "production";
 // Development: the Vite dev server is another origin. Production is same-site only.
 const allowedOrigins = production ? [] : (process.env.DESK_ALLOWED_ORIGINS ?? "http://localhost:5173").split(",").map((o) => o.trim()).filter(Boolean);
-const api = createApi(new DeskAuth(pool, orgId), { secureCookies: production, allowedOrigins }, new DeskCustomers(pool, orgId));
+const api = createApi(new DeskAuth(pool, orgId), { secureCookies: production, allowedOrigins },
+  { customers: new DeskCustomers(pool, orgId), tickets: new DeskTickets(pool, orgId) });
 
 createServer(async (req, res) => {
   try {
@@ -41,7 +42,8 @@ createServer(async (req, res) => {
     }
     const headers: Record<string, string | undefined> = {};
     for (const [k, v] of Object.entries(req.headers)) headers[k] = Array.isArray(v) ? v.join(", ") : v;
-    const r = await api({ method: req.method ?? "GET", path: new URL(req.url ?? "/", "http://x").pathname, headers, body });
+    const url = new URL(req.url ?? "/", "http://x");
+    const r = await api({ method: req.method ?? "GET", path: url.pathname, query: Object.fromEntries(url.searchParams), headers, body });
     res.writeHead(r.status, { "content-type": "application/json", ...r.headers });
     res.end(JSON.stringify(r.body));
   } catch {

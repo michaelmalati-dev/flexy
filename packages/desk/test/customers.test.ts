@@ -81,7 +81,7 @@ describe.skipIf(!DATABASE_URL)("Taper Desk customers", () => {
   });
 
   it("serves them through the API, to the team only", async () => {
-    const api = createApi(auth, { secureCookies: false }, customers);
+    const api = createApi(auth, { secureCookies: false }, { customers });
     const send = (cookie: string | undefined, path: string) => api({ method: "GET", path, body: undefined, headers: { host: "x", ...(cookie ? { cookie } : {}) } });
     const login = async (email: string) => {
       const r = await api({ method: "POST", path: "/api/sign-in", body: { email, password: PW }, headers: { host: "x", "content-type": "application/json" } });
