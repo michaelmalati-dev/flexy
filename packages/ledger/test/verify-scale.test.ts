@@ -11,7 +11,7 @@
 
 import { describe, expect, it } from "vitest";
 import {
-  ZERO_HASH, auditHash, journalHash, verifyAuditChains, verifyChains,
+  ZERO_HASH, auditHash, dimensionSetId, journalHash, verifyAuditChains, verifyChains,
   type AuditEntry, type ChainVerification, type PostedJournal, type PostedLine,
 } from "../src";
 
@@ -30,8 +30,11 @@ function fastestOfThree(baseline: () => void, work: () => void): { baseline: num
   return fastest;
 }
 
+// The verifier recomputes each line's set ID from its dimensions (#116), so the fixture carries the real one.
+const EMPTY_SET = dimensionSetId({});
+
 const line = (lineNo: number, amount: bigint): PostedLine => ({
-  id: `line-${lineNo}`, lineNo, accountId: lineNo === 1 ? "acct-supplies" : "acct-cash", dimensionSetId: "set-empty", dimensions: {},
+  id: `line-${lineNo}`, lineNo, accountId: lineNo === 1 ? "acct-supplies" : "acct-cash", dimensionSetId: EMPTY_SET, dimensions: {},
   txCurrency: "USD", txScale: 2, txAmount: amount, functionalScale: 2, functionalAmount: amount, reportingScale: 2, reportingAmount: amount,
   taxCode: "OUT_OF_SCOPE",
 });

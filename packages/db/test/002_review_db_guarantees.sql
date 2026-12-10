@@ -26,7 +26,7 @@ insert into entity (id, org_id, code, name, functional_currency, fiscal_calendar
 insert into book_layer (id, org_id, code, kind) values (:lay, :org, 'BASE', 'base');
 insert into account (id, org_id, code, name, account_type) values
   (:cash, :org, '1000', 'Cash', 'asset'), (:sales, :org, '4000', 'Sales', 'revenue');
-insert into dimension_set (id, org_id) values (encode(sha256('org2'::bytea), 'hex'), :org) on conflict do nothing;
+insert into dimension_set (id, org_id) values (encode(sha256(''::bytea), 'hex'), :org) on conflict do nothing;
 insert into tax_code (org_id, code, name) values (:org, 'OUT_OF_SCOPE', 'Out of scope');
 insert into posting (id, org_id, key_scope, request_key, request_hash, principal_id, result)
   values (:post, :org, 'natural', 'review-1', repeat('b', 64), :who, '{}');
@@ -42,8 +42,8 @@ insert into journal_line (id, journal_id, line_no, org_id, entity_id, book_layer
                           effective_date, account_id, dimension_set_id, tx_currency, tx_scale, tx_amount,
                           functional_scale, functional_amount, reporting_scale, reporting_amount, tax_code)
   values
-  (gen_random_uuid(), :jnl, 1, :org, :ent, :lay, :per, '2026-12-03', :cash, encode(sha256('org2'::bytea), 'hex'), 'USD', 2, 10000, 2, 10000, 2, 10000, 'OUT_OF_SCOPE'),
-  (gen_random_uuid(), :jnl, 2, :org, :ent, :lay, :per, '2026-12-03', :sales, encode(sha256('org2'::bytea), 'hex'), 'USD', 2, -10000, 2, -10000, 2, -10000, 'OUT_OF_SCOPE');
+  (gen_random_uuid(), :jnl, 1, :org, :ent, :lay, :per, '2026-12-03', :cash, encode(sha256(''::bytea), 'hex'), 'USD', 2, 10000, 2, 10000, 2, 10000, 'OUT_OF_SCOPE'),
+  (gen_random_uuid(), :jnl, 2, :org, :ent, :lay, :per, '2026-12-03', :sales, encode(sha256(''::bytea), 'hex'), 'USD', 2, -10000, 2, -10000, 2, -10000, 'OUT_OF_SCOPE');
 commit;
 
 -- Helper: insert one line into a journal, with overrides.
@@ -54,7 +54,7 @@ returns void language sql as $$
                             dimension_set_id, tx_currency, tx_scale, tx_amount, functional_scale, functional_amount,
                             reporting_scale, reporting_amount, tax_code)
   values (gen_random_uuid(), j, n, o, e, '00000000-0000-0000-0000-0000000002b1', '00000000-0000-0000-0000-0000000002f1', eff,
-          acct, encode(sha256('org2'::bytea), 'hex'), cur, scale, amt, 2, amt, 2, amt, tax);
+          acct, encode(sha256(''::bytea), 'hex'), cur, scale, amt, 2, amt, 2, amt, tax);
 $$;
 
 -- Helper: a new journal header in the current transaction. It extends the
@@ -155,7 +155,7 @@ begin
       values (gen_random_uuid(), j, 1, '00000000-0000-0000-0000-000000000002', '00000000-0000-0000-0000-0000000002e1',
               case t when 'layer' then other_layer else '00000000-0000-0000-0000-0000000002b1'::uuid end,
               case t when 'period' then other_period else '00000000-0000-0000-0000-0000000002f1'::uuid end,
-              '2026-12-03', '00000000-0000-0000-0000-000000000301', encode(sha256('org2'::bytea), 'hex'),
+              '2026-12-03', '00000000-0000-0000-0000-000000000301', encode(sha256(''::bytea), 'hex'),
               case t when 'party' then other_party end,
               'USD', 2, 5, case t when 'functional scale' then 3 else 2 end, 5, 2, 5, 'OUT_OF_SCOPE');
       raise exception 'FAILED R2b: a line with the wrong % was accepted', t;
@@ -212,7 +212,7 @@ begin
                                   reporting_scale, reporting_amount, tax_code)
         select gen_random_uuid(), j, n, '00000000-0000-0000-0000-000000000002', '00000000-0000-0000-0000-0000000002e1',
                '00000000-0000-0000-0000-0000000002b1', '00000000-0000-0000-0000-0000000002f1', '2026-12-03',
-               '00000000-0000-0000-0000-000000000301', encode(sha256('org2'::bytea), 'hex'), 'USD', 2, tx, 2, f, 2, f, 'OUT_OF_SCOPE'
+               '00000000-0000-0000-0000-000000000301', encode(sha256(''::bytea), 'hex'), 'USD', 2, tx, 2, f, 2, f, 'OUT_OF_SCOPE'
         from (values (1, 100000::bigint, 100::bigint), (2, -100, -100)) v(n, tx, f);
       elsif t = 'line after early check' then
         perform pg_temp.add_line(j, 1, '00000000-0000-0000-0000-0000000002e1', 700);
@@ -227,7 +227,7 @@ begin
                                   reporting_scale, reporting_amount, tax_code, engine_line)
         select gen_random_uuid(), j, n, '00000000-0000-0000-0000-000000000002', '00000000-0000-0000-0000-0000000002e1',
                '00000000-0000-0000-0000-0000000002b1', '00000000-0000-0000-0000-0000000002f1', '2026-12-03',
-               '00000000-0000-0000-0000-000000000301', encode(sha256('org2'::bytea), 'hex'), cur, 2, tx, 2, f, 2, f, 'OUT_OF_SCOPE', el
+               '00000000-0000-0000-0000-000000000301', encode(sha256(''::bytea), 'hex'), cur, 2, tx, 2, f, 2, f, 'OUT_OF_SCOPE', el
         from (values (1, 'EUR', 100000::bigint, 100::bigint, null::text), (2, 'EUR', -100, -100, null),
                      (3, 'USD', 0, 0, 'rounding')) v(n, cur, tx, f, el);
       end if;
@@ -249,7 +249,7 @@ insert into journal_line (id, journal_id, line_no, org_id, entity_id, book_layer
                           reporting_scale, reporting_amount, tax_code, quantity, quantity_scale, unit)
 values (gen_random_uuid(), '00000000-0000-0000-0000-000000000404', 1, '00000000-0000-0000-0000-000000000002',
         '00000000-0000-0000-0000-0000000002e1', '00000000-0000-0000-0000-0000000002b1', '00000000-0000-0000-0000-0000000002f1',
-        '2026-12-03', '00000000-0000-0000-0000-000000000301', encode(sha256('org2'::bytea), 'hex'), 'USD', 2, 0, 2, 0, 2, 0,
+        '2026-12-03', '00000000-0000-0000-0000-000000000301', encode(sha256(''::bytea), 'hex'), 'USD', 2, 0, 2, 0, 2, 0,
         'OUT_OF_SCOPE', 1250, 0, 'bbl');
 select pg_temp.add_journal('00000000-0000-0000-0000-000000000402', 2);
 select pg_temp.add_line('00000000-0000-0000-0000-000000000402', 1, '00000000-0000-0000-0000-0000000002e1', 700);
@@ -259,7 +259,7 @@ insert into journal_line (id, journal_id, line_no, org_id, entity_id, book_layer
                           reporting_scale, reporting_amount, tax_code)
 values (gen_random_uuid(), '00000000-0000-0000-0000-000000000402', 2, '00000000-0000-0000-0000-000000000002',
         '00000000-0000-0000-0000-0000000002e1', '00000000-0000-0000-0000-0000000002b1', '00000000-0000-0000-0000-0000000002f1',
-        '2026-12-03', '00000000-0000-0000-0000-000000000302', encode(sha256('org2'::bytea), 'hex'), 'EUR', 2, -650, 2, -700, 2, -700, 'OUT_OF_SCOPE');
+        '2026-12-03', '00000000-0000-0000-0000-000000000302', encode(sha256(''::bytea), 'hex'), 'EUR', 2, -650, 2, -700, 2, -700, 'OUT_OF_SCOPE');
 commit;
 
 \echo 'review guarantees: all 7 checks passed'

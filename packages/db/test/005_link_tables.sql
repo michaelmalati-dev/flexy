@@ -7,6 +7,16 @@
 
 insert into organization (id, name, reporting_currency) values (:a, 'Link Org A', 'USD'), (:b, 'Link Org B', 'USD');
 
+-- Two dimension sets per organization, each with its real ID, the hash of
+-- its members (0070 refuses any other): set 5 is {DEPT = Sales}, set 6 is
+-- {FUND = Grant}. `n` is the organization's digit.
+create function pg_temp.set5(n text) returns char(64) language sql as $$
+  select encode(sha256(convert_to('00000000-0000-0000-0000-00000000051' || n || '=00000000-0000-0000-0000-00000000052' || n, 'UTF8')), 'hex')::char(64);
+$$;
+create function pg_temp.set6(n text) returns char(64) language sql as $$
+  select encode(sha256(convert_to('00000000-0000-0000-0000-00000000057' || n || '=00000000-0000-0000-0000-00000000058' || n, 'UTF8')), 'hex')::char(64);
+$$;
+
 -- The same setup in both organizations. IDs end in the organization's digit.
 create function pg_temp.link_fixture(o uuid, n text) returns void language plpgsql as $$
 declare
@@ -19,6 +29,8 @@ declare
   dim uuid := (p || '1' || n)::uuid;
   val uuid := (p || '2' || n)::uuid;
   par uuid := (p || '3' || n)::uuid;
+  fund uuid := (p || '7' || n)::uuid;
+  grnt uuid := (p || '8' || n)::uuid;
 begin
   insert into fiscal_calendar (id, org_id, name, kind) values (cal, o, 'Calendar', 'monthly');
   -- A poster, a period and a posting, for the journal in K3.
@@ -39,8 +51,10 @@ begin
   insert into account_dimension_rule (org_id, account_id, dimension_id, rule) values (o, acc, dim, 'required');
   -- Both organizations use the empty set: the same ID, one row each (L2).
   insert into dimension_set (id, org_id) values (encode(sha256(''::bytea), 'hex'), o) on conflict do nothing;
-  insert into dimension_set (id, org_id) values (repeat('5', 63) || n, o), (repeat('6', 63) || n, o);
-  insert into dimension_set_member (org_id, set_id, dimension_id, value_id) values (o, repeat('5', 63) || n, dim, val);
+  insert into dimension (id, org_id, code, name) values (fund, o, 'FUND', 'Fund');
+  insert into dimension_value (id, org_id, dimension_id, code, name) values (grnt, o, fund, 'GRANT', 'Grant');
+  insert into dimension_set (id, org_id) values (pg_temp.set5(n), o), (pg_temp.set6(n), o);
+  insert into dimension_set_member (org_id, set_id, dimension_id, value_id) values (o, pg_temp.set5(n), dim, val), (o, pg_temp.set6(n), fund, grnt);
 end;
 $$;
 do $$
@@ -77,7 +91,10 @@ begin
     execute format('select count(*) from %I where org_id = %L', t, '00000000-0000-0000-0000-000000000052') into n;
     if n <> 0 then raise exception 'FAILED K2: the app role in A sees % rows of B in %', n, t; end if;
     execute format('select count(*) from %I', t) into n;
-    if n <> 1 then raise exception 'FAILED K2: the app role in A sees % rows in %, expected its own 1', n, t; end if;
+    -- One row each, but two set members: one for each of its two sets.
+    if (t = 'dimension_set_member' and n <> 2) or (t <> 'dimension_set_member' and n <> 1) then
+      raise exception 'FAILED K2: the app role in A sees % rows in %, expected only its own', n, t;
+    end if;
   end loop;
 
   -- The review's scenario: delete another organization's "required" rule by account ID.
@@ -109,7 +126,7 @@ begin
     $q$insert into dimension_value_parent (org_id, value_id, parent_value_id, valid_from) values ('00000000-0000-0000-0000-000000000052', '00000000-0000-0000-0000-000000000522', '00000000-0000-0000-0000-000000000532', '2027-01-01')$q$,
     $q$insert into account_dimension_rule (org_id, account_id, dimension_id, entity_id, rule) values ('00000000-0000-0000-0000-000000000052', '00000000-0000-0000-0000-0000000005a2', '00000000-0000-0000-0000-000000000512', '00000000-0000-0000-0000-0000000005e2', 'optional')$q$,
     $q$insert into dimension_set (id, org_id) values (repeat('7', 64), '00000000-0000-0000-0000-000000000052')$q$,
-    $q$insert into dimension_set_member (org_id, set_id, dimension_id, value_id) values ('00000000-0000-0000-0000-000000000052', repeat('6', 63) || '2', '00000000-0000-0000-0000-000000000512', '00000000-0000-0000-0000-000000000522')$q$
+    $q$insert into dimension_set_member (org_id, set_id, dimension_id, value_id) values ('00000000-0000-0000-0000-000000000052', pg_temp.set6('2'), '00000000-0000-0000-0000-000000000512', '00000000-0000-0000-0000-000000000522')$q$
   ] loop
     begin
       execute t;
@@ -147,9 +164,9 @@ begin
     $q$insert into account_dimension_rule (org_id, account_id, dimension_id, entity_id, rule) values ('00000000-0000-0000-0000-000000000051', '00000000-0000-0000-0000-0000000005a2', '00000000-0000-0000-0000-000000000511', '00000000-0000-0000-0000-0000000005e1', 'optional')$q$,
     $q$insert into account_dimension_rule (org_id, account_id, dimension_id, entity_id, rule) values ('00000000-0000-0000-0000-000000000051', '00000000-0000-0000-0000-0000000005a1', '00000000-0000-0000-0000-000000000512', '00000000-0000-0000-0000-0000000005e1', 'optional')$q$,
     $q$insert into account_dimension_rule (org_id, account_id, dimension_id, entity_id, rule) values ('00000000-0000-0000-0000-000000000051', '00000000-0000-0000-0000-0000000005a1', '00000000-0000-0000-0000-000000000511', '00000000-0000-0000-0000-0000000005e2', 'optional')$q$,
-    $q$insert into dimension_set_member (org_id, set_id, dimension_id, value_id) values ('00000000-0000-0000-0000-000000000051', repeat('5', 63) || '2', '00000000-0000-0000-0000-000000000511', '00000000-0000-0000-0000-000000000521')$q$,
-    $q$insert into dimension_set_member (org_id, set_id, dimension_id, value_id) values ('00000000-0000-0000-0000-000000000051', repeat('5', 63) || '1', '00000000-0000-0000-0000-000000000512', '00000000-0000-0000-0000-000000000521')$q$,
-    $q$insert into dimension_set_member (org_id, set_id, dimension_id, value_id) values ('00000000-0000-0000-0000-000000000051', repeat('6', 63) || '1', '00000000-0000-0000-0000-000000000511', '00000000-0000-0000-0000-000000000522')$q$
+    $q$insert into dimension_set_member (org_id, set_id, dimension_id, value_id) values ('00000000-0000-0000-0000-000000000051', pg_temp.set5('2'), '00000000-0000-0000-0000-000000000511', '00000000-0000-0000-0000-000000000521')$q$,
+    $q$insert into dimension_set_member (org_id, set_id, dimension_id, value_id) values ('00000000-0000-0000-0000-000000000051', pg_temp.set5('1'), '00000000-0000-0000-0000-000000000512', '00000000-0000-0000-0000-000000000521')$q$,
+    $q$insert into dimension_set_member (org_id, set_id, dimension_id, value_id) values ('00000000-0000-0000-0000-000000000051', pg_temp.set6('1'), '00000000-0000-0000-0000-000000000511', '00000000-0000-0000-0000-000000000522')$q$
   ] loop
     begin
       execute stmt;
@@ -161,13 +178,13 @@ end;
 $$;
 
 -- K3b (L2). A balance row and a journal line can only name a dimension set
--- their own organization has. Set 666...2 exists in B only.
+-- their own organization has. Set 6 of B exists in B only.
 do $$
 begin
   begin
     insert into balance_cache (org_id, entity_id, book_layer_id, account_id, dimension_set_id, tx_currency, period_id)
       values ('00000000-0000-0000-0000-000000000051', '00000000-0000-0000-0000-0000000005e1', '00000000-0000-0000-0000-0000000005b1',
-              '00000000-0000-0000-0000-0000000005a1', repeat('6', 63) || '2', 'USD', '00000000-0000-0000-0000-0000000005f1');
+              '00000000-0000-0000-0000-0000000005a1', pg_temp.set6('2'), 'USD', '00000000-0000-0000-0000-0000000005f1');
     raise exception 'FAILED K3b: a balance row names a dimension set of another organization';
   exception when foreign_key_violation then null;
   end;
@@ -184,7 +201,7 @@ begin
                               reporting_scale, reporting_amount, tax_code)
       values (gen_random_uuid(), '00000000-0000-0000-0000-000000000571', 1, '00000000-0000-0000-0000-000000000051',
               '00000000-0000-0000-0000-0000000005e1', '00000000-0000-0000-0000-0000000005b1', '00000000-0000-0000-0000-0000000005f1',
-              '2026-12-03', '00000000-0000-0000-0000-0000000005a1', repeat('6', 63) || '2', 'USD', 2, 0, 2, 0, 2, 0, 'OUT_OF_SCOPE');
+              '2026-12-03', '00000000-0000-0000-0000-0000000005a1', pg_temp.set6('2'), 'USD', 2, 0, 2, 0, 2, 0, 'OUT_OF_SCOPE');
     raise exception 'FAILED K3b: a journal line names a dimension set of another organization';
   exception when foreign_key_violation then null;
   end;

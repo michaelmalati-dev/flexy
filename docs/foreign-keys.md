@@ -99,21 +99,40 @@ settlements, open items and documents are append-only, and the application role 
 `account_entity`, `account_dimension_rule` and the party contact tables, which are children. If a delete or purge path
 is ever added, index the child columns of the keys it touches first.
 
-## A dimension set's ID and its members (#100 item 5)
+## A dimension set's ID and its members (#100 item 5, #116)
 
 A set's ID is the SHA-256 of its sorted `dimensionId=valueId` pairs (`dimensionSetId` in `packages/ledger`). The engine
-computes it and the stores write it, so the two always agree. Hand-written SQL can still give a set row an ID that
-isn't its members' hash, such as another organization's non-empty set ID with no members.
+computes it and the stores write it, so the two always agree.
 
-Decision: the database doesn't refuse it, for now.
+Until migration `0070` the database didn't hold a set to its ID. That left a real gap (#116): the application role may
+insert members, so it could add a member to a set that posted lines already use. Every such line then read back with
+one more dimension value, and its journal's hash, which covers the set's ID and not its members, still matched.
 
-- Since 0020 each organization owns its own set rows. A made-up set row in organization A changes nothing for B.
-- In its own organization, the application role gains nothing from it: it can already post any balanced journal on
-  the empty set. Lines on a set with no members read back with no dimensions, as on the empty set.
-- A check that only refuses a non-empty ID with no members is easy to get around: add one member of the
-  organization's own, and the ID still isn't the members' hash.
+Since `0070` a deferred constraint trigger on `dimension_set` and `dimension_set_member` recomputes a set's ID from its
+stored members when the transaction that inserted a set row or a member commits: the pairs sorted by dimension ID in
+byte order (collation `"C"`), joined by `;`, the empty set as the hash of the empty string. A commit that leaves a set
+whose ID isn't that hash is refused with `DIMENSION_SET_MISMATCH`. So a set and all its members go in together, and
+none is added later. Members could already not be updated, deleted or truncated (0001, 0015). The trigger function
+runs with its owner's rights, because under row-level security a transaction could name another organization before
+commit and hide the members from the check. The owner is held to the rule too.
 
-The check that would hold is a deferred trigger on `dimension_set` and `dimension_set_member` that recomputes each new
-set's ID from its members at commit, as `dimensionSetId` does: the pairs sorted by dimension ID in byte order (collation
-`"C"`), joined by `;`, the empty set as the hash of the empty string. Before adding it, change the SQL tests that use
-made-up set IDs (002, 003, 005_amount_caps and 005_link_tables). Rows written before it would not be checked again.
+The checker covers what the trigger can't, such as rows changed with triggers off: `verifyChains` recomputes each
+line's set ID from the dimensions it reads back, and `checkInvariants` recomputes every stored set's ID.
+
+### If `0070` stops a deploy
+
+`0070` checks every stored set once and stops, changing nothing, if any set's ID isn't the hash of its members. The
+error lists each one as `organization/set`. The stores have never written such a set, so each one was written by hand
+or by SQL outside the stores, and a person must decide what it should be. For each set listed:
+
+1. See what uses it: `select count(*) from journal_line where org_id = '…' and dimension_set_id = '…'`, and the same on
+   `balance_cache`. See its members: `select * from dimension_set_member where org_id = '…' and set_id = '…'`.
+2. If nothing uses it, remove it (step 3). If lines use it, work out which members the
+   lines were posted with: the set's ID is the hash of exactly those pairs, so try the candidates with
+   `dimensionSetId()` until one gives the ID. The other members were added later and are the ones to remove.
+3. Removing a row from these tables is a repair as the owner, since they are append-only: in one transaction,
+   `alter table dimension_set_member disable trigger dimension_set_member_append_only`, delete the stray members (or,
+   for an unused set, its members and then its `dimension_set` row, with `dimension_set_append_only` disabled the same
+   way), and enable the triggers again. Record what was removed and why outside the database: no audit entry is
+   written for it.
+4. Run `checkInvariants` for the organization, then run the migrations again.

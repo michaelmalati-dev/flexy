@@ -15,7 +15,7 @@ begin
                             reporting_scale, reporting_amount, tax_code)
   values (gen_random_uuid(), '00000000-0000-0000-0000-000000000401', 3, '00000000-0000-0000-0000-000000000002',
           '00000000-0000-0000-0000-0000000002e1', '00000000-0000-0000-0000-0000000002b1', '00000000-0000-0000-0000-0000000002f1',
-          '2026-12-03', '00000000-0000-0000-0000-000000000301', encode(sha256('org2'::bytea), 'hex'),
+          '2026-12-03', '00000000-0000-0000-0000-000000000301', encode(sha256(''::bytea), 'hex'),
           'USD', 2, 1, 2, 1, 2, 1, 'OUT_OF_SCOPE');
   raise exception 'FAILED S1: a temp table let a line into a posted journal';
 exception when others then
@@ -43,7 +43,7 @@ insert into public.journal_line (id, journal_id, line_no, org_id, entity_id, boo
                                  reporting_scale, reporting_amount, tax_code)
 values (gen_random_uuid(), '00000000-0000-0000-0000-000000000499', 1, '00000000-0000-0000-0000-000000000002',
         '00000000-0000-0000-0000-0000000002e1', '00000000-0000-0000-0000-0000000002b1', '00000000-0000-0000-0000-0000000002f1',
-        '2026-12-03', '00000000-0000-0000-0000-000000000301', encode(sha256('org2'::bytea), 'hex'), 'USD', 2, 5, 2, 5, 2, 5, 'OUT_OF_SCOPE');
+        '2026-12-03', '00000000-0000-0000-0000-000000000301', encode(sha256(''::bytea), 'hex'), 'USD', 2, 5, 2, 5, 2, 5, 'OUT_OF_SCOPE');
 -- Two balanced fake lines for that journal, in the temp table only.
 insert into pg_temp.journal_line select * from public.journal_line where journal_id = '00000000-0000-0000-0000-000000000499';
 insert into pg_temp.journal_line select * from public.journal_line where journal_id = '00000000-0000-0000-0000-000000000499';

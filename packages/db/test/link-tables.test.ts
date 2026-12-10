@@ -8,7 +8,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
 import { afterAll, describe, expect, it } from "vitest";
-import { checkInvariants, type PostingResult } from "@flexy/ledger";
+import { checkInvariants, dimensionSetId, type PostingResult } from "@flexy/ledger";
 import { appTransaction } from "../src";
 import { savePartyRoles } from "../src/pg-store";
 import { DATABASE_URL, newOrg, scratchDatabase, type Org } from "./support";
@@ -150,9 +150,6 @@ if (DATABASE_URL) {
 // organizations and dimension sets shared between them, migrates cleanly and
 // each row lands in its own organization.
 
-/** A set both organizations use that only the first owns before 0020, like the empty set. */
-const SHARED_SET = "c".repeat(64);
-
 interface OldOrg { org: string; cal: string; ent: string; lay: string; book: string; acc: string; dim: string; val: string; par: string; per: string; who: string; set: string }
 
 /**
@@ -204,14 +201,25 @@ async function oldDatabase() {
   };
 }
 
-/** Two organizations as they looked before 0020: link rows without org_id, shared set rows owned by the first. */
+/**
+ * Three organizations as they looked before 0020: link rows without org_id,
+ * and one row for the empty set, owned by the first. Before 0020 a set had
+ * one row for every organization, and the empty set is the one set two
+ * organizations can share: any other holds dimensions, which belong to one.
+ * The second organization reaches the empty set only through its journal
+ * lines, the third only through its balance row. Every set has its real ID,
+ * the hash of its members, as 0070 requires of stored sets.
+ */
 async function seedOldOrgs(pool: pg.Pool): Promise<OldOrg[]> {
   const rows: OldOrg[] = [];
-  for (const o of [randomUUID(), randomUUID()]) {
+  for (const [n, o] of [randomUUID(), randomUUID(), randomUUID()].entries()) {
     const r: OldOrg = {
       org: o, cal: randomUUID(), ent: randomUUID(), lay: randomUUID(), book: randomUUID(), acc: randomUUID(), dim: randomUUID(),
-      val: randomUUID(), par: randomUUID(), per: randomUUID(), who: randomUUID(), set: randomUUID().replaceAll("-", "").repeat(2),
+      val: randomUUID(), par: randomUUID(), per: randomUUID(), who: randomUUID(), set: "",
     };
+    r.set = dimensionSetId({ [r.dim]: r.val });
+    // The third organization's lines use its own set and its balance row the empty set; the others, the other way round.
+    const [lineSet, balanceSet] = n === 2 ? [r.set, EMPTY_SET] : [EMPTY_SET, r.set];
     rows.push(r);
     await pool.query("insert into organization (id, name, reporting_currency) values ($1, 'Old Org', 'USD')", [o]);
     await pool.query("insert into principal (id, org_id, kind, name) values ($1, $2, 'person', 'Poster')", [r.who, o]);
@@ -231,15 +239,15 @@ async function seedOldOrgs(pool: pg.Pool): Promise<OldOrg[]> {
     await pool.query("insert into dimension_value_parent (value_id, parent_value_id, valid_from) values ($1, $2, '2026-01-01')", [r.val, r.par]);
     await pool.query("insert into account_dimension_rule (account_id, dimension_id, rule) values ($1, $2, 'required')", [r.acc, r.dim]);
     await pool.query("insert into account_dimension_rule (account_id, dimension_id, entity_id, rule) values ($1, $2, $3, 'optional')", [r.acc, r.dim, r.ent]);
-    // The first organization owns the one row for each shared set; the second only points at it.
-    await pool.query("insert into dimension_set (id, org_id) values ($1, $2), ($3, $2) on conflict (id) do nothing", [EMPTY_SET, o, SHARED_SET]);
+    // The first organization owns the one row for the empty set; the others only point at it.
+    await pool.query("insert into dimension_set (id, org_id) values ($1, $2) on conflict (id) do nothing", [EMPTY_SET, o]);
     await pool.query("insert into dimension_set (id, org_id) values ($1, $2)", [r.set, o]);
     await pool.query("insert into dimension_set_member (set_id, dimension_id, value_id) values ($1, $2, $3)", [r.set, r.dim, r.val]);
-    // Only a balance row points at the shared set ...
+    // One of the two sets is used only by a balance row ...
     await pool.query(
       `insert into balance_cache (org_id, entity_id, book_layer_id, account_id, dimension_set_id, tx_currency, period_id)
-       values ($1, $2, $3, $4, $5, 'USD', $6)`, [o, r.ent, r.lay, r.acc, SHARED_SET, r.per]);
-    // ... and only a posted journal's lines point at the empty set.
+       values ($1, $2, $3, $4, $5, 'USD', $6)`, [o, r.ent, r.lay, r.acc, balanceSet, r.per]);
+    // ... and the other only by a posted journal's lines.
     const c = await pool.connect();
     try {
       const posting = randomUUID();
@@ -259,7 +267,7 @@ async function seedOldOrgs(pool: pg.Pool): Promise<OldOrg[]> {
                                      dimension_set_id, tx_currency, tx_scale, tx_amount, functional_scale, functional_amount,
                                      reporting_scale, reporting_amount, tax_code)
            values ($1, $2, $3, $4, $5, $6, $7, '2026-12-03', $8, $9, 'USD', 2, $10, 2, $10, 2, $10, 'OUT_OF_SCOPE')`,
-          [randomUUID(), journal, lineNo, o, r.ent, r.lay, r.per, r.acc, EMPTY_SET, amount]);
+          [randomUUID(), journal, lineNo, o, r.ent, r.lay, r.per, r.acc, lineSet, amount]);
       }
       await c.query("commit");
     } finally {
@@ -275,9 +283,9 @@ if (DATABASE_URL) {
       const db = await oldDatabase();
       try {
         const rows = await seedOldOrgs(db.pool);
-        // Before: one row per shared set, owned by the first organization.
-        expect((await db.pool.query("select id, org_id from dimension_set where id = any($1) order by id", [[EMPTY_SET, SHARED_SET]])).rows)
-          .toEqual([SHARED_SET, EMPTY_SET].sort().map((id) => ({ id, org_id: rows[0]!.org })));
+        // Before: one row for the empty set, owned by the first organization.
+        expect((await db.pool.query("select id, org_id from dimension_set where id = $1", [EMPTY_SET])).rows)
+          .toEqual([{ id: EMPTY_SET, org_id: rows[0]!.org }]);
 
         await db.migrate0020();
         await db.migrateRest();
@@ -291,9 +299,9 @@ if (DATABASE_URL) {
             const found = (await db.pool.query(`select distinct org_id from ${table} where ${key} = $1`, [id])).rows;
             expect(found, table).toEqual([{ org_id: r.org }]);
           }
-          // Its own set, the one only its balance row uses, and the one only its journal lines use.
+          // Its own set, and its own row for the empty set, whether its journal lines or only its balance row use it.
           const sets = (await db.pool.query("select id from dimension_set where org_id = $1 order by id", [r.org])).rows.map((x) => String(x.id));
-          expect(sets).toEqual([EMPTY_SET, SHARED_SET, r.set].sort());
+          expect(sets).toEqual([EMPTY_SET, r.set].sort());
           // Every line and balance row points at a set of its own organization.
           const strays = (await db.pool.query(
             `select (select count(*) from journal_line l where l.org_id = $1
@@ -303,7 +311,7 @@ if (DATABASE_URL) {
                     (select count(*) from journal_line l where l.org_id = $1)::int as line_count`, [r.org])).rows[0]!;
           expect(strays).toEqual({ lines: 0, balances: 0, line_count: 2 });
         }
-        expect((await db.pool.query("select count(*)::int as n from account_dimension_rule")).rows[0]!.n).toBe(4);
+        expect((await db.pool.query("select count(*)::int as n from account_dimension_rule")).rows[0]!.n).toBe(6);
         // The append-only trigger the backfill switched off is back on.
         await expect(db.pool.query("update dimension_set_member set value_id = value_id")).rejects.toThrow(/APPEND_ONLY/);
         await expect(db.pool.query("delete from dimension_set_member")).rejects.toThrow(/APPEND_ONLY/);

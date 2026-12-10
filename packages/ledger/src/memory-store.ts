@@ -425,6 +425,7 @@ export class InMemoryLedgerStore implements LedgerStore {
 
   balanceRows(): readonly BalanceRow[] { return [...this.cache.values()]; }
   dimensionSet(id: string): Readonly<Record<Id, Id>> | undefined { return this.dimensionSets.get(id); }
+  allDimensionSets(): ReadonlyMap<string, Readonly<Record<Id, Id>>> { return this.dimensionSets; }
 
   /** Test-only: simulates someone editing a row behind the engine's back. */
   tamperForTest(journalId: Id, edit: (j: PostedJournal) => PostedJournal): void {
