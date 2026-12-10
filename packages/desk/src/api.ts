@@ -13,6 +13,7 @@ import type { DeskTime } from "./time";
 import type { DeskProjects } from "./projects";
 import type { DeskSchedule } from "./schedule";
 import type { DeskUpdates } from "./updates";
+import type { DeskIdeas } from "./ideas";
 import type { DeskWorkload } from "./workload";
 import type { DeskWork } from "./work";
 import { actionsOf, can, grantableRoles, roleMatrix, type DeskRole } from "./permissions";
@@ -63,10 +64,11 @@ export interface ApiServices {
   schedule?: DeskSchedule;
   workload?: DeskWorkload;
   updates?: DeskUpdates;
+  ideas?: DeskIdeas;
 }
 
 export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServices = {}) {
-  const { customers, tickets, work, time, projects, schedule, workload, updates } = services;
+  const { customers, tickets, work, time, projects, schedule, workload, updates, ideas } = services;
   const setCookie = (token: string, maxAgeSeconds: number) =>
     `${COOKIE}=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAgeSeconds}${options.secureCookies ? "; Secure" : ""}`;
 
@@ -201,6 +203,16 @@ export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServ
         const to = /^\/api\/workload\/time-off\/([^/]+)\/remove$/.exec(req.path);
         if (to && method === "POST") { await workload.removeTimeOff(user, to[1]!); return json(200, { ok: true }); }
       }
+      if (ideas && req.path.startsWith("/api/ideas")) {
+        const q = req.query ?? {};
+        if (method === "GET" && req.path === "/api/ideas") return json(200, { ideas: await ideas.list(user, q.status ? { status: q.status } : {}) });
+        if (method === "POST" && req.path === "/api/ideas") return json(200, { idea: await ideas.create(user, { ...body, id: body.id }) });
+        const im = /^\/api\/ideas\/([^/]+)(?:\/(decide|tickets))?$/.exec(req.path);
+        if (im && method === "GET" && !im[2]) return json(200, { idea: await ideas.get(user, im[1]!) });
+        if (im && method === "POST" && !im[2]) return json(200, { idea: await ideas.update(user, im[1]!, body) });
+        if (im && method === "POST" && im[2] === "decide") return json(200, { idea: await ideas.decide(user, im[1]!, { decision: body.decision, note: body.note }) });
+        if (im && method === "POST" && im[2] === "tickets") return json(200, { idea: await ideas.setTickets(user, im[1]!, { add: body.add, remove: body.remove }) });
+      }
       if (updates && req.path.startsWith("/api/updates")) {
         const q = req.query ?? {};
         if (method === "GET" && req.path === "/api/updates") return json(200, { updates: await updates.list(user) });
@@ -293,7 +305,7 @@ export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServ
         if (e.code === "ACCOUNT_LOCKED") {
           return json(429, { error: e.code, message: e.message }, e.retryAfterSeconds ? { "retry-after": String(e.retryAfterSeconds) } : {});
         }
-        const status = { ROLE_NOT_ALLOWED: 403, NOT_FOUND: 404, EMAIL_TAKEN: 409, SELF_CHANGE: 409, LAST_OWNER: 409, ID_TAKEN: 409, TICKET_CLOSED: 409, SPRINT_ACTIVE: 409, SPRINT_COMPLETED: 409, TIMESHEET_LOCKED: 409, TIMER_RUNNING: 409, NO_TIMER: 409, VERSION_STALE: 409, UPDATE_PUBLISHED: 409, NOT_CONFIGURED: 503 }[e.code as string] ?? 400;
+        const status = { ROLE_NOT_ALLOWED: 403, NOT_FOUND: 404, EMAIL_TAKEN: 409, SELF_CHANGE: 409, LAST_OWNER: 409, ID_TAKEN: 409, TICKET_CLOSED: 409, SPRINT_ACTIVE: 409, SPRINT_COMPLETED: 409, TIMESHEET_LOCKED: 409, TIMER_RUNNING: 409, NO_TIMER: 409, VERSION_STALE: 409, UPDATE_PUBLISHED: 409, IDEA_DECIDED: 409, NOT_CONFIGURED: 503 }[e.code as string] ?? 400;
         return json(status, { error: e.code, message: e.message });
       }
       return json(500, { error: "SERVER_ERROR", message: "Something went wrong. Try again." });
