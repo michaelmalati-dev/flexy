@@ -401,10 +401,10 @@ export class DeskAuth {
     await this.manage(userId, by, byId, async (c, target) => {
       if (status === "disabled") {
         if (target.role === "owner" && target.status === "active") await this.requireOtherOwner(c, userId);
-        await c.query("update desk_user set status = 'disabled', version = version + 1 where id = $1", [userId]);
+        await c.query("update desk_user set status = 'disabled', disabled_by = $2, version = version + 1 where id = $1", [userId, byId]);
         await c.query("update desk_session set revoked_at = $2 where user_id = $1 and revoked_at is null", [userId, this.now()]);
       } else {
-        await c.query("update desk_user set status = 'active', failed_attempts = 0, locked_until = null, version = version + 1 where id = $1", [userId]);
+        await c.query("update desk_user set status = 'active', disabled_by = null, failed_attempts = 0, locked_until = null, version = version + 1 where id = $1", [userId]);
       }
     });
   }
@@ -466,20 +466,30 @@ export class DeskAuth {
     work: (c: Parameters<Parameters<typeof appTransaction>[2]>[0], target: DeskUser) => Promise<void>,
   ): Promise<void> {
     await appTransaction(this.pool, this.orgId, async (c) => {
-      const { rows } = await c.query("select * from desk_user where id = $1 for update", [userId]);
+      // The target and every active owner are locked together, in id order (QA
+      // round 2): two owners demoting or disabling each other at once then wait
+      // in line instead of deadlocking, and the second sees LAST_OWNER.
+      const { rows: locked } = await c.query(
+        "select * from desk_user where id = $1 or (role = 'owner' and status = 'active') order by id for update", [userId]);
+      const rows = locked.filter((r) => r.id === userId);
       if (!rows[0]) throw new DeskAuthError("NOT_FOUND", "No such login.");
       const target = toUser(rows[0]);
+      const disabledByTeam = target.status === "disabled" && !!rows[0].disabled_by &&
+        (await c.query("select 1 from desk_user where id = $1 and kind = 'staff'", [rows[0].disabled_by])).rows.length > 0;
       const manageable = (can(by, "access:manage")) ||
         (can(by, "portal:manage_users") && target.kind === "client" && target.partyId === by.partyId);
       if (!manageable) throw new DeskAuthError("ROLE_NOT_ALLOWED", "You can't change that login.");
       if (target.id === byId) throw new DeskAuthError("SELF_CHANGE", "You can't change your own login here.");
       if (!grantableRoles(by).includes(target.role)) throw new DeskAuthError("ROLE_NOT_ALLOWED", "You can't change a login with a higher role than yours.");
+      // A login the team disabled stays with the team: a client admin can't turn it back on or reset it.
+      if (by.kind === "client" && disabledByTeam) throw new DeskAuthError("ROLE_NOT_ALLOWED", "Taper turned this login off. Ask Taper to turn it back on.");
       await work(c, target);
     });
   }
 
   private async requireOtherOwner(c: Parameters<Parameters<typeof appTransaction>[2]>[0], userId: string): Promise<void> {
-    const { rows } = await c.query("select id from desk_user where role = 'owner' and status = 'active' and id <> $1 for update", [userId]);
+    // The owners were locked, in id order, by manage().
+    const { rows } = await c.query("select id from desk_user where role = 'owner' and status = 'active' and id <> $1", [userId]);
     if (rows.length === 0) throw new DeskAuthError("LAST_OWNER", "There must be at least one active owner.");
   }
 

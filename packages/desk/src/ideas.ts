@@ -9,6 +9,7 @@ import { deskTimeZone } from "./clock";
 import { appTransaction, type SqlClient, type SqlPool } from "@flexy/db";
 import { DeskAuthError, type DeskUser } from "./auth";
 import { can } from "./permissions";
+import { changers, recordChange } from "./changes";
 
 export type IdeaStatus = "needs_decision" | "approved" | "parked" | "declined";
 export const IDEA_STATUSES: readonly IdeaStatus[] = ["needs_decision", "approved", "parked", "declined"];
@@ -142,6 +143,7 @@ export class DeskIdeas {
       if (!cur) fail("NOT_FOUND", "No such idea.");
       if (cur!.status === "approved" || cur!.status === "declined") fail("IDEA_DECIDED", "That idea has been decided and can't change.");
       if (input.expectedVersion !== undefined && input.expectedVersion !== cur!.version) fail("VERSION_STALE", "Someone else changed this idea. Reload and try again.");
+      await recordChange(c, this.orgId, "idea", iid, by.id, "edited");
       await c.query(
         `update desk_idea set title = $2, problem = $3, build = $4, done_when = $5, reach = $6, impact = $7, sure = $8, weeks = $9, updated_at = $10, version = version + 1 where id = $1`,
         [iid, v.title, v.problem, v.build ?? null, v.doneWhen ?? null, v.reach, v.impact, v.sure, v.weeks, this.now()]);
@@ -196,6 +198,8 @@ export class DeskIdeas {
       if (cur!.status === outcome) return this.load(c, iid);
       if (cur!.status === "approved" || cur!.status === "declined") fail("IDEA_DECIDED", "That idea has been decided and can't change.");
       if (cur!.submitted_by === by.id) fail("SELF_CHANGE", "You can't decide on your own idea. Ask a partner or owner.");
+      // Nor on one you changed (QA round 2): rewriting someone's idea and its scores, then approving it, is deciding your own.
+      if ((await changers(c, "idea", [iid])).get(iid)?.has(by.id)) fail("SELF_CHANGE", "You changed this idea, so another partner or owner decides it.");
       const now = this.now();
       let workId: string | null = null;
       if (outcome === "approved") {
