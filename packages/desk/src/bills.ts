@@ -500,9 +500,15 @@ export class DeskBills {
     const ids = [...new Set((input.billIds as unknown[]).map((b) => uuidOf(b, "bill")))];
     const s = await this.core.settings();
     const principalId = await this.core.person(by);
+    if (date > this.core.today()) fail("BAD_INPUT", "The pay date can't be in the future. Pay on the day the money leaves.");
+    // Every bill in the run is leased, in id order, before anything is read or posted (QA round 3, M-2):
+    // of two overlapping runs at the same moment, the second is refused before it pays anyone.
+    return this.core.whileBusy(ids, () => this.payLeased(by, s, principalId, runId, date, ids));
+  }
+
+  private async payLeased(by: DeskUser, s: BooksSettings, principalId: string, runId: string, date: string, ids: string[]): Promise<{ paid: BillRow[] }> {
     const rows = await this.core.tx((c) => this.billRows(c, s, by), true);
     const chosen = ids.map((id) => rows.find((r) => r.id === id) ?? fail("NOT_FOUND", "No such bill."));
-    if (date > this.core.today()) fail("BAD_INPUT", "The pay date can't be in the future. Pay on the day the money leaves.");
     const bySupplier = new Map<string, typeof chosen>();
     for (const b of chosen) bySupplier.set(b.supplierId!, [...(bySupplier.get(b.supplierId!) ?? []), b]);
     // A run is all or nothing: every supplier still to pay is checked before

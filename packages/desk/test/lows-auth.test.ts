@@ -89,7 +89,10 @@ describe.skipIf(!DATABASE_URL)("Taper Desk: auth and approval hardening", () => 
     expect(await code(expenses.approve(priya, b.id, { expectedVersion: b.version }))).toBe("ROLE_NOT_ALLOWED");
     const listed = (await expenses.list(priya)).expenses.find((e) => e.id === b.id)!;
     expect(listed.cannotApprove).toMatch(/You changed this expense or its receipt/);
-    expect((await expenses.approve(ann, b.id, { expectedVersion: b.version })).status).toBe("to_pay_back");
+    // The swap made a new version (QA round 3, M-1): the version from before it is stale.
+    expect(await code(expenses.approve(ann, b.id, { expectedVersion: b.version }))).toBe("VERSION_STALE");
+    expect(listed.version).toBeGreaterThan(b.version);
+    expect((await expenses.approve(ann, b.id, { expectedVersion: listed.version })).status).toBe("to_pay_back");
     const log = (await db.owner.query("select actor_id, what, detail from desk_change where org_id = $1 and subject_id = $2", [org.orgId, b.id])).rows;
     expect(log).toEqual([{ actor_id: priya.id, what: "receipt", detail: "r.pdf → priya-swapped.pdf" }]);
   });

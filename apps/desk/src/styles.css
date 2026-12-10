@@ -16,7 +16,10 @@ input:focus-visible, button:focus-visible { outline: 2px solid var(--indigo); ou
 button[type=submit] { font: inherit; font-weight: 600; background: var(--indigo); color: #fff; border: 0; border-radius: 8px; padding: .65rem; cursor: pointer; }
 button[type=submit]:disabled { opacity: .6; cursor: default; }
 .error { color: #b91c1c; background: #fef2f2; border-radius: 8px; padding: .5rem .7rem; margin: 0; font-size: .85rem; }
-.shell { display: grid; grid-template-columns: 220px 1fr; min-height: 100vh; }
+.shell { display: grid; grid-template-columns: 220px minmax(0, 1fr); min-height: 100vh; }
+/* QA round 3, H-1: the main column can shrink below its content, so one long
+   unbroken value wraps instead of widening the page at any width. */
+.main { min-width: 0; }
 .sidebar { position: sticky; top: 0; height: 100vh; overflow-y: auto; background: #fff; border-right: 1px solid var(--line); padding: 1rem .75rem; display: grid; align-content: start; gap: 1rem; }
 .group h2 { font-size: .7rem; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); margin: 0 .5rem .25rem; }
 .item { display: block; width: 100%; text-align: left; font: inherit; font-size: .9rem; background: none; border: 0; border-radius: 8px; padding: .4rem .5rem; cursor: pointer; color: var(--ink); }
@@ -32,7 +35,6 @@ button[type=submit]:disabled { opacity: .6; cursor: default; }
 /* QA round 1, P3: phones held sideways (844 px and below) get the phone layout too. */
 @media (max-width: 900px) {
   .shell { grid-template-columns: minmax(0, 1fr); }
-  .main { min-width: 0; }
   .sidebar { display: none; position: static; height: auto; border-right: 0; border-bottom: 1px solid var(--line); padding: .5rem .75rem; }
   /* QA round 2, Low: the open menu is a drawer over the page, with its own
      Close at the top, instead of a block above the top bar that pushed Close
@@ -45,11 +47,6 @@ button[type=submit]:disabled { opacity: .6; cursor: default; }
   .content { padding: 1rem .75rem; }
   .item { padding: .65rem .5rem; }
   table { display: block; overflow-x: auto; }
-  /* QA round 2, Medium: a long value (a URL subject, a long name) wraps in its
-     cell instead of making the column hundreds of pixels wide and pushing
-     Status, Assignee and other key columns off-screen. */
-  td { overflow-wrap: anywhere; min-width: 5.5rem; }
-  td:first-child { min-width: 2.5rem; }
   button.primary, button.secondary { min-height: 2.5rem; }
   /* QA round 2, Low: every button is at least 40 px to tap (links in tables,
      Edit beside Delete, a dependency's ×, Cancel and Close in dialogs, tabs),
@@ -61,13 +58,33 @@ button[type=submit]:disabled { opacity: .6; cursor: default; }
   .row { flex-wrap: wrap; }
   input, select, textarea { max-width: 100%; }
 }
-.my-task { display: grid; grid-template-columns: 1fr auto; gap: .5rem; align-items: center; padding: .6rem 0; border-bottom: 1px solid var(--line); }
+.my-task { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .5rem; align-items: center; padding: .6rem 0; border-bottom: 1px solid var(--line); }
+/* QA round 3, H-2: a long work item title wraps in its column, so Start and Done stay beside it. */
+.my-task > :first-child { min-width: 0; overflow-wrap: anywhere; }
 .my-task:last-child { border-bottom: 0; }
 h1 + .muted { margin-top: -.5rem; }
 .stack { display: grid; gap: 1rem; }
 .h2 { font-size: 1rem; margin: .5rem 0 0; }
 table { width: 100%; border-collapse: collapse; background: #fff; border: 1px solid var(--line); border-radius: 8px; font-size: .88rem; }
 th, td { text-align: left; padding: .55rem .7rem; border-bottom: 1px solid var(--line); vertical-align: middle; }
+/* QA round 2 and 3 (H-1, M-5): a long value (a URL subject, a long name) wraps
+   inside its cell at every width, and only a word wider than the cell breaks:
+   ordinary words, ids and emails stay whole. The width cap is what lets a cell
+   wrap at all; without it a table sizes each column to its longest word. */
+td { overflow-wrap: break-word; max-width: clamp(12rem, 18vw, 22rem); }
+/* A button in a cell (a ticket subject, a name) sizes as a block of its own,
+   so it needs its own cap to wrap; text-align keeps a wrapped one readable. */
+td button { max-width: clamp(11rem, calc(18vw - 1.5rem), 20.5rem); white-space: normal; overflow-wrap: break-word; text-align: left; }
+/* L-9: amounts never break in the middle of the number. */
+td[style*="text-align: right"], td.amount { white-space: nowrap; }
+@media (max-width: 900px) {
+  /* QA round 3, M-5: narrower cells on a phone; words still break only when one
+     is wider than its cell. After the rules above, so these win on phones. */
+  td { max-width: 16rem; }
+  /* A cell's button wraps its text: a flex button would keep a long subject on
+     one line, drawn over its neighbours. Its cap is the cell's, less padding. */
+  td button, td .link { max-width: 14.5rem; display: inline-block; text-align: left; }
+}
 th { font-size: .72rem; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
 tr.off td { color: var(--muted); }
 select { font: inherit; padding: .35rem .5rem; border: 1px solid #d1d5db; border-radius: 8px; background: #fff; }
@@ -211,6 +228,6 @@ button.load small { font-weight: 400; font-size: .72rem; opacity: .8; }
    widened the page on a phone. These wrap it instead. */
 li.panel.row { min-width: 0; overflow-wrap: anywhere; }
 li.panel.row > * { min-width: 0; }
-.wtitle { text-align: left; overflow-wrap: anywhere; }
+.wtitle { text-align: left; overflow-wrap: break-word; }
 .pick-project { flex: 1 1 14rem; max-width: 28rem; }
 .pick-project select { width: 100%; }
