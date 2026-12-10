@@ -7,6 +7,7 @@
 // estimates, not promises. Win rate and time to close use deals closed in the
 // last 90 days. A deal is quiet when nobody has been in touch for a week.
 
+import { createHash } from "node:crypto";
 import { deskTimeZone, localDay } from "./clock";
 import { appTransaction, type SqlClient, type SqlPool } from "@flexy/db";
 import { DeskAuthError, type DeskUser } from "./auth";
@@ -274,6 +275,64 @@ export class DeskCrm {
       await c.query("update desk_deal set last_contact_on = $2, updated_at = $3, version = version + 1 where id = $1", [did, prev && prev > (on as string) ? prev : on, now]);
       await this.log(c, did, by, "contact", null, null, note, now);
       return (await this.load(c, did)).deal;
+    });
+  }
+
+  /**
+   * Adds many leads at once, from a spreadsheet the screen has read (decision
+   * 31 in the status doc). Every row is checked first; if any row is wrong,
+   * nothing is added and each problem is named by row. A row for a company that
+   * already has an open deal is skipped and reported, not added twice. Each
+   * row's deal id comes from the import's id and the row, so a retried import
+   * adds nothing more. At most 500 rows.
+   */
+  async importLeads(by: DeskUser, input: { id?: unknown; rows?: unknown }): Promise<{ added: number; skipped: { row: number; company: string; reason: string }[] }> {
+    this.edit(by);
+    const batch = id(input.id, "import");
+    if (!Array.isArray(input.rows) || input.rows.length === 0) fail("BAD_INPUT", "There are no rows to import.");
+    const raw = input.rows as unknown[];
+    if (raw.length > 500) fail("BAD_INPUT", "Import at most 500 leads at once.");
+    const problems: string[] = [];
+    const parsed = raw.map((r, i) => {
+      try {
+        if (!r || typeof r !== "object" || Array.isArray(r)) fail("BAD_INPUT", "The row isn't a lead.");
+        const row = r as Record<string, unknown>;
+        const v = parse({ ...row, ownerId: undefined });
+        const last = row.lastContactOn == null || row.lastContactOn === "" ? null : row.lastContactOn;
+        if (last !== null && (typeof last !== "string" || !DAY.test(last) || Number.isNaN(Date.parse(last)) || last > this.today())) fail("BAD_INPUT", "The last contact must be a date, not in the future.");
+        return { v, last: last as string | null };
+      } catch (e) {
+        problems.push(`Row ${i + 1}: ${e instanceof DeskAuthError ? e.message : "isn't valid."}`);
+        return null;
+      }
+    });
+    if (problems.length) fail("BAD_INPUT", problems.slice(0, 10).join(" ") + (problems.length > 10 ? ` And ${problems.length - 10} more.` : ""));
+    // A stable id per row: the import's id and the row number, hashed into a uuid.
+    const rowId = (i: number) => {
+      const h = createHash("sha256").update(`${batch}:${i}`).digest("hex");
+      return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-${((parseInt(h.slice(16, 18), 16) & 0x3f) | 0x80).toString(16)}${h.slice(18, 20)}-${h.slice(20, 32)}`;
+    };
+    return this.tx(async (c) => {
+      const open = new Map((await c.query("select id, lower(company) as company from desk_deal where stage not in ('won', 'lost')")).rows.map((r) => [String(r.company), String(r.id)]));
+      const skipped: { row: number; company: string; reason: string }[] = [];
+      let added = 0;
+      const now = this.now();
+      for (const [i, p] of parsed.entries()) {
+        const did = rowId(i);
+        const key = p!.v.company.toLowerCase();
+        const have = open.get(key);
+        if (have === did) continue; // this import added it on an earlier try
+        if (have) { skipped.push({ row: i + 1, company: p!.v.company, reason: "already in the pipeline" }); continue; }
+        const v = p!.v;
+        await c.query(
+          `insert into desk_deal (id, org_id, company, contact_name, contact_email, source, industry, users, plan, monthly_cents, score, score_note, owner_id, last_contact_on, created_by, created_at, updated_at)
+           values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, null, $13, $14, $15, $15)`,
+          [did, this.orgId, v.company, v.contactName, v.contactEmail, v.source ?? "Import", v.industry, v.users, v.plan, v.monthlyCents, v.score, v.scoreNote, p!.last, by.id, now]);
+        await this.log(c, did, by, "created", null, "lead", "Imported", now);
+        open.set(key, did);
+        added++;
+      }
+      return { added, skipped };
     });
   }
 }

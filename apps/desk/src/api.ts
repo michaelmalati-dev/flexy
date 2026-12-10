@@ -4,6 +4,8 @@ export interface DeskUser {
 }
 export interface Me { user: DeskUser; can: string[] }
 
+import type { LeadRow } from "./csv";
+
 export class ApiError extends Error {
   constructor(readonly status: number, readonly code: string, message: string) { super(message); }
 }
@@ -293,6 +295,7 @@ export const deals = {
   move: (id: string, stage: DealStage, note?: string, customer?: { customerId?: string; newCustomer?: boolean }) =>
     request<{ deal: Deal }>("POST", `/api/deals/${id}/move`, { stage, note, ...customer }).then((r) => r.deal),
   contact: (id: string, note?: string) => request<{ deal: Deal }>("POST", `/api/deals/${id}/contact`, { note }).then((r) => r.deal),
+  importLeads: (id: string, rows: LeadRow[]) => request<{ added: number; skipped: { row: number; company: string; reason: string }[] }>("POST", "/api/deals/import", { id, rows }),
 };
 
 export interface BookAccount { id: string; code: string; name: string; type: string }

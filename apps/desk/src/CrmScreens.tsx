@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { leadsFromCsv, type LeadRow } from "./csv";
 import { ApiError, customers as customerApi, deals, type Customer, type Deal, type DealEvent, type DealStage, type Me, type Pipeline } from "./api";
 
 const message = (e: unknown) => (e instanceof ApiError ? e.message : "Can't reach the server. Try again.");
@@ -232,10 +233,45 @@ function Closed({ deals: all, onOpen }: { deals: Deal[]; onOpen: (id: string) =>
 const FILTERS = [{ id: "all", label: "All" }, { id: "new", label: "New" }, { id: "hot", label: "Hot" }, { id: "unanswered", label: "Unanswered" }] as const;
 type Filter = (typeof FILTERS)[number]["id"];
 
+/** Reads a CSV of leads, shows what it found, and adds them in one go. */
+function ImportLeads({ onDone, onCancel }: { onDone: (msg: string) => void; onCancel: () => void }) {
+  const [importId] = useState(() => crypto.randomUUID());
+  const [read, setRead] = useState<{ leads: LeadRow[]; used: string[]; problems: string[] } | null>(null);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const take = (text: string) => { setError(""); setRead(leadsFromCsv(text)); };
+  async function go() {
+    if (!read) return;
+    setBusy(true); setError("");
+    try {
+      const r = await deals.importLeads(importId, read.leads);
+      onDone(`Added ${r.added} ${r.added === 1 ? "lead" : "leads"}.${r.skipped.length ? ` Skipped ${r.skipped.length} already in the pipeline: ${r.skipped.slice(0, 5).map((x) => x.company).join(", ")}${r.skipped.length > 5 ? "…" : ""}.` : ""}`);
+    } catch (e) { setError(message(e)); setBusy(false); }
+  }
+  return (
+    <div className="panel" style={{ display: "grid", gap: ".6rem", margin: "1rem 0" }}>
+      <h2 style={{ margin: 0 }}>Import leads</h2>
+      <p className="muted small" style={{ margin: 0 }}>A CSV with a header row. Desk reads Company (needed), Contact, Email, Source, Industry, Users, Plan, Monthly price, Score, Why and Last contact. A company already in the pipeline is skipped. If any row is wrong, nothing is added.</p>
+      <label>CSV file<input type="file" accept=".csv,text/csv" onChange={(e) => { const f = e.target.files?.[0]; if (f) f.text().then(take, () => setError("Couldn't read that file.")); }} /></label>
+      <details><summary className="small">Or paste the rows</summary><textarea rows={5} placeholder={"Company,Contact,Email,Monthly price\nPrairie Bakery,Dana Whitt,dana@prairie.example,300"} onChange={(e) => take(e.target.value)} /></details>
+      {read && (
+        <>
+          {read.problems.length > 0 && <p role="alert" className="error">{read.problems.slice(0, 5).join(" ")}</p>}
+          {read.leads.length > 0 && <p className="small">Found <strong>{read.leads.length}</strong> {read.leads.length === 1 ? "lead" : "leads"}, reading {read.used.join(", ")}. First: {read.leads.slice(0, 3).map((l) => l.company || "(no company)").join(", ")}{read.leads.length > 3 ? "…" : ""}.</p>}
+        </>
+      )}
+      {error && <p role="alert" className="error">{error}</p>}
+      <div className="row"><button className="primary" disabled={busy || !read || read.leads.length === 0 || read.problems.length > 0} onClick={() => void go()}>Import {read?.leads.length ?? ""} leads</button><button className="link" onClick={onCancel}>Cancel</button></div>
+    </div>
+  );
+}
+
 export function LeadsScreen({ me }: { me: Me }) {
   const { p, error, load } = useDeals();
   const [open, setOpen] = useState<string | null>(null);
   const [filter, setFilter] = useState<Filter>("all");
+  const [importing, setImporting] = useState(false);
+  const [notice, setNotice] = useState("");
   const prospects = (p?.deals ?? []).filter((d) => d.stage !== "won" && d.stage !== "lost");
   const weekAgo = p ? new Date(Date.parse(p.today) - 7 * 86_400_000).toISOString() : "";
   const test: Record<Filter, (d: Deal) => boolean> = {
@@ -244,6 +280,9 @@ export function LeadsScreen({ me }: { me: Me }) {
   const shown = prospects.filter(test[filter]).sort((a, b) => (b.score ?? -1) - (a.score ?? -1));
   return (
     <Shell me={me} title="Leads" intro="Prospects not yet won or lost. Scores are typed in by the team; hot is 70 or more, unanswered is no contact for a week." p={p} error={error} load={load} open={open} setOpen={setOpen}>
+      {me.can.includes("plan:edit") && !importing && <p><button className="link" onClick={() => { setNotice(""); setImporting(true); }}>Import leads from a CSV</button></p>}
+      {importing && <ImportLeads key="import" onCancel={() => setImporting(false)} onDone={(m) => { setImporting(false); setNotice(m); void load(); }} />}
+      {notice && <p role="status" className="notice">{notice}</p>}
       <div className="tabs" role="tablist">
         {FILTERS.map((x) => <button key={x.id} role="tab" aria-selected={filter === x.id} className={filter === x.id ? "tab on" : "tab"} onClick={() => setFilter(x.id)}>{x.label} {prospects.filter(test[x.id]).length}</button>)}
       </div>
