@@ -1,0 +1,444 @@
+// Help tickets and the client chat.
+//
+// A ticket belongs to one customer company. The team sees every ticket; a
+// client login sees only its own company's tickets, and of their messages only
+// the ones written for the client. Internal notes and the change history never
+// leave the team.
+//
+// Every transaction here sets app.desk_scope ('staff' or the client's company
+// id), so the database's own policy (migration 0045) narrows each read and
+// write to that company as well. Client answers are built field by field from
+// an allow-list, never by passing a row through.
+//
+// Ticket and message ids come from the caller, so sending the same request
+// twice (a double click, a retry after a lost answer) adds nothing new.
+
+import { appTransaction, type SqlClient, type SqlPool } from "@flexy/db";
+import { DeskAuthError, type DeskUser } from "./auth";
+import { can } from "./permissions";
+
+export const PRIORITIES = ["highest", "high", "medium", "low"] as const;
+export type Priority = (typeof PRIORITIES)[number];
+export const STATUSES = ["new", "open", "waiting_on_client", "resolved", "closed"] as const;
+export type TicketStatus = (typeof STATUSES)[number];
+export type Visibility = "client" | "internal";
+
+/** Response targets by priority, in hours (decided in the handoff, Dec 9). */
+export const TARGETS: Record<Priority, { replyHours: number; fixHours: number }> = {
+  highest: { replyHours: 1, fixHours: 8 },
+  high: { replyHours: 4, fixHours: 24 },
+  medium: { replyHours: 8, fixHours: 72 },
+  low: { replyHours: 24, fixHours: 168 },
+};
+
+const OPEN: TicketStatus[] = ["new", "open", "waiting_on_client"];
+const DONE: TicketStatus[] = ["resolved", "closed"];
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const HOUR = 3_600_000;
+
+/** What a client may see of a ticket. */
+export interface ClientTicket {
+  id: string;
+  number: number;
+  subject: string;
+  priority: Priority;
+  status: TicketStatus;
+  companyName: string;
+  openedBy: string;
+  createdAt: string;
+  updatedAt: string;
+  resolvedAt: string | null;
+}
+
+/** What the team sees. */
+export interface StaffTicket extends ClientTicket {
+  partyId: string;
+  assigneeId: string | null;
+  assigneeName: string | null;
+  replyDueAt: string;
+  fixDueAt: string;
+  firstResponseAt: string | null;
+  replyOverdue: boolean;
+  fixOverdue: boolean;
+}
+
+export interface TicketMessage {
+  id: string;
+  authorName: string;
+  fromTeam: boolean;
+  mine: boolean;
+  body: string;
+  createdAt: string;
+  /** Present for the team only. */
+  visibility?: Visibility;
+}
+
+export interface TicketEvent {
+  kind: "status" | "priority" | "assignee";
+  actorName: string;
+  from: string | null;
+  to: string | null;
+  createdAt: string;
+}
+
+export type TicketDetail =
+  | { kind: "client"; ticket: ClientTicket; messages: TicketMessage[] }
+  | { kind: "staff"; ticket: StaffTicket; messages: TicketMessage[]; events: TicketEvent[]; team: { id: string; name: string }[] };
+
+export interface TicketFilter {
+  view?: "open" | "done" | "all";
+  partyId?: string;
+  mine?: boolean;
+}
+
+export interface TargetRow {
+  priority: Priority;
+  replyHours: number;
+  fixHours: number;
+  open: number;
+  awaitingReply: number;
+  replyOverdue: number;
+  fixOverdue: number;
+}
+
+type Row = Record<string, unknown>;
+const iso = (v: unknown) => (v instanceof Date ? v.toISOString() : new Date(v as string).toISOString());
+const isoOrNull = (v: unknown) => (v == null ? null : iso(v));
+const fail = (code: ConstructorParameters<typeof DeskAuthError>[0], message: string): never => {
+  throw new DeskAuthError(code, message);
+};
+
+function text(v: unknown, field: string, max: number): string {
+  if (typeof v !== "string" || v.trim() === "") fail("BAD_INPUT", `Enter the ${field}.`);
+  const t = (v as string).trim();
+  if (t.length > max) fail("BAD_INPUT", `The ${field} can be at most ${max} characters.`);
+  return t;
+}
+function id(v: unknown, what: string): string {
+  if (typeof v !== "string" || !UUID.test(v)) fail("BAD_INPUT", `That ${what} id isn't valid.`);
+  return v as string;
+}
+function priority(v: unknown): Priority {
+  if (!PRIORITIES.includes(v as Priority)) fail("BAD_INPUT", "Priority must be highest, high, medium or low.");
+  return v as Priority;
+}
+
+const TICKET_SQL = `
+  select t.*, p.name as company_name, c.name as opened_by, a.name as assignee_name
+    from desk_ticket t
+    join party p on p.id = t.party_id and p.org_id = t.org_id
+    join desk_user c on c.id = t.created_by and c.org_id = t.org_id
+    left join desk_user a on a.id = t.assignee_id and a.org_id = t.org_id`;
+
+export class DeskTickets {
+  constructor(private readonly pool: SqlPool, private readonly orgId: string, private readonly now: () => Date = () => new Date()) {}
+
+  // ---- the scope ------------------------------------------------------------
+
+  private tx<T>(by: DeskUser, work: (c: SqlClient) => Promise<T>, readOnly = false): Promise<T> {
+    const scope = by.kind === "staff" ? "staff" : by.partyId;
+    if (!scope) fail("ROLE_NOT_ALLOWED", "This login has no company.");
+    return appTransaction(this.pool, this.orgId, async (c) => {
+      await c.query("select set_config('app.desk_scope', $1, true)", [scope]);
+      return work(c);
+    }, { readOnly });
+  }
+
+  /** A client's company, for the code's own filter; null for the team. */
+  private own(by: DeskUser): string | null {
+    return by.kind === "staff" ? null : by.partyId;
+  }
+
+  private requireView(by: DeskUser): void {
+    const ok = by.kind === "staff" ? can(by, "tickets:view_all") : can(by, "portal:view_own");
+    if (!ok) fail("ROLE_NOT_ALLOWED", "You can't see tickets.");
+  }
+
+  // ---- shaping answers --------------------------------------------------------
+
+  private clientTicket(r: Row): ClientTicket {
+    return {
+      id: r.id as string, number: r.number as number, subject: r.subject as string,
+      priority: r.priority as Priority, status: r.status as TicketStatus,
+      companyName: r.company_name as string, openedBy: r.opened_by as string,
+      createdAt: iso(r.created_at), updatedAt: iso(r.client_activity_at), resolvedAt: isoOrNull(r.resolved_at),
+    };
+  }
+
+  private staffTicket(r: Row): StaffTicket {
+    const now = this.now().getTime();
+    const firstResponse = r.first_response_at == null ? null : new Date(r.first_response_at as string).getTime();
+    const resolved = r.resolved_at == null ? null : new Date(r.resolved_at as string).getTime();
+    const replyDue = new Date(r.reply_due_at as string).getTime();
+    const fixDue = new Date(r.fix_due_at as string).getTime();
+    return {
+      ...this.clientTicket(r),
+      updatedAt: iso(r.last_activity_at),
+      partyId: r.party_id as string,
+      assigneeId: (r.assignee_id as string | null) ?? null,
+      assigneeName: (r.assignee_name as string | null) ?? null,
+      replyDueAt: iso(r.reply_due_at), fixDueAt: iso(r.fix_due_at),
+      firstResponseAt: isoOrNull(r.first_response_at),
+      replyOverdue: (firstResponse ?? now) > replyDue,
+      fixOverdue: (resolved ?? now) > fixDue,
+    };
+  }
+
+  private shape(by: DeskUser, r: Row): ClientTicket | StaffTicket {
+    return by.kind === "staff" ? this.staffTicket(r) : this.clientTicket(r);
+  }
+
+  // ---- reading ------------------------------------------------------------------
+
+  async list(by: DeskUser, filter: TicketFilter = {}): Promise<(ClientTicket | StaffTicket)[]> {
+    this.requireView(by);
+    const statuses = filter.view === "done" ? DONE : filter.view === "all" ? [...STATUSES] : OPEN;
+    const staff = by.kind === "staff";
+    // A client's own company only, whatever the filter asks for.
+    const party = staff ? (filter.partyId ? id(filter.partyId, "company") : null) : by.partyId;
+    const mine = staff && filter.mine ? by.id : null;
+    return this.tx(by, async (c) => {
+      const { rows } = await c.query(
+        `${TICKET_SQL}
+          where t.status = any($1) and ($2::uuid is null or t.party_id = $2) and ($3::uuid is null or t.assignee_id = $3)
+          order by ${staff ? "t.last_activity_at" : "t.client_activity_at"} desc, t.number desc
+          limit 500`,
+        [statuses, party, mine]);
+      return rows.map((r) => this.shape(by, r));
+    }, true);
+  }
+
+  async get(ticketId: string, by: DeskUser): Promise<TicketDetail> {
+    this.requireView(by);
+    const tid = id(ticketId, "ticket");
+    return this.tx(by, async (c) => {
+      const { rows } = await c.query(`${TICKET_SQL} where t.id = $1 and ($2::uuid is null or t.party_id = $2)`, [tid, this.own(by)]);
+      // Another company's ticket reads as missing, not as forbidden.
+      if (!rows[0]) fail("NOT_FOUND", "No such ticket.");
+      const m = await c.query(
+        `select m.id, m.author_id, m.visibility, m.body, m.created_at, u.name as author_name, u.kind as author_kind
+           from desk_ticket_message m join desk_user u on u.id = m.author_id and u.org_id = m.org_id
+          where m.ticket_id = $1 ${by.kind === "staff" ? "" : "and m.visibility = 'client' and m.party_id = $2"}
+          order by m.seq`, by.kind === "staff" ? [tid] : [tid, this.own(by)]);
+      const messages: TicketMessage[] = m.rows.map((r) => ({
+        id: r.id as string, authorName: r.author_name as string, fromTeam: r.author_kind === "staff",
+        mine: r.author_id === by.id, body: r.body as string, createdAt: iso(r.created_at),
+        ...(by.kind === "staff" ? { visibility: r.visibility as Visibility } : {}),
+      }));
+      if (by.kind !== "staff") return { kind: "client", ticket: this.clientTicket(rows[0]!), messages };
+      const e = await c.query(
+        `select e.kind, e.from_value, e.to_value, e.created_at, u.name as actor_name
+           from desk_ticket_event e join desk_user u on u.id = e.actor_id and u.org_id = e.org_id
+          where e.ticket_id = $1 order by e.id`, [tid]);
+      const team = await c.query("select id, name from desk_user where kind = 'staff' and status = 'active' order by lower(name)");
+      return {
+        kind: "staff", ticket: this.staffTicket(rows[0]!), messages,
+        events: e.rows.map((r) => ({
+          kind: r.kind as TicketEvent["kind"], actorName: r.actor_name as string,
+          from: (r.from_value as string | null) ?? null, to: (r.to_value as string | null) ?? null, createdAt: iso(r.created_at),
+        })),
+        team: team.rows.map((r) => ({ id: r.id as string, name: r.name as string })),
+      };
+    }, true);
+  }
+
+  /** Open tickets against the response targets, per priority. Team only. */
+  async targets(by: DeskUser): Promise<TargetRow[]> {
+    if (by.kind !== "staff" || !can(by, "tickets:view_all")) fail("ROLE_NOT_ALLOWED", "You can't see the targets.");
+    return this.tx(by, async (c) => {
+      const { rows } = await c.query(
+        `select priority,
+                count(*) as open,
+                count(*) filter (where first_response_at is null) as awaiting_reply,
+                count(*) filter (where coalesce(first_response_at, $2) > reply_due_at) as reply_overdue,
+                count(*) filter (where $2 > fix_due_at) as fix_overdue
+           from desk_ticket where status = any($1) group by priority`, [OPEN, this.now()]);
+      return PRIORITIES.map((p) => {
+        const r = rows.find((x) => x.priority === p);
+        return {
+          priority: p, ...TARGETS[p],
+          open: Number(r?.open ?? 0), awaitingReply: Number(r?.awaiting_reply ?? 0),
+          replyOverdue: Number(r?.reply_overdue ?? 0), fixOverdue: Number(r?.fix_overdue ?? 0),
+        };
+      });
+    }, true);
+  }
+
+  // ---- writing ------------------------------------------------------------------
+
+  /**
+   * Open a ticket with its first message. A client opens one for its own
+   * company (any company named in the request is ignored); the team names the
+   * company and the ticket starts as answered.
+   */
+  async create(by: DeskUser, input: { id: unknown; partyId?: unknown; subject: unknown; priority?: unknown; body: unknown }): Promise<ClientTicket | StaffTicket> {
+    const staff = by.kind === "staff";
+    if (!(staff ? can(by, "tickets:reply") : can(by, "portal:create_ticket"))) fail("ROLE_NOT_ALLOWED", "You can't open tickets.");
+    const tid = id(input.id, "ticket");
+    const partyId = staff ? id(input.partyId, "company") : by.partyId!;
+    const subject = text(input.subject, "subject", 200);
+    const prio = input.priority === undefined ? "medium" : priority(input.priority);
+    const body = text(input.body, "message", 10000);
+
+    return this.tx(by, async (c) => {
+      const again = await this.retried(c, by, tid);
+      if (again) return again;
+      const company = await c.query(
+        `select 1 from party p join party_role r on r.party_id = p.id and r.org_id = p.org_id and r.role = 'customer'
+          where p.id = $1 and not p.archived`, [partyId]);
+      if (!company.rows[0]) fail("UNKNOWN_COMPANY", "No such customer.");
+      const n = await c.query(
+        `insert into desk_ticket_counter (org_id, last_number) values ($1, 1)
+           on conflict (org_id) do update set last_number = desk_ticket_counter.last_number + 1
+         returning last_number`, [this.orgId]);
+      const now = this.now();
+      const t = TARGETS[prio];
+      const inserted = await c.query(
+        `insert into desk_ticket (id, org_id, number, party_id, subject, priority, status, created_by, created_at,
+                                  reply_due_at, fix_due_at, first_response_at, last_activity_at, client_activity_at)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $9, $9)
+         on conflict (id) do nothing returning id`,
+        [tid, this.orgId, n.rows[0]!.last_number, partyId, subject, prio, staff ? "open" : "new", by.id, now,
+         new Date(now.getTime() + t.replyHours * HOUR), new Date(now.getTime() + t.fixHours * HOUR), staff ? now : null]);
+      // The id belongs to a ticket this login can't see, or didn't open.
+      if (!inserted.rows[0]) fail("ID_TAKEN", "That ticket id is already used.");
+      await c.query(
+        `insert into desk_ticket_message (id, org_id, ticket_id, party_id, author_id, visibility, body, created_at)
+         values (gen_random_uuid(), $1, $2, $3, $4, 'client', $5, $6)`,
+        [this.orgId, tid, partyId, by.id, body, now]);
+      return this.load(c, by, tid);
+    });
+  }
+
+  /** The same create sent again: the ticket it made, if this login made it. */
+  private async retried(c: SqlClient, by: DeskUser, tid: string): Promise<ClientTicket | StaffTicket | null> {
+    const { rows } = await c.query("select created_by from desk_ticket where id = $1 and ($2::uuid is null or party_id = $2)", [tid, this.own(by)]);
+    if (!rows[0]) return null;
+    if (rows[0].created_by !== by.id) fail("ID_TAKEN", "That ticket id is already used.");
+    return this.load(c, by, tid);
+  }
+
+  private async load(c: SqlClient, by: DeskUser, tid: string): Promise<ClientTicket | StaffTicket> {
+    const { rows } = await c.query(`${TICKET_SQL} where t.id = $1 and ($2::uuid is null or t.party_id = $2)`, [tid, this.own(by)]);
+    return this.shape(by, rows[0]!);
+  }
+
+  /**
+   * Add a message. The team writes to the client or an internal note; a client
+   * writes to the team. A client's message reopens a ticket that was waiting
+   * on them or resolved. Nobody writes to the client on a closed ticket.
+   */
+  async addMessage(by: DeskUser, ticketId: string, input: { id: unknown; body: unknown; visibility?: unknown }): Promise<TicketMessage> {
+    this.requireView(by);
+    const staff = by.kind === "staff";
+    const visibility: Visibility = input.visibility === "internal" ? "internal" : "client";
+    if (input.visibility !== undefined && input.visibility !== "internal" && input.visibility !== "client") {
+      fail("BAD_INPUT", "A message is for the client or an internal note.");
+    }
+    if (visibility === "internal" && !(staff && can(by, "tickets:internal_notes"))) fail("ROLE_NOT_ALLOWED", "You can't write internal notes.");
+    if (visibility === "client" && !(staff ? can(by, "tickets:reply") : can(by, "portal:reply"))) fail("ROLE_NOT_ALLOWED", "You can't reply on tickets.");
+    const tid = id(ticketId, "ticket");
+    const mid = id(input.id, "message");
+    const body = text(input.body, "message", 10000);
+
+    return this.tx(by, async (c) => {
+      const { rows } = await c.query("select * from desk_ticket where id = $1 and ($2::uuid is null or party_id = $2) for update", [tid, this.own(by)]);
+      const t = rows[0];
+      if (!t) fail("NOT_FOUND", "No such ticket.");
+      const existing = await c.query(
+        `select author_id, ticket_id, created_at, body, visibility from desk_ticket_message
+          where id = $1 ${staff ? "" : "and visibility = 'client' and party_id = $2"}`, staff ? [mid] : [mid, this.own(by)]);
+      if (existing.rows[0]) {
+        const e = existing.rows[0];
+        if (e.author_id !== by.id || e.ticket_id !== tid) fail("ID_TAKEN", "That message id is already used.");
+        return { id: mid, authorName: by.name, fromTeam: staff, mine: true, body: e.body as string, createdAt: iso(e.created_at), ...(staff ? { visibility: e.visibility as Visibility } : {}) };
+      }
+      if (t!.status === "closed" && visibility === "client") {
+        fail("TICKET_CLOSED", staff ? "This ticket is closed. Reopen it to write to the client." : "This ticket is closed. Open a new ticket.");
+      }
+      const now = this.now();
+      const inserted = await c.query(
+        `insert into desk_ticket_message (id, org_id, ticket_id, party_id, author_id, visibility, body, created_at)
+         values ($1, $2, $3, $4, $5, $6, $7, $8) on conflict (id) do nothing returning id`,
+        [mid, this.orgId, tid, t!.party_id, by.id, visibility, body, now]);
+      if (!inserted.rows[0]) fail("ID_TAKEN", "That message id is already used.");
+
+      let status = t!.status as TicketStatus;
+      if (visibility === "client") {
+        if (staff && status === "new") status = "open";
+        if (!staff && (status === "waiting_on_client" || status === "resolved")) status = "open";
+      }
+      await c.query(
+        `update desk_ticket set
+            status = $2,
+            resolved_at = case when $2 in ('resolved', 'closed') then resolved_at end,
+            first_response_at = case when $3 then coalesce(first_response_at, $4) else first_response_at end,
+            client_activity_at = case when $5 then $4 else client_activity_at end,
+            last_activity_at = $4,
+            version = version + 1
+          where id = $1`,
+        [tid, status, staff && visibility === "client", now, visibility === "client"]);
+      if (status !== t!.status) await this.event(c, t!, by, "status", t!.status as string, status, now);
+      return { id: mid, authorName: by.name, fromTeam: staff, mine: true, body, createdAt: now.toISOString(), ...(staff ? { visibility } : {}) };
+    });
+  }
+
+  /** Change a ticket's status, priority or assignee. Team only. */
+  async update(by: DeskUser, ticketId: string, patch: { status?: unknown; priority?: unknown; assigneeId?: unknown }): Promise<StaffTicket> {
+    if (by.kind !== "staff" || !can(by, "tickets:reply")) fail("ROLE_NOT_ALLOWED", "You can't change tickets.");
+    const tid = id(ticketId, "ticket");
+    const status = patch.status === undefined ? undefined : patch.status as TicketStatus;
+    if (status !== undefined && (!STATUSES.includes(status) || status === "new")) {
+      fail("BAD_INPUT", "Status must be open, waiting on client, resolved or closed.");
+    }
+    const prio = patch.priority === undefined ? undefined : priority(patch.priority);
+    const assignee = patch.assigneeId === undefined ? undefined : patch.assigneeId === null ? null : id(patch.assigneeId, "assignee");
+
+    return this.tx(by, async (c) => {
+      const { rows } = await c.query("select * from desk_ticket where id = $1 for update", [tid]);
+      const t = rows[0];
+      if (!t) fail("NOT_FOUND", "No such ticket.");
+      const now = this.now();
+      if (assignee) {
+        const a = await c.query("select 1 from desk_user where id = $1 and kind = 'staff' and status = 'active'", [assignee]);
+        if (!a.rows[0]) fail("BAD_INPUT", "Assign the ticket to an active team login.");
+      }
+      const next = {
+        status: status ?? (t!.status as TicketStatus),
+        priority: prio ?? (t!.priority as Priority),
+        assignee: assignee === undefined ? (t!.assignee_id as string | null) : assignee,
+      };
+      const created = new Date(t!.created_at as string).getTime();
+      const target = TARGETS[next.priority];
+      await c.query(
+        `update desk_ticket set
+            status = $2, priority = $3, assignee_id = $4,
+            resolved_at = case when $2 in ('resolved', 'closed') then coalesce(resolved_at, $5) end,
+            reply_due_at = $6, fix_due_at = $7,
+            last_activity_at = $5,
+            client_activity_at = case when $2 <> status then $5 else client_activity_at end,
+            version = version + 1
+          where id = $1`,
+        [tid, next.status, next.priority, next.assignee, now,
+         new Date(created + target.replyHours * HOUR), new Date(created + target.fixHours * HOUR)]);
+      if (next.status !== t!.status) await this.event(c, t!, by, "status", t!.status as string, next.status, now);
+      if (next.priority !== t!.priority) await this.event(c, t!, by, "priority", t!.priority as string, next.priority, now);
+      if (next.assignee !== t!.assignee_id) await this.event(c, t!, by, "assignee", await this.nameOf(c, t!.assignee_id), await this.nameOf(c, next.assignee), now);
+      return this.staffTicket((await c.query(`${TICKET_SQL} where t.id = $1`, [tid])).rows[0]!);
+    });
+  }
+
+  private async nameOf(c: SqlClient, userId: unknown): Promise<string | null> {
+    if (!userId) return null;
+    const { rows } = await c.query("select name from desk_user where id = $1", [userId]);
+    return (rows[0]?.name as string | undefined) ?? null;
+  }
+
+  // No RETURNING: a client scope may add history for its own tickets but never read it.
+  private async event(c: SqlClient, t: Row, by: DeskUser, kind: TicketEvent["kind"], from: string | null, to: string | null, at: Date): Promise<void> {
+    await c.query(
+      `insert into desk_ticket_event (org_id, ticket_id, party_id, actor_id, kind, from_value, to_value, created_at)
+       values ($1, $2, $3, $4, $5, $6, $7, $8)`,
+      [this.orgId, t.id, t.party_id, by.id, kind, from, to, at]);
+  }
+}

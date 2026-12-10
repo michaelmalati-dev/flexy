@@ -493,13 +493,13 @@ export type TaxAuthorityLevel = "country" | "state" | "county" | "city" | "distr
 export interface TaxAuthority {
   code: string;
   name: string;
-  /** Unknown only for an authority carried over from a component's name (migration 0044). */
+  /** Unknown only for an authority carried over from a component's name (migration 0060). */
   level?: TaxAuthorityLevel | undefined;
   /** The code of the authority above it. */
   parent?: string | undefined;
   /**
    * The currency its tax is owed in, fixed once set. Unknown only for an
-   * authority carried over (migration 0044): its tax is in each registered
+   * authority carried over (migration 0060): its tax is in each registered
    * entity's own currency, as all tax was before.
    */
   currency?: string | undefined;
@@ -527,7 +527,7 @@ export interface TaxRegistration {
   validFrom: IsoDate;
   /** Its last day; none while it lasts. The day before `validFrom` withdraws it: it was never in force. */
   validTo?: IsoDate | undefined;
-  /** How often it files. Unknown only for a registration carried over (migration 0044) until someone records it. */
+  /** How often it files. Unknown only for a registration carried over (migration 0060) until someone records it. */
   filingFrequency?: FilingFrequency | undefined;
   /** Whether its tax falls due on the invoice or on payment. Fixed: a change of basis is a new registration from that day. */
   dueOn: "invoice" | "payment";
@@ -642,7 +642,7 @@ export interface TaxReturn {
   entityId: Id;
   /**
    * The registration it was filed for (LED-16): its entity's, covering its
-   * authorities. Returns filed before registrations (migration 0044) name none.
+   * authorities. Returns filed before registrations (migration 0060) name none.
    */
   registrationId?: Id | undefined;
   authorities: readonly string[];

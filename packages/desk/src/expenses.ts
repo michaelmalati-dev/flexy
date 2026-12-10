@@ -1,0 +1,368 @@
+// Expenses: money a team member spent for Taper. Two kinds, both ledger documents:
+//   - own money: a ledger expense claim for the person (DOC-15). Approving it
+//     posts expense debit, "Owed to people" credit; Taper then pays it back.
+//   - company card: a ledger purchase invoice from the "Company card" party.
+//     Approving it posts expense debit, "Company card" credit. A card purchase
+//     is never paid back to a person.
+//
+// The rules (decision 22 in the status doc, from the Expenses mockup):
+//   - nobody approves their own expense, nor one they entered;
+//   - over $500 needs a partner or owner;
+//   - an expense can't be a negative amount;
+//   - members and above add their own expenses; partners and owners may add
+//     one for someone else, and pay expenses back.
+// The ledger holds the same "not your own" rule for claims (CTL-4): an expense
+// claim is never posted or paid by the person it is owed to.
+
+import { createHash } from "node:crypto";
+import type { SqlClient, SqlPool } from "@flexy/db";
+import type { Party } from "@flexy/ledger";
+import type { DeskUser } from "./auth";
+import { BILL_APPROVAL_LIMIT_CENTS } from "./bills";
+import { BooksCore, centsOf, centsToDecimal, dayOf, fail, posted, saved, textOf, uuidOf, versionOf, type BooksSettings, type DocRow } from "./books";
+import { appPrincipalId, ensurePerson, type LedgerLink } from "./ledger-link";
+import { can } from "./permissions";
+
+export type ExpenseStatus = "draft" | "sent_back" | "needs_approval" | "on_card" | "to_pay_back" | "paid_back" | "voided";
+export type PaidWith = "card" | "own";
+
+export interface Expense {
+  id: string;
+  number: string | null;
+  spenderId: string;
+  spenderName: string | null;
+  date: string;
+  description: string;
+  accountId: string | null;
+  accountName: string | null;
+  amountCents: number;
+  /** Still owed back to the person; 0 for card charges. */
+  owedCents: number;
+  paidWith: PaidWith;
+  receipt: string | null;
+  status: ExpenseStatus;
+  version: number;
+  enteredByName: string | null;
+  approvedByName: string | null;
+  sentBackNote: string | null;
+  cannotApprove: string | null;
+}
+export interface ExpenseList {
+  today: string;
+  expenses: Expense[];
+  waitingCount: number;
+  waitingCents: number;
+  toPayBackCents: number;
+  toPayBackPeople: number;
+  cardWithoutReceiptCount: number;
+  cardWithoutReceiptCents: number;
+  /** Whom the person asking may add an expense for: everyone on the team for partners and owners, else themselves. */
+  team: { id: string; name: string }[];
+}
+export interface ExpenseInput { spenderId?: unknown; date?: unknown; accountId?: unknown; description?: unknown; amountCents?: unknown; receipt?: unknown }
+
+/** A stable id from a name, so a retried setup command names the same party. */
+function stableId(name: string): string {
+  const h = createHash("sha256").update(name).digest("hex");
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-5${h.slice(13, 16)}-${((parseInt(h.slice(16, 18), 16) & 0x3f) | 0x80).toString(16)}${h.slice(18, 20)}-${h.slice(20, 32)}`;
+}
+
+export class DeskExpenses {
+  readonly core: BooksCore;
+
+  constructor(pool: SqlPool, orgId: string, link: LedgerLink, now: () => Date = () => new Date()) {
+    this.core = new BooksCore(pool, orgId, link, now);
+  }
+
+  static cannotApprove(by: DeskUser, e: { spenderId: string; enteredBy: string; amountCents: number }): string | null {
+    if (by.kind !== "staff" || !can(by, "books:draft")) return "You can't approve expenses.";
+    if (by.id === e.spenderId) return "It's your own expense, so someone else approves it.";
+    if (by.id === e.enteredBy) return "You entered this expense, so someone else approves it.";
+    if (e.amountCents > BILL_APPROVAL_LIMIT_CENTS && !can(by, "books:approve_bill")) return "Expenses over $500 need a partner or owner to approve them.";
+    return null;
+  }
+
+  // -- the ledger parties behind expenses ---------------------------------------
+
+  /** Runs a party command as the Desk app principal, which may record who signs in as an employee. */
+  private async asApp(key: string, party: Omit<Party, "archived" | "version">): Promise<void> {
+    const app = await appPrincipalId(this.core.link.store) ?? fail("NOT_CONFIGURED", "Desk isn't linked to the ledger yet. Run server/link-ledger.ts once for this organization.");
+    const r = await this.core.link.commands.execute({ key, keyScope: "natural", principalId: app, command: { type: "party.create", party } });
+    if (r.status !== "done" && !(await this.core.link.store.setup()).party(party.id)) {
+      fail("NOT_CONFIGURED", `Couldn't set up ${party.name} in the ledger: ${"errors" in r ? r.errors.map((e) => e.message).join(" ") : "refused"}`);
+    }
+  }
+
+  /** The person's employee record in the ledger, signed in as their own login, made the first time it is needed. */
+  private async employeeParty(s: BooksSettings, user: { id: string; name: string }): Promise<string> {
+    const find = async () => (await this.core.link.store.setup()).parties().find((p) => p.roles.some((r) => r.role === "employee" && r.principalId === user.id && r.controlAccountId === s.claimsAccountId))?.id;
+    const have = await find();
+    if (have) return have;
+    await ensurePerson(this.core.link, user);
+    const id = stableId(`${this.core.orgId}:employee:${user.id}`);
+    await this.asApp(`desk-employee-${user.id}`, { id, name: user.name, roles: [{ role: "employee", controlAccountId: s.claimsAccountId, termsDays: 14, principalId: user.id }], contacts: [], addresses: [], defaultRecipients: {} });
+    return (await find()) ?? fail("NOT_CONFIGURED", "Couldn't set up this person's expense account.");
+  }
+
+  /** The "Company card" party: a supplier on the card account. */
+  private async cardParty(s: BooksSettings): Promise<string> {
+    const find = async () => (await this.core.link.store.setup()).parties().find((p) => p.roles.some((r) => r.role === "supplier" && r.controlAccountId === s.cardAccountId))?.id;
+    const have = await find();
+    if (have) return have;
+    const id = stableId(`${this.core.orgId}:company-card`);
+    await this.asApp("desk-company-card", { id, name: "Company card", roles: [{ role: "supplier", controlAccountId: s.cardAccountId, termsDays: 30 }], contacts: [], addresses: [], defaultRecipients: {} });
+    return (await find()) ?? fail("NOT_CONFIGURED", "Couldn't set up the company card.");
+  }
+
+  // -- reading ---------------------------------------------------------------
+
+  private async expenseRows(c: SqlClient, s: BooksSettings, by: DeskUser, onlyId?: string): Promise<(Expense & { raw: DocRow })[]> {
+    const setup = await this.core.link.store.setup();
+    const claims = await this.core.rows(c, { kind: "expense_claim", direction: "purchase", controlAccountId: s.claimsAccountId, entityId: s.entityId, onlyId, expenses: "only" });
+    const card = await this.core.rows(c, { kind: "invoice", direction: "purchase", controlAccountId: s.cardAccountId, entityId: s.entityId, onlyId, expenses: "only" });
+    const all = [...claims, ...card];
+    if (!all.length) return [];
+    const ids = all.map((r) => r.id);
+    const { rows: meta } = await c.query(
+      `select e.document_id, e.spender_id, e.paid_with, e.receipt, u.name as spender_name, v.lines::text as lines
+         from desk_expense e join desk_user u on u.org_id = e.org_id and u.id = e.spender_id
+         join document d on d.org_id = e.org_id and d.id = e.document_id
+         join document_version v on v.org_id = d.org_id and v.document_id = d.id and v.version = d.current_version
+        where e.org_id = $1 and e.document_id = any($2::uuid[])`, [this.core.orgId, ids]);
+    const byDoc = new Map(meta.map((m) => [String(m.document_id), m]));
+    const { rows: ev } = await c.query(
+      `select distinct on (e.document_id) e.document_id, e.kind, e.note, u.name as actor_name from desk_bill_event e
+         left join desk_user u on u.org_id = e.org_id and u.id = e.actor_id
+        where e.org_id = $1 and e.document_id = any($2::uuid[]) and e.kind in ('sent_back', 'undone') order by e.document_id, e.seq desc`, [this.core.orgId, ids]);
+    const lastEvent = new Map(ev.map((e) => [String(e.document_id), e]));
+    const approver = new Map<string, string>();
+    const first = all.filter((r) => r.docStatus === "approved" && r.journalIds[0]).map((r) => r.journalIds[0]!);
+    if (first.length) {
+      const { rows } = await c.query(
+        `select j.id, u.name from journal j join posting p on p.org_id = j.org_id and p.id = j.posting_id
+           left join desk_user u on u.org_id = j.org_id and u.id = p.principal_id where j.org_id = $1 and j.id = any($2::uuid[])`, [this.core.orgId, first]);
+      for (const r of rows) approver.set(String(r.id), (r.name as string | null) ?? "someone");
+    }
+    const out: (Expense & { raw: DocRow })[] = [];
+    for (const r of all) {
+      const m = byDoc.get(r.id);
+      if (!m) continue;
+      const line = (JSON.parse(String(m.lines)) as { accountId?: string; description?: string }[])[0] ?? {};
+      const paidWith = m.paid_with as PaidWith;
+      const e = lastEvent.get(r.id);
+      let status: ExpenseStatus;
+      if (r.docStatus === "voided") status = "voided";
+      else if (r.docStatus === "submitted") status = "needs_approval";
+      else if (r.docStatus === "draft") status = e ? "sent_back" : "draft";
+      else if (paidWith === "card") status = "on_card";
+      else status = r.openCents > 0 ? "to_pay_back" : "paid_back";
+      const base = {
+        id: r.id, number: r.number, spenderId: String(m.spender_id), spenderName: (m.spender_name as string | null) ?? null,
+        date: String(r.header.documentDate), description: line.description ?? "", accountId: line.accountId ?? null,
+        accountName: line.accountId ? setup.account(line.accountId)?.name ?? null : null, amountCents: r.totalCents,
+        owedCents: status === "to_pay_back" ? r.openCents : 0, paidWith, receipt: (m.receipt as string | null) ?? null, status, version: r.version,
+        enteredByName: r.createdByName, approvedByName: r.journalIds[0] ? approver.get(r.journalIds[0]) ?? null : null,
+        sentBackNote: status === "sent_back" && e ? (e.kind === "undone" ? `Approval undone by ${e.actor_name ?? "someone"}` : `Sent back by ${e.actor_name ?? "someone"}: ${e.note ?? ""}`) : null,
+        raw: r,
+      };
+      out.push({ ...base, cannotApprove: status === "needs_approval" ? DeskExpenses.cannotApprove(by, { spenderId: base.spenderId, enteredBy: r.createdBy, amountCents: r.totalCents }) : null });
+    }
+    return out.sort((a, b) => b.date.localeCompare(a.date) || b.id.localeCompare(a.id));
+  }
+
+  async list(by: DeskUser, filter: { view?: unknown } = {}): Promise<ExpenseList> {
+    this.core.need(by, "books:view", "see the books");
+    return this.core.tx(async (c) => {
+      const s = await this.core.settings(c);
+      const all = (await this.expenseRows(c, s, by)).map(({ raw: _r, ...e }) => e);
+      const waiting = all.filter((e) => e.status === "needs_approval");
+      const back = all.filter((e) => e.status === "to_pay_back");
+      const noReceipt = all.filter((e) => e.paidWith === "card" && !e.receipt && e.status !== "voided");
+      const { rows: team } = await c.query(
+        "select id, name from desk_user where org_id = $1 and kind = 'staff' and status = 'active' and ($2::boolean or id = $3) order by name", [this.core.orgId, can(by, "books:post"), by.id]);
+      const view = filter.view;
+      const shown = view === "waiting" ? all.filter((e) => ["draft", "sent_back", "needs_approval"].includes(e.status))
+        : view === "pay_back" ? back : view === "mine" ? all.filter((e) => e.spenderId === by.id) : all;
+      return {
+        today: this.core.today(), expenses: shown,
+        waitingCount: waiting.length, waitingCents: waiting.reduce((t, e) => t + e.amountCents, 0),
+        toPayBackCents: back.reduce((t, e) => t + e.owedCents, 0), toPayBackPeople: new Set(back.map((e) => e.spenderId)).size,
+        cardWithoutReceiptCount: noReceipt.length, cardWithoutReceiptCents: noReceipt.reduce((t, e) => t + e.amountCents, 0),
+        team: team.map((t) => ({ id: String(t.id), name: String(t.name) })),
+      };
+    }, true);
+  }
+
+  async get(by: DeskUser, expenseId: string): Promise<Expense> {
+    this.core.need(by, "books:view", "see the books");
+    const id = uuidOf(expenseId, "expense");
+    return this.core.tx(async (c) => {
+      const s = await this.core.settings(c);
+      const { raw: _r, ...e } = (await this.expenseRows(c, s, by, id))[0] ?? fail("NOT_FOUND", "No such expense.");
+      return e;
+    }, true);
+  }
+
+  // -- writing ---------------------------------------------------------------
+
+  private async spender(by: DeskUser, raw: unknown): Promise<{ id: string; name: string }> {
+    const id = raw === undefined || raw === null || raw === "" ? by.id : uuidOf(raw, "person");
+    if (id !== by.id && !can(by, "books:post")) fail("ROLE_NOT_ALLOWED", "You can add only your own expenses.");
+    const { rows } = await this.core.tx((c) => c.query("select id, name from desk_user where org_id = $1 and id = $2 and kind = 'staff' and status = 'active'", [this.core.orgId, id]), true);
+    const r = rows[0] ?? fail("BAD_INPUT", "Pick someone on the team.");
+    return { id: String(r.id), name: String(r.name) };
+  }
+
+  private async lines(input: ExpenseInput) {
+    const cents = centsOf(input.amountCents, "amount");
+    const [line] = await this.core.lineInputs([{ accountId: input.accountId, description: input.description, quantity: "1", unitPrice: centsToDecimal(cents) }], "expense");
+    return [line!];
+  }
+
+  private async load(id: string) {
+    const r = await this.core.docs.loadDocument(id);
+    const meta = await this.core.tx(async (c) => (await c.query("select spender_id, paid_with, created_by from desk_expense where org_id = $1 and document_id = $2", [this.core.orgId, id])).rows[0], true);
+    if (!r || !meta || r.status === "deleted") fail("NOT_FOUND", "No such expense.");
+    return { doc: r!, spenderId: String(meta!.spender_id), paidWith: meta!.paid_with as PaidWith, enteredBy: String(meta!.created_by) };
+  }
+
+  /**
+   * Adds an expense and sends it for approval. Nothing posts until it is
+   * approved. A retry with the same request id finds the first expense.
+   */
+  async add(by: DeskUser, input: ExpenseInput & { id?: unknown; paidWith?: unknown }): Promise<Expense> {
+    this.core.need(by, "books:draft", "add expenses");
+    const requestId = uuidOf(input.id, "request");
+    if (input.paidWith !== "card" && input.paidWith !== "own") fail("BAD_INPUT", "Say whether it went on the company card or was paid with the person's own money.");
+    const paidWith = input.paidWith as PaidWith;
+    const date = dayOf(input.date, "date");
+    if (date > this.core.today()) fail("BAD_INPUT", "An expense can't be dated in the future.");
+    const receipt = textOf(input.receipt, "receipt", 300) ?? null;
+    const s = await this.core.settings();
+    const who = await this.spender(by, input.spenderId);
+    const lines = await this.lines(input);
+    const partyId = paidWith === "own" ? await this.employeeParty(s, who) : await this.cardParty(s);
+    const principalId = await this.core.person(by);
+    const { documentId, replay } = await this.core.newDraft(by, requestId, () => this.core.documents.saveDraft({
+      kind: paidWith === "own" ? "expense_claim" : "invoice", direction: "purchase", principalId,
+      header: { entityId: s.entityId, partyId, documentDate: date, dueDate: date, currency: "USD", taxMode: "none" }, lines,
+    }));
+    await this.core.tx((c) => c.query(
+      `insert into desk_expense (org_id, document_id, spender_id, paid_with, receipt, created_by) values ($1, $2, $3, $4, $5, $6) on conflict do nothing`,
+      [this.core.orgId, documentId, who.id, paidWith, receipt, by.id]));
+    // A first try that saved the expense but never sent it: send it now. One sent back since stays with its spender.
+    const doc = await this.core.docs.loadDocument(documentId);
+    const sentBack = replay && (await this.core.tx(async (c) => (await c.query("select 1 from desk_bill_event where org_id = $1 and document_id = $2 limit 1", [this.core.orgId, documentId])).rows.length > 0, true));
+    if (doc?.status === "draft" && !sentBack) saved(await this.core.documents.submit(documentId, doc.currentVersion));
+    return this.get(by, documentId);
+  }
+
+  /** Fixes an expense that was sent back and sends it for approval again. How it was paid, and whose it is, stay. */
+  async update(by: DeskUser, expenseId: string, input: ExpenseInput & { expectedVersion?: unknown }): Promise<Expense> {
+    this.core.need(by, "books:draft", "change expenses");
+    const id = uuidOf(expenseId, "expense");
+    const expectedVersion = versionOf(input.expectedVersion);
+    const { doc, spenderId } = await this.load(id);
+    if (spenderId !== by.id && !can(by, "books:post")) fail("ROLE_NOT_ALLOWED", "You can change only your own expenses.");
+    if (doc.status !== "draft") fail("DOCUMENT_STATE", "Only an expense that was sent back can be changed.");
+    const date = dayOf(input.date, "date");
+    if (date > this.core.today()) fail("BAD_INPUT", "An expense can't be dated in the future.");
+    const s = await this.core.settings();
+    const prior = await this.core.docs.loadVersion(id, doc.currentVersion);
+    const r = saved(await this.core.documents.saveDraft({
+      documentId: id, expectedVersion, kind: doc.kind, direction: "purchase", principalId: await this.core.person(by),
+      header: { entityId: s.entityId, partyId: prior!.header.partyId, documentDate: date, dueDate: date, currency: "USD", taxMode: "none" }, lines: await this.lines(input),
+    }));
+    if (input.receipt !== undefined) await this.setReceipt(by, id, { receipt: input.receipt });
+    saved(await this.core.documents.submit(id, r.version));
+    return this.get(by, id);
+  }
+
+  /** Adds or replaces the receipt reference. The spender, or a partner or owner. */
+  async setReceipt(by: DeskUser, expenseId: string, input: { receipt?: unknown }): Promise<Expense> {
+    this.core.need(by, "books:draft", "add receipts");
+    const id = uuidOf(expenseId, "expense");
+    const receipt = textOf(input.receipt, "receipt", 300) ?? fail("BAD_INPUT", "Say where the receipt is, such as its file name.");
+    const { spenderId } = await this.load(id);
+    if (spenderId !== by.id && !can(by, "books:post")) fail("ROLE_NOT_ALLOWED", "You can add receipts only to your own expenses.");
+    await this.core.tx((c) => c.query("update desk_expense set receipt = $3 where org_id = $1 and document_id = $2", [this.core.orgId, id, receipt]));
+    return this.get(by, id);
+  }
+
+  /** Approves an expense: posts its journal, as the approver. Never the spender's own, nor one they entered. */
+  async approve(by: DeskUser, expenseId: string, input: { expectedVersion?: unknown }): Promise<Expense> {
+    this.core.need(by, "books:draft", "approve expenses");
+    const id = uuidOf(expenseId, "expense");
+    const version = versionOf(input.expectedVersion);
+    const { doc, spenderId, enteredBy } = await this.load(id);
+    if (doc.status === "submitted") {
+      const v = await this.core.docs.loadVersion(id, version) ?? fail("VERSION_STALE", "This expense changed since you opened it.");
+      const no = DeskExpenses.cannotApprove(by, { spenderId, enteredBy, amountCents: Number(v.subtotal) });
+      if (no) fail("ROLE_NOT_ALLOWED", no);
+    } else if (doc.status !== "approved") {
+      fail("DOCUMENT_STATE", "Only an expense waiting for approval can be approved.");
+    }
+    saved(await this.core.documents.approve(id, version, await this.core.person(by)));
+    return this.get(by, id);
+  }
+
+  /** Sends an expense back to its spender with the reason. Nothing had posted. */
+  async sendBack(by: DeskUser, expenseId: string, input: { expectedVersion?: unknown; note?: unknown }): Promise<Expense> {
+    this.core.need(by, "books:draft", "send expenses back");
+    const id = uuidOf(expenseId, "expense");
+    const version = versionOf(input.expectedVersion);
+    const note = textOf(input.note, "reason", 1000) ?? fail("BAD_INPUT", "Say why it's going back.");
+    const { doc } = await this.load(id);
+    if (doc.status !== "submitted") fail("DOCUMENT_STATE", "Only an expense waiting for approval can be sent back.");
+    saved(await this.core.documents.withdraw(id, version));
+    await this.core.tx((c) => c.query("insert into desk_bill_event (org_id, document_id, kind, note, actor_id) values ($1, $2, 'sent_back', $3, $4)", [this.core.orgId, id, note, by.id]));
+    return this.get(by, id);
+  }
+
+  /** Sends an expense that was sent back, unchanged, for approval again. */
+  async resubmit(by: DeskUser, expenseId: string, input: { expectedVersion?: unknown }): Promise<Expense> {
+    this.core.need(by, "books:draft", "send expenses for approval");
+    const id = uuidOf(expenseId, "expense");
+    const version = versionOf(input.expectedVersion);
+    const { doc } = await this.load(id);
+    if (!(doc.status === "submitted" && doc.currentVersion === version)) saved(await this.core.documents.submit(id, version));
+    return this.get(by, id);
+  }
+
+  /**
+   * Pays approved own-money expenses back from the operating account: one
+   * ledger payment per person. Card charges are never paid back. Nobody pays
+   * themselves back. The run's id keys each person's payment.
+   */
+  async payBack(by: DeskUser, input: { id?: unknown; date?: unknown; expenseIds?: unknown }): Promise<{ paid: Expense[] }> {
+    this.core.need(by, "books:post", "pay expenses back");
+    const runId = uuidOf(input.id, "payment run");
+    const date = dayOf(input.date, "pay date");
+    if (!Array.isArray(input.expenseIds) || input.expenseIds.length === 0) fail("BAD_INPUT", "Pick the expenses to pay back.");
+    const ids = [...new Set((input.expenseIds as unknown[]).map((x) => uuidOf(x, "expense")))];
+    const s = await this.core.settings();
+    const principalId = await this.core.person(by);
+    const rows = await this.core.tx((c) => this.expenseRows(c, s, by), true);
+    const chosen = ids.map((id) => rows.find((r) => r.id === id) ?? fail("NOT_FOUND", "No such expense."));
+    const byPerson = new Map<string, typeof chosen>();
+    for (const e of chosen) byPerson.set(e.spenderId, [...(byPerson.get(e.spenderId) ?? []), e]);
+    for (const [spenderId, list] of [...byPerson.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+      const key = `desk:expense-run:${runId}:${spenderId}`;
+      if (await this.core.landed(principalId, key)) continue;
+      if (spenderId === by.id) fail("ROLE_NOT_ALLOWED", "Someone else pays back your own expenses.");
+      for (const e of list) {
+        if (e.paidWith === "card") fail("BAD_INPUT", "A company card purchase is never paid back to a person.");
+        if (e.status !== "to_pay_back" || e.raw.itemIds.length !== 1) fail("DOCUMENT_STATE", `${e.number ?? "An expense"} isn't approved and owed back.`);
+        if (date < e.date) fail("BAD_INPUT", "The pay date can't be before the expense.");
+      }
+      if (date > this.core.today()) fail("BAD_INPUT", "The pay date can't be in the future.");
+      posted(await this.core.payments.record({
+        key, principalId, entityId: s.entityId, partyId: list[0]!.raw.partyId!, role: "employee", direction: "out", date, currency: "USD",
+        amount: centsToDecimal(list.reduce((t, e) => t + e.owedCents, 0)), via: { accountId: s.bankAccountId },
+        applications: list.map((e) => ({ itemId: e.raw.itemIds[0]!, amount: centsToDecimal(e.owedCents) })),
+      }));
+    }
+    const after = await this.core.tx((c) => this.expenseRows(c, s, by), true);
+    return { paid: after.filter((e) => ids.includes(e.id)).map(({ raw: _r, ...e }) => e) };
+  }
+}

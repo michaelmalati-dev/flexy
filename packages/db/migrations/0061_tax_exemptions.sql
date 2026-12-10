@@ -1,4 +1,4 @@
--- 0045_tax_exemptions.sql
+-- 0061_tax_exemptions.sql
 -- Tax exemptions and an account's default tax code (DOC-22, LED-16;
 -- documents design, "Tax codes" and "Tax on documents").
 --
