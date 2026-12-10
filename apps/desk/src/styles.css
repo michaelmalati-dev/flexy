@@ -143,3 +143,13 @@ label.check { display: inline-flex; flex-direction: row; align-items: center; ga
 .why { margin: .75rem 0; display: grid; gap: .5rem; }
 .why.whatif { background: #fffbeb; border-color: #fde68a; }
 .chip button.link { padding: 0; }
+
+/* Workload */
+.legend { display: flex; gap: .5rem; flex-wrap: wrap; margin: .5rem 0; }
+.load { font: inherit; font-size: .72rem; font-weight: 600; border-radius: 6px; padding: .15rem .5rem; border: 0; background: #e5e7eb; }
+button.load { display: grid; width: 100%; min-width: 6rem; padding: .4rem .5rem; font-size: .95rem; text-align: left; cursor: pointer; }
+button.load small { font-weight: 400; font-size: .72rem; opacity: .8; }
+.load.under { background: #dbeafe; color: #1e40af; } .load.ok { background: #dcfce7; color: #166534; }
+.load.full { background: #fef3c7; color: #92400e; } .load.over { background: #fee2e2; color: #991b1b; }
+.load.off { background: #f3f4f6; color: var(--muted); }
+.loadtable td, .loadtable th { vertical-align: top; }

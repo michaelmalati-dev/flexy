@@ -19,3 +19,5 @@ export { DeskProjects, PROJECT_STATUSES, healthOf } from "./projects";
 export type { NewProject, Project, ProjectDetail, ProjectHealth, ProjectItem, ProjectPatch, ProjectStatus } from "./projects";
 export { DeskSchedule, HOURS_PER_DAY, computeSchedule, workdayDate, workdayIndex } from "./schedule";
 export type { ProjectSchedule, ScheduleInput, ScheduleResult, ScheduleTask, ScheduledTask } from "./schedule";
+export { DeskWorkload, DEFAULT_WEEKLY_HOURS, WEEKS_SHOWN, bandOf, personWeeks } from "./workload";
+export type { LoadBand, LoadCell, LoadOff, LoadPerson, LoadTask, Workload, WorkloadPerson } from "./workload";

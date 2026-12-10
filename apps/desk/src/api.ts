@@ -217,3 +217,20 @@ export const schedule = {
   addLink: (itemId: string, dependsOnId: string) => request<{ ok: true }>("POST", "/api/schedule/links", { itemId, dependsOnId }),
   removeLink: (itemId: string, dependsOnId: string) => request<{ ok: true }>("POST", "/api/schedule/links/remove", { itemId, dependsOnId }),
 };
+
+export type LoadBand = "off" | "under" | "ok" | "full" | "over";
+export interface LoadCell {
+  weekStart: string; capacityHours: number; assignedHours: number; percent: number | null; band: LoadBand;
+  items: { id: string; number: number; title: string; hours: number }[];
+}
+export interface WorkloadPerson {
+  id: string; name: string; weeklyHours: number; cells: LoadCell[]; unscheduledItems: number; unscheduledHours: number;
+  timeOff: { id: string; startsOn: string; endsOn: string; note: string | null }[];
+}
+export interface Workload { weeks: string[]; people: WorkloadPerson[]; today: string }
+export const workload = {
+  get: (from?: string) => request<Workload>("GET", `/api/workload${qs({ from })}`),
+  setHours: (userId: string, weeklyHours: number) => request<{ ok: true }>("POST", "/api/workload/hours", { userId, weeklyHours }),
+  addTimeOff: (t: { id: string; userId?: string; startsOn: string; endsOn: string; note?: string }) => request<{ ok: true }>("POST", "/api/workload/time-off", t),
+  removeTimeOff: (id: string) => request<{ ok: true }>("POST", `/api/workload/time-off/${id}/remove`, {}),
+};
