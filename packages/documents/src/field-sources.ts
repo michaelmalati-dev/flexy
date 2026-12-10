@@ -16,6 +16,7 @@
 
 import { isStorableText, parseDecimal, uuidv7, type Id, type LedgerSetup } from "@flexy/ledger";
 import { DOCUMENT_TYPES, type Direction, type DocumentKind, type DocumentLine, type DocumentRecord, type DocumentVersion, type FieldSource } from "./model";
+import type { HistoryEntry } from "./store";
 
 /** What filled a suggested value: one of the design's sources, or a rule or template that counts as entered. */
 export type SuggestionSource = "item" | "party" | "account" | "user" | "history" | "ai" | "rule" | "template";
@@ -67,7 +68,9 @@ export function isLineField(field: unknown): field is string {
 }
 
 /** A line's value for one of its fields, as text. */
-export function lineValue(l: Pick<DocumentLine, "accountId" | "description" | "unitPrice" | "taxCode" | "dimensions">, field: string): string | undefined {
+export function lineValue(
+  l: Pick<DocumentLine, "accountId" | "dimensions"> & Partial<Pick<DocumentLine, "description" | "unitPrice" | "taxCode">>, field: string,
+): string | undefined {
   if (field.startsWith("dimensions.")) return l.dimensions[field.slice("dimensions.".length)];
   const v = field === "accountId" ? l.accountId : field === "description" ? l.description : field === "unitPrice" ? l.unitPrice : field === "taxCode" ? l.taxCode : undefined;
   return v === "" ? undefined : v;
@@ -236,7 +239,7 @@ export interface PartyHistory {
  * first. A line takes the value the most recent document used on the same
  * line, labelled with how many of the most recent documents in a row agree.
  */
-export function partyHistoryOf(versions: readonly DocumentVersion[]): PartyHistory {
+export function partyHistoryOf(versions: readonly HistoryEntry[]): PartyHistory {
   const at = (lineNo: number, field: string): Candidate | undefined => {
     const values = versions.map((v) => {
       const l = v.lines[lineNo - 1];

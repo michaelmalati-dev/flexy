@@ -70,6 +70,10 @@ create table suggestion_outcome (
   constraint suggestion_outcome_party_fk    foreign key (org_id, party_id)    references party (org_id, id)
 );
 
+-- A save reads its party's history, and a captured bill's check its party's bills: through
+-- this, by the version's party, rather than through every document of the type (#131).
+create index document_version_party on document_version (org_id, (header->>'partyId'));
+
 create trigger suggestion_outcome_append_only before update or delete on suggestion_outcome
   for each row execute function refuse_change();
 create trigger suggestion_outcome_no_truncate before truncate on suggestion_outcome

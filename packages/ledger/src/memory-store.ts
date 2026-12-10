@@ -301,6 +301,8 @@ export class InMemoryLedgerStore implements LedgerStore {
   documentStateOf(id: Id): DocumentState | undefined { return this.docStates.get(id); }
   /** Document versions written by a posting commit, for the in-memory document store. */
   documentVersionOf(id: Id, version: number): unknown { return this.docVersions.get(`${id}#${version}`); }
+  /** Every document version a commit saved, keyed `id#version`, in the order saved. */
+  documentVersions(): ReadonlyMap<string, unknown> { return this.docVersions; }
   /** For the document store's own writes (drafts), which post nothing. */
   putDocumentState(state: DocumentState): void { this.docStates.set(state.id, structuredClone(state)); }
   allocateNumberNow(entityId: Id, key: string): number {

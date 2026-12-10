@@ -81,9 +81,10 @@ export interface DocumentStore {
   /**
    * A party's approved documents of one type in one entity, at their current
    * versions, most recent first: by document date, then when they were made.
-   * What history defaults read (field-sources.ts).
+   * Only what history defaults read (field-sources.ts): each line's account and
+   * dimensions. Every save reads this, so it carries no more.
    */
-  partyHistory(filter: { entityId: Id; partyId: Id; kind: DocumentKind; direction: Direction; limit: number }): Promise<DocumentVersion[]>;
+  partyHistory(filter: { entityId: Id; partyId: Id; kind: DocumentKind; direction: Direction; limit: number }): Promise<HistoryEntry[]>;
   /** Keeps the outcomes judged at an approval. The same outcome sent twice is kept once. */
   saveOutcomes(outcomes: readonly SuggestionOutcome[]): Promise<void>;
   /**
@@ -100,6 +101,21 @@ export interface DueDateEntry {
   documentVersion?: number | undefined;
   postingId?: Id | undefined;
   recordedAt?: string | undefined;
+}
+
+/** What a party's history reads of one of its documents: each line's account and dimensions (DIM-5). */
+export interface HistoryEntry {
+  documentId: Id;
+  version: number;
+  lines: { accountId?: Id | undefined; dimensions: Readonly<Record<Id, Id>> }[];
+}
+
+/** A history entry of a version: its lines' accounts and dimensions, copied. */
+export function historyEntryOf(v: Pick<DocumentVersion, "documentId" | "version" | "lines">): HistoryEntry {
+  return {
+    documentId: v.documentId, version: v.version,
+    lines: v.lines.map((l) => ({ ...(l.accountId !== undefined ? { accountId: l.accountId } : {}), dimensions: { ...l.dimensions } })),
+  };
 }
 
 /** The document state a save was built on, compared as a whole when it writes. */
@@ -125,6 +141,15 @@ export class InMemoryDocumentStore implements DocumentStore {
   private readonly records = new Map<Id, StaticPart>();
   private readonly versions = new Map<string, DocumentVersion>();
   private readonly outcomeRows: SuggestionOutcome[] = [];
+  /**
+   * Each document under every party a version of it named, by entity and
+   * type, in the order the documents were made: a party's reads go through
+   * its own documents, not every one (#131). Postgres has an index for it.
+   */
+  private readonly byParty = new Map<string, Set<Id>>();
+  private readonly made = new Map<Id, number>();
+  /** How many of the ledger store's document versions (a correction's, saved by its commit) are indexed. */
+  private ledgerVersionsSeen = 0;
 
   constructor(private readonly ledger: InMemoryLedgerStore) {}
 
@@ -151,8 +176,29 @@ export class InMemoryDocumentStore implements DocumentStore {
     if (!same) throw new Error("Stale version: the document was saved by someone else");
     this.versions.set(`${record.id}#${version.version}`, Object.freeze(structuredClone(version)));
     const { status, currentVersion, number, journalIds, eventCount, ...rest } = record;
+    if (!this.made.has(record.id)) this.made.set(record.id, this.made.size);
     this.records.set(record.id, structuredClone(rest));
+    this.indexParty(record.id, version);
     this.ledger.putDocumentState({ id: record.id, entityId: record.entityId, status, version: currentVersion, number, journalIds, eventCount });
+  }
+
+  private indexParty(id: Id, version: Pick<DocumentVersion, "header">): void {
+    const r = this.records.get(id);
+    const partyId = version.header.partyId;
+    if (!r || !partyId) return;
+    const key = partyKey(r.entityId, r.kind, r.direction, partyId);
+    const ids = this.byParty.get(key) ?? new Set<Id>();
+    this.byParty.set(key, ids.add(id));
+  }
+
+  /** The documents of one type in one entity that any version named the party under, oldest first. */
+  private namingParty(f: { entityId: Id; partyId: Id; kind: DocumentKind; direction: Direction }): Id[] {
+    const saved = this.ledger.documentVersions();
+    if (saved.size !== this.ledgerVersionsSeen) {
+      for (const [key, v] of saved) this.indexParty(key.slice(0, key.lastIndexOf("#")), v as DocumentVersion);
+      this.ledgerVersionsSeen = saved.size;
+    }
+    return [...(this.byParty.get(partyKey(f.entityId, f.kind, f.direction, f.partyId)) ?? [])].sort((a, b) => this.made.get(a)! - this.made.get(b)!);
   }
 
   async setStatus(id: Id, from: DocumentStatus, to: DocumentStatus, version: number) {
@@ -220,16 +266,21 @@ export class InMemoryDocumentStore implements DocumentStore {
   }
 
   async partyHistory(f: { entityId: Id; partyId: Id; kind: DocumentKind; direction: Direction; limit: number }) {
-    // Read in place and copied only once chosen: every save of a party's draft reads this.
-    const found: { v: DocumentVersion; key: string }[] = [];
-    for (const [id, r] of this.records) {
-      if (r.entityId !== f.entityId || r.kind !== f.kind || r.direction !== f.direction) continue;
+    // Every save of a party's draft reads this: read in place, keep only the most recent `limit`, and copy those.
+    const top: { v: DocumentVersion; key: string }[] = [];
+    for (const id of this.namingParty(f)) {
       const state = this.ledger.documentStateOf(id);
       if (state?.status !== "approved") continue;
       const v = this.versions.get(`${id}#${state.version}`) ?? (this.ledger.documentVersionOf(id, state.version) as DocumentVersion | undefined);
-      if (v?.header.partyId === f.partyId) found.push({ v, key: [v.header.documentDate, r.createdAt, id].join("|") });
+      if (v?.header.partyId !== f.partyId) continue;
+      const key = [v.header.documentDate, this.records.get(id)!.createdAt, id].join("|");
+      if (top.length === f.limit && key < top.at(-1)!.key) continue;
+      let at = top.length;
+      while (at > 0 && top[at - 1]!.key < key) at--;
+      top.splice(at, 0, { v, key });
+      if (top.length > f.limit) top.pop();
     }
-    return found.sort((a, b) => (a.key < b.key ? 1 : a.key > b.key ? -1 : 0)).slice(0, f.limit).map((x) => structuredClone(x.v));
+    return top.map((x) => historyEntryOf(x.v));
   }
 
   async saveOutcomes(outcomes: readonly SuggestionOutcome[]) {
@@ -290,4 +341,8 @@ export function openItemBalances(
     const a = acc.get(item.id);
     return { item, original: a?.original ?? 0n, open: a?.open ?? 0n, openFunctional: a?.openFunctional ?? 0n };
   });
+}
+
+function partyKey(entityId: Id, kind: DocumentKind, direction: Direction, partyId: Id): string {
+  return [entityId, kind, direction, partyId].join("\u0000");
 }
