@@ -319,6 +319,9 @@ export interface DocRow {
  * on Postgres, the settings, and reading documents with what is still open.
  * Desk's own screens (invoices, bills, expenses) are thin layers over it.
  */
+/** How long a lease from BooksCore.whileBusy lasts if its holder never lets go. */
+export const BUSY_SECONDS = 60;
+
 export class BooksCore {
   readonly docs: PgDocumentStore;
   readonly documents: DocumentService;
@@ -478,9 +481,48 @@ export class BooksCore {
    * second payment (QA round 2): a key already used by another person is refused.
    */
   async landed(principalId: string, key: string): Promise<boolean> {
-    const scopes = await this.tx(async (c) => (await c.query("select key_scope from posting where org_id = $1 and request_key = $2", [this.orgId, key])).rows.map((r) => String(r.key_scope)), true);
+    // The key is claimed for this person, and the claim committed, before anything posts (QA round 3, M-3):
+    // two people sending the same key at the same moment queue on the claim, and the second is refused.
+    const scopes = await this.tx(async (c) => {
+      const mine = await c.query(
+        "insert into desk_payment_key (org_id, request_key, principal_id) values ($1, $2, $3) on conflict do nothing returning principal_id",
+        [this.orgId, key, principalId]);
+      if (!mine.rows.length) {
+        const owner = (await c.query("select principal_id from desk_payment_key where org_id = $1 and request_key = $2", [this.orgId, key])).rows[0];
+        if (owner && String(owner.principal_id) !== principalId) fail("ID_TAKEN", "That payment id was already used for another person's payment. Start again.");
+      }
+      return (await c.query("select key_scope from posting where org_id = $1 and request_key = $2", [this.orgId, key])).rows.map((r) => String(r.key_scope));
+    });
+    // Keys posted before claims existed.
     if (scopes.some((x) => x !== principalId)) fail("ID_TAKEN", "That payment id was already used for another person's payment. Start again.");
     return scopes.includes(principalId);
+  }
+
+  /**
+   * Runs work while holding a short lease on each of these bills or expenses
+   * (QA round 3, M-1, M-2). The leases are taken together, in id order, in
+   * one transaction that commits before the work starts, so no connection
+   * waits on another while the ledger posts. If any is already leased, nothing
+   * is taken and the call is refused: whoever holds it is changing it right
+   * now. A lease left by a crash expires after BUSY_SECONDS.
+   */
+  async whileBusy<T>(ids: readonly string[], work: () => Promise<T>): Promise<T> {
+    const token = randomUUID();
+    const sorted = [...new Set(ids)].sort();
+    await this.tx(async (c) => {
+      for (const id of sorted) {
+        const r = await c.query(
+          `insert into desk_busy (org_id, subject_id, token, until) values ($1, $2, $3, now() + make_interval(secs => $4))
+           on conflict (org_id, subject_id) do update set token = excluded.token, until = excluded.until where desk_busy.until <= now()
+           returning subject_id`, [this.orgId, id, token, BUSY_SECONDS]);
+        if (!r.rows.length) fail("VERSION_STALE", "Someone else is changing this at the same moment. Reload to see where it stands, then try again.");
+      }
+    });
+    try {
+      return await work();
+    } finally {
+      await this.tx((c) => c.query("delete from desk_busy where org_id = $1 and token = $2", [this.orgId, token]));
+    }
   }
 
   /**
@@ -517,14 +559,23 @@ export class BooksCore {
     return { documentId, replay: false };
   }
 
+  /**
+   * The ledger's own accounts (rounding, exchange gains and losses), which take
+   * only what the ledger posts: never a line someone types (QA round 2), a
+   * mileage trip included (QA round 3, M-4).
+   */
+  async systemAccounts(): Promise<Set<string>> {
+    const setup = await this.link.store.setup();
+    const entity = setup.entity((await this.settings()).entityId);
+    return new Set([entity?.roundingAccountId, entity?.realizedFxAccountId, entity?.unrealizedFxAccountId].filter((x): x is string => !!x));
+  }
+
   /** Validates a document's lines and the account type each may use. */
   async lineInputs(raw: unknown, type: "revenue" | "expense"): Promise<{ accountId: string; description: string; quantity: string; unitPrice: string }[]> {
     if (!Array.isArray(raw) || raw.length === 0) fail("BAD_INPUT", "Add at least one line.");
     if ((raw as unknown[]).length > 100) fail("BAD_INPUT", "A document has at most 100 lines.");
     const setup = await this.link.store.setup();
-    // The ledger's own accounts (rounding, exchange gains and losses) take only what the ledger posts (QA round 2).
-    const entity = setup.entity((await this.settings()).entityId);
-    const system = new Set([entity?.roundingAccountId, entity?.realizedFxAccountId, entity?.unrealizedFxAccountId].filter(Boolean));
+    const system = await this.systemAccounts();
     const lines = (raw as LineInput[]).map((l, i) => {
       const accountId = uuidOf(l?.accountId, `line ${i + 1} account`);
       const a = setup.account(accountId);

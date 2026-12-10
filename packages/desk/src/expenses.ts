@@ -247,7 +247,7 @@ export class DeskExpenses {
     } else {
       accountId = uuidOf(input.accountId, "account");
       const a = setup.account(accountId);
-      if (!a || a.type !== "expense" || a.controlSubledger || a.activeTo !== undefined) fail("BAD_INPUT", "Pick an expense account.");
+      if (!a || a.type !== "expense" || a.controlSubledger || a.activeTo !== undefined || (await this.core.systemAccounts()).has(accountId)) fail("BAD_INPUT", "Pick an expense account.");
     }
     const description = textOf(input.description, "description", 500) ?? fail("BAD_INPUT", "Say where the trip was to, and why.");
     return { accountId, description, quantity: miles, mileage: { unit: "mi" as const, tripDate: date } };
@@ -328,17 +328,60 @@ export class DeskExpenses {
     this.core.need(by, "books:draft", "add receipts");
     const id = uuidOf(expenseId, "expense");
     const receipt = textOf(input.receipt, "receipt", 300) ?? fail("BAD_INPUT", "Say where the receipt is, such as its file name.");
-    const { doc, spenderId } = await this.load(id);
-    if (spenderId !== by.id && !can(by, "books:post")) fail("ROLE_NOT_ALLOWED", "You can add receipts only to your own expenses.");
-    const approved = doc.status !== "draft" && doc.status !== "submitted";
-    await this.core.tx(async (c) => {
-      const old = (await c.query("select receipt from desk_expense where org_id = $1 and document_id = $2 for update", [this.core.orgId, id])).rows[0]?.receipt as string | null | undefined;
+    // Under the expense's lease (QA round 3, L-1): an approval can't land part-way through, and the
+    // status read here is the one the change is made against.
+    await this.core.whileBusy([id], async () => {
+      const { doc, spenderId } = await this.load(id);
+      if (spenderId !== by.id && !can(by, "books:post")) fail("ROLE_NOT_ALLOWED", "You can add receipts only to your own expenses.");
+      const old = (await this.core.tx(async (c) => (await c.query("select receipt from desk_expense where org_id = $1 and document_id = $2", [this.core.orgId, id])).rows[0]?.receipt as string | null | undefined, true));
       if (old === receipt) return; // the same receipt again: nothing changes
-      if (approved && old) fail("DOCUMENT_STATE", "The receipt can't be replaced once the expense is approved.");
-      await recordChange(c, this.core.orgId, "expense", id, by.id, "receipt", `${old ?? "(none)"} → ${receipt}`);
-      await c.query("update desk_expense set receipt = $3 where org_id = $1 and document_id = $2", [this.core.orgId, id, receipt]);
+      if (doc.status !== "draft" && doc.status !== "submitted" && old) fail("DOCUMENT_STATE", "The receipt can't be replaced once the expense is approved.");
+      if (doc.status === "submitted") {
+        // The receipt is part of what the approver checks, so a change makes a new version of the expense
+        // (QA round 3, M-1): an approval from the version opened before the change is refused as stale.
+        await this.newVersion(by, id, doc.currentVersion, doc.kind as "expense_claim" | "invoice", () => this.writeReceipt(id, by.id, old, receipt));
+      } else {
+        await this.writeReceipt(id, by.id, old, receipt);
+      }
     });
     return this.get(by, id);
+  }
+
+  private writeReceipt(id: string, actorId: string, old: string | null | undefined, receipt: string): Promise<void> {
+    return this.core.tx(async (c) => {
+      await c.query("select 1 from desk_expense where org_id = $1 and document_id = $2 for update", [this.core.orgId, id]);
+      await recordChange(c, this.core.orgId, "expense", id, actorId, "receipt", `${old ?? "(none)"} → ${receipt}`);
+      await c.query("update desk_expense set receipt = $3 where org_id = $1 and document_id = $2", [this.core.orgId, id, receipt]);
+    });
+  }
+
+  /**
+   * Saves an expense waiting for approval again, unchanged, as a new version,
+   * with `change` made while it is out of approval: withdrawn, saved, then
+   * sent for approval again. Called under the expense's lease, so no Desk
+   * approval runs in between. If a step fails it goes back for approval at
+   * whatever version it reached.
+   */
+  private async newVersion(by: DeskUser, id: string, version: number, kind: "expense_claim" | "invoice", change: () => Promise<void>): Promise<void> {
+    const prior = (await this.core.docs.loadVersion(id, version)) ?? fail("VERSION_STALE", "This expense changed since you opened it.");
+    saved(await this.core.documents.withdraw(id, version));
+    try {
+      const h = prior.header;
+      const r = saved(await this.core.documents.saveDraft({
+        documentId: id, expectedVersion: version, kind, direction: "purchase", principalId: await this.core.person(by),
+        header: { entityId: h.entityId, partyId: h.partyId, documentDate: h.documentDate, dueDate: h.dueDate, currency: h.currency, taxMode: h.taxMode },
+        lines: prior.lines.map((l) => ({
+          itemId: l.itemId, accountId: l.accountId, description: l.description, quantity: l.quantity, taxCode: l.taxCode,
+          dimensions: l.dimensions, receipt: l.receipt, mileage: l.mileage, ...(l.mileage ? {} : { unitPrice: l.unitPrice }),
+        })),
+      }));
+      await change();
+      saved(await this.core.documents.submit(id, r.version));
+    } catch (e) {
+      const now = await this.core.docs.loadDocument(id);
+      if (now?.status === "draft") await this.core.documents.submit(id, now.currentVersion).catch(() => undefined);
+      throw e;
+    }
   }
 
   /** Approves an expense: posts its journal, as the approver. Never the spender's own, nor one they entered. */
@@ -346,16 +389,19 @@ export class DeskExpenses {
     this.core.need(by, "books:draft", "approve expenses");
     const id = uuidOf(expenseId, "expense");
     const version = versionOf(input.expectedVersion);
-    const { doc, spenderId, enteredBy } = await this.load(id);
-    const changedBy = [...((await this.core.tx((c) => changers(c, "expense", [id]), true)).get(id) ?? [])];
-    if (doc.status === "submitted") {
-      const v = await this.core.docs.loadVersion(id, version) ?? fail("VERSION_STALE", "This expense changed since you opened it.");
-      const no = DeskExpenses.cannotApprove(by, { spenderId, enteredBy, amountCents: Number(v.subtotal), changedBy });
-      if (no) fail("ROLE_NOT_ALLOWED", no);
-    } else if (doc.status !== "approved") {
-      fail("DOCUMENT_STATE", "Only an expense waiting for approval can be approved.");
-    }
-    saved(await this.core.documents.approve(id, version, await this.core.person(by)));
+    // Under the expense's lease, so a receipt swap can't happen part-way through (QA round 3, L-1).
+    await this.core.whileBusy([id], async () => {
+      const { doc, spenderId, enteredBy } = await this.load(id);
+      const changedBy = [...((await this.core.tx((c) => changers(c, "expense", [id]), true)).get(id) ?? [])];
+      if (doc.status === "submitted") {
+        const v = await this.core.docs.loadVersion(id, version) ?? fail("VERSION_STALE", "This expense changed since you opened it.");
+        const no = DeskExpenses.cannotApprove(by, { spenderId, enteredBy, amountCents: Number(v.subtotal), changedBy });
+        if (no) fail("ROLE_NOT_ALLOWED", no);
+      } else if (doc.status !== "approved") {
+        fail("DOCUMENT_STATE", "Only an expense waiting for approval can be approved.");
+      }
+      saved(await this.core.documents.approve(id, version, await this.core.person(by)));
+    });
     return this.get(by, id);
   }
 
@@ -400,9 +446,14 @@ export class DeskExpenses {
     const ids = [...new Set((input.expenseIds as unknown[]).map((x) => uuidOf(x, "expense")))];
     const s = await this.core.settings();
     const principalId = await this.core.person(by);
+    if (date > this.core.today()) fail("BAD_INPUT", "The pay date can't be in the future.");
+    // Leased in id order before anything is read or posted, as bill runs are (QA round 3, M-2).
+    return this.core.whileBusy(ids, () => this.payBackLeased(by, s, principalId, runId, date, ids));
+  }
+
+  private async payBackLeased(by: DeskUser, s: BooksSettings, principalId: string, runId: string, date: string, ids: string[]): Promise<{ paid: Expense[] }> {
     const rows = await this.core.tx((c) => this.expenseRows(c, s, by), true);
     const chosen = ids.map((id) => rows.find((r) => r.id === id) ?? fail("NOT_FOUND", "No such expense."));
-    if (date > this.core.today()) fail("BAD_INPUT", "The pay date can't be in the future.");
     const byPerson = new Map<string, typeof chosen>();
     for (const e of chosen) byPerson.set(e.spenderId, [...(byPerson.get(e.spenderId) ?? []), e]);
     // All or nothing, as for bill runs: every person still to pay is checked
