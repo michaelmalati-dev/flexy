@@ -37,3 +37,5 @@ export { DeskExpenses } from "./expenses";
 export type { Expense, ExpenseInput, ExpenseList, ExpenseStatus, PaidWith } from "./expenses";
 export { DeskCollections, AGING_BUCKETS, REMINDER_SCHEDULE, bucketOf, nextStep } from "./collections";
 export type { AgingBucket, CollectionRow, Collections, NextStep, ReminderStep } from "./collections";
+export { DeskStatements, cashGroupOf, priorRange } from "./statements";
+export type { AccountLine, AccountLines, BalanceSheet, BooksOverview, CashFlow, CashWeek, ProfitAndLoss, StatementLine, Statements } from "./statements";

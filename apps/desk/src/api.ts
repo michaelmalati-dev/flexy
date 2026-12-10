@@ -397,3 +397,38 @@ export const collections = {
   hold: (invoiceId: string, reason: string, ticketNumber?: number) => request<Collections>("POST", `/api/collections/${invoiceId}/hold`, { id: crypto.randomUUID(), reason, ticketNumber }),
   release: (invoiceId: string) => request<Collections>("POST", `/api/collections/${invoiceId}/release`, { id: crypto.randomUUID() }),
 };
+
+export interface StatementLine { accountId: string; code: string; name: string; cents: number; priorCents: number }
+export interface BalanceLine { accountId: string; code: string; name: string; cents: number }
+export interface Statements {
+  today: string;
+  profitAndLoss: {
+    from: string; to: string; priorFrom: string; priorTo: string; revenue: StatementLine[]; expenses: StatementLine[];
+    revenueCents: number; priorRevenueCents: number; expenseCents: number; priorExpenseCents: number; profitCents: number; priorProfitCents: number;
+  };
+  balanceSheet: {
+    asOf: string; assets: BalanceLine[]; liabilities: BalanceLine[]; equity: BalanceLine[]; profitThisYearCents: number; profitEarlierCents: number;
+    totalAssetsCents: number; totalLiabilitiesCents: number; totalEquityCents: number; balanced: boolean;
+  };
+  cashFlow: {
+    accountId: string; from: string; to: string; openingCents: number; closingCents: number; inCents: number; outCents: number; ties: boolean;
+    groups: { id: string; label: string; inCents: number; outCents: number }[];
+  };
+}
+export interface AccountLines {
+  accountId: string; code: string; name: string; kind: string; from: string; to: string; openingCents: number; closingCents: number; cut: boolean;
+  lines: { date: string; journalId: string; journalNo: number; what: string; reversal: boolean; partyName: string | null; description: string | null; debitCents: number; creditCents: number; balanceCents: number }[];
+}
+export interface BooksOverview {
+  today: string; cashCents: number; cashChangeCents: number; owedToUsCents: number; owedToUsLateCents: number; collectionStepsDue: number;
+  weOweCents: number; billsToApprove: number; billsToApproveCents: number;
+  possibleDuplicates: { billId: string; number: string | null; supplierName: string | null; totalCents: number; matches: string }[];
+  expensesWaiting: number; expensesWaitingCents: number; cardWithoutReceipt: number; profitThisMonthCents: number; profitLastMonthCents: number;
+  cashAhead: { weekOf: string; inCents: number; outCents: number; endCents: number }[]; cashLow: { weekOf: string; cents: number }; lateNotCountedCents: number;
+}
+const range = (from?: string, to?: string) => qs({ from, to });
+export const statements = {
+  overview: () => request<BooksOverview>("GET", "/api/books/overview"),
+  get: (from?: string, to?: string) => request<Statements>("GET", `/api/statements${range(from, to)}`),
+  lines: (accountId: string, from?: string, to?: string) => request<AccountLines>("GET", `/api/books/accounts/${accountId}/lines${range(from, to)}`),
+};

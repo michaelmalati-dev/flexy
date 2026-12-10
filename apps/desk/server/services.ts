@@ -3,11 +3,14 @@
 
 import { CommandEngine } from "@flexy/ledger";
 import { PgLedgerStore, type SqlPool } from "@flexy/db";
-import { DeskAuth, DeskCustomers, DeskProjects, DeskSchedule, DeskWorkload, DeskTickets, DeskIdeas, DeskRoadmap, DeskCrm, DeskBills, DeskBooks, DeskCollections, DeskExpenses, DeskUpdates, DeskTime, DeskWork, type ApiServices } from "@flexy/desk";
+import { DeskAuth, DeskCustomers, DeskProjects, DeskSchedule, DeskWorkload, DeskTickets, DeskIdeas, DeskRoadmap, DeskCrm, DeskBills, DeskBooks, DeskCollections, DeskExpenses, DeskStatements, DeskUpdates, DeskTime, DeskWork, type ApiServices } from "@flexy/desk";
 
 export function createServices(pool: SqlPool, orgId: string): { auth: DeskAuth; services: ApiServices } {
   const store = new PgLedgerStore(pool, orgId);
   const link = { store, commands: new CommandEngine(store) };
+  const bills = new DeskBills(pool, orgId, link);
+  const expenses = new DeskExpenses(pool, orgId, link);
+  const collections = new DeskCollections(pool, orgId, link);
   return {
     auth: new DeskAuth(pool, orgId),
     services: {
@@ -23,9 +26,8 @@ export function createServices(pool: SqlPool, orgId: string): { auth: DeskAuth; 
       roadmap: new DeskRoadmap(pool, orgId),
       crm: new DeskCrm(pool, orgId),
       books: new DeskBooks(pool, orgId, link),
-      bills: new DeskBills(pool, orgId, link),
-      expenses: new DeskExpenses(pool, orgId, link),
-      collections: new DeskCollections(pool, orgId, link),
+      bills, expenses, collections,
+      statements: new DeskStatements(pool, orgId, link, undefined, { bills, expenses, collections }),
     },
   };
 }
