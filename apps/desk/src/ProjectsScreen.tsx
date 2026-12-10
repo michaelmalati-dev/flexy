@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { ApiError, projects, schedule, type Me, type Project, type ProjectDetail, type ProjectHealth, type ProjectInput, type ProjectSchedule } from "./api";
+import { MilestonesPanel } from "./Milestones";
 
 const message = (e: unknown) => (e instanceof ApiError ? e.message : "Can't reach the server. Try again.");
 const HEALTH: Record<ProjectHealth, string> = { on_track: "On track", at_risk: "At risk", late: "Late", planned: "Planned", done: "Done" };
@@ -155,6 +156,7 @@ function ProjectPage({ id, canEdit, onBack }: { id: string; canEdit: boolean; on
           </tbody>
         </table>
       )}
+      <MilestonesPanel key={`${id}-${d.items.length}`} projectId={id} items={d.items} canEdit={canEdit} />
     </>
   );
 }

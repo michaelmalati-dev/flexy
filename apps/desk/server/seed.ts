@@ -11,7 +11,7 @@ import { randomUUID } from "node:crypto";
 import pg from "pg";
 import { CommandEngine } from "@flexy/ledger";
 import { createOrganization, type SqlPool } from "@flexy/db";
-import { DeskAuth, DeskBills, DeskBooks, DeskCollections, DeskExpenses, DeskSettings, ensureBooks, ensureDeskApp, DeskTickets, DeskProjects, DeskSchedule, DeskTime, DeskCrm, DeskIdeas, DeskUpdates, DeskWork, DeskWorkload, type DeskRole, type DeskUser, type Priority } from "@flexy/desk";
+import { DeskAuth, DeskBills, DeskBooks, DeskCollections, DeskExpenses, DeskSettings, ensureBooks, ensureDeskApp, DeskTickets, DeskMilestones, DeskProjects, DeskSchedule, DeskTime, DeskCrm, DeskIdeas, DeskUpdates, DeskWork, DeskWorkload, type DeskRole, type DeskUser, type Priority } from "@flexy/desk";
 
 const EXAMPLE_PASSWORD = "example-password-123";
 
@@ -136,6 +136,13 @@ const schedule = new DeskSchedule(pool, created.orgId);
 for (const [w, h] of [[w1, 24], [w2, 40], [w3, 16], [w4, 8]] as const) await schedule.setEstimate(priya, w.id, h);
 await schedule.addLink(priya, w2.id, w1.id);
 await schedule.addLink(priya, w4.id, w2.id);
+// Example milestones: one reached by hand, one with work, one with nothing yet.
+const milestones = new DeskMilestones(pool, created.orgId);
+const kickoff = await milestones.create(priya, pDocs, { id: randomUUID(), name: "Kickoff with Acme", dueOn: day(-55) });
+await milestones.update(priya, kickoff.id, { reached: true });
+await milestones.create(priya, pDocs, { id: randomUUID(), name: "Invoices beta", dueOn: day(7), itemIds: [w1.id, w2.id, w3.id] });
+await milestones.create(priya, pDocs, { id: randomUUID(), name: "Wave 1 complete", dueOn: day(50), itemIds: [w4.id] });
+await milestones.create(priya, pBank, { id: randomUUID(), name: "Bank feeds live", dueOn: day(60) });
 
 // Example time: last week is submitted and approved, this week is still open.
 const time = new DeskTime(pool, created.orgId);

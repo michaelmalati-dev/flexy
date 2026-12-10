@@ -15,6 +15,7 @@ import type { DeskSchedule } from "./schedule";
 import type { DeskUpdates } from "./updates";
 import type { DeskIdeas } from "./ideas";
 import type { DeskRoadmap } from "./roadmap";
+import type { DeskMilestones } from "./milestones";
 import type { DeskCrm } from "./crm";
 import type { DeskBooks } from "./books";
 import type { DeskBills } from "./bills";
@@ -78,6 +79,7 @@ export interface ApiServices {
   updates?: DeskUpdates;
   ideas?: DeskIdeas;
   roadmap?: DeskRoadmap;
+  milestones?: DeskMilestones;
   crm?: DeskCrm;
   books?: DeskBooks;
   bills?: DeskBills;
@@ -93,7 +95,7 @@ export interface ApiServices {
 }
 
 export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServices = {}) {
-  const { customers, tickets, work, time, projects, schedule, workload, updates, ideas, roadmap, crm, books, bills, expenses, collections, statements, reports, overview, settings, outbox, ledger } = services;
+  const { customers, tickets, work, time, projects, schedule, workload, updates, ideas, roadmap, milestones, crm, books, bills, expenses, collections, statements, reports, overview, settings, outbox, ledger } = services;
   const setCookie = (token: string, maxAgeSeconds: number) =>
     `${COOKIE}=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAgeSeconds}${options.secureCookies ? "; Secure" : ""}`;
 
@@ -194,6 +196,18 @@ export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServ
       }
       const mv = /^\/api\/work\/items\/([^/]+)\/project$/.exec(req.path);
       if (projects && mv && method === "POST") return json(200, await projects.moveItem(user, mv[1]!, body.projectId ?? null));
+      if (milestones) {
+        const pmm = /^\/api\/projects\/([^/]+)\/milestones$/.exec(req.path);
+        if (pmm && method === "GET") return json(200, { milestones: await milestones.list(user, pmm[1]!) });
+        if (pmm && method === "POST") return json(201, { milestone: await milestones.create(user, pmm[1]!, { id: body.id, name: body.name, dueOn: body.dueOn, itemIds: body.itemIds }) });
+        const mm = /^\/api\/milestones\/([^/]+)(\/delete)?$/.exec(req.path);
+        if (mm && method === "POST" && mm[2]) { await milestones.remove(user, mm[1]!); return json(200, { ok: true }); }
+        if (mm && method === "POST") {
+          const patch: Record<string, unknown> = {};
+          for (const k of ["name", "dueOn", "itemIds", "reached", "expectedVersion"]) if (k in body) patch[k] = body[k];
+          return json(200, { milestone: await milestones.update(user, mm[1]!, patch) });
+        }
+      }
       if (projects && req.path.startsWith("/api/projects")) {
         const q = req.query ?? {};
         if (method === "GET" && req.path === "/api/projects") return json(200, { projects: await projects.list(user, q.status ? { status: q.status } : {}) });
