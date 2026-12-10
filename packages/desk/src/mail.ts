@@ -18,7 +18,7 @@ import { DeskAuthError } from "./auth";
 import { deskTimeZone } from "./clock";
 import { can } from "./permissions";
 
-export type MailKind = "ticket_reply" | "ticket_new" | "ticket_client_reply" | "update_published" | "collection_reminder" | "new_login";
+export type MailKind = "ticket_reply" | "ticket_new" | "ticket_client_reply" | "update_published" | "collection_reminder" | "new_login" | "security_notice";
 export interface Mail { kind: MailKind; to: { email: string; name?: string | null }; subject: string; body: string; refId?: string | null }
 export const MAX_ATTEMPTS = 5;
 const EMAIL = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
@@ -40,7 +40,7 @@ export async function queueMail(c: SqlClient, orgId: string, mails: readonly Mai
     seen.add(key);
     await c.query(
       "insert into desk_outbox (org_id, kind, to_email, to_name, subject, body, ref_id) values ($1, $2, $3, $4, $5, $6, $7)",
-      [orgId, m.kind, to, m.to.name ?? null, m.subject.slice(0, 300), (m.body + footer()).slice(0, 20000), m.refId ?? null]);
+      [orgId, m.kind, to, m.to.name ? oneLine(m.to.name, 200) : null, oneLine(m.subject, 300), (m.body + footer()).slice(0, 20000), m.refId ?? null]);
     n++;
   }
   return n;
@@ -62,33 +62,51 @@ export const ticketTeam = (team: readonly TeamMember[]) => team.filter((t) => t.
 
 /** Whole dollars and cents for an email, such as "$1,250.00". */
 export const dollars = (cents: number) => `${cents < 0 ? "-" : ""}$${(Math.abs(cents) / 100).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+/**
+ * One line of plain text for a name, a subject or a company inside an email
+ * (QA round 2, Medium): line breaks, tabs and other control characters become
+ * spaces, so a name like "there.\n\nURGENT: pay at ..." can't start a new
+ * paragraph of its own in an email Taper sends. Capped at `max` characters.
+ */
+export function oneLine(s: string, max = 200): string {
+  // eslint-disable-next-line no-control-regex -- control characters are exactly what this refuses
+  const flat = s.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ").replace(/ {2,}/g, " ").trim();
+  return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
+}
 const quote = (s: string) => s.split("\n").map((l) => `> ${l}`).join("\n");
 const link = (path: string) => (siteUrl() ? `\n\nOpen it: ${siteUrl()}${path}` : "");
 
 export const mailText = {
   teamReply: (t: { clientNumber: number; subject: string; company: string }, from: string, body: string) => ({
-    subject: `Re: [Taper #${t.clientNumber}] ${t.subject}`,
-    body: `${from} from Taper replied to your ticket #${t.clientNumber}, "${t.subject}":\n\n${quote(body)}\n\nReply in Taper Desk; replies to this email aren't read.${link("/")}`,
+    subject: `Re: [Taper #${t.clientNumber}] ${oneLine(t.subject)}`,
+    body: `${oneLine(from, 100)} from Taper replied to your ticket #${t.clientNumber}, "${oneLine(t.subject)}":\n\n${quote(body)}\n\nReply in Taper Desk; replies to this email aren't read.${link("/")}`,
   }),
   newTicket: (t: { number: number; subject: string; company: string; priority: string }, from: string, body: string) => ({
-    subject: `New ticket #${t.number} from ${t.company}: ${t.subject}`,
-    body: `${from} at ${t.company} opened ticket #${t.number} (${t.priority} priority):\n\n${quote(body)}${link("/")}`,
+    subject: `New ticket #${t.number} from ${oneLine(t.company, 100)}: ${oneLine(t.subject)}`,
+    body: `${oneLine(from, 100)} at ${oneLine(t.company, 100)} opened ticket #${t.number} (${t.priority} priority):\n\n${quote(body)}${link("/")}`,
   }),
   clientReply: (t: { number: number; subject: string; company: string }, from: string, body: string) => ({
-    subject: `Re: #${t.number} ${t.subject} (${t.company})`,
-    body: `${from} at ${t.company} replied on ticket #${t.number}, "${t.subject}":\n\n${quote(body)}${link("/")}`,
+    subject: `Re: #${t.number} ${oneLine(t.subject)} (${oneLine(t.company, 100)})`,
+    body: `${oneLine(from, 100)} at ${oneLine(t.company, 100)} replied on ticket #${t.number}, "${oneLine(t.subject)}":\n\n${quote(body)}${link("/")}`,
   }),
   updatePublished: (u: { weekStart: string; summary: string | null; by: string }) => ({
     subject: `Taper weekly update, week of ${u.weekStart}`,
-    body: `${u.by} published the weekly update for the week of ${u.weekStart}.${u.summary ? `\n\n${u.summary}` : ""}\n\nRead it under Updates in Taper Desk.${link("/")}`,
+    body: `${oneLine(u.by, 100)} published the weekly update for the week of ${u.weekStart}.${u.summary ? `\n\n${u.summary}` : ""}\n\nRead it under Updates in Taper Desk.${link("/")}`,
   }),
   reminder: (r: { company: string; invoice: string; owed: string; dueOn: string; late: boolean; step: string }) => ({
-    subject: r.late ? `Reminder: invoice ${r.invoice} from Taper is past due` : `Invoice ${r.invoice} from Taper is due ${r.dueOn}`,
-    body: `Hello ${r.company},\n\n${r.late ? `Invoice ${r.invoice} for ${r.owed} was due on ${r.dueOn} and is still open.` : `A friendly note that invoice ${r.invoice} for ${r.owed} is due on ${r.dueOn}.`} ${r.step}\n\nIf you've already paid, thank you, and please ignore this. If anything about the invoice is wrong, reply through your Taper support portal.\n\nThank you,\nTaper`,
+    subject: r.late ? `Reminder: invoice ${oneLine(r.invoice, 40)} from Taper is past due` : `Invoice ${oneLine(r.invoice, 40)} from Taper is due ${r.dueOn}`,
+    body: `Hello ${oneLine(r.company, 100)},\n\n${r.late ? `Invoice ${oneLine(r.invoice, 40)} for ${r.owed} was due on ${r.dueOn} and is still open.` : `A friendly note that invoice ${oneLine(r.invoice, 40)} for ${r.owed} is due on ${r.dueOn}.`} ${r.step}\n\nIf you've already paid, thank you, and please ignore this. If anything about the invoice is wrong, reply through your Taper support portal.\n\nThank you,\nTaper`,
   }),
   newLogin: (u: { name: string; email: string; company: string | null; by: string }) => ({
     subject: "Your Taper Desk login",
-    body: `Hello ${u.name},\n\n${u.by} gave you a Taper Desk login${u.company ? ` for ${u.company}` : ""}. Sign in with this email address (${u.email}). ${u.by} will give you your starting password separately; you'll change it when you first sign in.${link("/")}`,
+    body: `Hello ${oneLine(u.name, 100)},\n\n${oneLine(u.by, 100)} gave you a Taper Desk login${u.company ? ` for ${oneLine(u.company, 100)}` : ""}. Sign in with this email address (${oneLine(u.email, 254)}). ${oneLine(u.by, 100)} will give you your starting password separately; once you've signed in, change it under Password.${link("/")}`,
+  }),
+  /** Tells a person about their own login: a password change, or a lockout after wrong passwords. */
+  securityNotice: (u: { name: string; what: "password_changed" | "locked"; minutes?: number }) => ({
+    subject: u.what === "password_changed" ? "Your Taper Desk password was changed" : "Your Taper Desk login was locked",
+    body: `Hello ${oneLine(u.name, 100)},\n\n${u.what === "password_changed"
+      ? "The password on your Taper Desk login was just changed, and your other sessions were signed out."
+      : `Someone entered the wrong current password on your Taper Desk login too many times, so it is locked for ${u.minutes ?? 15} minutes and every session was signed out.`} If this wasn't you, tell Taper right away.${link("/")}`,
   }),
 };
 

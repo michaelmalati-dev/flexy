@@ -456,7 +456,7 @@ export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServ
     } catch (e) {
       if (e instanceof DeskAuthError) {
         if (e.code === "INVALID_CREDENTIALS") return json(401, { error: e.code, message: e.message });
-        if (e.code === "ACCOUNT_LOCKED") {
+        if (e.code === "ACCOUNT_LOCKED" || e.code === "TOO_MANY") {
           return json(429, { error: e.code, message: e.message }, e.retryAfterSeconds ? { "retry-after": String(e.retryAfterSeconds) } : {});
         }
         const status = { ROLE_NOT_ALLOWED: 403, NOT_FOUND: 404, EMAIL_TAKEN: 409, SELF_CHANGE: 409, LAST_OWNER: 409, ID_TAKEN: 409, TICKET_CLOSED: 409, SPRINT_ACTIVE: 409, SPRINT_COMPLETED: 409, TIMESHEET_LOCKED: 409, TIMER_RUNNING: 409, NO_TIMER: 409, VERSION_STALE: 409, UPDATE_PUBLISHED: 409, IDEA_DECIDED: 409, DEAL_CLOSED: 409, DOCUMENT_STATE: 409, DUPLICATE_SUSPECTED: 409, NOT_CONFIGURED: 503 }[e.code as string] ?? 400;
