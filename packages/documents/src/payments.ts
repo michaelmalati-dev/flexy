@@ -15,6 +15,7 @@ import { derivedUuid } from "./ids";
 import { activeSettlements, releaseAll, withLinkedDiscounts } from "./release";
 import { cancelTaxDue, moveTaxDue } from "./tax-due";
 import type { DocumentStore, OpenItemBalance } from "./store";
+import { heldBillProblems } from "./capture-checks";
 
 export interface Application {
   /** The invoice's or bill's open item. */
@@ -354,6 +355,8 @@ export class PaymentService {
       source: { type: `money.${req.direction}`, id: moneyItem.id },
       module: control.controlSubledger === "receivables" || control.controlSubledger?.startsWith("customer_") ? "receivables" : "payables",
       journals, openItems: items, settlements, taxEntries,
+      // Money out pays the party: refused while it is on payment hold (CTL-7).
+      paysParties: req.direction === "out" ? [party.id] : undefined,
     }, items.map((x) => x.id), settlements.map((x) => x.id));
   }
 
@@ -767,6 +770,9 @@ export class PaymentService {
   }
 
   private async submit(intent: string, request: PostingRequest, itemIds: Id[], settlementIds: Id[]): Promise<MoneyResult> {
+    // A captured bill whose bank details differ from its supplier's record isn't paid or settled until that is resolved (BNK-5).
+    const held = await heldBillProblems(this.store, request);
+    if (held.length) return { status: "refused", errors: held };
     const r: PostingResult = await this.engine.submit({ ...request, intentHash: intent, response: { itemIds, settlementIds } });
     return this.answer(r, itemIds, settlementIds);
   }

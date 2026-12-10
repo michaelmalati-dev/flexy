@@ -93,6 +93,10 @@ export interface DocumentStore {
    * or party.
    */
   outcomes(filter: { entityId?: Id; partyId?: Id }): Promise<SuggestionOutcome[]>;
+  /** A party's documents of one type in one entity, at their current versions, deleted drafts left out: what the duplicate check reads (BNK-5). */
+  partyDocuments(filter: { entityId: Id; partyId: Id; kind: DocumentKind; direction: Direction }): Promise<{ record: DocumentRecord; version: DocumentVersion }[]>;
+  /** Sets a document's flags, such as a captured bill's payment hold, in any status. */
+  setFlags(id: Id, flags: DocumentRecord["flags"]): Promise<void>;
 }
 
 /** One entry of an open item's due-date history. The first has only the date the item was opened with. */
@@ -281,6 +285,24 @@ export class InMemoryDocumentStore implements DocumentStore {
       if (top.length > f.limit) top.pop();
     }
     return top.map((x) => historyEntryOf(x.v));
+  }
+
+  async partyDocuments(f: { entityId: Id; partyId: Id; kind: DocumentKind; direction: Direction }) {
+    // A captured bill's every save reads this: only the party's own documents (#131).
+    const out: { record: DocumentRecord; version: DocumentVersion }[] = [];
+    for (const id of this.namingParty(f)) {
+      const state = this.ledger.documentStateOf(id);
+      if (!state || state.status === "deleted") continue;
+      const v = this.versions.get(`${id}#${state.version}`) ?? (this.ledger.documentVersionOf(id, state.version) as DocumentVersion | undefined);
+      if (v?.header.partyId === f.partyId) out.push({ record: this.record(id)!, version: structuredClone(v) });
+    }
+    return out;
+  }
+
+  async setFlags(id: Id, flags: DocumentRecord["flags"]) {
+    const r = this.records.get(id);
+    if (!r) throw new Error(`No document ${id}`);
+    this.records.set(id, { ...r, flags: structuredClone(flags) });
   }
 
   async saveOutcomes(outcomes: readonly SuggestionOutcome[]) {

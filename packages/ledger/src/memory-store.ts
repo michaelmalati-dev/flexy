@@ -1,3 +1,4 @@
+import { bankDetailsChangeProblem, type BankDetailsRequest, type BankDetailsVersion, type PartyBankDetails } from "./bank-details";
 import { ZERO_HASH } from "./canonical";
 import type { DimensionDefaults } from "./dimension-defaults";
 import { normalizeTaxComponents } from "./commands";
@@ -32,6 +33,9 @@ export class InMemoryLedgerStore implements LedgerStore {
   private readonly partyMap = new Map<Id, Party>();
   /** Dimension defaults, one set per account (and entity) or person (DIM-3, DIM-5). */
   private readonly dimDefaults = new Map<string, DimensionDefaults>();
+  /** Bank-detail change requests, in the order they were made, and each party's versions, oldest first (CTL-7). */
+  private readonly bankRequests = new Map<Id, BankDetailsRequest>();
+  private readonly bankVersions = new Map<Id, BankDetailsVersion[]>();
   private readonly itemMap = new Map<Id, Item>();
   private readonly rates: Rate[] = [];
   private readonly mileage: MileageRate[] = [];
@@ -150,6 +154,11 @@ export class InMemoryLedgerStore implements LedgerStore {
     else this.dimDefaults.set(key, d);
     return this;
   }
+  addBankDetailsRequest(r: BankDetailsRequest): this { this.bankRequests.set(r.id, r); return this; }
+  addBankDetailsVersion(v: BankDetailsVersion): this {
+    this.bankVersions.set(v.partyId, [...(this.bankVersions.get(v.partyId) ?? []), v]);
+    return this;
+  }
   addItem(i: Item): this { this.itemMap.set(i.id, i); return this; }
   addRate(r: Rate): this { this.rates.push(r); return this; }
   addMileageRate(r: MileageRate): this { this.mileage.push(r); return this; }
@@ -206,6 +215,13 @@ export class InMemoryLedgerStore implements LedgerStore {
   party(id: Id): Party | undefined { return this.partyMap.get(id); }
   parties(): readonly Party[] { return [...this.partyMap.values()]; }
   dimensionDefaults(): readonly DimensionDefaults[] { return [...this.dimDefaults.values()]; }
+  bankDetails(partyId: Id): PartyBankDetails {
+    return {
+      versions: [...(this.bankVersions.get(partyId) ?? [])],
+      requests: [...this.bankRequests.values()].filter((r) => r.partyId === partyId),
+    };
+  }
+  bankDetailsRequest(id: Id): BankDetailsRequest | undefined { return this.bankRequests.get(id); }
   item(id: Id): Item | undefined { return this.itemMap.get(id); }
   items(): readonly Item[] { return [...this.itemMap.values()]; }
   rate(from: string, to: string, date: IsoDate): Rate | undefined {
@@ -465,6 +481,7 @@ export class InMemoryLedgerStore implements LedgerStore {
       journals: new Set(plan.journalIds),
       audit: new Set((plan.auditScopes ?? []).map((x) => x ?? "")),
       command: plan.commandKey ? `${plan.commandKey.keyScope}\u0000${plan.commandKey.key}` : undefined,
+      auditTargets: new Set((plan.auditTargets ?? []).map((t) => `${t.targetType}\u0000${t.targetId}`)),
       documents: new Set(plan.documentIds ?? []),
       numberKeys: new Set(plan.numberKeys ?? []),
       openItems: new Set(plan.openItemIds ?? []),
@@ -553,6 +570,10 @@ export class InMemoryLedgerStore implements LedgerStore {
         need(listed.audit.has(scope ?? ""), `audit chain ${scope ?? "of the organization"}`);
         return staged.auditHeads.get(scope ?? "") ?? store.auditHead(scope);
       },
+      auditOf(targetType: string, targetId: Id) {
+        need(listed.auditTargets.has(`${targetType}\u0000${targetId}`), `audit of ${targetType} ${targetId}`);
+        return store.audit.filter((a) => a.targetType === targetType && a.targetId === targetId);
+      },
       appendAudit(a: AuditEntry) {
         const head = this.auditHead(a.scopeEntityId);
         if (a.sequenceNo !== head.sequenceNo + 1 || a.prevHash !== head.hash) {
@@ -566,6 +587,11 @@ export class InMemoryLedgerStore implements LedgerStore {
         if (change.kind === "periodStatus") {
           // Refused here, before anything is kept, as the database refuses the row.
           const problem = store.lockEpochProblem(change.entityId, change.periodId, change.status, change.module, change.layerId, change.lockHolderId, change.lockEpoch);
+          if (problem) throw new Error(problem);
+        }
+        // Refused as the database refuses the row (0057): decided once, and versions in order.
+        if (change.kind === "bankDetailsRequest" || change.kind === "bankDetailsVersion") {
+          const problem = bankDetailsChangeProblem(store, change, staged.setup);
           if (problem) throw new Error(problem);
         }
         staged.setup.push(structuredClone(change));
@@ -835,6 +861,8 @@ export class InMemoryLedgerStore implements LedgerStore {
       case "party": this.addParty(c.party); break;
       case "item": this.addItem(c.item); break;
       case "dimensionDefaults": this.setDimensionDefaults(c.defaults); break;
+      case "bankDetailsRequest": this.addBankDetailsRequest(c.request); break;
+      case "bankDetailsVersion": this.addBankDetailsVersion(c.version); break;
     }
   }
 }

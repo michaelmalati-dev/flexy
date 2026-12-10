@@ -356,6 +356,8 @@ export class TaxReturnService {
       journals: lines.length ? [{ entityId: ret.entityId, effectiveDate: req.date, description: `Tax ${refund ? "refund" : "remittance"} ${ret.from} to ${ret.to}`, lines }] : [],
       openItems: items,
       taxReturn: { action: "remit", returnId: ret.id, entityId: ret.entityId, carriedReturnIds: carriedReturnIds.length ? carriedReturnIds : undefined },
+      // A remittance pays the authority: refused while it is on payment hold (CTL-7; review of #129, B2). A refund pays nobody.
+      paysParties: pay > 0n && req.partyId ? [req.partyId] : undefined,
     });
     return answerOf(r);
   }

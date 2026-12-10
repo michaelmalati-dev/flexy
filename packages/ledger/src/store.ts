@@ -1,4 +1,5 @@
 import type { DimensionDefaults } from "./dimension-defaults";
+import type { BankDetailsRequest, PartyBankDetails } from "./bank-details";
 import type {
   Account, AuditEntry, Book, DocumentState, ItemBalance, ItemDueDate, OpenItem, Settlement, TaxCode, TaxEntry, TaxReturn, BookLayer, Currency, Dimension, DimensionValue, Entity, FiscalCalendar, FiscalPeriod, Id, IsoDate,
   Item, MileageRate, Organization, Party, PeriodStatus, PostedJournal, PostingRecord, Principal, Proposal, Rate, ReopenRequest, RevaluationJob, RevaluationRun, RevaluationScope, SetupChange,
@@ -60,6 +61,9 @@ export interface LedgerSetup {
   periodStatuses(entityId: Id, periodId: Id, layerId: Id): readonly { module: string; status: PeriodStatus }[];
   /** Every set of dimension defaults: accounts' (for every entity or one) and people's (DIM-3, DIM-5). */
   dimensionDefaults(): readonly DimensionDefaults[];
+  /** A party's payment details: its versions and its change requests, oldest first (CTL-7). */
+  bankDetails(partyId: Id): PartyBankDetails;
+  bankDetailsRequest(id: Id): BankDetailsRequest | undefined;
 }
 
 /**
@@ -166,6 +170,8 @@ export interface CommitPlan {
   auditScopes?: readonly (Id | null)[] | undefined;
   /** A command's key, loaded under the locks for replay. */
   commandKey?: { keyScope: string; key: string } | undefined;
+  /** Targets whose audit entries the commit reads under the locks (auditOf), such as a party's for who recorded its numbers. */
+  auditTargets?: readonly { targetType: string; targetId: Id }[] | undefined;
   /** Documents the commit moves, locked for the commit (invariant 12). */
   documentIds?: readonly Id[] | undefined;
   /** Open items the commit's lines name. */
@@ -212,6 +218,8 @@ export interface CommitTx extends LedgerSetup {
   findCommand(keyScope: string, key: string): AuditEntry | undefined;
   auditHead(scopeEntityId: Id | undefined): ChainHead;
   appendAudit(entry: AuditEntry): void;
+  /** The audit entries about a target, oldest first, as committed: answered for the plan's auditTargets. */
+  auditOf(targetType: string, targetId: Id): readonly AuditEntry[];
   applySetup(change: SetupChange): void;
   documentState(id: Id): DocumentState | undefined;
   setDocumentState(state: DocumentState): void;
