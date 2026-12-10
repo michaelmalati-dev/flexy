@@ -8,6 +8,7 @@
 //   health    done / planned as stored; otherwise late once past the target,
 //             at risk when hours used run 20 points ahead of progress, else on track.
 
+import { deskTimeZone, localDay } from "./clock";
 import { appTransaction, type SqlClient, type SqlPool } from "@flexy/db";
 import { DeskAuthError, type DeskUser } from "./auth";
 import { can } from "./permissions";
@@ -123,7 +124,7 @@ export class DeskProjects {
 
   private tx<T>(work: (c: SqlClient) => Promise<T>, readOnly = false): Promise<T> {
     return appTransaction(this.pool, this.orgId, async (c) => {
-      await c.query("select set_config('app.desk_scope', 'staff', true)");
+      await c.query("select set_config('app.desk_scope', 'staff', true)"); await c.query("select set_config('TimeZone', $1, true)", [deskTimeZone()]);
       return work(c);
     }, { readOnly });
   }
@@ -145,7 +146,7 @@ export class DeskProjects {
     };
     return {
       id: r.id as string, name: r.name as string, description: (r.description as string | null) ?? null,
-      status: base.status, health: healthOf(base, this.now().toISOString().slice(0, 10)),
+      status: base.status, health: healthOf(base, localDay(this.now())),
       ownerId: (r.owner_id as string | null) ?? null, ownerName: (r.owner_name as string | null) ?? null,
       partyId: (r.party_id as string | null) ?? null, companyName: (r.company_name as string | null) ?? null,
       startsOn: dateOut(r.starts_on), targetOn: base.targetOn, budgetHours: base.budgetHours,

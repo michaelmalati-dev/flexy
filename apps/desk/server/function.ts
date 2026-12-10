@@ -3,11 +3,12 @@
 //   DESK_DATABASE_URL  the API's login (docs/database-roles.md: a member of flexy_app that owns nothing).
 //                      Never the owner's URL, and not Netlify's own NETLIFY_DATABASE_URL, which is the owner.
 //   DESK_ORG_ID        the one organization this deployment serves (from configuration, never from a request)
+//   DESK_TIME_ZONE     optional: the company's time zone for "today" (default America/Chicago)
 //
 // Until both are set the function answers 503 and says so, and the sign-in page shows that error.
 
 import pg from "pg";
-import { createApi } from "@flexy/desk";
+import { createApi, isTimeZone } from "@flexy/desk";
 import type { SqlPool } from "@flexy/db";
 import { createServices } from "./services";
 import { toWebHandler } from "./web";
@@ -20,6 +21,12 @@ export function createDeskFunction(env: Env): (req: Request) => Promise<Response
   if (!url || !orgId) {
     return async () => new Response(
       JSON.stringify({ error: "NOT_CONFIGURED", message: "Taper Desk isn't set up on this site yet." }),
+      { status: 503, headers: { "content-type": "application/json", "cache-control": "no-store" } });
+  }
+  const tz = env.DESK_TIME_ZONE?.trim();
+  if (tz && !isTimeZone(tz)) {
+    return async () => new Response(
+      JSON.stringify({ error: "NOT_CONFIGURED", message: `Taper Desk's time zone setting (DESK_TIME_ZONE "${tz}") isn't a time zone it knows. Use a name like America/Chicago.` }),
       { status: 503, headers: { "content-type": "application/json", "cache-control": "no-store" } });
   }
   // One small pool per warm function instance: a function holds few connections, and the database is shared.

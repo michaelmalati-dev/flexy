@@ -11,8 +11,9 @@ const KINDS: WorkKind[] = ["task", "bug", "story"];
 const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 const statusLabel = (s: string) => COLUMNS.find((c) => c.status === s)?.label ?? s;
 const day = (iso: string) => new Date(`${iso}T12:00:00`).toLocaleDateString([], { month: "short", day: "numeric" });
-const today = () => new Date().toISOString().slice(0, 10);
-const inDays = (n: number) => new Date(Date.now() + n * 86_400_000).toISOString().slice(0, 10);
+// The browser's own calendar day, not UTC's.
+const today = () => new Date().toLocaleDateString("en-CA");
+const inDays = (n: number) => new Date(Date.now() + n * 86_400_000).toLocaleDateString("en-CA");
 
 function Card({ i, onOpen, canEdit, onMove, draggable }: { i: WorkItem; onOpen: () => void; canEdit: boolean; onMove?: (s: WorkStatus) => void; draggable: boolean }) {
   return (

@@ -53,4 +53,9 @@ describe("the Netlify function", () => {
       expect(await res.json()).toMatchObject({ error: "NOT_CONFIGURED" });
     }
   });
+  it("says so when the time zone setting isn't one it knows", async () => {
+    const res = await createDeskFunction({ DESK_DATABASE_URL: "postgres://x", DESK_ORG_ID: "o", DESK_TIME_ZONE: "Tulsa" })(new Request("https://desk.example/api/me"));
+    expect(res.status).toBe(503);
+    expect((await res.json() as { message: string }).message).toMatch(/DESK_TIME_ZONE "Tulsa"/);
+  });
 });

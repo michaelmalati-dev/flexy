@@ -7,6 +7,7 @@
 // was finished, what is next in the sprint, projects that are late or at risk,
 // and the week's numbers. The person edits it before saving.
 
+import { deskTimeZone, localDay } from "./clock";
 import { appTransaction, type SqlClient, type SqlPool } from "@flexy/db";
 import { DeskAuthError, type DeskUser } from "./auth";
 import { can } from "./permissions";
@@ -90,7 +91,7 @@ export class DeskUpdates {
 
   private tx<T>(work: (c: SqlClient) => Promise<T>, readOnly = false): Promise<T> {
     return appTransaction(this.pool, this.orgId, async (c) => {
-      await c.query("select set_config('app.desk_scope', 'staff', true)");
+      await c.query("select set_config('app.desk_scope', 'staff', true)"); await c.query("select set_config('TimeZone', $1, true)", [deskTimeZone()]);
       return work(c);
     }, { readOnly });
   }
@@ -115,7 +116,7 @@ export class DeskUpdates {
   /** A proposed update for the week from live data. Saves nothing. */
   async draft(by: DeskUser, opts: { weekStart?: unknown } = {}): Promise<UpdateDraft> {
     this.edit(by);
-    const today = this.now().toISOString().slice(0, 10);
+    const today = localDay(this.now());
     if (opts.weekStart !== undefined && (typeof opts.weekStart !== "string" || !DAY.test(opts.weekStart) || Number.isNaN(Date.parse(opts.weekStart)))) fail("BAD_INPUT", "The week must be a date.");
     const weekStart = mondayOf((opts.weekStart as string | undefined) ?? today), weekEnd = plusDays(weekStart, 7);
     const active = await this.projects.list(by, { status: "active" });

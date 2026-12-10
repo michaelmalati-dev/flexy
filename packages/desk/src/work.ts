@@ -6,6 +6,7 @@
 // sprint's items by status. Ids come from the caller, so a retried request adds
 // nothing. Viewers read; members and above change things (`work:edit`).
 
+import { deskTimeZone } from "./clock";
 import { appTransaction, type SqlClient, type SqlPool } from "@flexy/db";
 import { DeskAuthError, type DeskUser } from "./auth";
 import { can } from "./permissions";
@@ -171,7 +172,7 @@ export class DeskWork {
 
   private tx<T>(work: (c: SqlClient) => Promise<T>, readOnly = false): Promise<T> {
     return appTransaction(this.pool, this.orgId, async (c) => {
-      await c.query("select set_config('app.desk_scope', 'staff', true)");
+      await c.query("select set_config('app.desk_scope', 'staff', true)"); await c.query("select set_config('TimeZone', $1, true)", [deskTimeZone()]);
       return work(c);
     }, { readOnly });
   }

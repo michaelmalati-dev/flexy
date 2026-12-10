@@ -51,6 +51,7 @@ DATABASE_URL=<owner url> DESK_OWNER_EMAIL=you@taper.example DESK_OWNER_NAME="You
 # 3. In the Netlify site's environment variables:
 #    DESK_DATABASE_URL = the flexy_api login's URL (never the owner's, and not NETLIFY_DATABASE_URL)
 #    DESK_ORG_ID       = the id printed in step 2
+#    DESK_TIME_ZONE    = optional; the company's time zone for "today" (default America/Chicago)
 ```
 
 Migrations are still applied by hand (step 1), not on deploy. Add team and client logins from Access and Client access.
@@ -59,4 +60,5 @@ Migrations are still applied by hand (step 1), not on deploy. Add team and clien
 
 - The organization comes from `DESK_ORG_ID` in the server's configuration, never from a request.
 - The session token lives only in an HttpOnly cookie. Posts must be JSON from the same site; `DESK_ALLOWED_ORIGINS` lists extra origins for development only.
-- Books screens, when they arrive, write only through the posting engine in `packages/ledger`.
+- Books screens write only through the posting engine in `packages/ledger`.
+- "Today" is the day in `DESK_TIME_ZONE` (default America/Chicago), not UTC's, and every Desk transaction runs with Postgres's `TimeZone` set to it. A name Desk doesn't know stops the server at start.

@@ -2,6 +2,7 @@
 // the schedule forecasts against its target date. Worked out on read from Projects
 // and Schedule; nothing is stored. Team only.
 
+import { localDay } from "./clock";
 import type { SqlPool } from "@flexy/db";
 import { DeskAuthError, type DeskUser } from "./auth";
 import { can } from "./permissions";
@@ -34,7 +35,7 @@ export class DeskRoadmap {
 
   async get(by: DeskUser): Promise<Roadmap> {
     if (by.kind !== "staff" || !can(by, "plan:view")) throw new DeskAuthError("ROLE_NOT_ALLOWED", "You can't see the roadmap.");
-    const today = this.now().toISOString().slice(0, 10);
+    const today = localDay(this.now());
     const list = [...(await this.projects.list(by, { status: "active" })), ...(await this.projects.list(by, { status: "planned" }))];
     const rows: RoadmapProject[] = [];
     for (const p of list) {

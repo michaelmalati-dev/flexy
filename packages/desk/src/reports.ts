@@ -16,6 +16,7 @@
 //             rate) per customer. Partners and owners only, because it adds up
 //             everyone's time, and members see only their own.
 
+import { deskTimeZone, localDay } from "./clock";
 import { appTransaction, type SqlClient, type SqlPool } from "@flexy/db";
 import type { DeskUser } from "./auth";
 import { DeskAuthError } from "./auth";
@@ -81,7 +82,7 @@ export class DeskReports {
 
   private tx<T>(work: (c: SqlClient) => Promise<T>): Promise<T> {
     return appTransaction(this.pool, this.orgId, async (c) => {
-      await c.query("select set_config('app.desk_scope', 'staff', true)");
+      await c.query("select set_config('app.desk_scope', 'staff', true)"); await c.query("select set_config('TimeZone', $1, true)", [deskTimeZone()]);
       return work(c);
     }, { readOnly: true });
   }
@@ -91,24 +92,24 @@ export class DeskReports {
     const days = q.days === undefined || q.days === "" ? 30 : Number(q.days);
     if (!WINDOWS.includes(days as (typeof WINDOWS)[number])) fail("BAD_INPUT", "Pick 7, 30 or 90 days.");
     const nowMs = this.now().getTime();
-    const today = day(nowMs);
+    const today = localDay(nowMs);
     const w = windowOf(days, today);
     return this.tx(async (c) => ({
       today, window: w,
-      delivery: await this.delivery(c, w, nowMs, today),
+      delivery: await this.delivery(c, w, today),
       support: await this.support(c, w, nowMs),
       money: can(by, "time:approve") && can(by, "books:view") ? await this.money(c, w) : null,
     }));
   }
 
-  private async delivery(c: SqlClient, w: Window, nowMs: number, today: string): Promise<Delivery> {
+  private async delivery(c: SqlClient, w: Window, today: string): Promise<Delivery> {
     const { rows: done } = await c.query(
       `select i.id, coalesce(i.points, 0) as points, i.created_at, i.done_at,
               coalesce((select json_agg(json_build_object('to', e.to_value, 'at', e.created_at) order by e.id)
                           from desk_work_event e where e.org_id = i.org_id and e.item_id = i.id and e.kind = 'status'), '[]') as changes
          from desk_work_item i
         where i.status = 'done' and i.done_at >= $1::date and i.done_at < $2::date + 1`, [w.priorFrom, w.to]);
-    const inWindow = (d: Date, from: string, to: string) => d.getTime() >= at(from) && d.getTime() < at(to) + DAY_MS;
+    const inWindow = (d: Date, from: string, to: string) => { const x = localDay(d); return x >= from && x <= to; };
     const stats = (from: string, to: string) => {
       const items = done.filter((r) => inWindow(new Date(r.done_at as string), from, to));
       const cycle: number[] = [], review: number[] = [];
@@ -137,10 +138,10 @@ export class DeskReports {
       const total = items.reduce((t, r) => t + Number(r.points), 0);
       const start = at(String(active.starts_on)), end = at(String(active.ends_on));
       const span = Math.max(1, Math.round((end - start) / DAY_MS));
-      const last = Math.min(end, at(today), nowMs);
+      const last = Math.min(end, at(today));
       const list: { date: string; left: number; ideal: number }[] = [];
       for (let d = start; d <= last; d += DAY_MS) {
-        const left = total - items.filter((r) => r.done_at && new Date(r.done_at as string).getTime() < d + DAY_MS).reduce((t, r) => t + Number(r.points), 0);
+        const left = total - items.filter((r) => r.done_at && localDay(new Date(r.done_at as string)) <= day(d)).reduce((t, r) => t + Number(r.points), 0);
         list.push({ date: day(d), left, ideal: Math.round((total * (1 - (d - start) / DAY_MS / span)) * 10) / 10 });
       }
       burndown = { sprintName: String(active.name), startsOn: String(active.starts_on), endsOn: String(active.ends_on), totalPoints: total, days: list };
@@ -158,7 +159,7 @@ export class DeskReports {
       `select priority, created_at, resolved_at, first_response_at, reply_due_at, fix_due_at from desk_ticket
         where created_at >= $1::date or resolved_at >= $1::date`, [w.priorFrom]);
     const ms = (v: unknown) => (v == null ? null : new Date(v as string).getTime());
-    const between = (v: number | null, from: string, to: string) => v !== null && v >= at(from) && v < at(to) + DAY_MS;
+    const between = (v: number | null, from: string, to: string) => { if (v === null) return false; const x = localDay(v); return x >= from && x <= to; };
     const count = (k: "created_at" | "resolved_at", from: string, to: string) => rows.filter((r) => between(ms(r[k]), from, to)).length;
 
     const weeks: Support["perWeek"] = [];
