@@ -13,7 +13,7 @@
 
 import { appTransaction, type SqlClient, type SqlPool } from "@flexy/db";
 import { DeskAuthError, type DeskUser } from "./auth";
-import { deskTimeZone, localDay } from "./clock";
+import { deskTimeZone, localDay, realDay } from "./clock";
 import { can } from "./permissions";
 import { DeskSchedule, type ProjectSchedule } from "./schedule";
 
@@ -55,7 +55,7 @@ function nameOf(v: unknown): string {
   return t;
 }
 function dayOf(v: unknown): string {
-  if (typeof v !== "string" || !DAYRE.test(v) || Number.isNaN(Date.parse(v))) fail("BAD_INPUT", "Pick the milestone's date.");
+  if (typeof v !== "string" || !DAYRE.test(v) || !realDay(v)) fail("BAD_INPUT", "Pick the milestone's date.");
   return v as string;
 }
 function itemIds(v: unknown): string[] {

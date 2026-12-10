@@ -8,7 +8,7 @@
 //   health    done / planned as stored; otherwise late once past the target,
 //             at risk when hours used run 20 points ahead of progress, else on track.
 
-import { deskTimeZone, localDay } from "./clock";
+import { deskTimeZone, localDay, realDay } from "./clock";
 import { appTransaction, type SqlClient, type SqlPool } from "@flexy/db";
 import { DeskAuthError, type DeskUser } from "./auth";
 import { can } from "./permissions";
@@ -76,7 +76,7 @@ const optId = (v: unknown, what: string): string | null => (v == null || v === "
 const dateOut = (v: unknown): string | null => (v == null ? null : typeof v === "string" ? v.slice(0, 10) : (v as Date).toISOString().slice(0, 10));
 function optDay(v: unknown, field: string): string | null {
   if (v == null || v === "") return null;
-  if (typeof v !== "string" || !DAY.test(v) || Number.isNaN(Date.parse(v))) fail("BAD_INPUT", `The ${field} must be a date.`);
+  if (typeof v !== "string" || !DAY.test(v) || !realDay(v)) fail("BAD_INPUT", `The ${field} must be a date.`);
   return v as string;
 }
 function name(v: unknown): string {

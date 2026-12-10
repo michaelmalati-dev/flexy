@@ -4,7 +4,7 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { DATABASE_URL, newOrg, scratchDatabase, type Org, type ScratchDatabase } from "../../db/test/support";
-import { DeskAuth, DeskAuthError, DeskBooks, DeskCollections, DeskTickets, bucketOf, createApi, ensureBooks, ensureDeskApp, nextStep, type DeskUser } from "../src";
+import { DeskAuth, DeskAuthError, DeskBooks, DeskCollections, DeskCustomers, DeskTickets, bucketOf, createApi, ensureBooks, ensureDeskApp, nextStep, type DeskUser } from "../src";
 
 const PW = "correct horse battery";
 async function code(p: Promise<unknown>): Promise<string> {
@@ -159,5 +159,46 @@ describe.skipIf(!DATABASE_URL)("Taper Desk books: collections", () => {
     expect(m[0]!.subject).toMatch(/is past due$/);
     expect(m[0]!.body).toContain("$1,500.00 was due on 2026-10-02");
     expect(m[0]!.body).toContain("final notice");
+  });
+  it("emails a reminder once even for two clicks at the same moment, never early and never on hold (QA M3, M6)", async () => {
+    await db.owner.query("update party set email = 'ap@globex.example' where id = $1", [globex]);
+    const mails = async () => Number((await db.owner.query("select count(*) from desk_outbox where org_id = $1 and kind = 'collection_reminder' and ref_id = $2", [org.orgId, invoices.late45])).rows[0]!.count);
+    // Two clicks, two request ids, at the same moment: one step, one email.
+    await Promise.all([
+      collections.logStep(sam, invoices.late45!, { id: randomUUID(), step: "day_14", send: true }),
+      collections.logStep(priya, invoices.late45!, { id: randomUUID(), step: "day_14", send: true }),
+    ]);
+    expect(await mails()).toBe(1);
+    // 45 days late: the 60-day final notice isn't due yet.
+    expect(await code(collections.logStep(sam, invoices.late45!, { id: randomUUID(), step: "day_60", send: true }))).toBe("DOCUMENT_STATE");
+    expect(await code(collections.logStep(sam, invoices.late45!, { id: randomUUID(), step: "day_60" }))).toBe("DOCUMENT_STATE"); // nor logged by hand early
+    expect(await code(collections.logStep(sam, invoices.current!, { id: randomUUID(), step: "day_1" }))).toBe("DOCUMENT_STATE");
+    expect(await mails()).toBe(1);
+    // On hold: no reminder step at all.
+    await collections.hold(sam, invoices.late8!, { id: randomUUID(), reason: "Disputed line" });
+    expect(await code(collections.logStep(sam, invoices.late8!, { id: randomUUID(), step: "day_14", send: true }))).toBe("DOCUMENT_STATE");
+  });
+  it("won't archive a customer that owes money, and won't create a draft's invoice once it is archived (QA M7)", async () => {
+    const customers = new DeskCustomers(db.pool, org.orgId, link());
+    const g = await customers.get(globex, priya);
+    expect(await code(customers.archive(priya, globex, { requestId: randomUUID(), expectedVersion: g.version }))).toBe("BAD_INPUT");
+    // A customer that paid everything it was invoiced owes nothing and can be archived (QA retest: the bank line names it too).
+    const paidCo = randomUUID();
+    const pc = await org.commands.execute({ key: `p-${paidCo}`, principalId: org.ids.michael!, command: { type: "party.create", party: { id: paidCo, name: "Paid Co", roles: [{ role: "customer", controlAccountId: org.ids.receivables!, termsDays: 30 }] } } });
+    if (pc.status !== "done") throw new Error(JSON.stringify(pc));
+    const rev = (await books.accounts(val)).revenue[0]!.id;
+    const pd = await books.createDraft(sam, { id: randomUUID(), customerId: paidCo, issuedOn: "2026-12-01", lines: [{ accountId: rev, description: "x", quantity: "1", unitPrice: "100.00" }] });
+    await books.create(priya, pd.id, { expectedVersion: pd.version });
+    await books.receivePayment(priya, pd.id, { id: randomUUID(), date: "2026-12-05", amountCents: 10000 });
+    await customers.archive(priya, paidCo, { requestId: randomUUID(), expectedVersion: (await customers.get(paidCo, priya)).version });
+    const initech = randomUUID();
+    const r = await org.commands.execute({ key: `p-${initech}`, principalId: org.ids.michael!, command: { type: "party.create", party: { id: initech, name: "Initech", roles: [{ role: "customer", controlAccountId: org.ids.receivables!, termsDays: 30 }] } } });
+    if (r.status !== "done") throw new Error(JSON.stringify(r));
+    const revenue = (await books.accounts(val)).revenue[0]!.id;
+    const d = await books.createDraft(sam, { id: randomUUID(), customerId: initech, issuedOn: "2026-12-01", lines: [{ accountId: revenue, description: "x", quantity: "1", unitPrice: "5.00" }] });
+    const i = await customers.get(initech, priya);
+    expect(await code(customers.archive(priya, initech, { requestId: randomUUID(), expectedVersion: i.version }))).toBe("BAD_INPUT"); // a draft waits
+    await org.commands.execute({ key: `a-${initech}`, principalId: org.ids.michael!, command: { type: "party.update", partyId: initech, expectedVersion: i.version, changes: { archived: true } } });
+    expect(await code(books.create(priya, d.id, { expectedVersion: d.version }))).toBe("DOCUMENT_STATE");
   });
 });

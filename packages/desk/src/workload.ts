@@ -10,7 +10,7 @@
 // neither has no dates and is reported apart as "unscheduled". Available hours
 // are the weekly hours (40 unless set) less a day's share for each weekday off.
 
-import { deskTimeZone, localDay } from "./clock";
+import { deskTimeZone, localDay, realDay } from "./clock";
 import { appTransaction, type SqlClient, type SqlPool } from "@flexy/db";
 import { DeskAuthError, type DeskUser } from "./auth";
 import { can } from "./permissions";
@@ -94,7 +94,7 @@ const id = (v: unknown, what: string): string => {
   return v as string;
 };
 const dateIn = (v: unknown, field: string): string => {
-  if (typeof v !== "string" || !DAY.test(v) || Number.isNaN(Date.parse(v))) fail("BAD_INPUT", `The ${field} must be a date.`);
+  if (typeof v !== "string" || !DAY.test(v) || !realDay(v)) fail("BAD_INPUT", `The ${field} must be a date.`);
   return v as string;
 };
 const dateOut = (v: unknown): string => (typeof v === "string" ? v.slice(0, 10) : (v as Date).toISOString().slice(0, 10));

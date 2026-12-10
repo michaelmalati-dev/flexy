@@ -6,7 +6,7 @@ import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { appTransaction } from "@flexy/db";
 import { DATABASE_URL, newOrg, scratchDatabase, type Org, type ScratchDatabase } from "../../db/test/support";
-import { DeskAuth, DeskAuthError, DeskOutbox, DeskTickets, MAX_ATTEMPTS, createApi, resendSender, type DeskUser, type Sender } from "../src";
+import { CLIENT_TICKETS_PER_WINDOW, DeskAuth, DeskAuthError, DeskOutbox, DeskTickets, MAX_ATTEMPTS, createApi, resendSender, type DeskUser, type Sender } from "../src";
 
 const PW = "correct horse battery";
 async function code(p: Promise<unknown>): Promise<string> {
@@ -154,6 +154,36 @@ describe.skipIf(!DATABASE_URL)("Taper Desk email", () => {
     down = false;
     expect(await outbox.sendNow(owner)).toMatchObject({ sent: 1 });
     expect(sent).toContain("jo@acme.example");
+  });
+
+  it("keeps sending the rest when one email fails (QA M2)", async () => {
+    await clear();
+    await tickets.create(jo, { id: randomUUID(), subject: "Three emails", body: "x" });
+    const sent: string[] = [];
+    const sender: Sender = async (m) => { if (m.to === "mike@taper.example") throw new Error("bounced"); sent.push(m.to); return `re_${sent.length}`; };
+    const outbox = new DeskOutbox(db.pool, org.orgId, { sender, from: "Taper Desk <desk@taper.example>" }, () => clock);
+    expect(await outbox.send()).toMatchObject({ sent: 2, retrying: 1 });
+    expect(sent.sort()).toEqual(["priya@taper.example", "sam@taper.example"]);
+  });
+
+  it("caps how many tickets and messages a client sends in ten minutes (QA M1)", async () => {
+    await clear();
+    // Earlier tests opened some of Acme's tickets at this same moment; the cap counts those too.
+    let refused = 0;
+    for (let i = 0; i <= CLIENT_TICKETS_PER_WINDOW; i++) if (await code(tickets.create(jo, { id: randomUUID(), subject: `Flood ${i}`, body: "x" })) === "TOO_MANY") refused++;
+    expect(refused).toBeGreaterThan(0);
+    const inWindow = Number((await db.owner.query("select count(*) from desk_ticket where party_id = $1 and created_at > $2", [jo.partyId, new Date(clock.getTime() - 600_000)])).rows[0]!.count);
+    expect(inWindow).toBe(CLIENT_TICKETS_PER_WINDOW);
+    // Sent all at once from a company with none yet, the cap still holds (QA retest: parallel requests slipped past it).
+    const fresh = randomUUID();
+    const made = await org.commands.execute({ key: `p-${fresh}`, principalId: org.ids.michael!, command: { type: "party.create", party: { id: fresh, name: "Burst Co", roles: [{ role: "customer", controlAccountId: org.ids.receivables!, termsDays: 30 }] } } });
+    if (made.status !== "done") throw new Error(JSON.stringify(made));
+    const burstUser = await auth.createUser({ email: "burst@burst.example", name: "Burst", role: "client_user", partyId: fresh, password: PW }, null);
+    const burst = await Promise.all(Array.from({ length: 15 }, (_, i) => code(tickets.create(burstUser, { id: randomUUID(), subject: `Burst ${i}`, body: "x" }))));
+    expect(burst.filter((r) => r === "TOO_MANY")).toHaveLength(15 - CLIENT_TICKETS_PER_WINDOW);
+    expect(Number((await db.owner.query("select count(*) from desk_ticket where party_id = $1", [fresh])).rows[0]!.count)).toBe(CLIENT_TICKETS_PER_WINDOW);
+    // The team isn't limited.
+    expect((await tickets.create(sam, { id: randomUUID(), partyId: jo.partyId, subject: "From the team", body: "x" })).id).toBeTruthy();
   });
 
   it("posts to Resend with the key and reads its answer", async () => {

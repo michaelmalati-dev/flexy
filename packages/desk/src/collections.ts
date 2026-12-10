@@ -158,7 +158,7 @@ export class DeskCollections {
   }
 
   /** Inserts an event under the caller's id; a retry with the same id adds nothing. */
-  private async insert(c: SqlClient, by: DeskUser, id: string, invoiceId: string, kind: string, fields: { step?: string; note?: string | null; ticketNumber?: number | null }): Promise<void> {
+  private async insert(c: SqlClient, by: DeskUser, id: string, invoiceId: string, kind: string, fields: { step?: string; note?: string | null; ticketNumber?: number | null }): Promise<boolean> {
     const r = await c.query(
       `insert into desk_collection_event (id, org_id, document_id, kind, step, note, ticket_number, actor_id, created_at) values ($1, $2, $3, $4, $5, $6, $7, $8, $9)
        on conflict do nothing returning id`,
@@ -167,9 +167,11 @@ export class DeskCollections {
       const { rows } = await c.query("select document_id, kind, actor_id from desk_collection_event where id = $1", [id]);
       const e = rows[0];
       // Someone logged the same step at the same moment: it stays logged once.
-      if (!e && kind === "step") return;
+      if (!e && kind === "step") return false;
       if (!e || String(e.document_id) !== invoiceId || e.kind !== kind || String(e.actor_id) !== by.id) fail("ID_TAKEN", "That request id is already used.");
+      return false;
     }
+    return true;
   }
 
   /** Logs a step from the schedule as done: the reminder was sent, or the call made. Each step is logged once. */
@@ -181,17 +183,22 @@ export class DeskCollections {
     const note = textOf(input.note, "note", 1000) ?? null;
     if (input.send !== undefined && typeof input.send !== "boolean") fail("BAD_INPUT", "Say whether to email the reminder.");
     await this.core.tx(async (c) => {
+      // One step log per invoice at a time, so two quick clicks can't both email.
+      await c.query("select pg_advisory_xact_lock(hashtextextended($1, 0))", [`desk-collections:${this.core.orgId}:${uuidOf(invoiceId, "invoice")}`]);
       const s = await this.core.settings(c);
       const row = await this.invoice(c, s, invoiceId);
       // Logged already, by this request or someone else's: it stays logged once, and emails once.
       if (row.stepsDone.some((d) => d.step === step)) return;
+      if (row.hold) fail("DOCUMENT_STATE", "This invoice is on hold. Release the hold before taking a reminder step.");
+      // Logged or emailed, a step whose moment hasn't come is refused: logged early, it would hide the real one later.
+      if (sched.offsetDays > row.daysLate) fail("DOCUMENT_STATE", `It isn't time for that step yet. It is due on ${addDays(row.dueOn, sched.offsetDays)}.`);
       let to: { email: string; name: string | null } | null = null;
       if (input.send === true) {
         to = await this.billingEmail(c, row.customerId);
         if (!to) fail("BAD_INPUT", `${row.customerName ?? "This customer"} has no email address. Add a billing contact's email first.`);
       }
-      await this.insert(c, by, id, row.invoiceId, "step", { step, note: to ? (note ? `${note} (emailed ${to.email})` : `Emailed ${to.email}`) : note });
-      if (to) {
+      const added = await this.insert(c, by, id, row.invoiceId, "step", { step, note: to ? (note ? `${note} (emailed ${to.email})` : `Emailed ${to.email}`) : note });
+      if (to && added) {
         const m = mailText.reminder({ company: row.customerName ?? "there", invoice: row.number ?? "", owed: dollars(row.owedCents), dueOn: row.dueOn, late: row.daysLate > 0, step: sched.step === "day_60" ? "This is our final notice before we take further steps." : "" });
         await queueMail(c, this.core.orgId, [{ kind: "collection_reminder", to, ...m, refId: row.invoiceId }]);
       }

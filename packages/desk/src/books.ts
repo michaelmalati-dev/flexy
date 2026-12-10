@@ -16,7 +16,7 @@
 // draft, owed, late (past due with something still open), part paid, paid,
 // voided. Nothing about being paid is typed in.
 
-import { deskTimeZone, localDay } from "./clock";
+import { deskTimeZone, localDay, realDay } from "./clock";
 import { randomUUID } from "node:crypto";
 import { appTransaction, PgDocumentStore, type SqlClient, type SqlPool } from "@flexy/db";
 import { PostingEngine, type Account, type Id, type SetupCommand } from "@flexy/ledger";
@@ -220,7 +220,7 @@ export function uuidOf(v: unknown, what: string): string {
   return v as string;
 }
 export function dayOf(v: unknown, what: string): string {
-  if (typeof v !== "string" || !DAY.test(v) || Number.isNaN(Date.parse(`${v}T00:00:00Z`))) fail("BAD_INPUT", `The ${what} must be a date.`);
+  if (typeof v !== "string" || !DAY.test(v) || !realDay(v)) fail("BAD_INPUT", `The ${what} must be a date.`);
   return v as string;
 }
 export function textOf(v: unknown, what: string, max: number): string | undefined {
@@ -290,6 +290,8 @@ export interface DocRow {
   version: number;
   createdBy: string;
   createdByName: string | null;
+  /** Everyone who saved any version of it: whoever entered it and whoever changed it since. */
+  savedBy: string[];
   partyId: string | null;
   partyName: string | null;
   header: Row;
@@ -334,11 +336,18 @@ export class BooksCore {
     return by.id;
   }
 
+  /** Everyone who saved any version of a document (desk logins post as themselves). */
+  async savedBy(documentId: string): Promise<string[]> {
+    return this.tx(async (c) => (await c.query("select distinct saved_by::text as id from document_version where org_id = $1 and document_id = $2", [this.orgId, documentId])).rows.map((r) => String(r.id)), true);
+  }
+
   /** Documents of one kind and direction with what is still open on the items they opened on `controlAccountId`. */
   async rows(c: SqlClient, q: { kind: string; direction: "sales" | "purchase"; controlAccountId: string; entityId: string; onlyId?: string | undefined; expenses?: "only" | "exclude" | undefined }): Promise<DocRow[]> {
     const { rows } = await c.query(
       `select d.id, d.status, d.number, d.current_version, d.created_by, v.header::text as header, v.subtotal::text as subtotal,
               p.name as party_name, u.name as created_by_name, coalesce(to_json(d.journal_ids)::text, '[]') as journal_ids,
+              coalesce((select array_agg(distinct sv.saved_by::text) from document_version sv
+                         where sv.org_id = d.org_id and sv.document_id = d.id), '{}') as saved_by,
               coalesce((select array_agg(distinct l.subledger_record_id::text) from journal_line l
                          where l.org_id = d.org_id and l.journal_id = any(d.journal_ids) and l.subledger_record_id is not null
                            and l.account_id = $3), '{}') as item_ids
@@ -369,6 +378,7 @@ export class BooksCore {
       return {
         id: String(r.id), docStatus: String(r.status), number: (r.number as string | null) ?? null, version: Number(r.current_version),
         createdBy: String(r.created_by), createdByName: (r.created_by_name as string | null) ?? null,
+        savedBy: (r.saved_by as string[]) ?? [],
         partyId: (header.partyId as string | undefined) ?? null, partyName: (r.party_name as string | null) ?? null, header,
         totalCents: num(String(r.subtotal)), openCents: Math.abs(openSigned), itemIds: ids,
         lastSettledOn: ids.map((id) => settledOn.get(id)).filter((d): d is string => !!d).sort().at(-1) ?? null,
@@ -555,6 +565,8 @@ export class DeskBooks {
   private async invoiceRequest(s: BooksSettings, input: InvoiceInput) {
     const customerId = uuidOf(input.customerId, "customer");
     const issuedOn = dayOf(input.issuedOn, "invoice date");
+    // Like expenses: nothing dated after today, so every screen and the statements count the same invoices (QA M4).
+    if (issuedOn > this.core.today()) fail("BAD_INPUT", "An invoice can't be dated in the future. Date it today, and set the due date.");
     const dueOn = input.dueOn === undefined || input.dueOn === null || input.dueOn === "" ? undefined : dayOf(input.dueOn, "due date");
     if (dueOn && dueOn < issuedOn) fail("BAD_INPUT", "The due date can't be before the invoice date.");
     const lines = await this.core.lineInputs(input.lines, "revenue");
@@ -618,7 +630,13 @@ export class DeskBooks {
     this.core.need(by, "books:post", "create invoices");
     const id = uuidOf(invoiceId, "invoice");
     const version = versionOf(input.expectedVersion);
-    await this.loadInvoice(id, await this.core.settings());
+    const doc = await this.loadInvoice(id, await this.core.settings());
+    if (doc.status === "draft" || doc.status === "submitted") {
+      // An archived customer takes no new invoices, not even from a draft made before it was archived (QA M7).
+      const v = await this.core.docs.loadVersion(id, version);
+      const partyId = v?.header.partyId as string | undefined;
+      if (partyId && (await this.core.link.store.setup()).party(partyId)?.archived) fail("DOCUMENT_STATE", "This customer is archived. Restore the customer before creating the invoice.");
+    }
     saved(await this.core.documents.approve(id, version, await this.core.person(by)));
     return this.getInvoice(by, id);
   }

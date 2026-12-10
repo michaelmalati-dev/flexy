@@ -42,6 +42,7 @@ describe.skipIf(!DATABASE_URL)("Taper Desk API", () => {
     expect((await call("POST", "/api/sign-in", { email: "mike@taper.example", password: "nope nope nope" })).status).toBe(401);
     expect((await call("GET", "/api/me")).status).toBe(401);
     expect((await call("GET", "/api/me", undefined, { cookie: "desk_session=garbage" })).status).toBe(401);
+    expect((await call("GET", "/api/me", undefined, { cookie: "desk_session=%E0%A4%A" })).status).toBe(401); // QA M13
   });
 
   it("signs out, and the cookie stops working", async () => {

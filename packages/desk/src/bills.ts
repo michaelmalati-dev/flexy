@@ -119,9 +119,10 @@ export class DeskBills {
   }
 
   /** Why `by` can't approve a bill entered by `enteredBy` for this amount, or null if they can. */
-  static cannotApprove(by: DeskUser, bill: { enteredBy: string; totalCents: number }): string | null {
+  static cannotApprove(by: DeskUser, bill: { enteredBy: string; totalCents: number; savedBy?: string[] }): string | null {
     if (by.kind !== "staff" || !can(by, "books:draft")) return "You can't approve bills.";
     if (by.id === bill.enteredBy) return "You entered this bill, so someone else approves it.";
+    if (bill.savedBy?.includes(by.id)) return "You changed this bill, so someone else approves it.";
     if (bill.totalCents > BILL_APPROVAL_LIMIT_CENTS && !can(by, "books:approve_bill")) return "Bills over $500 need a partner or owner to approve them.";
     return null;
   }
@@ -176,7 +177,7 @@ export class DeskBills {
     return base.filter((b) => !onlyId || b.id === onlyId).map((b) => ({
       ...b,
       duplicates: b.status === "voided" ? [] : possibleDuplicates(b, base),
-      cannotApprove: b.status === "needs_approval" ? DeskBills.cannotApprove(by, b) : null,
+      cannotApprove: b.status === "needs_approval" ? DeskBills.cannotApprove(by, { ...b, savedBy: b.raw.savedBy }) : null,
     }));
   }
 
@@ -351,6 +352,7 @@ export class DeskBills {
     const party = (await this.core.link.store.setup()).party(supplierId);
     if (!party || party.archived || !party.roles.some((r) => r.role === "supplier" && r.controlAccountId === s.payablesAccountId)) fail("BAD_INPUT", "Pick a supplier.");
     const billDate = dayOf(input.billDate, "bill date");
+    if (billDate > this.core.today()) fail("BAD_INPUT", "A bill can't be dated in the future. Use the date on the supplier's bill.");
     const dueOn = input.dueOn === undefined || input.dueOn === null || input.dueOn === "" ? undefined : dayOf(input.dueOn, "due date");
     if (dueOn && dueOn < billDate) fail("BAD_INPUT", "The due date can't be before the bill date.");
     const lines = await this.core.lineInputs(input.lines, "expense");
@@ -437,7 +439,7 @@ export class DeskBills {
     let overrode = false;
     if (doc.status === "submitted") {
       const row = (await this.core.tx((c) => this.billRows(c, s, by, id), true))[0]!;
-      const no = DeskBills.cannotApprove(by, row);
+      const no = DeskBills.cannotApprove(by, { ...row, savedBy: await this.core.savedBy(id) });
       if (no) fail("ROLE_NOT_ALLOWED", no);
       if (row.duplicates.length) {
         if (input.approveDuplicate !== true) fail("DUPLICATE_SUSPECTED", `This may be a duplicate of ${row.duplicates.map((d) => d.number ?? d.reference ?? "a draft bill").join(", ")}. ${row.duplicates[0]!.reason} Check it, then approve it anyway if it isn't.`);

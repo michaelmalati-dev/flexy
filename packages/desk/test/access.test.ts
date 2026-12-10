@@ -108,6 +108,10 @@ describe.skipIf(!DATABASE_URL)("Taper Desk access management", () => {
     expect(await code(auth.signIn("sam@taper.example", PW))).toBe("ACCOUNT_LOCKED");
     expect(await code(auth.resetPassword(member.id, "short", owner, owner.id))).toBe("WEAK_PASSWORD");
     await auth.resetPassword(member.id, "a brand new password", owner, owner.id);
+    // QA M9: the person hears about it, and the email never carries the password.
+    const notice = (await db.owner.query("select subject, body from desk_outbox where kind = 'password_reset' and ref_id = $1", [member.id])).rows;
+    expect(notice).toHaveLength(1);
+    expect(notice[0]!.body).not.toContain("a brand new password");
     expect(await auth.authenticate(s.token)).toBeNull();
     expect((await auth.signIn("sam@taper.example", "a brand new password")).user.email).toBe("sam@taper.example");
     expect(await code(auth.resetPassword(owner.id, "a brand new password", owner, owner.id))).toBe("SELF_CHANGE");

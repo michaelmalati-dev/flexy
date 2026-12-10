@@ -20,6 +20,11 @@ import { can } from "./permissions";
 import { addBusinessHours } from "./business-hours";
 import { activeTeam, mailText, queueMail, ticketTeam } from "./mail";
 
+/** Flood limits for client logins (QA finding M1): new tickets per company, and messages per login, in any ten minutes. */
+export const CLIENT_WINDOW_MS = 10 * 60_000;
+export const CLIENT_TICKETS_PER_WINDOW = 10;
+export const CLIENT_MESSAGES_PER_WINDOW = 30;
+
 export const PRIORITIES = ["highest", "high", "medium", "low"] as const;
 export type Priority = (typeof PRIORITIES)[number];
 export const STATUSES = ["new", "open", "waiting_on_client", "resolved", "closed"] as const;
@@ -332,6 +337,14 @@ export class DeskTickets {
     return this.tx(by, async (c) => {
       const again = await this.retried(c, by, tid);
       if (again) return again;
+      if (!staff) {
+        // One count per company at a time, so parallel requests can't all slip under the limit.
+        await c.query("select pg_advisory_xact_lock(hashtextextended($1, 0))", [`desk-client-tickets:${this.orgId}:${partyId}`]);
+        // A client company opens at most CLIENT_TICKETS_PER_WINDOW tickets in any ten minutes, so one login can't flood the team's inboxes.
+        const recent = await c.query("select count(*)::int as n from desk_ticket where party_id = $1 and created_at > $2",
+          [partyId, new Date(this.now().getTime() - CLIENT_WINDOW_MS)]);
+        if (Number(recent.rows[0]!.n) >= CLIENT_TICKETS_PER_WINDOW) fail("TOO_MANY", "That's a lot of new tickets at once. Wait a few minutes, or add to an open ticket.");
+      }
       const company = await c.query(
         `select 1 from party p join party_role r on r.party_id = p.id and r.org_id = p.org_id and r.role = 'customer'
           where p.id = $1 and not p.archived`, [partyId]);
@@ -412,6 +425,12 @@ export class DeskTickets {
         const e = existing.rows[0];
         if (e.author_id !== by.id || e.ticket_id !== tid) fail("ID_TAKEN", "That message id is already used.");
         return { id: mid, authorName: by.name, fromTeam: staff, mine: true, body: e.body as string, createdAt: iso(e.created_at), ...(staff ? { visibility: e.visibility as Visibility } : {}) };
+      }
+      if (!staff) {
+        await c.query("select pg_advisory_xact_lock(hashtextextended($1, 0))", [`desk-client-messages:${this.orgId}:${by.id}`]);
+        const recent = await c.query("select count(*)::int as n from desk_ticket_message where author_id = $1 and created_at > $2",
+          [by.id, new Date(this.now().getTime() - CLIENT_WINDOW_MS)]);
+        if (Number(recent.rows[0]!.n) >= CLIENT_MESSAGES_PER_WINDOW) fail("TOO_MANY", "That's a lot of messages at once. Wait a few minutes before writing again.");
       }
       if (t!.status === "closed" && visibility === "client") {
         fail("TICKET_CLOSED", staff ? "This ticket is closed. Reopen it to write to the client." : "This ticket is closed. Open a new ticket.");

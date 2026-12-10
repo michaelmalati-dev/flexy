@@ -20,6 +20,7 @@
 // one read-only transaction. Nothing here writes, so it never goes near the
 // posting engine; budgets are out of the books scope, so no budget column.
 
+import { realDay } from "./clock";
 import type { SqlClient, SqlPool } from "@flexy/db";
 import type { DeskUser } from "./auth";
 import type { DeskBills } from "./bills";
@@ -151,7 +152,7 @@ export function cashGroupOf(other: { role: string | null; kind: AccountKind; cen
 
 function dayArg(v: unknown, what: string, fallback: string): string {
   if (v === undefined || v === null || v === "") return fallback;
-  if (typeof v !== "string" || !DAY.test(v) || Number.isNaN(at(v))) fail("BAD_INPUT", `The ${what} must be a date (YYYY-MM-DD).`);
+  if (typeof v !== "string" || !DAY.test(v) || !realDay(v)) fail("BAD_INPUT", `The ${what} must be a date (YYYY-MM-DD).`);
   return v as string;
 }
 

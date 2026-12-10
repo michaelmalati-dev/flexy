@@ -16,7 +16,7 @@ import { appTransaction, type SqlClient, type SqlPool } from "@flexy/db";
 import { standingMileageRates } from "@flexy/ledger";
 import type { DeskUser } from "./auth";
 import { DeskAuthError } from "./auth";
-import { deskTimeZone, localDay } from "./clock";
+import { deskTimeZone, localDay, realDay } from "./clock";
 import { can } from "./permissions";
 import { readSettings } from "./books";
 import { ensurePerson, type LedgerLink } from "./ledger-link";
@@ -36,7 +36,7 @@ export interface Settings {
 }
 
 function dayIn(v: unknown): string {
-  if (typeof v !== "string" || !DAY.test(v) || Number.isNaN(Date.parse(`${v}T00:00:00Z`)) || new Date(`${v}T00:00:00Z`).toISOString().slice(0, 10) !== v) fail("BAD_INPUT", "The day must be a date like 2026-12-25.");
+  if (typeof v !== "string" || !DAY.test(v) || !realDay(v)) fail("BAD_INPUT", "The day must be a date like 2026-12-25.");
   return v as string;
 }
 

@@ -117,6 +117,8 @@ describe.skipIf(!DATABASE_URL)("Taper Desk books: invoices", () => {
     ]) {
       expect(await code(books.createDraft(sam, draft(bad)))).toBe("BAD_INPUT");
     }
+    // QA M4: nothing dated after today, so every screen and the statements count the same invoices.
+    expect(await code(books.createDraft(sam, draft({ issuedOn: "2099-01-01", dueOn: "2099-02-01" })))).toBe("BAD_INPUT");
   });
 
   it("keeps two people's edits apart", async () => {

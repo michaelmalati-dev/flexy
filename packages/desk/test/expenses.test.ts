@@ -107,6 +107,14 @@ describe.skipIf(!DATABASE_URL)("Taper Desk books: expenses", () => {
     expect(fixed).toMatchObject({ status: "needs_approval", description: "Mileage, Dec 3 trip to Acme", receipt: "map.png", paidWith: "own" });
   });
 
+  it("never lets a partner who changed someone's expense approve it (QA H1)", async () => {
+    const e = await expenses.add(sam, exp({ paidWith: "own", description: "Taxi", amountCents: 1000 }));
+    const back = await expenses.sendBack(owner, e.id, { expectedVersion: e.version, note: "Check the amount" });
+    const changed = await expenses.update(owner, e.id, { ...exp({ paidWith: "own", description: "Taxi", amountCents: 45000 }), expectedVersion: back.version });
+    expect(await code(expenses.approve(owner, e.id, { expectedVersion: changed.version }))).toBe("ROLE_NOT_ALLOWED");
+    expect((await expenses.approve(priya, e.id, { expectedVersion: changed.version })).status).toBe("to_pay_back");
+  });
+
   it("adds a receipt later: the spender or a partner", async () => {
     const card = (await expenses.list(val)).expenses.find((e) => e.paidWith === "card" && !e.receipt)!;
     expect(await code(expenses.setReceipt(ann, card.id, { receipt: "lunch.jpg" }))).toBe(card.spenderId === ann.id ? "resolved" : "ROLE_NOT_ALLOWED");

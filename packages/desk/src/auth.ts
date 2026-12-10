@@ -18,7 +18,7 @@ export type AuthErrorCode =
   | "INVALID_CREDENTIALS" | "ACCOUNT_LOCKED" | "WEAK_PASSWORD"
   | "EMAIL_TAKEN" | "ROLE_NOT_ALLOWED" | "UNKNOWN_COMPANY" | "BAD_INPUT"
   | "NOT_FOUND" | "SELF_CHANGE" | "LAST_OWNER" | "ID_TAKEN" | "TICKET_CLOSED" | "SPRINT_ACTIVE" | "SPRINT_COMPLETED"
-  | "TIMESHEET_LOCKED" | "TIMER_RUNNING" | "NO_TIMER" | "VERSION_STALE" | "UPDATE_PUBLISHED" | "IDEA_DECIDED" | "DEAL_CLOSED" | "DOCUMENT_STATE" | "DUPLICATE_SUSPECTED" | "NOT_CONFIGURED";
+  | "TIMESHEET_LOCKED" | "TIMER_RUNNING" | "NO_TIMER" | "VERSION_STALE" | "UPDATE_PUBLISHED" | "IDEA_DECIDED" | "DEAL_CLOSED" | "DOCUMENT_STATE" | "DUPLICATE_SUSPECTED" | "NOT_CONFIGURED" | "TOO_MANY";
 
 export class DeskAuthError extends Error {
   constructor(readonly code: AuthErrorCode, message: string, readonly retryAfterSeconds?: number) {
@@ -168,7 +168,27 @@ export class DeskAuth {
           [this.orgId, userId, email, event, reason]);
       const invalid = new DeskAuthError("INVALID_CREDENTIALS", "The email or password is wrong.");
       if (!found) {
-        await log(null, "sign_in_failed", "unknown_email");
+        // An unknown email goes through exactly what a real login does: the same count of wrong tries, a lock set by the
+        // try that reaches the limit, the same Retry-After from that moment, and tries while locked don't count or extend it.
+        // So no answer, status or header says whether a login exists (QA M8). Times are this server's clock, like locked_until.
+        await c.query("select pg_advisory_xact_lock(hashtextextended($1, 0))", [`desk-sign-in:${this.orgId}:${email.toLowerCase()}`]);
+        const now = this.now();
+        const at = (event: string, reason: string) => c.query(
+          "insert into desk_sign_in_log (org_id, user_id, email, event, reason, created_at) values ($1, null, $2, $3, $4, $5)", [this.orgId, email, event, reason, now]);
+        const { rows: lk } = await c.query(
+          "select max(created_at) as at from desk_sign_in_log where org_id = $1 and user_id is null and lower(email) = lower($2) and event = 'locked'", [this.orgId, email]);
+        const lockedAt = lk[0]?.at ? new Date(lk[0].at as string) : null;
+        const until = lockedAt ? new Date(lockedAt.getTime() + policy.lockoutMinutes * 60_000) : null;
+        if (until && until > now) {
+          await at("sign_in_failed", "locked");
+          return { ok: false, error: new DeskAuthError("ACCOUNT_LOCKED", "Too many attempts. Try again later.", Math.ceil((until.getTime() - now.getTime()) / 1000)) };
+        }
+        const { rows: tries } = await c.query(
+          `select count(*)::int as n from desk_sign_in_log where org_id = $1 and user_id is null and lower(email) = lower($2)
+              and event = 'sign_in_failed' and reason = 'unknown_email' and ($3::timestamptz is null or created_at > $3)`, [this.orgId, email, lockedAt]);
+        const attempts = Number(tries[0]!.n) + 1;
+        if (attempts >= policy.maxFailedAttempts) await at("locked", `after ${attempts} wrong passwords`);
+        else await at("sign_in_failed", "unknown_email");
         return { ok: false, error: invalid };
       }
       // Lock the row, and read it again: another attempt may have run meanwhile.
@@ -179,10 +199,6 @@ export class DeskAuth {
       if (lockedUntil && lockedUntil > now) {
         await log(u.id as string, "sign_in_failed", "locked");
         return { ok: false, error: new DeskAuthError("ACCOUNT_LOCKED", "Too many attempts. Try again later.", Math.ceil((lockedUntil.getTime() - now.getTime()) / 1000)) };
-      }
-      if (u.status !== "active") {
-        await log(u.id as string, "sign_in_failed", "not_active");
-        return { ok: false, error: invalid };
       }
       // The hash may have changed since it was read (a password change).
       if (!passwordOk || u.password_hash !== stored) {
@@ -195,6 +211,11 @@ export class DeskAuth {
           await c.query("update desk_user set failed_attempts = $2 where id = $1", [u.id, attempts]);
           await log(u.id as string, "sign_in_failed", "wrong_password");
         }
+        return { ok: false, error: invalid };
+      }
+      // Checked after the password, so a disabled login locks after wrong tries like any other and doesn't stand out.
+      if (u.status !== "active") {
+        await log(u.id as string, "sign_in_failed", "not_active");
         return { ok: false, error: invalid };
       }
       await c.query("update desk_user set failed_attempts = 0, locked_until = null where id = $1", [u.id]);
@@ -314,6 +335,10 @@ export class DeskAuth {
         await c.query("update desk_user set status = 'disabled', version = version + 1 where id = $1", [userId]);
         await c.query("update desk_session set revoked_at = $2 where user_id = $1 and revoked_at is null", [userId, this.now()]);
       } else {
+        if (target.partyId) {
+          const p = await c.query("select archived from party where id = $1", [target.partyId]);
+          if (p.rows[0]?.archived) throw new DeskAuthError("BAD_INPUT", "That login's company is archived. Restore the customer first.");
+        }
         await c.query("update desk_user set status = 'active', failed_attempts = 0, locked_until = null, version = version + 1 where id = $1", [userId]);
       }
     });
@@ -331,6 +356,11 @@ export class DeskAuth {
       await c.query("update desk_session set revoked_at = $2 where user_id = $1 and revoked_at is null", [userId, this.now()]);
       await c.query("insert into desk_sign_in_log (org_id, user_id, email, event, reason) values ($1, $2, $3, 'password_changed', $4)",
         [this.orgId, userId, target.email, `reset by ${byId}`]);
+      // Tell the person, so a reset they didn't ask for doesn't go unnoticed. Never the password.
+      const byName = String((await c.query("select name from desk_user where id = $1", [byId])).rows[0]?.name ?? "Someone");
+      await c.query("select set_config('app.desk_scope', 'staff', true)");
+      const m = mailText.passwordReset({ name: target.name, by: byName });
+      await queueMail(c, this.orgId, [{ kind: "password_reset", to: { email: target.email, name: target.name }, ...m, refId: userId }]);
     });
   }
 

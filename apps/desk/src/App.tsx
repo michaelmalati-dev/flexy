@@ -103,7 +103,7 @@ function Shell({ me, onSignedOut }: { me: Me; onSignedOut: () => void }) {
       </nav>
       <div className="main">
         <header className="topbar">
-          <button className="menu-btn" aria-expanded={menu} onClick={() => setMenu(!menu)}>{menu ? "Close" : "Menu"}</button>
+          <button className="menu-btn" aria-expanded={menu} onClick={() => { const open = !menu; setMenu(open); if (open) window.scrollTo({ top: 0 }); }}>{menu ? "Close" : "Menu"}</button>
           <span>{me.user.kind === "client" ? "Support portal" : "Taper Desk"}</span>
           <span className="who">{me.user.name} · {me.user.role.replace("_", " ")}
             <button className="link" onClick={() => setAccount(true)}>Password</button>

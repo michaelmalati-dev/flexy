@@ -38,6 +38,18 @@ describe("the web adapter", () => {
     expect(seen).toEqual([]);
   });
 
+  it("takes a 500-row lead import of ordinary size, and says why when a body is too big (QA M11)", async () => {
+    seen.length = 0;
+    const rows = Array.from({ length: 500 }, (_, i) => ({ company: `Company ${i} Holdings, Incorporated`, contact: "Someone Name", email: `someone${i}@company${i}.example`, stage: "lead", value: "12000", notes: "x".repeat(150) }));
+    const big = JSON.stringify({ id: "r", rows });
+    expect(big.length).toBeGreaterThan(MAX_BODY_BYTES);
+    const ok = await handler(new Request("https://desk.example/api/deals/import", { method: "POST", body: big, headers: { "content-type": "application/json" } }));
+    expect(ok.status).toBe(201);
+    const tooBig = await handler(post("x".repeat(MAX_BODY_BYTES + 1)));
+    expect(tooBig.status).toBe(413);
+    expect(await tooBig.json()).toMatchObject({ error: "TOO_LARGE" });
+  });
+
   it("answers 500 without details when the API throws", async () => {
     const res = await toWebHandler(async () => { throw new Error("secret detail"); })(new Request("https://desk.example/api/me"));
     expect(res.status).toBe(500);

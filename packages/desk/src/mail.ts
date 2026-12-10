@@ -18,7 +18,7 @@ import { DeskAuthError } from "./auth";
 import { deskTimeZone } from "./clock";
 import { can } from "./permissions";
 
-export type MailKind = "ticket_reply" | "ticket_new" | "ticket_client_reply" | "update_published" | "collection_reminder" | "new_login";
+export type MailKind = "ticket_reply" | "ticket_new" | "ticket_client_reply" | "update_published" | "collection_reminder" | "new_login" | "password_reset";
 export interface Mail { kind: MailKind; to: { email: string; name?: string | null }; subject: string; body: string; refId?: string | null }
 export const MAX_ATTEMPTS = 5;
 const EMAIL = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
@@ -40,7 +40,7 @@ export async function queueMail(c: SqlClient, orgId: string, mails: readonly Mai
     seen.add(key);
     await c.query(
       "insert into desk_outbox (org_id, kind, to_email, to_name, subject, body, ref_id) values ($1, $2, $3, $4, $5, $6, $7)",
-      [orgId, m.kind, to, m.to.name ?? null, m.subject.slice(0, 300), (m.body + footer()).slice(0, 20000), m.refId ?? null]);
+      [orgId, m.kind, to, m.to.name ?? null, m.subject.replace(/[\r\n\t\u2028\u2029]+/g, " ").slice(0, 300), (m.body + footer()).slice(0, 20000), m.refId ?? null]);
     n++;
   }
   return n;
@@ -86,9 +86,13 @@ export const mailText = {
     subject: r.late ? `Reminder: invoice ${r.invoice} from Taper is past due` : `Invoice ${r.invoice} from Taper is due ${r.dueOn}`,
     body: `Hello ${r.company},\n\n${r.late ? `Invoice ${r.invoice} for ${r.owed} was due on ${r.dueOn} and is still open.` : `A friendly note that invoice ${r.invoice} for ${r.owed} is due on ${r.dueOn}.`} ${r.step}\n\nIf you've already paid, thank you, and please ignore this. If anything about the invoice is wrong, reply through your Taper support portal.\n\nThank you,\nTaper`,
   }),
+  passwordReset: (u: { name: string; by: string }) => ({
+    subject: "Your Taper Desk password was reset",
+    body: `Hello ${u.name},\n\n${u.by} set a new password for your Taper Desk login, and you were signed out everywhere. ${u.by} will give you the new password separately; change it from the Password link once you're signed in.\n\nIf you didn't expect this, tell your Taper contact straight away.${link("/")}`,
+  }),
   newLogin: (u: { name: string; email: string; company: string | null; by: string }) => ({
     subject: "Your Taper Desk login",
-    body: `Hello ${u.name},\n\n${u.by} gave you a Taper Desk login${u.company ? ` for ${u.company}` : ""}. Sign in with this email address (${u.email}). ${u.by} will give you your starting password separately; you'll change it when you first sign in.${link("/")}`,
+    body: `Hello ${u.name},\n\n${u.by} gave you a Taper Desk login${u.company ? ` for ${u.company}` : ""}. Sign in with this email address (${u.email}). ${u.by} will give you your starting password separately. Once you're signed in, change it from the Password link at the top of the page.${link("/")}`,
   }),
 };
 
@@ -181,11 +185,14 @@ export class DeskOutbox {
     const { sender, from } = this.mail;
     if (!sender || !from) return { sent: 0, failed: 0, retrying: 0, configured: false };
     let sent = 0, failed = 0, retrying = 0;
+    // A failed email waits for the next round, but never holds up the ones behind it.
+    const tried: string[] = [];
     for (let i = 0; i < limit; i++) {
       const done = await this.tx(async (c) => {
         const r = (await c.query(
-          "select id, to_email, subject, body, attempts from desk_outbox where status = 'queued' order by created_at for update skip locked limit 1")).rows[0];
+          "select id, to_email, subject, body, attempts from desk_outbox where status = 'queued' and id <> all($1::uuid[]) order by created_at for update skip locked limit 1", [tried])).rows[0];
         if (!r) return null;
+        tried.push(String(r.id));
         try {
           const providerId = await sender({ from, to: String(r.to_email), subject: String(r.subject), text: String(r.body) });
           await c.query("update desk_outbox set status = 'sent', sent_at = $2, attempts = attempts + 1, provider_id = $3, last_error = null where id = $1", [r.id, this.now(), providerId.slice(0, 200)]);
@@ -198,7 +205,7 @@ export class DeskOutbox {
         }
       });
       if (done === null) break;
-      if (done === "sent") sent++; else if (done === "failed") failed++; else { retrying++; break; } // a failure: stop this round, try later
+      if (done === "sent") sent++; else if (done === "failed") failed++; else retrying++; // a failure: try it again next round
     }
     return { sent, failed, retrying, configured: true };
   }

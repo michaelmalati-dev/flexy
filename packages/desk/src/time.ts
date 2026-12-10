@@ -10,7 +10,7 @@
 // approved weeks are locked (migration 0047 enforces it as well). Ids come from
 // the caller, so a retried request adds nothing.
 
-import { deskTimeZone, localDay } from "./clock";
+import { deskTimeZone, localDay, realDay } from "./clock";
 import { appTransaction, type SqlClient, type SqlPool } from "@flexy/db";
 import { DeskAuthError, type DeskUser } from "./auth";
 import { can } from "./permissions";
@@ -120,7 +120,7 @@ function optionalId(v: unknown, what: string): string | null {
   return v === undefined || v === null || v === "" ? null : id(v, what);
 }
 function day(v: unknown, field: string): string {
-  if (typeof v !== "string" || !DATE.test(v) || Number.isNaN(Date.parse(`${v}T00:00:00Z`)) || new Date(`${v}T00:00:00Z`).toISOString().slice(0, 10) !== v) {
+  if (typeof v !== "string" || !DATE.test(v) || !realDay(v)) {
     fail("BAD_INPUT", `The ${field} must be a date like 2026-12-09.`);
   }
   return v as string;
@@ -274,11 +274,14 @@ export class DeskTime {
       const t = touched
         ? await this.target(c, { partyId: "partyId" in patch ? patch.partyId : cur!.party_id, workItemId: "workItemId" in patch ? patch.workItemId : cur!.work_item_id, ticketId: "ticketId" in patch ? patch.ticketId : cur!.ticket_id, description: "description" in patch ? patch.description : cur!.description })
         : { partyId: cur!.party_id as string | null, workItemId: cur!.work_item_id as string | null, ticketId: cur!.ticket_id as string | null, description: cur!.description as string | null };
-      const r = await this.rate(c);
+      // The entry keeps the rate it was logged at (decision 29: a new rate applies to time logged from then on).
+      // Same minutes: same cost. Other minutes: the first cost scaled, so the original rate carries over.
+      const oldMinutes = cur!.minutes as number, oldCost = Number(cur!.cost_minor);
+      const cost = minutes === oldMinutes ? oldCost : Math.floor((oldCost * minutes * 2 + oldMinutes) / (oldMinutes * 2));
       await c.query(
         `update desk_time_entry set work_date = $2, minutes = $3, party_id = $4, work_item_id = $5, ticket_id = $6, description = $7,
-                cost_minor = $8, currency = $9, updated_at = $10, version = version + 1 where id = $1`,
-        [eid, workDate, minutes, t.partyId, t.workItemId, t.ticketId, t.description, this.cost(minutes, r.perHour), r.currency, this.now()]);
+                cost_minor = $8, updated_at = $9, version = version + 1 where id = $1`,
+        [eid, workDate, minutes, t.partyId, t.workItemId, t.ticketId, t.description, cost, this.now()]);
       return entry((await c.query(`${ENTRY_SQL} where e.id = $1`, [eid])).rows[0]!);
     });
   }

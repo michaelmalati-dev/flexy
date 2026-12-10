@@ -23,11 +23,18 @@ button[type=submit]:disabled { opacity: .6; cursor: default; }
 .link { font: inherit; background: none; border: 0; color: var(--indigo); cursor: pointer; padding: 0; }
 .content { padding: 1.5rem 1.25rem; }
 .menu-btn { display: none; }
-@media (max-width: 720px) {
+@media (max-width: 900px) {
   .shell { grid-template-columns: minmax(0, 1fr); }
   .main { min-width: 0; }
   .sidebar { display: none; position: static; height: auto; border-right: 0; border-bottom: 1px solid var(--line); padding: .5rem .75rem; }
   .sidebar.open { display: grid; }
+  /* QA P1: opening the menu scrolls to it (App.tsx); don't let scroll anchoring push it off-screen. */
+  body { overflow-anchor: none; }
+  .who .link { padding: .65rem .35rem; }
+  input, select { min-height: 2.5rem; }
+  .move select { min-height: 2.5rem; font-size: .85rem; }
+  input[type=checkbox], input[type=radio] { min-height: 0; width: 1.25rem; height: 1.25rem; }
+  .tabs { flex-wrap: wrap; }
   .menu-btn { display: inline-block; font: inherit; font-weight: 600; background: #eef2ff; color: var(--indigo); border: 0; border-radius: 8px; padding: .5rem .9rem; min-height: 2.5rem; cursor: pointer; }
   .topbar { flex-wrap: wrap; gap: .5rem; padding: .6rem .75rem; position: sticky; top: 0; z-index: 5; }
   .who { flex-wrap: wrap; gap: .5rem; font-size: .8rem; }
@@ -147,7 +154,8 @@ label.check { display: inline-flex; flex-direction: row; align-items: center; ga
 .health.late { background: #fee2e2; color: #991b1b; } .health.done { background: #e0e7ff; color: #3730a3; }
 
 /* Schedule */
-.gantt { display: grid; gap: .3rem; min-width: 640px; }
+.gantt { display: grid; gap: .3rem; min-width: 0; overflow-x: auto; }
+.gantt > * { min-width: 640px; }
 .gantt-axis { position: relative; height: 1.4rem; margin-left: 15rem; font-size: .72rem; color: var(--muted); }
 .gantt-axis span { position: absolute; top: 0; transform: translateX(-2px); }
 .gantt-axis .today { background: #0f172a; color: #fff; border-radius: 4px; padding: 0 .35rem; font-weight: 600; }
@@ -179,3 +187,12 @@ button.load small { font-weight: 400; font-size: .72rem; opacity: .8; }
 .mdot.reached { background: #fff; box-shadow: 0 0 0 2px #4338ca; } .mdot.on_track { background: #22c55e; } .mdot.late { background: #f59e0b; } .mdot.missed { background: #dc2626; }
 .pick { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: .25rem .75rem; max-height: 14rem; overflow: auto; padding: .25rem 0; }
 .pick label { display: flex; gap: .4rem; align-items: baseline; font-weight: 400; }
+
+/* QA P2 to P5: nothing makes the page wider than the screen. The main column may shrink,
+   long unbroken text wraps, and a select never grows past its box. */
+.main { min-width: 0; }
+body { overflow-wrap: break-word; }
+h1, .wcard .title, .wcard, .composer, .notice, .ticket-layout aside, .ticket-layout p, .ticket-layout h1, .ticket-layout h2 { overflow-wrap: anywhere; min-width: 0; }
+.col { min-width: 0; }
+select { max-width: 100%; }
+.composer .tabs button, .composer button { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

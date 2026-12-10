@@ -83,10 +83,11 @@ export class DeskExpenses {
     this.core = new BooksCore(pool, orgId, link, now);
   }
 
-  static cannotApprove(by: DeskUser, e: { spenderId: string; enteredBy: string; amountCents: number }): string | null {
+  static cannotApprove(by: DeskUser, e: { spenderId: string; enteredBy: string; amountCents: number; savedBy?: string[] }): string | null {
     if (by.kind !== "staff" || !can(by, "books:draft")) return "You can't approve expenses.";
     if (by.id === e.spenderId) return "It's your own expense, so someone else approves it.";
     if (by.id === e.enteredBy) return "You entered this expense, so someone else approves it.";
+    if (e.savedBy?.includes(by.id)) return "You changed this expense, so someone else approves it.";
     if (e.amountCents > BILL_APPROVAL_LIMIT_CENTS && !can(by, "books:approve_bill")) return "Expenses over $500 need a partner or owner to approve them.";
     return null;
   }
@@ -175,7 +176,7 @@ export class DeskExpenses {
         sentBackNote: status === "sent_back" && e ? (e.kind === "undone" ? `Approval undone by ${e.actor_name ?? "someone"}` : `Sent back by ${e.actor_name ?? "someone"}: ${e.note ?? ""}`) : null,
         raw: r,
       };
-      out.push({ ...base, cannotApprove: status === "needs_approval" ? DeskExpenses.cannotApprove(by, { spenderId: base.spenderId, enteredBy: r.createdBy, amountCents: r.totalCents }) : null });
+      out.push({ ...base, cannotApprove: status === "needs_approval" ? DeskExpenses.cannotApprove(by, { spenderId: base.spenderId, enteredBy: r.createdBy, amountCents: r.totalCents, savedBy: r.savedBy }) : null });
     }
     return out.sort((a, b) => b.date.localeCompare(a.date) || b.id.localeCompare(a.id));
   }
@@ -328,7 +329,7 @@ export class DeskExpenses {
     const { doc, spenderId, enteredBy } = await this.load(id);
     if (doc.status === "submitted") {
       const v = await this.core.docs.loadVersion(id, version) ?? fail("VERSION_STALE", "This expense changed since you opened it.");
-      const no = DeskExpenses.cannotApprove(by, { spenderId, enteredBy, amountCents: Number(v.subtotal) });
+      const no = DeskExpenses.cannotApprove(by, { spenderId, enteredBy, amountCents: Number(v.subtotal), savedBy: await this.core.savedBy(id) });
       if (no) fail("ROLE_NOT_ALLOWED", no);
     } else if (doc.status !== "approved") {
       fail("DOCUMENT_STATE", "Only an expense waiting for approval can be approved.");

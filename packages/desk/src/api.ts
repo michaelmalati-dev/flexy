@@ -50,7 +50,10 @@ const COOKIE = "desk_session";
 function cookieOf(headers: ApiRequest["headers"], name: string): string | undefined {
   for (const part of (headers.cookie ?? "").split(";")) {
     const i = part.indexOf("=");
-    if (i > 0 && part.slice(0, i).trim() === name) return decodeURIComponent(part.slice(i + 1).trim());
+    if (i > 0 && part.slice(0, i).trim() === name) {
+      // A cookie that isn't valid percent-encoding is no session at all, not a server error (QA M13).
+      try { return decodeURIComponent(part.slice(i + 1).trim()); } catch { return undefined; }
+    }
   }
   return undefined;
 }
@@ -454,12 +457,19 @@ export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServ
     } catch (e) {
       if (e instanceof DeskAuthError) {
         if (e.code === "INVALID_CREDENTIALS") return json(401, { error: e.code, message: e.message });
+        if (e.code === "TOO_MANY") return json(429, { error: e.code, message: e.message }, { "retry-after": "600" });
         if (e.code === "ACCOUNT_LOCKED") {
           return json(429, { error: e.code, message: e.message }, e.retryAfterSeconds ? { "retry-after": String(e.retryAfterSeconds) } : {});
         }
         const status = { ROLE_NOT_ALLOWED: 403, NOT_FOUND: 404, EMAIL_TAKEN: 409, SELF_CHANGE: 409, LAST_OWNER: 409, ID_TAKEN: 409, TICKET_CLOSED: 409, SPRINT_ACTIVE: 409, SPRINT_COMPLETED: 409, TIMESHEET_LOCKED: 409, TIMER_RUNNING: 409, NO_TIMER: 409, VERSION_STALE: 409, UPDATE_PUBLISHED: 409, IDEA_DECIDED: 409, DEAL_CLOSED: 409, DOCUMENT_STATE: 409, DUPLICATE_SUSPECTED: 409, NOT_CONFIGURED: 503 }[e.code as string] ?? 400;
         return json(status, { error: e.code, message: e.message });
       }
+      // The database refused a value (a NUL character, text too long, a day it can't hold, a failed check): the request was bad, not the server (QA M12).
+      const sqlState = (e as { code?: unknown } | null)?.code;
+      if (typeof sqlState === "string" && (sqlState.startsWith("22") || sqlState === "23514")) {
+        return json(400, { error: "BAD_INPUT", message: "Some of that can't be saved. Check for unusual characters, impossible dates or very long text." });
+      }
+      console.error("desk api:", e instanceof Error ? e.stack ?? e.message : e);
       return json(500, { error: "SERVER_ERROR", message: "Something went wrong. Try again." });
     }
   };

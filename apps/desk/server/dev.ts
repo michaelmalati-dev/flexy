@@ -7,6 +7,7 @@
 //   PORT          default 8787
 //   DESK_ALLOWED_ORIGINS  development only: comma-separated origins besides this host (default the Vite dev server)
 
+import { TOO_LARGE, maxBodyBytes } from "./web";
 import { createServer } from "node:http";
 import pg from "pg";
 import { createApi } from "@flexy/desk";
@@ -33,7 +34,7 @@ createServer(async (req, res) => {
     let size = 0;
     for await (const chunk of req) {
       size += (chunk as Buffer).length;
-      if (size > 64 * 1024) { res.writeHead(413).end(); return; }
+      if (size > maxBodyBytes(new URL(req.url ?? "/", "http://x").pathname)) { res.writeHead(413, { "content-type": "application/json" }).end(JSON.stringify(TOO_LARGE)); return; }
       chunks.push(chunk as Buffer);
     }
     let body: unknown = undefined;

@@ -241,6 +241,17 @@ export class DeskCustomers {
     if (typeof input.expectedVersion !== "number" || !Number.isInteger(input.expectedVersion)) return bad("Say which version of the customer this change started from.");
     const detail = await this.get(id, by);
     if (detail.activeLogins > 0) return bad(`${detail.name} still has ${detail.activeLogins} active portal login${detail.activeLogins === 1 ? "" : "s"}. Disable them first.`);
+    // Nothing owed either way and no invoice waiting, like suppliers (QA M7). Only receivable and payable lines
+    // (open items) count: a payment also names the customer on the bank line, which is not money owed.
+    const open = await appTransaction(this.pool, this.orgId, async (c) => {
+      const owed = Number((await c.query("select coalesce(sum(functional_amount), 0)::bigint as n from journal_line where party_id = $1 and subledger_record_id is not null", [id])).rows[0]!.n);
+      const drafts = Number((await c.query(
+        `select count(*)::int as n from document d join document_version v on v.org_id = d.org_id and v.document_id = d.id and v.version = d.current_version
+          where d.kind = 'invoice' and d.direction = 'sales' and d.status in ('draft', 'submitted') and v.header->>'partyId' = $1::text`, [id])).rows[0]!.n);
+      return { owed, drafts };
+    });
+    if (open.owed !== 0) return bad(`${detail.name} has an open balance of $${(Math.abs(open.owed) / 100).toFixed(2)}${open.owed < 0 ? " in credit" : ""}. Settle it before archiving.`);
+    if (open.drafts > 0) return bad(`${detail.name} has ${open.drafts} draft invoice${open.drafts === 1 ? "" : "s"}. Delete or create ${open.drafts === 1 ? "it" : "them"} first.`);
     const link = this.link();
     await ensurePerson(link, by);
     const r = await link.commands.execute({ key: `desk-customer-archive-${requestId}`, principalId: by.id, command: { type: "party.update", partyId: id, expectedVersion: input.expectedVersion, changes: { archived: true } } });
