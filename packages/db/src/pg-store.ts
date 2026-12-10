@@ -26,6 +26,7 @@ import {
 } from "@flexy/ledger";
 import { beginAppTransaction } from "./app-role";
 import { fromJson, toJson } from "./json";
+import { loadBankDetails, saveBankDetailsChange } from "./bank-details";
 import { loadPartyDetails, savePartyDetails } from "./party-contacts";
 
 /** The part of node-postgres this store uses, so tests can swap the driver. */
@@ -357,6 +358,11 @@ export class PgLedgerStore implements LedgerStore {
           [plan.commandKey.keyScope, plan.commandKey.key]);
         if (prior) commands.set(keyOf(prior.keyScope, prior.key), prior);
       }
+      const targetAudit = new Map<string, AuditEntry[]>();
+      for (const t of plan.auditTargets ?? []) {
+        targetAudit.set(keyOf(t.targetType, t.targetId),
+          await loadAudit(client, this.orgId, "and target_type = $2 and target_id = $3", [t.targetType, t.targetId]));
+      }
 
       // Run the engine's commit step, collecting its writes.
       const writes = {
@@ -409,6 +415,11 @@ export class PgLedgerStore implements LedgerStore {
         storeText: (digest: string, salt: string, body: string) => { writes.texts.push({ digest, salt, body }); },
         saveProposal: (p: Proposal) => { writes.proposals.push(p); },
         findCommand: (keyScope: string, key: string) => commands.get(keyOf(keyScope, key)),
+        auditOf: (targetType: string, targetId: Id) => {
+          const entries = targetAudit.get(keyOf(targetType, targetId));
+          if (!entries) throw new Error(`Not in the commit plan: audit of ${targetType} ${targetId}`);
+          return entries;
+        },
         auditHead: (scope: Id | undefined) => {
           const h = auditHeads.get(scope ?? "");
           if (!h) throw new Error("That audit chain was not locked for this commit");
@@ -797,6 +808,8 @@ export async function loadSetup(c: SqlClient, orgId: Id): Promise<InMemoryLedger
       parentId: opt(r.parent_id), archived: r.archived === true, version: Number(r.version),
     });
   }
+  // Payment details and their change requests (CTL-7): a payment's commit reads its party's hold from here.
+  await loadBankDetails(q, s);
   for (const r of await q(`select id, code, name, unit, sale_price::text, purchase_price::text, currency, income_account_id,
                                   expense_account_id, sales_tax_code, purchase_tax_code, tracked, archived, version
                              from item where org_id = $1`)) {
@@ -1335,6 +1348,10 @@ async function applySetup(c: SqlClient, orgId: Id, change: SetupChange): Promise
          i.expenseAccountId ?? null, i.salesTaxCode ?? null, i.purchaseTaxCode ?? null, i.tracked, i.archived, i.version]);
       return;
     }
+    case "bankDetailsRequest":
+    case "bankDetailsVersion":
+      await saveBankDetailsChange(c, orgId, change);
+      return;
     case "principal": {
       const p = change.principal;
       await own(c, "principal", `insert into principal (id, org_id, kind, name, owner_principal_id, roles) values ($1, $2, $3, $4, $5, $6::text[])
