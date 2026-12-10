@@ -58,7 +58,7 @@ export interface CustomerContactInput { id?: string; name: string; email?: strin
 export interface BillingAddressInput { lines: string[]; city?: string | null; region?: string | null; postalCode?: string | null; country?: string }
 export interface CustomerFields {
   name: string; email?: string | null; taxId?: string | null; termsDays: number;
-  contacts: CustomerContactInput[]; billingAddress: BillingAddressInput | null;
+  contacts: CustomerContactInput[]; billingAddress: BillingAddressInput | null; shippingAddress?: BillingAddressInput | null;
 }
 export const customers = {
   list: () => request<{ customers: Customer[] }>("GET", "/api/customers").then((r) => r.customers),
@@ -341,7 +341,7 @@ export interface BillDetail extends BillRow {
   history: { kind: "entered" | "approved" | "sent_back" | "undone" | "duplicate_approved"; note: string | null; actorName: string | null; at: string }[];
 }
 export interface BillList { today: string; bills: BillRow[]; needsApprovalCount: number; needsApprovalCents: number; toPayCents: number; lateCents: number }
-export interface Supplier { id: string; name: string; email: string | null; termsDays: number; defaultAccountId: string | null; defaultAccountName: string | null }
+export interface Supplier { id: string; name: string; email: string | null; termsDays: number; defaultAccountId: string | null; defaultAccountName: string | null; version: number; owedCents: number; bills: number }
 export interface BillFields {
   supplierId: string; reference?: string | null; billDate: string; dueOn?: string | null; memo?: string | null;
   lines: { accountId: string; description: string; quantity: string; unitPrice: string }[];
@@ -357,6 +357,9 @@ export const bills = {
   resubmit: (id: string, expectedVersion: number) => request<{ bill: BillDetail }>("POST", `/api/bills/${id}/resubmit`, { expectedVersion }).then((r) => r.bill),
   pay: (id: string, date: string, billIds: string[]) => request<{ paid: BillRow[] }>("POST", "/api/bills/pay", { id, date, billIds }),
   suppliers: () => request<{ suppliers: Supplier[] }>("GET", "/api/suppliers").then((r) => r.suppliers),
+  updateSupplier: (id: string, requestId: string, expectedVersion: number, s: { name: string; email: string | null; termsDays: number; defaultAccountId: string | null }) =>
+    request<{ supplier: Supplier }>("POST", `/api/suppliers/${id}`, { requestId, expectedVersion, ...s }).then((r) => r.supplier),
+  archiveSupplier: (id: string, requestId: string, expectedVersion: number) => request<{ ok: true }>("POST", `/api/suppliers/${id}/archive`, { requestId, expectedVersion }),
   addSupplier: (s: { id: string; name: string; email?: string | null; termsDays?: number; defaultAccountId?: string | null }) =>
     request<{ supplier: Supplier }>("POST", "/api/suppliers", s).then((r) => r.supplier),
 };

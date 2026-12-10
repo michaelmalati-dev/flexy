@@ -71,16 +71,18 @@ function contacts(v: unknown): PartyContact[] | undefined {
   });
 }
 /** The billing address as the form sends it; null clears it, undefined leaves it. */
-function billing(v: unknown): Raw | null | undefined {
+function billing(v: unknown): Raw | null | undefined { return address(v, "billing"); }
+/** An address as the form sends it; null clears it, undefined leaves it. */
+function address(v: unknown, kind: "billing" | "shipping"): Raw | null | undefined {
   if (v === undefined) return undefined;
   if (v === null) return null;
-  if (typeof v !== "object" || Array.isArray(v)) return bad("The billing address isn't valid.");
+  if (typeof v !== "object" || Array.isArray(v)) return bad(`The ${kind} address isn't valid.`);
   const a = v as Raw;
   const lines = a.lines === undefined ? [] : a.lines;
   if (!Array.isArray(lines) || lines.length > 4 || lines.some((l) => typeof l !== "string" || l.length > 200)) return bad("An address has up to four lines of text.");
   const kept = (lines as string[]).map((l) => l.trim()).filter((l) => l !== "");
   if (kept.length === 0 && !a.city && !a.postalCode) return null; // an empty form means no address
-  if (kept.length === 0) return bad("A billing address needs at least one street line.");
+  if (kept.length === 0) return bad(`A ${kind} address needs at least one street line.`);
   return {
     lines: kept, city: text(a.city, "city", 100), region: text(a.region, "region", 100), postalCode: text(a.postalCode, "postal code", 20),
     country: (text(a.country, "country", 2) ?? "US").toUpperCase(),
@@ -164,16 +166,21 @@ export class DeskCustomers {
   }
 
   /** Adds a customer. The caller's id makes a retry a no-op. */
-  async create(by: Actor & { id: string; name: string }, input: { id: unknown; name: unknown; email?: unknown; taxId?: unknown; termsDays?: unknown; contacts?: unknown; billingAddress?: unknown }): Promise<CustomerDetail> {
+  async create(by: Actor & { id: string; name: string }, input: { id: unknown; name: unknown; email?: unknown; taxId?: unknown; termsDays?: unknown; contacts?: unknown; billingAddress?: unknown; shippingAddress?: unknown }): Promise<CustomerDetail> {
     this.requireEdit(by);
     const id = uuid(input.id, "customer");
     const name = text(input.name, "name", 200);
     if (!name) return bad("A customer needs a name.");
     const bill = billing(input.billingAddress);
+    const ship = address(input.shippingAddress, "shipping");
     const party: Omit<Party, "archived" | "version"> = {
       id, name, roles: [{ role: "customer", controlAccountId: await this.receivables(), termsDays: terms(input.termsDays) ?? 30 }],
       email: text(input.email, "email", 320), taxId: text(input.taxId, "tax id", 50),
-      contacts: contacts(input.contacts) ?? [], addresses: bill ? [{ id: randomUUID(), kind: "billing", ...bill, isDefault: true } as PartyAddress] : [], defaultRecipients: {},
+      contacts: contacts(input.contacts) ?? [], defaultRecipients: {},
+      addresses: [
+        ...(bill ? [{ id: randomUUID(), kind: "billing", ...bill, isDefault: true } as PartyAddress] : []),
+        ...(ship ? [{ id: randomUUID(), kind: "shipping", ...ship, isDefault: true } as PartyAddress] : []),
+      ],
     };
     return this.run(by, `desk-customer-create-${id}`, { type: "party.create", party }, id);
   }
@@ -181,9 +188,10 @@ export class DeskCustomers {
   /**
    * Changes a customer. `expectedVersion` is the version the form was opened on;
    * `requestId` makes a retry a no-op. Contacts are sent whole (the form shows
-   * them all); shipping addresses are never touched here.
+   * them all). The form edits the billing address and the default shipping
+   * address; any other shipping addresses are kept as they are.
    */
-  async update(by: Actor & { id: string; name: string }, customerId: string, input: { requestId: unknown; expectedVersion: unknown; name?: unknown; email?: unknown; taxId?: unknown; termsDays?: unknown; contacts?: unknown; billingAddress?: unknown }): Promise<CustomerDetail> {
+  async update(by: Actor & { id: string; name: string }, customerId: string, input: { requestId: unknown; expectedVersion: unknown; name?: unknown; email?: unknown; taxId?: unknown; termsDays?: unknown; contacts?: unknown; billingAddress?: unknown; shippingAddress?: unknown }): Promise<CustomerDetail> {
     this.requireEdit(by);
     const id = uuid(customerId, "customer");
     const requestId = uuid(input.requestId, "request");
@@ -207,12 +215,20 @@ export class DeskCustomers {
       const keep = new Set(nextContacts.map((c) => c.id));
       changes.defaultRecipients = Object.fromEntries(Object.entries(old.defaultRecipients ?? {}).map(([k, ids]) => [k, (ids as readonly string[]).filter((i) => keep.has(i))]).filter(([, ids]) => (ids as string[]).length > 0));
     }
+    let addresses: readonly PartyAddress[] = old.addresses ?? [];
     if ("billingAddress" in input) {
       const b = billing(input.billingAddress);
-      const others = (old.addresses ?? []).filter((a) => a.kind !== "billing");
-      const current = (old.addresses ?? []).find((a) => a.kind === "billing");
-      changes.addresses = b ? [{ id: current?.id ?? randomUUID(), kind: "billing", ...b, isDefault: true } as PartyAddress, ...others] : others;
+      const others = addresses.filter((a) => a.kind !== "billing");
+      const current = addresses.find((a) => a.kind === "billing");
+      addresses = b ? [{ id: current?.id ?? randomUUID(), kind: "billing", ...b, isDefault: true } as PartyAddress, ...others] : others;
     }
+    if ("shippingAddress" in input) {
+      const sh = address(input.shippingAddress, "shipping");
+      const current = addresses.find((a) => a.kind === "shipping" && a.isDefault) ?? addresses.find((a) => a.kind === "shipping");
+      const others = addresses.filter((a) => a !== current);
+      addresses = sh ? [...others, { id: current?.id ?? randomUUID(), kind: "shipping", ...sh, isDefault: true } as PartyAddress] : others;
+    }
+    if ("billingAddress" in input || "shippingAddress" in input) changes.addresses = addresses;
     if (Object.keys(changes).length === 0) return this.get(id, by);
     return this.run(by, `desk-customer-update-${requestId}`, { type: "party.update", partyId: id, expectedVersion: input.expectedVersion, changes: changes as never }, id);
   }

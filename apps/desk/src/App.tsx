@@ -12,6 +12,7 @@ import { BooksScreen } from "./BooksScreen";
 import { StatementsScreen } from "./StatementsScreen";
 import { ReportsScreen } from "./ReportsScreen";
 import { SettingsScreen } from "./SettingsScreen";
+import { SuppliersScreen } from "./SuppliersScreen";
 import { OverviewScreen } from "./OverviewScreen";
 import { CollectionsScreen } from "./CollectionsScreen";
 import { MyTasksScreen } from "./MyTasksScreen";
@@ -124,6 +125,7 @@ function Shell({ me, onSignedOut }: { me: Me; onSignedOut: () => void }) {
             : page === "reports" ? <ReportsScreen key={page} />
             : page === "settings" ? <SettingsScreen key={page} />
             : page === "collections" ? <CollectionsScreen key={page} me={me} />
+            : page === "suppliers" ? <SuppliersScreen key={page} me={me} />
             : page === "expenses" ? <ExpensesScreen key={page} me={me} />
             : page === "bills" ? <BillsScreen key={page} me={me} />
             : page === "approve-bills" ? <ApproveBillsScreen key={page} me={me} />

@@ -186,6 +186,28 @@ describe.skipIf(!DATABASE_URL)("Taper Desk books: bills", () => {
     expect(verifyChains(reader.allJournals(), reader.chainHeads()).ok).toBe(true);
   });
 
+  it("edits a supplier from its version, and archives it only when it owes nothing", async () => {
+    const before = (await bills.suppliers(val)).find((x) => x.id === dev3)!;
+    const req = { requestId: randomUUID(), expectedVersion: before.version, name: "Developer 3 LLC", termsDays: 14, defaultAccountId: expense["AI usage"] };
+    expect(await code(bills.updateSupplier(sam, dev3, req))).toBe("ROLE_NOT_ALLOWED");
+    expect(await code(bills.updateSupplier(priya, dev3, { ...req, defaultAccountId: settings.bankAccountId }))).toBe("BAD_INPUT");
+    const after = await bills.updateSupplier(priya, dev3, req);
+    expect(after).toMatchObject({ name: "Developer 3 LLC", termsDays: 14, defaultAccountName: "AI usage", version: before.version + 1 });
+    expect((await bills.updateSupplier(priya, dev3, req)).version).toBe(after.version); // a retry changes nothing more
+    expect(await code(bills.updateSupplier(owner, dev3, { ...req, requestId: randomUUID() }))).toBe("VERSION_STALE");
+    const cleared = await bills.updateSupplier(owner, dev3, { requestId: randomUUID(), expectedVersion: after.version, defaultAccountId: null });
+    expect(cleared.defaultAccountId).toBeNull();
+    // Developer 2 has bills waiting or unpaid: it can't be archived yet.
+    const d2 = (await bills.suppliers(val)).find((x) => x.id === dev2)!;
+    expect(d2.bills).toBeGreaterThan(0);
+    expect(await code(bills.archiveSupplier(priya, dev2, { requestId: randomUUID(), expectedVersion: d2.version }))).toBe("DOCUMENT_STATE");
+    const spare = await bills.addSupplier(owner, { id: randomUUID(), name: "Never used" });
+    const arch = { requestId: randomUUID(), expectedVersion: spare.version };
+    await bills.archiveSupplier(priya, spare.id, arch);
+    await bills.archiveSupplier(priya, spare.id, arch); // a retry is fine
+    expect((await bills.suppliers(val)).some((x) => x.id === spare.id)).toBe(false);
+  });
+
   it("keeps the approval trail to the team and append-only", async () => {
     const run = (scope: string | null, sql: string) => appTransaction(db.pool, org.orgId, async (c) => {
       if (scope) await c.query("select set_config('app.desk_scope', $1, true)", [scope]);

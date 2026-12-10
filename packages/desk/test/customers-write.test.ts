@@ -123,6 +123,24 @@ describe.skipIf(!DATABASE_URL)("Taper Desk customer changes", () => {
     expect(await code(customers.update(priya, randomUUID(), { requestId: randomUUID(), expectedVersion: 1, name: "X" }))).toBe("NOT_FOUND");
   });
 
+  it("edits the default shipping address and keeps any other shipping address", async () => {
+    const id = randomUUID();
+    await org.commands.execute({ key: `ship2-${id}`, principalId: org.ids.michael!, command: { type: "party.create", party: {
+      id, name: "Two docks", roles: [{ role: "customer", controlAccountId: org.ids.receivables!, termsDays: 30 }],
+      addresses: [
+        { id: randomUUID(), kind: "shipping", label: "Main dock", lines: ["9 Port Rd"], country: "US", isDefault: true },
+        { id: randomUUID(), kind: "shipping", label: "Overflow", lines: ["11 Port Rd"], country: "US", isDefault: false },
+      ],
+    } } });
+    let out = await customers.update(priya, id, { requestId: randomUUID(), expectedVersion: 1, shippingAddress: { lines: ["10 Port Rd"], city: "Tulsa", country: "us" } });
+    expect(out.addresses.filter((a) => a.kind === "shipping").map((a) => [a.lines[0], a.isDefault]).sort()).toEqual([["10 Port Rd", true], ["11 Port Rd", false]]);
+    out = await customers.update(priya, id, { requestId: randomUUID(), expectedVersion: 2, shippingAddress: null });
+    expect(out.addresses.map((a) => a.lines[0])).toEqual(["11 Port Rd"]);
+    expect(await code(customers.update(priya, id, { requestId: randomUUID(), expectedVersion: 3, shippingAddress: { lines: [], city: "Tulsa" } }))).toBe("BAD_INPUT");
+    const made = await customers.create(priya, newCustomer({ name: "Ships elsewhere", shippingAddress: { lines: ["1 Dock St"], country: "US" } }));
+    expect(made.addresses.map((a) => a.kind)).toEqual(["shipping"]);
+  });
+
   it("archives a customer only once its portal logins are disabled", async () => {
     const c = await customers.create(priya, newCustomer({ name: "Soylent" }));
     jo = await auth.createUser({ email: "jo@soylent.example", name: "Jo", role: "client_admin", partyId: c.id, password: PW }, owner);

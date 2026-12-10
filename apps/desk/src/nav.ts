@@ -40,6 +40,7 @@ export const STAFF_NAV: NavGroup[] = [
     { id: "collections", label: "Collections", needs: "books:view" },
     { id: "bills", label: "Bills", needs: "books:view" },
     { id: "approve-bills", label: "Approve bills", needs: "books:draft" },
+    { id: "suppliers", label: "Suppliers", needs: "books:view" },
     { id: "expenses", label: "Expenses", needs: "books:view" },
     { id: "statements", label: "Statements", needs: "books:view" },
   ] },
