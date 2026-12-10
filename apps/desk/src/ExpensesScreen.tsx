@@ -127,7 +127,10 @@ export function ExpensesScreen({ me }: { me: Me }) {
     try {
       if (tab === "card") await expenses.payCard(runId, payDate, [...picked]); else await expenses.payBack(runId, payDate, [...picked]);
       setPicked(new Set()); setRunId(crypto.randomUUID()); await load();
-    } catch (e) { setError(message(e)); }
+    } catch (e) {
+      // The next try is a new run, and the list shows what is really still owed.
+      setError(message(e)); setRunId(crypto.randomUUID()); await load();
+    }
   }
   return (
     <>

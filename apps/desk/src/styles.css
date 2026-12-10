@@ -7,6 +7,10 @@ h1 { font-size: 1.4rem; margin: 0 0 .75rem; }
 .center { min-height: 100vh; display: grid; place-items: center; padding: 1rem; }
 .card { width: 100%; max-width: 360px; background: #fff; border: 1px solid var(--line); border-radius: 12px; padding: 1.75rem; display: grid; gap: 1rem; }
 label { display: grid; gap: .25rem; font-size: .85rem; font-weight: 500; min-width: 0; }
+/* A select is as wide as its longest option unless told otherwise; one long
+   project name made Schedule and the work item dialog wider than a phone. */
+select { max-width: 100%; }
+label > select, label > input, label > textarea { min-width: 0; max-width: 100%; }
 input, select { font: inherit; padding: .55rem .7rem; border: 1px solid #d1d5db; border-radius: 8px; }
 input:focus-visible, button:focus-visible { outline: 2px solid var(--indigo); outline-offset: 2px; }
 button[type=submit] { font: inherit; font-weight: 600; background: var(--indigo); color: #fff; border: 0; border-radius: 8px; padding: .65rem; cursor: pointer; }
@@ -19,9 +23,10 @@ button[type=submit]:disabled { opacity: .6; cursor: default; }
 .item:hover { background: #f3f4f6; }
 .item.active { background: #eef2ff; color: var(--indigo); font-weight: 600; }
 .topbar { display: flex; justify-content: space-between; align-items: center; padding: .75rem 1.25rem; background: #fff; border-bottom: 1px solid var(--line); font-size: .9rem; }
-.who { display: flex; gap: .75rem; align-items: center; color: var(--muted); }
+.who { display: flex; gap: .75rem; align-items: center; color: var(--muted); min-width: 0; overflow-wrap: anywhere; }
+.topbar > * { min-width: 0; }
 .link { font: inherit; background: none; border: 0; color: var(--indigo); cursor: pointer; padding: 0; }
-.content { padding: 1.5rem 1.25rem; }
+.content { padding: 1.5rem 1.25rem; overflow-wrap: break-word; }
 .menu-btn { display: none; }
 @media (max-width: 720px) {
   .shell { grid-template-columns: minmax(0, 1fr); }
@@ -65,7 +70,9 @@ select { font: inherit; padding: .35rem .5rem; border: 1px solid #d1d5db; border
 .tabs { display: flex; gap: .25rem; border-bottom: 1px solid var(--line); margin-bottom: 1rem; }
 .tab { font: inherit; background: none; border: 0; border-bottom: 2px solid transparent; padding: .5rem .8rem; cursor: pointer; color: var(--muted); }
 .tab.on { color: var(--indigo); border-bottom-color: var(--indigo); font-weight: 600; }
-.overlay { position: fixed; inset: 0; background: rgba(17, 24, 39, .4); display: grid; place-items: center; padding: 1rem; }
+/* Above the sticky top bar (z-index 5), and scrollable: a dialog taller than
+   the screen (the password dialog on a landscape phone) scrolls inside it. */
+.overlay { position: fixed; inset: 0; z-index: 50; background: rgba(17, 24, 39, .4); display: grid; place-items: center; padding: 1rem; overflow-y: auto; overscroll-behavior: contain; }
 .sr { position: absolute; left: -9999px; }
 .content h2 { font-size: 1.05rem; margin: .75rem 0 0; }
 textarea { font: inherit; padding: .55rem .7rem; border: 1px solid #d1d5db; border-radius: 8px; resize: vertical; width: 100%; }
@@ -75,7 +82,7 @@ textarea:focus-visible, select:focus-visible { outline: 2px solid var(--indigo);
 .toolbar input[type=search] { flex: 1 1 200px; max-width: 320px; }
 .check { display: flex; flex-direction: row; align-items: center; gap: .4rem; font-weight: 400; }
 .panel { background: #fff; border: 1px solid var(--line); border-radius: 12px; padding: 1rem; }
-.grid2 { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: .75rem 1rem; }
+.grid2 { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(220px, 100%), 1fr)); gap: .75rem 1rem; }
 .prio { font-size: .78rem; font-weight: 600; }
 .prio.highest { color: #b91c1c; } .prio.high { color: #c2410c; } .prio.medium { color: #4338ca; } .prio.low { color: var(--muted); }
 .status { display: inline-block; font-size: .72rem; padding: .1rem .5rem; border-radius: 999px; background: #e5e7eb; white-space: nowrap; }
@@ -108,7 +115,7 @@ details summary { cursor: pointer; font-size: .85rem; color: var(--indigo); }
 .col ul { list-style: none; margin: 0; padding: 0; display: grid; gap: .5rem; }
 .wcard { background: #fff; border: 1px solid var(--line); border-left: 3px solid #a5b4fc; border-radius: 8px; padding: .55rem .65rem; display: grid; gap: .4rem; cursor: grab; }
 .wcard.bug { border-left-color: #f87171; } .wcard.story { border-left-color: #34d399; }
-.wcard .title { text-align: left; font-weight: 600; font-size: .88rem; }
+.wcard .title { text-align: left; font-weight: 600; font-size: .88rem; overflow-wrap: anywhere; }
 .wmeta { display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; font-size: .75rem; }
 .grow { flex: 1; }
 .avatar { display: inline-grid; place-items: center; width: 1.4rem; height: 1.4rem; border-radius: 50%; background: #e0e7ff; color: #3730a3; font-size: .7rem; font-weight: 700; }
@@ -147,6 +154,8 @@ label.check { display: inline-flex; flex-direction: row; align-items: center; ga
 .health.late { background: #fee2e2; color: #991b1b; } .health.done { background: #e0e7ff; color: #3730a3; }
 
 /* Schedule */
+/* The chart keeps its 640 px minimum and scrolls inside this box on a phone, not the page. */
+.gantt-scroll { overflow-x: auto; max-width: 100%; }
 .gantt { display: grid; gap: .3rem; min-width: 640px; }
 .gantt-axis { position: relative; height: 1.4rem; margin-left: 15rem; font-size: .72rem; color: var(--muted); }
 .gantt-axis span { position: absolute; top: 0; transform: translateX(-2px); }
@@ -179,3 +188,11 @@ button.load small { font-weight: 400; font-size: .72rem; opacity: .8; }
 .mdot.reached { background: #fff; box-shadow: 0 0 0 2px #4338ca; } .mdot.on_track { background: #22c55e; } .mdot.late { background: #f59e0b; } .mdot.missed { background: #dc2626; }
 .pick { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: .25rem .75rem; max-height: 14rem; overflow: auto; padding: .25rem 0; }
 .pick label { display: flex; gap: .4rem; align-items: baseline; font-weight: 400; }
+
+/* QA round 2, High: one long unbroken string (a URL subject, a long name)
+   widened the page on a phone. These wrap it instead. */
+li.panel.row { min-width: 0; overflow-wrap: anywhere; }
+li.panel.row > * { min-width: 0; }
+.wtitle { text-align: left; overflow-wrap: anywhere; }
+.pick-project { flex: 1 1 14rem; max-width: 28rem; }
+.pick-project select { width: 100%; }

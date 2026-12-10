@@ -17,7 +17,7 @@
 // voided. Nothing about being paid is typed in.
 
 import { deskTimeZone, localDay } from "./clock";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { appTransaction, PgDocumentStore, type SqlClient, type SqlPool } from "@flexy/db";
 import { PostingEngine, type Account, type Id, type SetupCommand } from "@flexy/ledger";
 import { DocumentService, PaymentService, type DocumentError, type DocumentResult, type MoneyResult } from "@flexy/documents";
@@ -419,6 +419,16 @@ export class BooksCore {
   }
 
   /** Whether a money request under this key already posted, in the person's own key scope. */
+  /**
+   * The ledger key for one party's payment in a pay run. It names the exact set
+   * of documents the run pays, so a retry of the same run finds what it already
+   * paid, and the same run id reused for a different set never skips anything.
+   */
+  static runKey(kind: "bill-run" | "expense-run", runId: string, documentIds: readonly string[], partyId: string): string {
+    const set = createHash("sha256").update([...new Set(documentIds)].sort().join(",")).digest("hex").slice(0, 32);
+    return `desk:${kind}:${runId}:${set}:${partyId}`;
+  }
+
   async landed(principalId: string, key: string): Promise<boolean> {
     return this.tx(async (c) => (await c.query("select 1 from posting where org_id = $1 and key_scope = $2 and request_key = $3", [this.orgId, principalId, key])).rows.length > 0, true);
   }

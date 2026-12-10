@@ -496,17 +496,25 @@ export class DeskBills {
     const principalId = await this.core.person(by);
     const rows = await this.core.tx((c) => this.billRows(c, s, by), true);
     const chosen = ids.map((id) => rows.find((r) => r.id === id) ?? fail("NOT_FOUND", "No such bill."));
+    if (date > this.core.today()) fail("BAD_INPUT", "The pay date can't be in the future. Pay on the day the money leaves.");
     const bySupplier = new Map<string, typeof chosen>();
     for (const b of chosen) bySupplier.set(b.supplierId!, [...(bySupplier.get(b.supplierId!) ?? []), b]);
+    // A run is all or nothing: every supplier still to pay is checked before
+    // anything posts, so a refused run pays no one. A supplier an earlier try
+    // of this same run (same id, same bills) already paid is skipped.
+    const plan: { key: string; supplierId: string; bills: typeof chosen }[] = [];
     for (const [supplierId, bills] of [...bySupplier.entries()].sort(([a], [b]) => a.localeCompare(b))) {
-      const key = `desk:bill-run:${runId}:${supplierId}`;
-      // This supplier was paid by an earlier try of the same run: nothing more to do for them.
+      const key = BooksCore.runKey("bill-run", runId, ids, supplierId);
       if (await this.core.landed(principalId, key)) continue;
+      plan.push({ key, supplierId, bills });
+    }
+    for (const { bills } of plan) {
       for (const b of bills) {
         if (!["to_pay", "late", "part_paid"].includes(b.status) || b.raw.itemIds.length !== 1) fail("DOCUMENT_STATE", `${b.number ?? "A bill"} isn't approved and unpaid.`);
         if (date < b.billDate) fail("BAD_INPUT", `The pay date can't be before ${b.number}'s bill date.`);
       }
-      if (date > this.core.today()) fail("BAD_INPUT", "The pay date can't be in the future. Pay on the day the money leaves.");
+    }
+    for (const { key, supplierId, bills } of plan) {
       const total = bills.reduce((t, b) => t + b.openCents, 0);
       posted(await this.core.payments.record({
         key, principalId, entityId: s.entityId, partyId: supplierId, role: "supplier", direction: "out", date, currency: "USD",

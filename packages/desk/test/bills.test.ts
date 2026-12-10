@@ -7,7 +7,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { appTransaction } from "@flexy/db";
 import { checkInvariants, verifyChains } from "@flexy/ledger";
 import { DATABASE_URL, newOrg, scratchDatabase, type Org, type ScratchDatabase } from "../../db/test/support";
-import { DeskAuth, DeskAuthError, DeskBills, DeskBooks, createApi, ensureBooks, ensureDeskApp, possibleDuplicates, type BooksSettings, type DeskUser } from "../src";
+import { BooksCore, DeskAuth, DeskAuthError, DeskBills, DeskBooks, createApi, ensureBooks, ensureDeskApp, possibleDuplicates, type BooksSettings, type DeskUser } from "../src";
 
 const PW = "correct horse battery";
 async function code(p: Promise<unknown>): Promise<string> {
@@ -25,6 +25,18 @@ describe("possible duplicate bills", () => {
     expect(possibleDuplicates(bill, [other({ supplierId: "s2", reference: "INV-9" })])).toEqual([]);
     expect(possibleDuplicates(bill, [other({ reference: "INV-9", status: "voided" })])).toEqual([]);
     expect(possibleDuplicates({ ...bill, reference: null }, [other({ reference: null })])).toEqual([]);
+  });
+});
+
+describe("pay run keys", () => {
+  it("name the exact set of documents, whatever their order or repeats", () => {
+    const run = "6f1c1f3a-0000-4000-8000-000000000001";
+    const k = BooksCore.runKey("bill-run", run, ["b", "a"], "s1");
+    expect(BooksCore.runKey("bill-run", run, ["a", "b", "a"], "s1")).toBe(k);
+    expect(BooksCore.runKey("bill-run", run, ["a"], "s1")).not.toBe(k);
+    expect(BooksCore.runKey("bill-run", run, ["a", "b", "c"], "s1")).not.toBe(k);
+    expect(BooksCore.runKey("expense-run", run, ["a", "b"], "s1")).not.toBe(k);
+    expect(k.startsWith(`desk:bill-run:${run}:`) && k.endsWith(":s1")).toBe(true);
   });
 });
 
@@ -239,5 +251,35 @@ describe.skipIf(!DATABASE_URL)("Taper Desk books: bills", () => {
     expect((await api({ method: "GET", path: "/api/suppliers", headers: samH, body: undefined })).status).toBe(200);
     const inbox = await api({ method: "GET", path: "/api/bills", headers: samH, body: undefined, query: { view: "inbox" } });
     expect((inbox.body as { needsApprovalCount: number }).needsApprovalCount).toBeGreaterThanOrEqual(1);
+  });
+
+  // QA round 2, High: a refused run had already paid the suppliers checked
+  // before the one that failed, and the same run id then skipped other bills.
+  it("pays a run all or nothing, and the same run id for other bills still pays them", async () => {
+    // Payments post in supplier order, so the bill that fails goes to the supplier paid second.
+    const [first, second] = [dev2, dev3].sort();
+    const approved = async (supplierId: string, billDate: string) => {
+      const b = await bills.enter(sam, small({ supplierId, billDate, dueOn: "2026-12-30" }));
+      return bills.approve(priya, b.id, { expectedVersion: b.version });
+    };
+    const a = await approved(first!, "2026-12-01"), b = await approved(second!, "2026-12-09"), c = await approved(first!, "2026-12-02");
+    const runId = randomUUID();
+    const before = await journals();
+    expect(await code(bills.pay(priya, { id: runId, date: "2026-12-05", billIds: [a.id, b.id] }))).toBe("BAD_INPUT");
+    expect(await journals()).toBe(before);
+    expect((await bills.get(val, a.id)).status).toBe("to_pay");
+
+    // The screen's next try, with the same run id and a different bill, pays that bill.
+    const r = await bills.pay(priya, { id: runId, date: "2026-12-05", billIds: [c.id] });
+    expect(r.paid.map((x) => [x.id, x.status])).toEqual([[c.id, "paid"]]);
+    expect(await journals()).toBe(before + 1);
+    await bills.pay(priya, { id: runId, date: "2026-12-05", billIds: [c.id] });
+    expect(await journals()).toBe(before + 1);
+
+    const both = await bills.pay(priya, { id: randomUUID(), date: "2026-12-09", billIds: [a.id, b.id] });
+    expect(both.paid.every((x) => x.status === "paid")).toBe(true);
+    expect(await journals()).toBe(before + 3);
+    const reader = await org.store.reader();
+    expect(verifyChains(reader.allJournals(), reader.chainHeads()).ok).toBe(true);
   });
 });

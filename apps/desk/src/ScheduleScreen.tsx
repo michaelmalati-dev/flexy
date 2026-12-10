@@ -15,22 +15,24 @@ function Gantt({ s }: { s: ProjectSchedule }) {
   const ticks: string[] = [];
   for (let d = from; d <= to; d += Math.max(1, Math.ceil(span / 8))) ticks.push(new Date(d * 86_400_000).toISOString().slice(0, 10));
   return (
-    <div className="gantt" role="img" aria-label="Schedule chart">
-      <div className="gantt-axis">
-        {ticks.map((t) => <span key={t} style={{ left: `${pct(t)}%` }}>{dayLabel(t)}</span>)}
-        <span className="today" style={{ left: `${pct(s.today)}%` }}>Today</span>
-      </div>
-      {open.map((t) => (
-        <div className="gantt-row" key={t.id}>
-          <span className="gantt-label">TD-{t.number} {t.title}</span>
-          <div className="gantt-track">
-            <span className="todayline" style={{ left: `${pct(s.today)}%` }} />
-            <span className={t.critical ? "bar critical" : "bar"} style={{ left: `${pct(t.startsOn)}%`, width: `${((dayNum(t.finishesOn) - dayNum(t.startsOn) + 1) / span) * 100}%` }}>
-              {t.days} day{t.days === 1 ? "" : "s"}
-            </span>
-          </div>
+    <div className="gantt-scroll">
+      <div className="gantt" role="img" aria-label="Schedule chart">
+        <div className="gantt-axis">
+          {ticks.map((t) => <span key={t} style={{ left: `${pct(t)}%` }}>{dayLabel(t)}</span>)}
+          <span className="today" style={{ left: `${pct(s.today)}%` }}>Today</span>
         </div>
-      ))}
+        {open.map((t) => (
+          <div className="gantt-row" key={t.id}>
+            <span className="gantt-label">TD-{t.number} {t.title}</span>
+            <div className="gantt-track">
+              <span className="todayline" style={{ left: `${pct(s.today)}%` }} />
+              <span className={t.critical ? "bar critical" : "bar"} style={{ left: `${pct(t.startsOn)}%`, width: `${((dayNum(t.finishesOn) - dayNum(t.startsOn) + 1) / span) * 100}%` }}>
+                {t.days} day{t.days === 1 ? "" : "s"}
+              </span>
+            </div>
+          </div>
+        ))}
+      </div>
     </div>
   );
 }
@@ -72,7 +74,7 @@ export function ScheduleScreen({ me }: { me: Me }) {
   return (
     <>
       <div className="row"><h1 style={{ margin: 0 }}>Schedule</h1><span className="grow" />
-        <label>Project
+        <label className="pick-project">Project
           <select value={pid} onChange={(e) => { setPid(e.target.value); setSlip(null); setS(null); }}>
             {list.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
           </select>

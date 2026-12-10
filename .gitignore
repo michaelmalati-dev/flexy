@@ -8,3 +8,5 @@ coverage/
 *.log
 .DS_Store
 apps/demo/dist/
+apps/desk/test-results/
+apps/desk/playwright-report/
