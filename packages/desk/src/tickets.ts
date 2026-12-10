@@ -40,6 +40,7 @@ const HOUR = 3_600_000;
 /** What a client may see of a ticket. */
 export interface ClientTicket {
   id: string;
+  /** For a client, its company's own count (#1, #2, ...); for the team, the one number across all companies. */
   number: number;
   subject: string;
   priority: Priority;
@@ -53,6 +54,8 @@ export interface ClientTicket {
 
 /** What the team sees. */
 export interface StaffTicket extends ClientTicket {
+  /** The number the client sees: its company's own count. `number` is the team's number across all companies. */
+  clientNumber: number;
   partyId: string;
   assigneeId: string | null;
   assigneeName: string | null;
@@ -160,7 +163,8 @@ export class DeskTickets {
 
   private clientTicket(r: Row): ClientTicket {
     return {
-      id: r.id as string, number: r.number as number, subject: r.subject as string,
+      // A client sees its company's own count; the team's number is set in staffTicket.
+      id: r.id as string, number: r.client_number as number, subject: r.subject as string,
       priority: r.priority as Priority, status: r.status as TicketStatus,
       companyName: r.company_name as string, openedBy: r.opened_by as string,
       createdAt: iso(r.created_at), updatedAt: iso(r.client_activity_at), resolvedAt: isoOrNull(r.resolved_at),
@@ -175,6 +179,8 @@ export class DeskTickets {
     const fixDue = new Date(r.fix_due_at as string).getTime();
     return {
       ...this.clientTicket(r),
+      number: r.number as number,
+      clientNumber: r.client_number as number,
       updatedAt: iso(r.last_activity_at),
       partyId: r.party_id as string,
       assigneeId: (r.assignee_id as string | null) ?? null,
@@ -293,15 +299,19 @@ export class DeskTickets {
         `insert into desk_ticket_counter (org_id, last_number) values ($1, 1)
            on conflict (org_id) do update set last_number = desk_ticket_counter.last_number + 1
          returning last_number`, [this.orgId]);
+      const cn = await c.query(
+        `insert into desk_ticket_client_counter (org_id, party_id, last_number) values ($1, $2, 1)
+           on conflict (org_id, party_id) do update set last_number = desk_ticket_client_counter.last_number + 1
+         returning last_number`, [this.orgId, partyId]);
       const now = this.now();
       const t = TARGETS[prio];
       const inserted = await c.query(
-        `insert into desk_ticket (id, org_id, number, party_id, subject, priority, status, created_by, created_at,
+        `insert into desk_ticket (id, org_id, number, client_number, party_id, subject, priority, status, created_by, created_at,
                                   reply_due_at, fix_due_at, first_response_at, last_activity_at, client_activity_at)
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $9, $9)
+         values ($1, $2, $3, $13, $4, $5, $6, $7, $8, $9, $10, $11, $12, $9, $9)
          on conflict (id) do nothing returning id`,
         [tid, this.orgId, n.rows[0]!.last_number, partyId, subject, prio, staff ? "open" : "new", by.id, now,
-         new Date(now.getTime() + t.replyHours * HOUR), new Date(now.getTime() + t.fixHours * HOUR), staff ? now : null]);
+         new Date(now.getTime() + t.replyHours * HOUR), new Date(now.getTime() + t.fixHours * HOUR), staff ? now : null, cn.rows[0]!.last_number]);
       // The id belongs to a ticket this login can't see, or didn't open.
       if (!inserted.rows[0]) fail("ID_TAKEN", "That ticket id is already used.");
       await c.query(

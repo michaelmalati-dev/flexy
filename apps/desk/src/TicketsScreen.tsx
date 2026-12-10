@@ -81,7 +81,7 @@ function TicketList({ me, onOpen }: { me: Me; onOpen: (id: string) => void }) {
                 const reply = !client && t.replyDueAt ? due(t.replyDueAt, t.firstResponseAt != null && !t.replyOverdue) : null;
                 return (
                   <tr key={t.id}>
-                    <td className="muted">{t.number}</td>
+                    <td className="muted" title={!client && t.clientNumber !== undefined ? `${t.companyName} sees it as #${t.clientNumber}` : undefined}>{t.number}</td>
                     <td><button className="link" onClick={() => onOpen(t.id)}>{t.subject}</button></td>
                     {!client && <td>{t.companyName}</td>}
                     <td><span className={`prio ${t.priority}`}>{cap(t.priority)}</span></td>
@@ -196,7 +196,7 @@ function TicketPage({ me, id, onBack }: { me: Me; id: string; onBack: () => void
       <p><button className="link" onClick={onBack}>← All tickets</button></p>
       <h1><span className="muted">#{t.number}</span> {t.subject}</h1>
       <p className="muted">
-        {client ? `Opened by ${t.openedBy} on ${when(t.createdAt)}` : `${t.companyName} · opened by ${t.openedBy} on ${when(t.createdAt)}`}
+        {client ? `Opened by ${t.openedBy} on ${when(t.createdAt)}` : `${t.companyName} · their #${t.clientNumber} · opened by ${t.openedBy} on ${when(t.createdAt)}`}
       </p>
       {error && <p role="alert" className="error">{error}</p>}
       {notice && <p role="status" className="notice">{notice}</p>}
