@@ -11,6 +11,7 @@ import { ExpensesScreen } from "./ExpensesScreen";
 import { BooksScreen } from "./BooksScreen";
 import { StatementsScreen } from "./StatementsScreen";
 import { ReportsScreen } from "./ReportsScreen";
+import { OverviewScreen } from "./OverviewScreen";
 import { CollectionsScreen } from "./CollectionsScreen";
 import { MyTasksScreen } from "./MyTasksScreen";
 import { LeadsScreen, PipelineScreen } from "./CrmScreens";
@@ -116,6 +117,7 @@ function Shell({ me, onSignedOut }: { me: Me; onSignedOut: () => void }) {
             : page === "schedule" ? <ScheduleScreen key={page} me={me} />
             : page === "workload" ? <WorkloadScreen key={page} me={me} />
             : page === "roadmap" ? <RoadmapScreen key={page} />
+            : page === "overview" ? <OverviewScreen key={page} go={(p) => { if (!visible.has(p)) return false; setPage(p); return true; }} />
             : page === "books" ? <BooksScreen key={page} me={me} go={(p) => { if (visible.has(p)) setPage(p); }} />
             : page === "statements" ? <StatementsScreen key={page} />
             : page === "reports" ? <ReportsScreen key={page} />

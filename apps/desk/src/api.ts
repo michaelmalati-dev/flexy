@@ -453,3 +453,15 @@ export interface Reports {
   } | null;
 }
 export const reports = { get: (days: number) => request<Reports>("GET", `/api/reports?days=${days}`) };
+
+export interface Overview {
+  today: string; name: string;
+  cash: { cents: number; changeCents: number } | null;
+  tickets: { open: number; firstRepliesOnTimePct: number | null } | null;
+  sprint: { name: string; donePoints: number; points: number; endsOn: string; aheadBy: number } | null;
+  forecast: { projectName: string; forecastOn: string; targetOn: string | null; daysLate: number | null } | null;
+  slipping: { name: string; forecastOn: string; targetOn: string; daysLate: number; because: string }[];
+  overloaded: { name: string; weekStart: string; assignedHours: number; capacityHours: number; items: { number: number; title: string; hours: number }[] }[];
+  todayList: { kind: string; title: string; detail: string; page: string; late: boolean }[];
+}
+export const overview = { get: () => request<Overview>("GET", "/api/overview") };
