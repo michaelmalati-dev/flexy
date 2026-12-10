@@ -6,6 +6,7 @@
 
 import { decideBankDetails, proposalForHash, sameProposal } from "./bank-details";
 import { canonicalJson, hashOf, sha256Hex, uuidv7 } from "./canonical";
+import { changesControlFlag, controlFlagLocked } from "./control-flag";
 import type {
   Account, AuditEntry, Entity, Party, PartyRole, FiscalCalendar, FiscalPeriod, ReopenRequest, CommandError, CommandRequest, CommandResult, Id, IsoDate, MileageRate, MileageUnit, PeriodStatus, Principal,
   SetupChange, SetupCommand, TaxCode, TaxComponent,
@@ -111,6 +112,8 @@ export class CommandEngine {
       orgLock: scope ? "shared" : "exclusive",
       auditScopes: [scope ?? null],
       commandKey: { keyScope, key: request.key },
+      // A change of an account's control flag asks, under the lock, whether the account is in use (#119).
+      ...(request.command.type === "account.update" && "controlSubledger" in request.command.changes ? { accountUseIds: [request.command.accountId] } : {}),
       // A bank-detail request notes who put each of the party's numbers on file, from its audit entries (CTL-7).
       ...(request.command.type === "bankDetails.propose" ? { auditTargets: [{ targetType: "party", targetId: request.command.partyId }] } : {}),
     };
@@ -123,7 +126,7 @@ export class CommandEngine {
         if (!actor) return refused({ code: "PRINCIPAL_UNKNOWN", message: "Unknown principal" });
         const authNow = authorize(actor, request.command);
         if (authNow.length > 0) return { status: "refused", errors: authNow } as const;
-        const d = decide(tx, request.command, principal.id, today, at, (type, id) => tx.auditOf(type, id));
+        const d = decide(tx, request.command, principal.id, today, at, (type, id) => tx.auditOf(type, id), (id) => tx.accountInUse(id));
         if ("errors" in d) return { status: "refused", errors: d.errors } as const;
         for (const c of d.changes) tx.applySetup(c);
         const entry = this.auditEntry(tx, scope, principal.id, request, keyScope, requestHash, d);
@@ -223,10 +226,12 @@ function authorize(principal: Principal, c: SetupCommand): CommandError[] {
 
 /**
  * Checks a command against setup and works out the rows it writes. `now` is the command's clock, as an ISO
- * timestamp. `auditOf` reads the plan's audit targets under the locks; before them it is absent.
+ * timestamp. `auditOf` reads the plan's audit targets under the locks; before them it is absent. So is
+ * `accountInUse`, which says whether an account has posted lines or open items (#119).
  */
 function decide(
   s: LedgerSetup, c: SetupCommand, actorId: Id, today: IsoDate, now: string, auditOf?: (targetType: string, targetId: Id) => readonly AuditEntry[],
+  accountInUse?: (accountId: Id) => boolean,
 ): Decision | { errors: CommandError[] } {
   const errors: CommandError[] = [];
   const fail = (code: CommandError["code"], message: string, field?: string) => errors.push({ code, message, field });
@@ -254,6 +259,8 @@ function decide(
       const old = s.account(c.accountId);
       if (!old) return { errors: [{ code: "ACCOUNT_UNKNOWN", message: "No such account", field: "accountId" }] };
       checkAccountRefs(s, old.id, c.changes, fail);
+      // The control flag is fixed once the account has posted lines or open items (#119, CLS-11).
+      if (changesControlFlag(old, c.changes) && accountInUse?.(old.id)) errors.push(controlFlagLocked(old));
       if (errors.length) return { errors };
       const account: Account = { ...old, ...c.changes, version: old.version + 1 };
       return {

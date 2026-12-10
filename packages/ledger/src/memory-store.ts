@@ -1,6 +1,7 @@
 import { bankDetailsChangeProblem, type BankDetailsRequest, type BankDetailsVersion, type PartyBankDetails } from "./bank-details";
 import { ZERO_HASH } from "./canonical";
 import { normalizeTaxComponents } from "./commands";
+import { changesControlFlag, controlFlagLockedError } from "./control-flag";
 import { byDateUnitCurrency } from "./mileage";
 import { BALANCE_MAX, BALANCE_MIN, withinAmountCap } from "./money";
 import type {
@@ -423,6 +424,13 @@ export class InMemoryLedgerStore implements LedgerStore {
   allOpenItems(): readonly OpenItem[] { return [...this.openItemMap.values()].map((i) => this.withDueDate(i)); }
   text(digest: string): { salt: string; body: string } | undefined { return this.texts.get(digest); }
 
+  /** Whether an account has any posted line or any open item (#119). */
+  accountInUse(accountId: Id): boolean {
+    for (const i of this.openItemMap.values()) if (i.controlAccountId === accountId) return true;
+    for (const j of this.journals.values()) if (j.lines.some((l) => l.accountId === accountId)) return true;
+    return false;
+  }
+
   balanceRows(): readonly BalanceRow[] { return [...this.cache.values()]; }
   dimensionSet(id: string): Readonly<Record<Id, Id>> | undefined { return this.dimensionSets.get(id); }
 
@@ -479,6 +487,7 @@ export class InMemoryLedgerStore implements LedgerStore {
       audit: new Set((plan.auditScopes ?? []).map((x) => x ?? "")),
       command: plan.commandKey ? `${plan.commandKey.keyScope}\u0000${plan.commandKey.key}` : undefined,
       auditTargets: new Set((plan.auditTargets ?? []).map((t) => `${t.targetType}\u0000${t.targetId}`)),
+      accountUse: new Set(plan.accountUseIds ?? []),
       documents: new Set(plan.documentIds ?? []),
       numberKeys: new Set(plan.numberKeys ?? []),
       openItems: new Set(plan.openItemIds ?? []),
@@ -591,7 +600,16 @@ export class InMemoryLedgerStore implements LedgerStore {
           const problem = bankDetailsChangeProblem(store, change, staged.setup);
           if (problem) throw new Error(problem);
         }
+        // Refused as the database refuses the row (0071): the control flag of an account in use is fixed (#119).
+        if (change.kind === "account") {
+          const old = store.account(change.account.id);
+          if (old && changesControlFlag(old, change.account) && store.accountInUse(old.id)) throw controlFlagLockedError(old);
+        }
         staged.setup.push(structuredClone(change));
+      },
+      accountInUse(accountId: Id) {
+        need(listed.accountUse.has(accountId), `use of account ${accountId}`);
+        return store.accountInUse(accountId);
       },
       documentState(id: Id) {
         need(listed.documents.has(id), `document ${id}`);

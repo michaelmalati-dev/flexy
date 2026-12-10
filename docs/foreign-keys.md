@@ -90,6 +90,21 @@ select con.conrelid::regclass as tbl, con.conname
  order by 1, 2;
 ```
 
+## An account's control flag (#119)
+
+A line is checked against its account's control flag (`account.control_subledger`) as the flag stands when the line is
+written: a line on a control account names its open item, and a line on any other account names none (CLS-11). So the
+flag is fixed once the account has any posted line or any open item:
+
+- `account.update` refuses a change of `controlSubledger`, in either direction or to another subledger, with
+  `CONTROL_FLAG_LOCKED`, on both stores. An account nothing has posted to can still change.
+- Migration `0071` refuses the same in the database, for any writer. Inserting a line or an open item takes a share
+  lock on its account's row, so a flag change and a line in two transactions at once wait for each other: the one that
+  comes second sees the first. The flag changes only in a READ COMMITTED transaction, as the stores' commits are.
+
+A line that already contradicts its account's flag can't be removed, and `0071` doesn't look for one.
+`checkInvariants` reports each such line.
+
 ## No index on the child side (#100 item 3)
 
 Most composite keys from 0020, 0021 and 0043 have no index on their child columns, and neither did the single-column

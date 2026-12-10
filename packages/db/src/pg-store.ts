@@ -364,6 +364,15 @@ export class PgLedgerStore implements LedgerStore {
           await loadAudit(client, this.orgId, "and target_type = $2 and target_id = $3", [t.targetType, t.targetId]));
       }
 
+      // Whether each account a command asks about has posted lines or open items (#119), read under the locks.
+      const accountsInUse = new Map<Id, boolean>();
+      for (const id of plan.accountUseIds ?? []) {
+        const { rows } = await client.query(
+          `select exists (select 1 from journal_line l where l.org_id = $1 and l.account_id = $2)
+               or exists (select 1 from open_item i where i.org_id = $1 and i.control_account_id = $2) as used`, [this.orgId, id]);
+        accountsInUse.set(id, rows[0]!.used === true);
+      }
+
       // Run the engine's commit step, collecting its writes.
       const writes = {
         postings: [] as PostingRecord[],
@@ -419,6 +428,11 @@ export class PgLedgerStore implements LedgerStore {
           const entries = targetAudit.get(keyOf(targetType, targetId));
           if (!entries) throw new Error(`Not in the commit plan: audit of ${targetType} ${targetId}`);
           return entries;
+        },
+        accountInUse: (accountId: Id) => {
+          const used = accountsInUse.get(accountId);
+          if (used === undefined) throw new Error(`Not in the commit plan: use of account ${accountId}`);
+          return used;
         },
         auditHead: (scope: Id | undefined) => {
           const h = auditHeads.get(scope ?? "");
