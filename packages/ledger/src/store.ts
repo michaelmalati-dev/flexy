@@ -311,6 +311,12 @@ export interface LedgerStore {
   /** What a revaluation run reads, in one snapshot (RevaluationRead). `runId` isn't used. */
   loadRevaluationRead(scope: RevaluationScope): Promise<RevaluationRead>;
   /**
+   * The journals of a job's runs for an entity and period (type revaluation)
+   * that no journal reverses, in the order they posted: what a new run's
+   * start reverses (LED-9). The commit checks it again under the locks.
+   */
+  loadStandingRevaluationJournals(job: RevaluationJob, entityId: Id, periodId: Id): Promise<PostedJournal[]>;
+  /**
    * Balances in a currency other than the entity's on the date, per account,
    * book layer and currency, for these accounts: what a revaluation run
    * reports it left alone (LED-9). Balances at nil in both currencies are left out.

@@ -258,6 +258,9 @@ export class InMemoryLedgerStore implements LedgerStore {
   async loadRevaluationRuns(job: RevaluationJob, entityId: Id, periodId: Id) { return structuredClone(this.runsOf({ job, entityId, periodId })); }
   async loadRevaluationRun(id: Id) { const r = this.runs.find((x) => x.id === id); return r && structuredClone(r); }
   async loadRevaluationRead(scope: RevaluationScope) { return this.revaluationReadNow(scope); }
+  async loadStandingRevaluationJournals(job: RevaluationJob, entityId: Id, periodId: Id) {
+    return structuredClone(this.standingRevaluation({ job, entityId, periodId }));
+  }
   async loadForeignBalances(entityId: Id, accountIds: readonly Id[], asOf: IsoDate) {
     const currency = this.entity(entityId)?.functionalCurrency;
     const wanted = new Set(accountIds);
@@ -343,6 +346,13 @@ export class InMemoryLedgerStore implements LedgerStore {
 
   private runsOf(scope: Pick<RevaluationScope, "job" | "entityId" | "periodId">): RevaluationRun[] {
     return this.runs.filter((r) => r.job === scope.job && r.entityId === scope.entityId && r.periodId === scope.periodId);
+  }
+
+  /** The journals of a job's runs for an entity and period (type revaluation) that no journal reverses, in the order they posted. */
+  private standingRevaluation(scope: Pick<RevaluationScope, "job" | "entityId" | "periodId">): PostedJournal[] {
+    const runs = new Set(this.runsOf(scope).map((r) => r.id));
+    return this.allJournals().filter((j) => j.type === "revaluation" && j.entityId === scope.entityId && j.source.type === scope.job
+      && j.source.id !== undefined && runs.has(j.source.id) && !this.isReversed(j.id));
   }
 
   /**
@@ -655,11 +665,7 @@ export class InMemoryLedgerStore implements LedgerStore {
         return r && structuredClone(r);
       },
       standingRevaluationJournals() {
-        const scope = revaluationScope();
-        const runs = new Set(store.runsOf(scope).map((r) => r.id));
-        return store.allJournals()
-          .filter((j) => j.type === "revaluation" && j.entityId === scope.entityId && j.source.type === scope.job && j.source.id !== undefined && runs.has(j.source.id) && !store.isReversed(j.id))
-          .map((j) => ({ journalId: j.id, runId: j.source.id! }));
+        return store.standingRevaluation(revaluationScope()).map((j) => ({ journalId: j.id, runId: j.source.id! }));
       },
       revaluationRead() { return store.revaluationReadNow(revaluationScope()); },
       revaluationRunsElsewhere() {

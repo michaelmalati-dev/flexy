@@ -87,6 +87,14 @@ export class PgLedgerStore implements LedgerStore {
     return this.withClient((c) => loadRevaluationRead(c, this.orgId, scope));
   }
 
+  /** The journals of a job's runs for an entity and period that no journal reverses, in the order they posted. */
+  async loadStandingRevaluationJournals(job: RevaluationJob, entityId: Id, periodId: Id): Promise<PostedJournal[]> {
+    return this.withClient(async (c) => {
+      const { rows } = await c.query(STANDING_REVALUATION_SQL, [this.orgId, job, entityId, periodId]);
+      return (await loadJournals(c, this.orgId, rows.map((r) => str(r.id)))).sort((a, b) => a.sequenceNo - b.sequenceNo);
+    });
+  }
+
   /** Foreign-currency balances per account, layer and currency on a date: what a run reports it left alone. */
   async loadForeignBalances(entityId: Id, accountIds: readonly Id[], asOf: string): Promise<{ accountId: Id; layerId: Id; currency: string; tx: bigint; functional: bigint }[]> {
     if (!accountIds.length) return [];
@@ -322,12 +330,8 @@ export class PgLedgerStore implements LedgerStore {
       // stand, and what the run reads, all under the entity's lock, which every posting to it takes.
       const rv = plan.revaluation;
       const runs = rv ? await loadRevaluationRuns(client, this.orgId, "and job = $2 and entity_id = $3 and period_id = $4", [rv.job, rv.entityId, rv.periodId], (id) => id === rv.runId) : [];
-      const standing = rv ? (await client.query(
-        `select j.id, j.source_id from journal j
-          where j.org_id = $1 and j.entity_id = $3 and j.journal_type = 'revaluation' and j.source_type = $2
-            and j.source_id in (select r.id::text from revaluation_run r where r.org_id = $1 and r.job = $2 and r.entity_id = $3 and r.period_id = $4)
-            and not exists (select 1 from journal x where x.org_id = $1 and x.reverses_journal_id = j.id)`,
-        [this.orgId, rv.job, rv.entityId, rv.periodId])).rows.map((r) => ({ journalId: str(r.id), runId: str(r.source_id) })) : [];
+      const standing = rv ? (await client.query(STANDING_REVALUATION_SQL, [this.orgId, rv.job, rv.entityId, rv.periodId]))
+        .rows.map((r) => ({ journalId: str(r.id), runId: str(r.source_id) })) : [];
       const read = rv ? await loadRevaluationRead(client, this.orgId, rv) : undefined;
       // A balances run's other periods: the latest run of each, and how many of its parts have posted.
       const elsewhere = rv?.job === "revaluation.balances" ? (await client.query(
@@ -1407,6 +1411,13 @@ async function insertRevaluationRun(c: SqlClient, orgId: Id, run: RevaluationRun
      p.map((x) => JSON.stringify(x.dimensions)), p.map((x) => x.currency), p.map((x) => String(x.tx)), p.map((x) => String(x.functional)),
      p.map((x) => x.part)]);
 }
+
+/** The journals of a job's runs for an entity and period (type revaluation) that no journal reverses: $1 org, $2 job, $3 entity, $4 period. */
+const STANDING_REVALUATION_SQL = `
+  select j.id, j.source_id from journal j
+   where j.org_id = $1 and j.entity_id = $3 and j.journal_type = 'revaluation' and j.source_type = $2
+     and j.source_id in (select r.id::text from revaluation_run r where r.org_id = $1 and r.job = $2 and r.entity_id = $3 and r.period_id = $4)
+     and not exists (select 1 from journal x where x.org_id = $1 and x.reverses_journal_id = j.id)`;
 
 /**
  * What a revaluation run reads (RevaluationRead): the foreign-currency items

@@ -670,7 +670,9 @@ export interface RevaluationRun extends RevaluationStart {
 
 /**
  * What a posting does for a revaluation run: start it, with what it read,
- * or post one of its parts. The engine rechecks both under the locks.
+ * or post one of its parts. The engine rechecks both under the locks. A
+ * start carries no journals: the engine adds the reversals of what earlier
+ * runs of the period left standing when it commits (#124).
  */
 export interface RevaluationEvent {
   job: RevaluationJob;
@@ -927,7 +929,7 @@ export type ErrorCode =
   | "TAX_ENTRY_FILED" | "TAX_ENTRY_REPORTED" | "TAX_ENTRY_UNKNOWN" | "TAX_RETURN_INVALID" | "TAX_RETURN_STALE" | "OPEN_ITEM_PAST_ZERO" | "DUPLICATE_RECORD"
   | "JOURNAL_OWNED_BY_SETTLEMENT" | "REALIZED_FX_ACCOUNT_MISSING" | "EMPLOYEE_SIGN_IN_UNKNOWN"
   | "REVALUATION_ACCOUNT_MISSING" | "REVALUATION_ACCOUNT_INVALID" | "REVALUATION_INVALID" | "REVALUATION_STALE"
-  | "REVALUATION_SUPERSEDED" | "REVALUATION_OVERLAP" | "REVALUATION_POSITION_SPLIT" | "REVALUATION_OUT_OF_ORDER"
+  | "REVALUATION_SUPERSEDED" | "REVALUATION_OVERLAP" | "REVALUATION_POSITION_SPLIT" | "REVALUATION_OUT_OF_ORDER" | "REVALUATION_BUSY"
   | "PAYMENT_HOLD";
 
 export interface LedgerError {
