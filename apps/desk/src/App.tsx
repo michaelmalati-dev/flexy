@@ -8,6 +8,7 @@ import { IdeasScreen } from "./IdeasScreen";
 import { InvoicesScreen } from "./InvoicesScreen";
 import { ApproveBillsScreen, BillsScreen } from "./BillsScreen";
 import { ExpensesScreen } from "./ExpensesScreen";
+import { CollectionsScreen } from "./CollectionsScreen";
 import { MyTasksScreen } from "./MyTasksScreen";
 import { LeadsScreen, PipelineScreen } from "./CrmScreens";
 import { RoadmapScreen } from "./RoadmapScreen";
@@ -111,6 +112,7 @@ function Shell({ me, onSignedOut }: { me: Me; onSignedOut: () => void }) {
             : page === "schedule" ? <ScheduleScreen key={page} me={me} />
             : page === "workload" ? <WorkloadScreen key={page} me={me} />
             : page === "roadmap" ? <RoadmapScreen key={page} />
+            : page === "collections" ? <CollectionsScreen key={page} me={me} />
             : page === "expenses" ? <ExpensesScreen key={page} me={me} />
             : page === "bills" ? <BillsScreen key={page} me={me} />
             : page === "approve-bills" ? <ApproveBillsScreen key={page} me={me} />

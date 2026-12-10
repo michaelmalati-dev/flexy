@@ -377,3 +377,23 @@ export const expenses = {
   setReceipt: (id: string, receipt: string) => request<{ expense: Expense }>("POST", `/api/expenses/${id}/receipt`, { receipt }).then((r) => r.expense),
   payBack: (id: string, date: string, expenseIds: string[]) => request<{ paid: Expense[] }>("POST", "/api/expenses/pay-back", { id, date, expenseIds }),
 };
+
+export type ReminderStep = "before_due" | "day_1" | "day_14" | "day_30" | "day_60";
+export interface CollectionRow {
+  invoiceId: string; number: string | null; customerId: string | null; customerName: string | null; dueOn: string; owedCents: number; daysLate: number;
+  bucket: string; stepsDone: { step: ReminderStep; on: string; byName: string | null; note: string | null }[];
+  notes: { on: string; byName: string | null; text: string }[];
+  hold: { reason: string; ticketNumber: number | null; byName: string | null; since: string } | null;
+  next: { kind: "due" | "upcoming" | "done" | "on_hold"; step: ReminderStep | null; label: string; on: string | null };
+}
+export interface Collections {
+  today: string; rows: CollectionRow[]; buckets: { id: string; label: string; cents: number }[]; totalCents: number; lateCents: number; onHoldCents: number;
+  receivablesCents: number; matchesBooks: boolean; dueNow: number;
+}
+export const collections = {
+  get: () => request<Collections>("GET", "/api/collections"),
+  logStep: (invoiceId: string, step: ReminderStep, note?: string) => request<Collections>("POST", `/api/collections/${invoiceId}/step`, { id: crypto.randomUUID(), step, note }),
+  note: (invoiceId: string, note: string) => request<Collections>("POST", `/api/collections/${invoiceId}/note`, { id: crypto.randomUUID(), note }),
+  hold: (invoiceId: string, reason: string, ticketNumber?: number) => request<Collections>("POST", `/api/collections/${invoiceId}/hold`, { id: crypto.randomUUID(), reason, ticketNumber }),
+  release: (invoiceId: string) => request<Collections>("POST", `/api/collections/${invoiceId}/release`, { id: crypto.randomUUID() }),
+};
