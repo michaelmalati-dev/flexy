@@ -3,8 +3,8 @@
 // its value came from. Approval, posting and open items arrive in slice 2.
 
 import {
-  AMOUNT_MAX, EMPLOYEE_CLAIMS_SUBLEDGER, exemptionFor, hashOf, parseDecimal, pow10, reversalDraft, roundDiv, uuidv7, withinAmountCap,
-  type DraftLine, type Id, type LedgerError, type LedgerSetup, type OpenItem, type Party, type PartyRole,
+  AMOUNT_MAX, EMPLOYEE_CLAIMS_SUBLEDGER, hashOf, parseDecimal, pow10, reversalDraft, roundDiv, uuidv7, withinAmountCap,
+  type DraftLine, type Id, type IsoDate, type LedgerError, type LedgerSetup, type OpenItem, type Party, type PartyRole,
   type PostingEngine, type PostingRequest, type PostingResult, type Settlement, type SettlementDraft, type TaxEntry, type TaxEntryDraft,
 } from "@flexy/ledger";
 import {
@@ -116,6 +116,8 @@ export class DocumentService {
     const last = existing ? await this.store.loadVersion(existing.id, existing.currentVersion) : undefined;
     const built = build(s, req, last ? { version: last, issued: existing!.number !== undefined } : undefined);
     if (built.errors.length) return { status: "refused", errors: built.errors };
+    const link = await creditLink(this.store, req.kind, req.direction, built.header);
+    if (link.error) return { status: "refused", errors: [link.error] };
 
     const id = existing?.id ?? uuidv7();
     const at = this.now();
@@ -187,7 +189,9 @@ export class DocumentService {
     // system clock in production, so a rate that can still be replaced has priced no approved trip.
     const mileage = [...tripsAhead(v.lines, this.now().slice(0, 10)), ...staleMileage(s, r.entityId, v, r.status)];
     if (mileage.length) return { status: "refused", errors: mileage };
-    const plan = postingPlan(s, r, v);
+    const link = await creditLink(this.store, r.kind, r.direction, v.header);
+    if (link.error) return { status: "refused", errors: [link.error] };
+    const plan = postingPlan(s, r, v, link.exemptOn);
     if ("errors" in plan) return { status: "refused", errors: plan.errors };
 
     // A person's approval returns an AI agent's proposal waiting under the key (Michael, Dec 3): the person wins.
@@ -405,7 +409,33 @@ export interface Plan {
  * credits debit the control account; bills, credit notes and expense claims
  * credit it. Every control line names the open item it opens.
  */
-export function postingPlan(s: LedgerSetup, r: DocumentRecord, v: DocumentVersion): Plan | { errors: DocumentError[] } {
+/**
+ * A credit note's link to the invoice it credits (DOC-22): an approved
+ * invoice of the same entity, party and direction. The credit note takes
+ * that invoice's treatment: the party's certificates are read on its date.
+ * Without a link, a document's own date.
+ */
+export async function creditLink(
+  store: DocumentStore, kind: DocumentRecord["kind"], direction: DocumentRecord["direction"],
+  header: Pick<DocumentHeader, "entityId" | "partyId" | "creditsDocumentId">,
+): Promise<{ error?: DocumentError; exemptOn?: IsoDate }> {
+  if (header.creditsDocumentId === undefined) return {};
+  const bad = (message: string) => ({ error: { code: "DOCUMENT_LINK_INVALID", message, field: "creditsDocumentId" } });
+  if (kind !== "credit_note") return bad("Only a credit note names the invoice it credits");
+  const doc = await store.loadDocument(header.creditsDocumentId);
+  const v = doc ? await store.loadVersion(doc.id, doc.currentVersion) : undefined;
+  if (!doc || !v || doc.kind !== "invoice" || doc.direction !== direction || doc.entityId !== header.entityId || doc.status !== "approved"
+    || v.header.partyId !== header.partyId) {
+    return bad("A credit note credits an approved invoice of its own entity, party and direction");
+  }
+  return { exemptOn: v.header.documentDate };
+}
+
+/**
+ * `exemptOn` is the day the party's certificates are read on: a credit note's
+ * linked invoice's date (creditLink), else the document's own.
+ */
+export function postingPlan(s: LedgerSetup, r: DocumentRecord, v: DocumentVersion, exemptOn?: IsoDate): Plan | { errors: DocumentError[] } {
   const errors: DocumentError[] = [];
   const label = DOCUMENT_TYPES[r.kind][r.direction]!.label;
   if (r.kind === "cash" || r.kind === "transfer") return cashPlan(s, r, v, label);
@@ -446,7 +476,7 @@ export function postingPlan(s: LedgerSetup, r: DocumentRecord, v: DocumentVersio
     id: derivedUuid(`open-item:${r.id}:${r.eventCount}`), entityId: r.entityId, partyId: party.id, controlAccountId: control.id, subledger: control.controlSubledger!,
     currency: v.header.currency, documentId: r.id, dueDate: v.header.dueDate, openedOn: v.header.documentDate,
   };
-  const taxed = taxLines(s, v, r.direction, sign, `${r.id}:${r.eventCount}`, r.id);
+  const taxed = taxLines(s, v, r.direction, sign, `${r.id}:${r.eventCount}`, r.id, exemptOn);
   if (taxed.errors.length) return { errors: taxed.errors };
   const lines: DraftLine[] = [
     { accountId: control.id, amount: taxed.control, currency: v.header.currency, partyId: party.id, subledgerRecordId: item.id, taxCode: "OUT_OF_SCOPE" },
@@ -639,7 +669,7 @@ export function build(
   const dueDate = h.dueDate ?? (role && isDate(h.documentDate) ? addDays(h.documentDate, role.termsDays) : undefined);
   const header: DocumentHeader = {
     entityId: h.entityId, partyId: h.partyId, documentDate: h.documentDate, dueDate, currency,
-    taxMode: h.taxMode ?? "exclusive", reference: h.reference, memo: h.memo,
+    taxMode: h.taxMode ?? "exclusive", reference: h.reference, memo: h.memo, creditsDocumentId: h.creditsDocumentId,
     bankAccountId: h.bankAccountId, toBankAccountId: h.toBankAccountId, amount: h.amount, toAmount: h.toAmount,
     ...resolveAddresses(party, req, prior, fail),
   };
@@ -699,14 +729,10 @@ export function build(
       ["item", sales ? item?.incomeAccountId : item?.expenseAccountId], ["party", role?.defaultAccountId]);
     const description = pick("description", input.description, ["item", item?.name]) ?? "";
     const unitPrice = priced?.rate ?? pick("unitPrice", input.unitPrice, ["item", sales ? item?.salePrice : item?.purchasePrice]) ?? "0";
-    // The item's tax code, then the party's, then the account's (LED-16). A party exempt on the document's date from
-    // an authority the item's code charges puts its own code first: its exemption overrides the item (DOC-22).
-    const itemCode = sales ? item?.salesTaxCode : item?.purchaseTaxCode;
-    const exemptFromItem = sales && party !== undefined && itemCode !== undefined && isDate(h.documentDate)
-      && (s.taxCode(itemCode)?.components ?? []).some((c) => exemptionFor(s, party!.id, c.authority, h.documentDate) !== undefined);
-    const byItem: [FieldSource, string | undefined] = ["item", itemCode];
-    const byParty: [FieldSource, string | undefined] = ["party", role?.defaultTaxCode];
-    const taxCode = pick("taxCode", input.taxCode, ...(exemptFromItem ? [byParty, byItem] : [byItem, byParty]),
+    // The item's tax code, then the party's, then the account's (LED-16). A party's exemption overrides the item
+    // where it applies: taxLines takes each certificate's authorities off whatever code the line has, and leaves
+    // the other authorities' tax on it (DOC-22).
+    const taxCode = pick("taxCode", input.taxCode, ["item", sales ? item?.salesTaxCode : item?.purchaseTaxCode], ["party", role?.defaultTaxCode],
       ["account", accountId ? s.account(accountId)?.defaultTaxCode : undefined]);
     const quantity = input.quantity && input.quantity !== "" ? input.quantity : "1";
     const dimensions: Record<Id, Id> = { ...(input.dimensions ?? {}) };

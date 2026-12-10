@@ -42,7 +42,7 @@ export interface TaxResult {
  * sign: +1 when it debits receivables or payables, -1 when it credits them.
  */
 export function taxLines(
-  s: LedgerSetup, v: DocumentVersion, direction: "sales" | "purchase", sign: 1n | -1n, seed: string, documentId?: Id,
+  s: LedgerSetup, v: DocumentVersion, direction: "sales" | "purchase", sign: 1n | -1n, seed: string, documentId?: Id, exemptOn?: IsoDate,
 ): TaxResult {
   const errors: DocumentError[] = [];
   const currency = v.header.currency;
@@ -128,11 +128,12 @@ export function taxLines(
     }
 
     // A sale to a party exempt from a component's authority on the tax date charges that component
-    // nothing; its base is reported to the authority as exempt (DOC-22).
+    // nothing; its base is reported to the authority as exempt (DOC-22). A credit note that names the
+    // invoice it credits reads the certificates on that invoice's date, so it takes the sale's treatment.
     const exempt = new Map<Id, TaxExemption>();
     if (tc.kind === "taxable" && direction === "sales" && v.header.partyId) {
       for (const c of tc.components) {
-        const x = exemptionFor(s, v.header.partyId, c.authority, date);
+        const x = exemptionFor(s, v.header.partyId, v.header.entityId, c.authority, exemptOn ?? date);
         if (x) exempt.set(c.id, x);
       }
     }
@@ -161,10 +162,11 @@ export function taxLines(
       if (x) {
         // Exempt: no tax line. The entry names the certificate, and its base is a base of its own, reported to
         // this authority as exempt while the code's charged components report theirs as taxable.
-        const { rate: _none, ...rest } = common;
+        // Its base goes to the component's exempt box, if it names one, not the box for its taxed base.
+        const { rate: _none, boxes: _boxes, ...rest } = common;
         pending.push({
           ...rest, id: entryId(seed, code, c.id, "exempt"), direction: "sales", kind: "exempt", base: -sign * base, tax: 0n, exemptionId: x.id,
-          baseGroup: `${seed}:${code}:exempt`,
+          baseGroup: `${seed}:${code}:exempt`, ...(c.boxes?.exempt ? { boxes: { base: c.boxes.exempt } } : {}),
         });
       } else if (tc.kind === "taxable") {
         taxTotal += tax;
@@ -261,7 +263,8 @@ export function standingUntaxed(entries: readonly TaxEntry[]): TaxEntryDraft[] {
   const groups = new Map<string, { first: TaxEntry; ids: Id[]; base: bigint; functional: bigint | undefined; nonRecoverable: bigint }>();
   for (const e of entries) {
     if (e.journalId !== undefined || e.tax !== 0n) continue;
-    const k = JSON.stringify([e.taxCode, e.componentId, e.authority, e.direction, e.kind, e.currency, e.taxDate, e.boxes]);
+    // By certificate too, so a reversal names the certificate of the entries it undoes (DOC-22).
+    const k = JSON.stringify([e.taxCode, e.componentId, e.authority, e.direction, e.kind, e.currency, e.taxDate, e.boxes, e.exemptionId]);
     const g = groups.get(k);
     if (g) {
       g.ids.push(e.id);

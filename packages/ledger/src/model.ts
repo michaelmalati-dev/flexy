@@ -460,8 +460,12 @@ export interface TaxComponent {
   recoverable?: string | undefined;
   /** Dated rates, oldest first, as fractions such as "0.0625". */
   rates: readonly { from: IsoDate; rate: string }[];
-  /** The return boxes its base and tax go to. */
-  boxes?: { base?: string | undefined; tax?: string | undefined } | undefined;
+  /**
+   * The return boxes its base and tax go to, and the box a base exempt from
+   * its tax by a party's certificate goes to (DOC-22): none unless named, as
+   * for exempt and zero-rated codes, since a taxable-sales box would be wrong.
+   */
+  boxes?: { base?: string | undefined; tax?: string | undefined; exempt?: string | undefined } | undefined;
   /**
    * Where this component's tax waits when its registration says tax falls
    * due on payment: approval posts it here and each settlement by money moves

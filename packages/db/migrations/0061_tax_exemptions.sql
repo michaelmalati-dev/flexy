@@ -10,8 +10,10 @@
 --    removed.
 -- 2. tax_entry.exemption_id: the exemption that kept a component's tax off a
 --    sale. Such an entry is exempt and carries no tax; it reports its base to
---    the component's authority. Written with the entry and never changed
---    (tax_entry is append-only).
+--    the component's authority. The certificate may be for that authority or
+--    one above it that files for it: the application decides which it covers,
+--    as it decides which registration does. Written with the entry and never
+--    changed (tax_entry is append-only).
 -- 3. account.default_tax_code: new document lines on the account start from
 --    this code when neither the item nor the party gives one.
 --

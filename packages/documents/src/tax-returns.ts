@@ -163,12 +163,13 @@ export class TaxReturnService {
     // return that didn't cover all of this return's authorities doesn't count: the others never
     // saw that base (#63).
     const covers = (r: TaxReturn) => req.authorities.every((a) => r.authorities.includes(a));
-    const onInvoice = new Set(entries.filter((e) => e.componentId && e.authority && req.authorities.includes(e.authority)
+    // A component a certificate exempts charges nothing on the invoice, so it reports no base there (DOC-22).
+    const onInvoice = new Set(entries.filter((e) => e.componentId && e.authority && req.authorities.includes(e.authority) && e.kind !== "exempt"
       && !e.notYetDue && !groupOf(e)?.startsWith("due:") && (!filedIn.has(e.id) || covers(filedIn.get(e.id)!))).map(docCodeOf));
     // The same for each authority on its own (#63): an authority's tax due on payment reports the base to
     // it unless that authority itself taxes the document's code on the invoice, in an entry it has had or
     // will have (not filed yet, or filed in a return it was on).
-    const onInvoiceBy = new Map(req.authorities.map((a) => [a, new Set(entries.filter((e) => e.componentId && e.authority === a
+    const onInvoiceBy = new Map(req.authorities.map((a) => [a, new Set(entries.filter((e) => e.componentId && e.authority === a && e.kind !== "exempt"
       && !e.notYetDue && !groupOf(e)?.startsWith("due:") && (!filedIn.has(e.id) || filedIn.get(e.id)!.authorities.includes(a))).map(docCodeOf))] as const));
     // Zero-rated and exempt entries from before an authority's registration aren't adjustments (#63).
     // A registration's return takes them from the day it starts (LED-16). Named without one, the
@@ -516,8 +517,12 @@ function figuresOf(
   // were stored get the group they would have had (`baseGroups`).
   const counted = new Set<string>();
   const boxed = new Set<string>();
+  // A base a certificate exempts from one authority's tax, which another of the return's authorities taxes, counts
+  // once in the totals, as taxable; the exempt authority's own line still shows it as exempt (DOC-22).
+  const charged = new Set(lines.filter(({ entry: e }) => e.componentId && e.kind === "taxable").map(({ entry: e }) => docCodeOf(e)));
   const reportsBase = (e: TaxEntry) => {
     if (e.direction === "self_assessed_input") return false;
+    if (e.componentId && e.kind === "exempt" && charged.has(docCodeOf(e))) return false;
     const group = groupOf(e);
     if (group === undefined) return true;
     if (group.startsWith("due:") && onInvoice.has(docCodeOf(e))) return false;

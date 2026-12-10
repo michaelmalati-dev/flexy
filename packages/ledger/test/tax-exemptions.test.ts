@@ -5,7 +5,7 @@
 
 import { describe, expect, it } from "vitest";
 import {
-  CommandEngine, exemptionFor, expiringExemptions, verifyAuditChains,
+  CommandEngine, PostingEngine, exemptionFor, expiringExemptions, verifyAuditChains,
   type CommandResult, type PostingResult, type SetupCommand, type TaxEntryDraft, type TaxExemption,
 } from "../src";
 import { A, BOT, CLERK, MICHAEL, US, journal, line, post, setup } from "./fixtures";
@@ -82,21 +82,28 @@ describe("a party's tax exemptions are dated setup, audited (DOC-22, CTL-6)", ()
     expect(w.store.taxExemptions()).toHaveLength(1);
   });
 
-  it("is found for exactly its own authority on the days it is in force", async () => {
+  it("covers its authority, and those under it that file on the same registration, on the days it is in force (review of #127)", async () => {
     const w = world();
     await w.must({ type: "taxAuthority.create", authority: { code: "TX", name: "Texas", level: "state", currency: "USD" } });
     await w.must({ type: "taxAuthority.create", authority: { code: "AUSTIN", name: "Austin", level: "city", parent: "TX", currency: "USD" } });
+    await w.must({ type: "taxRegistration.create", registration: { id: "reg-tx", entityId: US, authority: "TX", validFrom: "2026-01-01", filingFrequency: "monthly", dueOn: "invoice" } });
     await w.must(exemption({ authority: "TX", validFrom: "2026-12-01", validTo: "2026-12-31" }));
-    expect(exemptionFor(w.store, ACME, "TX", "2026-12-01")?.id).toBe("ex-acme-state");
-    expect(exemptionFor(w.store, ACME, "TX", "2026-12-31")?.id).toBe("ex-acme-state");
-    expect(exemptionFor(w.store, ACME, "TX", "2027-01-01")).toBeUndefined();
-    expect(exemptionFor(w.store, ACME, "TX", "2026-11-30")).toBeUndefined();
-    expect(exemptionFor(w.store, NORTHWIND, "TX", "2026-12-03")).toBeUndefined();
-    // Texas's certificate doesn't reach Austin's tax: that takes an exemption of its own.
-    expect(exemptionFor(w.store, ACME, "AUSTIN", "2026-12-03")).toBeUndefined();
+    expect(exemptionFor(w.store, ACME, US, "TX", "2026-12-01")?.id).toBe("ex-acme-state");
+    expect(exemptionFor(w.store, ACME, US, "TX", "2026-12-31")?.id).toBe("ex-acme-state");
+    expect(exemptionFor(w.store, ACME, US, "TX", "2027-01-01")).toBeUndefined();
+    expect(exemptionFor(w.store, ACME, US, "TX", "2026-11-30")).toBeUndefined();
+    expect(exemptionFor(w.store, NORTHWIND, US, "TX", "2026-12-03")).toBeUndefined();
+    // Austin's tax is filed on Texas's return, so Texas's certificate covers it, as Texas's registration does.
+    expect(exemptionFor(w.store, ACME, US, "AUSTIN", "2026-12-03")?.id).toBe("ex-acme-state");
+    // Once Austin registers on its own (a home-rule city), its tax takes a certificate of its own.
+    await w.must({ type: "taxRegistration.create", registration: { id: "reg-austin", entityId: US, authority: "AUSTIN", validFrom: "2026-12-15", filingFrequency: "monthly", dueOn: "invoice" } });
+    expect(exemptionFor(w.store, ACME, US, "AUSTIN", "2026-12-14")?.id).toBe("ex-acme-state");
+    expect(exemptionFor(w.store, ACME, US, "AUSTIN", "2026-12-15")).toBeUndefined();
+    await w.must(exemption({ id: "ex-acme-austin", authority: "AUSTIN", validFrom: "2026-12-15", validTo: "2026-12-31" }));
+    expect(exemptionFor(w.store, ACME, US, "AUSTIN", "2026-12-15")?.id).toBe("ex-acme-austin");
     // Withdrawn, it was never in force.
     await w.must({ type: "taxExemption.update", exemptionId: "ex-acme-state", changes: { validTo: "2026-11-30" } });
-    expect(exemptionFor(w.store, ACME, "TX", "2026-12-03")).toBeUndefined();
+    expect(exemptionFor(w.store, ACME, US, "TX", "2026-12-03")).toBeUndefined();
   });
 });
 
@@ -116,6 +123,9 @@ describe("certificates about to lapse are flagged (DOC-22)", () => {
     expect(expiringExemptions(w.store, "2026-12-03", 90).map((e) => e.id)).toEqual(["soon", "lapses", "later"]);
     // On its last day it still lapses within 0 days.
     expect(expiringExemptions(w.store, "2026-12-05", 0).map((e) => e.id)).toEqual(["soon"]);
+    // An archived party's certificates aren't flagged: nobody sells to it now (review of #127).
+    await w.must({ type: "party.update", partyId: NORTHWIND, changes: { archived: true } });
+    expect(expiringExemptions(w.store, "2026-12-03", 30).map((e) => e.id)).toEqual(["lapses"]);
   });
 });
 
@@ -143,22 +153,56 @@ describe("an exempt tax entry names an exemption that holds (DOC-22)", () => {
     await w.must(exemption());
     await w.must(exemption({ id: "ex-acme-city", authority: "City" }));
   }
-  /** A sale of 100.00 with State's component exempt, posted with its entry by hand. */
-  const sale = (key: string, extra: Partial<TaxEntryDraft> = {}) => post(key, [journal([line(A.cash, 10000n), line(A.software, -10000n, { taxCode: "SALES" })])], {
-    taxEntries: [{ id: `tax-${key}`, entityId: US, taxCode: "SALES", componentId: "state", authority: "State", direction: "sales", kind: "exempt", rate: "0",
-      currency: "USD", base: -10000n, tax: 0n, taxDate: "2026-12-03", exemptionId: "ex-acme-state", ...extra }],
-  });
+  /** A cash sale of 100.00 to a party (Acme unless said), with State's component exempt, posted with its entry by hand; or a refund of it. */
+  const sale = (key: string, extra: Partial<TaxEntryDraft> = {}, partyId: string | null = ACME, refund = false) => {
+    const sign = refund ? -1n : 1n;
+    return post(key, [journal([line(A.cash, sign * 10000n, partyId ? { partyId } : {}), line(A.software, -sign * 10000n, { taxCode: "SALES" })])], {
+      taxEntries: [{ id: `tax-${key}`, entityId: US, taxCode: "SALES", componentId: "state", authority: "State", direction: "sales", kind: "exempt", rate: "0",
+        currency: "USD", base: -sign * 10000n, tax: 0n, taxDate: "2026-12-03", exemptionId: "ex-acme-state", ...extra }],
+    });
+  };
 
-  it("refuses one that names an unknown exemption, another authority's, one not in force on the tax date, or one that charges tax", async () => {
+  it("refuses one that names an unknown exemption, another authority's, another party's, one not in force on the tax date, or one that charges tax", async () => {
     const w = world();
     await registered(w);
-    for (const [key, extra] of [
-      ["unknown", { exemptionId: "ex-nope" }], ["other-authority", { exemptionId: "ex-acme-city" }], ["after", { taxDate: "2027-01-01" }], ["taxable", { kind: "taxable" }],
+    for (const [key, extra, partyId] of [
+      ["unknown", { exemptionId: "ex-nope" }, ACME], ["other-authority", { exemptionId: "ex-acme-city" }, ACME], ["after", { taxDate: "2027-01-01" }, ACME],
+      ["taxable", { kind: "taxable" }, ACME],
+      // The certificate is the party's on the sale: a sale to another party, or to none, can't use it (review of #127).
+      ["other-party", {}, NORTHWIND], ["no-party", {}, null],
     ] as const) {
-      const r = await w.engine.submit(sale(key, extra as Partial<TaxEntryDraft>));
+      const r = await w.engine.submit(sale(key, extra as Partial<TaxEntryDraft>, partyId));
       expect([key, r.status === "refused" && r.errors.map((e) => [e.code, e.field])]).toEqual([key, [["TAX_ENTRY_MISMATCH", "taxEntries.0"]]]);
     }
     expect(codes(await w.engine.submit(sale("ok")))).toEqual(["posted"]);
     expect(w.store.allTaxEntries().map((e) => [e.kind, e.exemptionId])).toEqual([["exempt", "ex-acme-state"]]);
+  });
+
+  it("lets a refund name a certificate that held when the sale was made, after it lapsed, but not before it began (review of #127)", async () => {
+    const w = world();
+    await registered(w);
+    expect(codes(await w.engine.submit(sale("refund-after", { taxDate: "2027-01-15" }, ACME, true)))).toEqual(["posted"]);
+    const early = await w.engine.submit(sale("refund-before", { taxDate: "2025-12-31" }, ACME, true));
+    expect(early.status === "refused" && early.errors.map((e) => e.code)).toEqual(["TAX_ENTRY_MISMATCH"]);
+    // A sale after it lapsed is still refused.
+    expect(codes(await w.engine.submit(sale("sale-after", { taxDate: "2027-01-15" })))).toEqual(["TAX_ENTRY_MISMATCH"]);
+  });
+
+  it("checks again under the commit's locks that the certificate still stands (review of #127)", async () => {
+    const w = world();
+    await registered(w);
+    let cut = false;
+    const gated = new Proxy(w.store, { get: (t, p) => {
+      if (p !== "commit") { const v = Reflect.get(t, p); return typeof v === "function" ? v.bind(t) : v; }
+      return async (plan: never, work: never) => {
+        if (!cut) { cut = true; await w.must({ type: "taxExemption.update", exemptionId: "ex-acme-state", changes: { validTo: "2025-12-31" } }); }
+        return t.commit(plan, work);
+      };
+    } });
+    const raced = await new PostingEngine(gated).submit(sale("raced"));
+    expect(raced.status === "refused" && raced.errors.map((e) => [e.code, e.message])).toEqual([
+      ["SNAPSHOT_STALE", "Setup changed while posting (taxExemption ex-acme-state); validate again"],
+    ]);
+    expect(w.store.allTaxEntries()).toEqual([]);
   });
 });

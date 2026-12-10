@@ -39,6 +39,13 @@ export interface DocumentHeader {
   /** Prices exclude tax, include it, or carry none (LED-16). Tax itself is computed at approval. */
   taxMode: "exclusive" | "inclusive" | "none";
   reference?: string | undefined;
+  /**
+   * The sale or purchase a credit note credits: an approved invoice of the
+   * same entity, party and direction. The credit note then takes that
+   * invoice's tax treatment from the party's certificates, read on the
+   * invoice's date (DOC-22).
+   */
+  creditsDocumentId?: Id | undefined;
   memo?: string | undefined;
   /** Spend and receive money: the bank account the money moves through. A transfer: the account it leaves. */
   bankAccountId?: Id | undefined;
@@ -162,7 +169,8 @@ export type DocumentErrorCode =
   | "PARTY_REQUIRED" | "ACCOUNT_REQUIRED" | "ACCOUNT_NOT_ALLOWED" | "DOCUMENT_EMPTY" | "NOT_APPROVED" | "SETTLED" | "TAX_RATE_MISSING" | "TAX_CODE_INVALID"
   | "POSTING_REFUSED" | "TOTAL_CHANGES_SIDE" | "TOTAL_WRONG_SIGN" | "AMOUNT_TOO_LARGE"
   | "ADDRESS_INVALID" | "ADDRESS_UNKNOWN" | "ADDRESS_NOT_APPLICABLE" | "COUNTRY_UNKNOWN"
-  | "MILEAGE_INVALID" | "MILEAGE_RATE_MISSING" | "MILEAGE_RATE_CHANGED" | "MILEAGE_TRIP_AHEAD" | "RECEIPT_INVALID" | "CONTROL_ACCOUNT_INVALID";
+  | "MILEAGE_INVALID" | "MILEAGE_RATE_MISSING" | "MILEAGE_RATE_CHANGED" | "MILEAGE_TRIP_AHEAD" | "RECEIPT_INVALID" | "CONTROL_ACCOUNT_INVALID"
+  | "DOCUMENT_LINK_INVALID";
 
 export interface DocumentError {
   /** A document code, or the posting engine's own code where the engine refused. */
