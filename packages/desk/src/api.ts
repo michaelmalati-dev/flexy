@@ -20,6 +20,7 @@ import type { DeskBooks } from "./books";
 import type { DeskBills } from "./bills";
 import type { DeskExpenses } from "./expenses";
 import type { DeskCollections } from "./collections";
+import type { DeskStatements } from "./statements";
 import type { DeskWorkload } from "./workload";
 import type { DeskWork } from "./work";
 import { actionsOf, can, grantableRoles, roleMatrix, type DeskRole } from "./permissions";
@@ -77,10 +78,11 @@ export interface ApiServices {
   bills?: DeskBills;
   expenses?: DeskExpenses;
   collections?: DeskCollections;
+  statements?: DeskStatements;
 }
 
 export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServices = {}) {
-  const { customers, tickets, work, time, projects, schedule, workload, updates, ideas, roadmap, crm, books, bills, expenses, collections } = services;
+  const { customers, tickets, work, time, projects, schedule, workload, updates, ideas, roadmap, crm, books, bills, expenses, collections, statements } = services;
   const setCookie = (token: string, maxAgeSeconds: number) =>
     `${COOKIE}=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAgeSeconds}${options.secureCookies ? "; Secure" : ""}`;
 
@@ -323,6 +325,13 @@ export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServ
           if (em[2] === "receipt") return json(200, { expense: await expenses.setReceipt(user, id, { receipt: body.receipt }) });
           return json(200, { expense: await expenses.resubmit(user, id, v) });
         }
+      }
+      if (statements && method === "GET") {
+        const q = req.query ?? {};
+        if (req.path === "/api/books/overview") return json(200, await statements.overview(user));
+        if (req.path === "/api/statements") return json(200, await statements.get(user, { from: q.from, to: q.to }));
+        const al = /^\/api\/books\/accounts\/([0-9a-f-]{36})\/lines$/.exec(req.path);
+        if (al) return json(200, await statements.accountLines(user, al[1]!, { from: q.from, to: q.to }));
       }
       if (collections && req.path.startsWith("/api/collections")) {
         if (method === "GET" && req.path === "/api/collections") return json(200, await collections.get(user));
