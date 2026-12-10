@@ -101,6 +101,9 @@ importers:
       '@flexy/db':
         specifier: workspace:*
         version: link:../db
+      '@flexy/documents':
+        specifier: workspace:*
+        version: link:../documents
       '@flexy/ledger':
         specifier: workspace:*
         version: link:../ledger

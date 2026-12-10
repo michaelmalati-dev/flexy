@@ -3,14 +3,15 @@
 
 import { CommandEngine } from "@flexy/ledger";
 import { PgLedgerStore, type SqlPool } from "@flexy/db";
-import { DeskAuth, DeskCustomers, DeskProjects, DeskSchedule, DeskWorkload, DeskTickets, DeskIdeas, DeskRoadmap, DeskCrm, DeskUpdates, DeskTime, DeskWork, type ApiServices } from "@flexy/desk";
+import { DeskAuth, DeskCustomers, DeskProjects, DeskSchedule, DeskWorkload, DeskTickets, DeskIdeas, DeskRoadmap, DeskCrm, DeskBooks, DeskUpdates, DeskTime, DeskWork, type ApiServices } from "@flexy/desk";
 
 export function createServices(pool: SqlPool, orgId: string): { auth: DeskAuth; services: ApiServices } {
   const store = new PgLedgerStore(pool, orgId);
+  const link = { store, commands: new CommandEngine(store) };
   return {
     auth: new DeskAuth(pool, orgId),
     services: {
-      customers: new DeskCustomers(pool, orgId, { store, commands: new CommandEngine(store) }),
+      customers: new DeskCustomers(pool, orgId, link),
       tickets: new DeskTickets(pool, orgId),
       work: new DeskWork(pool, orgId),
       time: new DeskTime(pool, orgId),
@@ -18,9 +19,10 @@ export function createServices(pool: SqlPool, orgId: string): { auth: DeskAuth; 
       schedule: new DeskSchedule(pool, orgId),
       workload: new DeskWorkload(pool, orgId),
       updates: new DeskUpdates(pool, orgId),
-    ideas: new DeskIdeas(pool, orgId),
-    roadmap: new DeskRoadmap(pool, orgId),
-    crm: new DeskCrm(pool, orgId),
+      ideas: new DeskIdeas(pool, orgId),
+      roadmap: new DeskRoadmap(pool, orgId),
+      crm: new DeskCrm(pool, orgId),
+      books: new DeskBooks(pool, orgId, link),
     },
   };
 }

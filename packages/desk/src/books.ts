@@ -1,0 +1,626 @@
+// Taper's own books, as Desk keeps them. Desk holds no money of its own: an
+// invoice is a ledger sales invoice (packages/documents), creating it posts its
+// journal through the posting engine, and a payment is a ledger payment
+// applied to the invoice's open item. Desk adds the screens, who may do what,
+// and the Taper chart of accounts it points them at.
+//
+// Who may do what (decision 20 in the status doc):
+//   - every team login reads the books (`books:view`);
+//   - members and above draft invoices (`books:draft`);
+//   - partners and owners create (post) invoices, record payments and void
+//     invoices (`books:post`).
+// Every posting runs as the person who asked, so the ledger's audit trail and
+// its "never post on your own records" rule name them.
+//
+// Statuses are worked out on read from the document and its open item:
+// draft, owed, late (past due with something still open), part paid, paid,
+// voided. Nothing about being paid is typed in.
+
+import { randomUUID } from "node:crypto";
+import { appTransaction, PgDocumentStore, type SqlClient, type SqlPool } from "@flexy/db";
+import { PostingEngine, type Account, type Id, type SetupCommand } from "@flexy/ledger";
+import { DocumentService, PaymentService, type DocumentError, type DocumentResult, type MoneyResult } from "@flexy/documents";
+import { DeskAuthError, type AuthErrorCode, type DeskUser } from "./auth";
+import { ensurePerson, type LedgerLink } from "./ledger-link";
+import { can, type Action } from "./permissions";
+
+// ---------------------------------------------------------------------------
+// Setup: the Taper chart and the accounts Desk points its documents at
+// ---------------------------------------------------------------------------
+
+export interface BooksSettings {
+  entityId: Id;
+  bankAccountId: Id;
+  receivablesAccountId: Id;
+  payablesAccountId: Id;
+  cardAccountId: Id;
+  claimsAccountId: Id;
+}
+
+type ChartRole = "bank" | "receivables" | "payables" | "card" | "claims" | "rounding" | null;
+/** Taper's chart. An account already in the ledger with the same code is used as it is, if its type agrees. */
+export const TAPER_CHART: readonly { code: string; name: string; type: Account["type"]; control?: string; role: ChartRole }[] = [
+  { code: "1020", name: "Operating account", type: "asset", role: "bank" },
+  { code: "1100", name: "Accounts receivable", type: "asset", control: "receivables", role: "receivables" },
+  { code: "2000", name: "Accounts payable", type: "liability", control: "payables", role: "payables" },
+  { code: "2050", name: "Company card", type: "liability", role: "card" },
+  { code: "2150", name: "Owed to people", type: "liability", control: "employee_claims", role: "claims" },
+  { code: "3000", name: "Owner's equity", type: "equity", role: null },
+  { code: "4000", name: "Subscriptions", type: "revenue", role: null },
+  { code: "4100", name: "Setup fees", type: "revenue", role: null },
+  { code: "4200", name: "Support hours", type: "revenue", role: null },
+  { code: "6010", name: "Contract developers", type: "expense", role: null },
+  { code: "6020", name: "AI usage", type: "expense", role: null },
+  { code: "6030", name: "Hosting and database", type: "expense", role: null },
+  { code: "6040", name: "Software and other", type: "expense", role: null },
+  { code: "6050", name: "Travel and meals", type: "expense", role: null },
+  { code: "6060", name: "Mileage", type: "expense", role: null },
+  { code: "7990", name: "Rounding", type: "expense", role: "rounding" },
+];
+export const TAPER_ENTITY_CODE = "TAPER";
+
+async function readSettings(c: SqlClient): Promise<BooksSettings | null> {
+  const { rows } = await c.query(
+    `select entity_id, bank_account_id, receivables_account_id, payables_account_id, card_account_id, claims_account_id from desk_books`);
+  const r = rows[0];
+  if (!r) return null;
+  return {
+    entityId: String(r.entity_id), bankAccountId: String(r.bank_account_id), receivablesAccountId: String(r.receivables_account_id),
+    payablesAccountId: String(r.payables_account_id), cardAccountId: String(r.card_account_id), claimsAccountId: String(r.claims_account_id),
+  };
+}
+
+function staffTx<T>(pool: SqlPool, orgId: string, work: (c: SqlClient) => Promise<T>, readOnly = false): Promise<T> {
+  return appTransaction(pool, orgId, async (c) => {
+    await c.query("select set_config('app.desk_scope', 'staff', true)");
+    return work(c);
+  }, { readOnly });
+}
+
+/**
+ * Sets up Taper's books once per organization: the chart above, a TAPER
+ * entity in US dollars on a calendar year, this year's and next year's months
+ * open, and the settings row. Every ledger change is an audited command run by
+ * the organization's admin person. Safe to run again: it fills in only what is
+ * missing, and returns the settings once they exist.
+ */
+export async function ensureBooks(link: LedgerLink, pool: SqlPool, orgId: string, today = new Date().toISOString().slice(0, 10)): Promise<BooksSettings> {
+  const existing = await staffTx(pool, orgId, readSettings, true);
+  if (existing) return existing;
+  const admin = (await link.store.setup()).principals().find((p) => p.kind === "person" && p.roles.includes("admin"));
+  if (!admin) throw new Error("This organization has no admin person to set up the books.");
+  const run = async (command: SetupCommand) => {
+    const r = await link.commands.execute({ key: `desk-books-${randomUUID()}`, principalId: admin.id, command });
+    if (r.status !== "done") throw new Error(`Books setup (${command.type}) failed: ${JSON.stringify(r.status === "refused" ? r.errors : r)}`);
+  };
+
+  const ids = {} as Record<Exclude<ChartRole, null>, Id>;
+  for (const a of TAPER_CHART) {
+    const have = (await link.store.setup()).allAccounts().find((x) => x.code === a.code && x.activeTo === undefined);
+    let id: Id;
+    if (have) {
+      if (have.type !== a.type || (have.controlSubledger ?? undefined) !== a.control) {
+        throw new Error(`Account ${a.code} (${have.name}) already exists as a different kind of account; Taper's books need it as ${a.name}.`);
+      }
+      id = have.id;
+    } else {
+      id = randomUUID();
+      await run({ type: "account.create", account: {
+        id, code: a.code, name: a.name, type: a.type, statistical: false, activeFrom: "2020-01-01", dimensionRules: {},
+        ...(a.control ? { controlSubledger: a.control } : {}),
+      } });
+    }
+    if (a.role) ids[a.role] = id;
+  }
+
+  // Taper charges no sales tax yet: every line is out of scope, which the ledger needs as a code.
+  if (!(await link.store.setup()).taxCode("OUT_OF_SCOPE")) await run({ type: "taxCode.create", code: "OUT_OF_SCOPE", name: "Out of scope" });
+
+  const year = Number(today.slice(0, 4));
+  let entity = (await link.store.setup()).entities().find((e) => e.code === TAPER_ENTITY_CODE);
+  if (!entity) {
+    const calendarId = randomUUID();
+    await run({ type: "calendar.create", calendar: { id: calendarId, name: "Taper calendar year", kind: "monthly", startMonth: 1 }, fiscalYears: [year] });
+    const entityId = randomUUID();
+    await run({ type: "entity.create", entity: {
+      id: entityId, code: TAPER_ENTITY_CODE, name: "Taper", kind: "legal", functionalCurrency: "USD", calendarId, roundingAccountId: ids.rounding,
+    } });
+    entity = (await link.store.setup()).entity(entityId)!;
+  }
+  for (const y of [year, year + 1]) {
+    if (!(await link.store.setup()).periods(entity.calendarId).some((p) => p.fiscalYear === y)) {
+      await run({ type: "calendar.addYear", calendarId: entity.calendarId, fiscalYear: y });
+    }
+  }
+  const setup = await link.store.setup();
+  for (const p of setup.periods(entity.calendarId)) {
+    if (p.kind !== "normal" || (p.fiscalYear !== year && p.fiscalYear !== year + 1)) continue;
+    if (setup.periodStatus(entity.id, p.id, "gl", setup.baseLayerId()) === "not_yet_open") {
+      await run({ type: "period.setStatus", entityId: entity.id, periodId: p.id, module: "gl", status: "open" });
+    }
+  }
+
+  const settings: BooksSettings = {
+    entityId: entity.id, bankAccountId: ids.bank, receivablesAccountId: ids.receivables, payablesAccountId: ids.payables,
+    cardAccountId: ids.card, claimsAccountId: ids.claims,
+  };
+  await staffTx(pool, orgId, async (c) => {
+    await c.query(
+      `insert into desk_books (org_id, entity_id, bank_account_id, receivables_account_id, payables_account_id, card_account_id, claims_account_id)
+       values ($1, $2, $3, $4, $5, $6, $7) on conflict (org_id) do nothing`,
+      [orgId, settings.entityId, settings.bankAccountId, settings.receivablesAccountId, settings.payablesAccountId, settings.cardAccountId, settings.claimsAccountId]);
+  });
+  return (await staffTx(pool, orgId, readSettings, true))!;
+}
+
+// ---------------------------------------------------------------------------
+// Invoices
+// ---------------------------------------------------------------------------
+
+export type InvoiceStatus = "draft" | "owed" | "late" | "part_paid" | "paid" | "voided";
+
+export interface InvoiceRow {
+  id: string;
+  number: string | null;
+  customerId: string | null;
+  customerName: string | null;
+  issuedOn: string;
+  dueOn: string | null;
+  totalCents: number;
+  openCents: number;
+  status: InvoiceStatus;
+  /** Days past due while something is open; null otherwise. */
+  daysLate: number | null;
+  /** The day the last of it was paid, when it is paid. */
+  paidOn: string | null;
+  version: number;
+  createdBy: string;
+  createdByName: string | null;
+}
+
+export interface InvoiceLine { accountId: string | null; accountName: string | null; description: string; quantity: string; unitPrice: string; amountCents: number }
+export interface PostingLine { accountId: string; accountCode: string; accountName: string; debitCents: number; creditCents: number }
+export interface InvoicePayment { date: string; amountCents: number }
+
+export interface InvoiceDetail extends InvoiceRow {
+  reference: string | null;
+  memo: string | null;
+  lines: InvoiceLine[];
+  /** What the invoice posted: its current journal, line by line. Empty for a draft. */
+  posting: PostingLine[];
+  payments: InvoicePayment[];
+}
+
+export interface InvoiceList {
+  today: string;
+  invoices: InvoiceRow[];
+  /** Still owed on created invoices, and the late part of it. */
+  owedCents: number;
+  lateCents: number;
+  /** Average days from issue to paid, over invoices paid in full; null with none. */
+  avgDaysToPay: number | null;
+}
+
+export interface BookAccount { id: string; code: string; name: string; type: Account["type"] }
+
+type Row = Record<string, unknown>;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const DAY = /^\d{4}-\d{2}-\d{2}$/;
+const DECIMAL = /^\d{1,12}(\.\d{1,6})?$/;
+const MAX_CENTS = 100_000_000_00; // $100 million: far above any Taper invoice, well inside a safe number.
+
+const fail = (code: AuthErrorCode, message: string): never => { throw new DeskAuthError(code, message); };
+const daysBetween = (a: string, b: string) => Math.round((Date.parse(`${b}T00:00:00Z`) - Date.parse(`${a}T00:00:00Z`)) / 86_400_000);
+const num = (v: bigint | string | number | null | undefined): number => Number(v ?? 0);
+
+function uuidOf(v: unknown, what: string): string {
+  if (typeof v !== "string" || !UUID.test(v)) fail("BAD_INPUT", `That ${what} id isn't valid.`);
+  return v as string;
+}
+function dayOf(v: unknown, what: string): string {
+  if (typeof v !== "string" || !DAY.test(v) || Number.isNaN(Date.parse(`${v}T00:00:00Z`))) fail("BAD_INPUT", `The ${what} must be a date.`);
+  return v as string;
+}
+function textOf(v: unknown, what: string, max: number): string | undefined {
+  if (v === undefined || v === null) return undefined;
+  if (typeof v !== "string") return fail("BAD_INPUT", `The ${what} must be text.`);
+  const t = v.trim();
+  if (t.length > max) fail("BAD_INPUT", `The ${what} can be at most ${max} characters.`);
+  return t === "" ? undefined : t;
+}
+function versionOf(v: unknown): number {
+  if (typeof v !== "number" || !Number.isInteger(v) || v < 1) fail("BAD_INPUT", "Say which version you started from.");
+  return v as number;
+}
+function centsOf(v: unknown, what: string): number {
+  if (typeof v !== "number" || !Number.isInteger(v) || v < 1 || v > MAX_CENTS) fail("BAD_INPUT", `The ${what} must be a whole number of cents above zero.`);
+  return v as number;
+}
+/** Integer cents as the exact decimal the ledger takes ("1500.00"). */
+export function centsToDecimal(cents: number): string {
+  return `${Math.floor(cents / 100)}.${String(cents % 100).padStart(2, "0")}`;
+}
+
+/** A ledger refusal as a Desk error, keeping the ledger's own words. */
+function refusal(errors: readonly DocumentError[]): never {
+  const first = errors[0];
+  const codes = errors.map((e) => e.code);
+  if (codes.includes("VERSION_STALE")) fail("VERSION_STALE", "Someone changed this since you opened it. Reopen it to see their changes.");
+  if (codes.some((c) => c === "NOT_A_DRAFT" || c === "NOT_APPROVED" || c === "SETTLED")) fail("DOCUMENT_STATE", first?.message ?? "This can't be done in its current state.");
+  if (codes.includes("DOCUMENT_UNKNOWN")) fail("NOT_FOUND", "No such invoice.");
+  return fail("BAD_INPUT", errors.map((e) => (e.line !== undefined ? `Line ${e.line}: ${e.message}` : e.message)).join(" ") || "The ledger refused this.");
+}
+function saved(r: DocumentResult): Extract<DocumentResult, { status: "saved" }> {
+  if (r.status === "refused") refusal(r.errors);
+  if (r.status !== "saved") fail("BAD_INPUT", "The ledger held this for approval instead of posting it.");
+  return r as Extract<DocumentResult, { status: "saved" }>;
+}
+function posted(r: MoneyResult): Extract<MoneyResult, { status: "posted" }> {
+  if (r.status === "refused") refusal(r.errors);
+  if (r.status !== "posted") fail("BAD_INPUT", "The ledger held this for approval instead of posting it.");
+  return r as Extract<MoneyResult, { status: "posted" }>;
+}
+
+interface LineInput { accountId?: unknown; description?: unknown; quantity?: unknown; unitPrice?: unknown }
+export interface InvoiceInput {
+  customerId?: unknown; issuedOn?: unknown; dueOn?: unknown; reference?: unknown; memo?: unknown; lines?: unknown;
+}
+
+/** Item balances (what is open on each open item), the same sum the document store uses. */
+async function itemBalances(c: SqlClient, orgId: string, ids: readonly string[]): Promise<Map<string, bigint>> {
+  const out = new Map<string, bigint>();
+  if (!ids.length) return out;
+  const { rows } = await c.query(
+    `with moves as (
+       select subledger_record_id as item_id, tx_amount as tx from journal_line where org_id = $1 and subledger_record_id = any($2::uuid[])
+       union all select debit_item_id, -amount from settlement where org_id = $1 and debit_item_id = any($2::uuid[])
+       union all select credit_item_id, amount from settlement where org_id = $1 and credit_item_id = any($2::uuid[]))
+     select item_id, sum(tx)::text as tx from moves group by item_id`, [orgId, [...ids]]);
+  for (const r of rows) out.set(String(r.item_id), BigInt(String(r.tx)));
+  return out;
+}
+
+export class DeskBooks {
+  private readonly docs: PgDocumentStore;
+  private readonly documents: DocumentService;
+  private readonly payments: PaymentService;
+
+  constructor(
+    private readonly pool: SqlPool, private readonly orgId: string, private readonly link: LedgerLink,
+    private readonly now: () => Date = () => new Date(),
+  ) {
+    this.docs = new PgDocumentStore(pool, orgId);
+    const engine = new PostingEngine(link.store);
+    this.documents = new DocumentService(this.docs, engine, { now: () => this.now().toISOString() });
+    this.payments = new PaymentService(this.docs, engine);
+  }
+
+  private today(): string { return this.now().toISOString().slice(0, 10); }
+  private tx<T>(work: (c: SqlClient) => Promise<T>, readOnly = false): Promise<T> { return staffTx(this.pool, this.orgId, work, readOnly); }
+  private need(by: DeskUser, action: Action, what: string): void {
+    if (by.kind !== "staff" || !can(by, action)) fail("ROLE_NOT_ALLOWED", `You can't ${what}.`);
+  }
+  private async settings(c?: SqlClient): Promise<BooksSettings> {
+    const s = c ? await readSettings(c) : await this.tx(readSettings, true);
+    return s ?? fail("NOT_CONFIGURED", "The books aren't set up yet. Run server/link-ledger.ts once for this organization.");
+  }
+
+  /** The accounts a line may name: revenue for invoices, expense for bills and expenses. */
+  async accounts(by: DeskUser): Promise<{ revenue: BookAccount[]; expense: BookAccount[] }> {
+    this.need(by, "books:view", "see the books");
+    await this.settings();
+    const all = (await this.link.store.setup()).allAccounts()
+      .filter((a) => !a.statistical && !a.controlSubledger && a.activeTo === undefined)
+      .sort((a, b) => a.code.localeCompare(b.code))
+      .map((a) => ({ id: a.id, code: a.code, name: a.name, type: a.type }));
+    return { revenue: all.filter((a) => a.type === "revenue"), expense: all.filter((a) => a.type === "expense" && a.code !== "7990") };
+  }
+
+  // -- reading ---------------------------------------------------------------
+
+  private async invoiceRows(c: SqlClient, s: BooksSettings, onlyId?: string): Promise<(InvoiceRow & { itemIds: string[]; header: Row })[]> {
+    const { rows } = await c.query(
+      `select d.id, d.status, d.number, d.current_version, d.created_by, v.header::text as header, v.subtotal::text as subtotal,
+              p.name as party_name, u.name as created_by_name,
+              coalesce((select array_agg(distinct l.subledger_record_id::text) from journal_line l
+                         where l.org_id = d.org_id and l.journal_id = any(d.journal_ids) and l.subledger_record_id is not null
+                           and l.account_id = $3), '{}') as item_ids
+         from document d
+         join document_version v on v.org_id = d.org_id and v.document_id = d.id and v.version = d.current_version
+         left join party p on p.org_id = d.org_id and p.id = (v.header->>'partyId')::uuid
+         left join desk_user u on u.org_id = d.org_id and u.id = d.created_by
+        where d.org_id = $1 and d.entity_id = $2 and d.kind = 'invoice' and d.direction = 'sales' and d.status <> 'deleted'
+          and ($4::uuid is null or d.id = $4)
+        order by (v.header->>'documentDate') desc, d.number desc nulls first, d.created_at desc`,
+      [this.orgId, s.entityId, s.receivablesAccountId, onlyId ?? null]);
+    const itemIds = rows.flatMap((r) => r.item_ids as string[]);
+    const open = await itemBalances(c, this.orgId, itemIds);
+    const paidOn = new Map<string, string>();
+    if (itemIds.length) {
+      const { rows: last } = await c.query(
+        `select item_id, max(settlement_date)::text as date from (
+           select debit_item_id as item_id, settlement_date from settlement where org_id = $1 and debit_item_id = any($2::uuid[])
+           union all select credit_item_id, settlement_date from settlement where org_id = $1 and credit_item_id = any($2::uuid[])) s
+          group by item_id`, [this.orgId, itemIds]);
+      for (const r of last) paidOn.set(String(r.item_id), String(r.date));
+    }
+    const today = this.today();
+    return rows.map((r) => {
+      const header = JSON.parse(String(r.header)) as Row;
+      const ids = r.item_ids as string[];
+      const total = num(String(r.subtotal));
+      const openCents = ids.reduce((t, id) => t + num(open.get(id)), 0);
+      const due = (header.dueDate as string | undefined) ?? null;
+      let status: InvoiceStatus;
+      if (r.status === "voided") status = "voided";
+      else if (r.status !== "approved") status = "draft";
+      else if (openCents <= 0) status = "paid";
+      else if (due && due < today) status = "late";
+      else if (openCents < total) status = "part_paid";
+      else status = "owed";
+      const lastPaid = ids.map((id) => paidOn.get(id)).filter((d): d is string => !!d).sort().at(-1) ?? null;
+      return {
+        id: String(r.id), number: (r.number as string | null) ?? null,
+        customerId: (header.partyId as string | undefined) ?? null, customerName: (r.party_name as string | null) ?? null,
+        issuedOn: String(header.documentDate), dueOn: due, totalCents: total, openCents: status === "voided" ? 0 : Math.max(openCents, 0), status,
+        daysLate: (status === "late") ? daysBetween(due!, today) : null,
+        paidOn: status === "paid" ? lastPaid : null,
+        version: Number(r.current_version), createdBy: String(r.created_by), createdByName: (r.created_by_name as string | null) ?? null,
+        itemIds: ids, header,
+      };
+    });
+  }
+
+  async listInvoices(by: DeskUser, filter: { status?: unknown } = {}): Promise<InvoiceList> {
+    this.need(by, "books:view", "see the books");
+    return this.tx(async (c) => {
+      const s = await this.settings(c);
+      const all = (await this.invoiceRows(c, s)).map(({ itemIds: _i, header: _h, ...row }) => row);
+      const created = all.filter((i) => i.status !== "draft" && i.status !== "voided");
+      const paid = all.filter((i) => i.status === "paid" && i.paidOn);
+      const want = filter.status;
+      const shown = want === "draft" ? all.filter((i) => i.status === "draft")
+        : want === "owed" ? all.filter((i) => i.status === "owed" || i.status === "late" || i.status === "part_paid")
+        : want === "paid" ? all.filter((i) => i.status === "paid")
+        : all;
+      return {
+        today: this.today(), invoices: shown,
+        owedCents: created.reduce((t, i) => t + i.openCents, 0),
+        lateCents: created.filter((i) => i.status === "late").reduce((t, i) => t + i.openCents, 0),
+        avgDaysToPay: paid.length ? Math.round(paid.reduce((t, i) => t + daysBetween(i.issuedOn, i.paidOn!), 0) / paid.length) : null,
+      };
+    }, true);
+  }
+
+  async getInvoice(by: DeskUser, invoiceId: string): Promise<InvoiceDetail> {
+    this.need(by, "books:view", "see the books");
+    const id = uuidOf(invoiceId, "invoice");
+    const setup = await this.link.store.setup();
+    return this.tx(async (c) => {
+      const s = await this.settings(c);
+      const row = (await this.invoiceRows(c, s, id))[0] ?? fail("NOT_FOUND", "No such invoice.");
+      const { rows: v } = await c.query(
+        `select v.lines::text as lines, to_json(d.journal_ids)::text as journals from document d
+           join document_version v on v.org_id = d.org_id and v.document_id = d.id and v.version = d.current_version
+          where d.org_id = $1 and d.id = $2`, [this.orgId, id]);
+      const lines = (JSON.parse(String(v[0]!.lines)) as Row[]).map((l) => {
+        const accountId = (l.accountId as string | undefined) ?? null;
+        const amount = l.amount as { $bigint?: string } | number;
+        return {
+          accountId, accountName: accountId ? setup.account(accountId)?.name ?? null : null, description: String(l.description ?? ""),
+          quantity: String(l.quantity), unitPrice: String(l.unitPrice), amountCents: num(typeof amount === "object" ? amount.$bigint : amount),
+        };
+      });
+      const journalIds = JSON.parse(String(v[0]!.journals)) as string[];
+      const posting: PostingLine[] = [];
+      if (journalIds.length && row.status !== "draft") {
+        const { rows: jl } = await c.query(
+          `select l.account_id, l.functional_amount::text as amount from journal_line l join journal j on j.id = l.journal_id
+            where l.org_id = $1 and l.journal_id = any($2::uuid[]) order by j.sequence_no, l.line_no`, [this.orgId, journalIds]);
+        for (const l of jl) {
+          const a = setup.account(String(l.account_id));
+          const amt = BigInt(String(l.amount));
+          posting.push({ accountId: String(l.account_id), accountCode: a?.code ?? "", accountName: a?.name ?? "", debitCents: amt > 0n ? num(amt) : 0, creditCents: amt < 0n ? num(-amt) : 0 });
+        }
+      }
+      const payments: InvoicePayment[] = [];
+      if (row.itemIds.length) {
+        const { rows: st } = await c.query(
+          `select settlement_date::text as date, amount::text as amount from settlement
+            where org_id = $1 and (debit_item_id = any($2::uuid[]) or credit_item_id = any($2::uuid[])) order by settlement_date, recorded_at`,
+          [this.orgId, row.itemIds]);
+        for (const p of st) payments.push({ date: String(p.date), amountCents: num(String(p.amount)) });
+      }
+      const { itemIds: _i, header, ...rest } = row;
+      return {
+        ...rest, reference: (header.reference as string | undefined) ?? null, memo: (header.memo as string | undefined) ?? null,
+        lines, posting, payments,
+      };
+    }, true);
+  }
+
+  // -- writing ---------------------------------------------------------------
+
+  private async person(by: DeskUser): Promise<string> {
+    await ensurePerson(this.link, by);
+    return by.id;
+  }
+
+  private invoiceRequest(s: BooksSettings, input: InvoiceInput) {
+    const customerId = uuidOf(input.customerId, "customer");
+    const issuedOn = dayOf(input.issuedOn, "invoice date");
+    const dueOn = input.dueOn === undefined || input.dueOn === null || input.dueOn === "" ? undefined : dayOf(input.dueOn, "due date");
+    if (dueOn && dueOn < issuedOn) fail("BAD_INPUT", "The due date can't be before the invoice date.");
+    if (!Array.isArray(input.lines) || input.lines.length === 0) fail("BAD_INPUT", "Add at least one line.");
+    if ((input.lines as unknown[]).length > 100) fail("BAD_INPUT", "An invoice has at most 100 lines.");
+    const lines = (input.lines as LineInput[]).map((l, i) => {
+      const accountId = uuidOf(l?.accountId, `line ${i + 1} account`);
+      const description = textOf(l.description, `line ${i + 1} description`, 500) ?? fail("BAD_INPUT", `Line ${i + 1} needs a description.`);
+      const quantity = typeof l.quantity === "string" ? l.quantity.trim() : typeof l.quantity === "number" ? String(l.quantity) : "";
+      const unitPrice = typeof l.unitPrice === "string" ? l.unitPrice.trim() : typeof l.unitPrice === "number" ? String(l.unitPrice) : "";
+      if (!DECIMAL.test(quantity) || Number(quantity) <= 0) fail("BAD_INPUT", `Line ${i + 1}: the quantity must be a number above zero.`);
+      if (!DECIMAL.test(unitPrice) || Number(unitPrice) <= 0) fail("BAD_INPUT", `Line ${i + 1}: the price must be a number above zero.`);
+      return { accountId, description, quantity, unitPrice };
+    });
+    return {
+      header: {
+        entityId: s.entityId, partyId: customerId, documentDate: issuedOn, ...(dueOn ? { dueDate: dueOn } : {}),
+        currency: "USD", taxMode: "none" as const,
+        reference: textOf(input.reference, "reference", 100), memo: textOf(input.memo, "note", 1000),
+      },
+      lines,
+    };
+  }
+
+  private async checkRevenue(lines: { accountId: string }[]): Promise<void> {
+    const setup = await this.link.store.setup();
+    for (const [i, l] of lines.entries()) {
+      const a = setup.account(l.accountId);
+      if (!a || a.type !== "revenue" || a.controlSubledger) fail("BAD_INPUT", `Line ${i + 1}: pick a revenue account.`);
+    }
+  }
+
+  /**
+   * Saves a new draft invoice. The caller's request ID makes a retry find the
+   * draft its first try saved, instead of saving a second one.
+   */
+  async createDraft(by: DeskUser, input: InvoiceInput & { id?: unknown }): Promise<InvoiceDetail> {
+    this.need(by, "books:draft", "draft invoices");
+    const requestId = uuidOf(input.id, "request");
+    const s = await this.settings();
+    const req = this.invoiceRequest(s, input);
+    await this.checkRevenue(req.lines);
+    const principalId = await this.person(by);
+
+    // Claim the request ID, or find the draft it already made.
+    const claim = await this.tx(async (c) => {
+      const ins = await c.query(
+        `insert into desk_books_draft (org_id, request_id, created_by) values ($1, $2, $3) on conflict do nothing returning request_id`,
+        [this.orgId, requestId, by.id]);
+      if (ins.rows.length) return { mine: true as const };
+      const { rows } = await c.query(
+        `select document_id, created_by, claimed_at < now() - interval '2 minutes' as stale from desk_books_draft where org_id = $1 and request_id = $2 for update`,
+        [this.orgId, requestId]);
+      const r = rows[0]!;
+      if (String(r.created_by) !== by.id) fail("ID_TAKEN", "That request id is already used.");
+      if (r.document_id) return { documentId: String(r.document_id) };
+      // A first try that never finished: take the claim over after two minutes.
+      if (!r.stale) fail("ID_TAKEN", "This draft is still being saved. Try again in a moment.");
+      await c.query("update desk_books_draft set claimed_at = now() where org_id = $1 and request_id = $2", [this.orgId, requestId]);
+      return { mine: true as const };
+    });
+    if ("documentId" in claim) return this.getInvoice(by, claim.documentId);
+
+    let result: DocumentResult;
+    try {
+      result = await this.documents.saveDraft({ kind: "invoice", direction: "sales", principalId, header: req.header, lines: req.lines });
+    } catch (e) {
+      await this.tx((c) => c.query("delete from desk_books_draft where org_id = $1 and request_id = $2 and document_id is null", [this.orgId, requestId]));
+      throw e;
+    }
+    if (result.status !== "saved") {
+      await this.tx((c) => c.query("delete from desk_books_draft where org_id = $1 and request_id = $2 and document_id is null", [this.orgId, requestId]));
+      saved(result);
+    }
+    const documentId = saved(result).documentId;
+    await this.tx((c) => c.query("update desk_books_draft set document_id = $3 where org_id = $1 and request_id = $2", [this.orgId, requestId, documentId]));
+    return this.getInvoice(by, documentId);
+  }
+
+  private async loadInvoice(id: string, s: BooksSettings) {
+    const r = await this.docs.loadDocument(id);
+    if (!r || r.kind !== "invoice" || r.direction !== "sales" || r.entityId !== s.entityId || r.status === "deleted") fail("NOT_FOUND", "No such invoice.");
+    return r!;
+  }
+
+  /** Saves a changed draft. The version says which one the editor started from. */
+  async updateDraft(by: DeskUser, invoiceId: string, input: InvoiceInput & { expectedVersion?: unknown }): Promise<InvoiceDetail> {
+    this.need(by, "books:draft", "edit invoices");
+    const id = uuidOf(invoiceId, "invoice");
+    const expectedVersion = versionOf(input.expectedVersion);
+    const s = await this.settings();
+    await this.loadInvoice(id, s);
+    const req = this.invoiceRequest(s, input);
+    await this.checkRevenue(req.lines);
+    saved(await this.documents.saveDraft({
+      documentId: id, expectedVersion, kind: "invoice", direction: "sales", principalId: await this.person(by), header: req.header, lines: req.lines,
+    }));
+    return this.getInvoice(by, id);
+  }
+
+  /** Deletes a draft. Nothing that posted is ever removed. */
+  async deleteDraft(by: DeskUser, invoiceId: string, input: { expectedVersion?: unknown }): Promise<void> {
+    this.need(by, "books:draft", "delete draft invoices");
+    const id = uuidOf(invoiceId, "invoice");
+    const version = versionOf(input.expectedVersion);
+    await this.loadInvoice(id, await this.settings());
+    saved(await this.documents.deleteDraft(id, version));
+  }
+
+  /**
+   * Creates the invoice: one commit posts its journal (accounts receivable
+   * debit, revenue credit), issues its number and opens what the customer
+   * owes. A retry after it landed gets the same invoice back.
+   */
+  async create(by: DeskUser, invoiceId: string, input: { expectedVersion?: unknown }): Promise<InvoiceDetail> {
+    this.need(by, "books:post", "create invoices");
+    const id = uuidOf(invoiceId, "invoice");
+    const version = versionOf(input.expectedVersion);
+    await this.loadInvoice(id, await this.settings());
+    saved(await this.documents.approve(id, version, await this.person(by)));
+    return this.getInvoice(by, id);
+  }
+
+  /**
+   * Records money the customer paid against the invoice, into the operating
+   * account. The request ID is the posting's idempotency key: a retry posts
+   * nothing more. Refused above what is still owed, before the invoice date,
+   * or in the future.
+   */
+  async receivePayment(by: DeskUser, invoiceId: string, input: { id?: unknown; date?: unknown; amountCents?: unknown; reference?: unknown }): Promise<InvoiceDetail> {
+    this.need(by, "books:post", "record payments");
+    const id = uuidOf(invoiceId, "invoice");
+    const requestId = uuidOf(input.id, "request");
+    const date = dayOf(input.date, "payment date");
+    const cents = centsOf(input.amountCents, "amount");
+    const reference = textOf(input.reference, "reference", 100);
+    const s = await this.settings();
+    const record = await this.loadInvoice(id, s);
+    const principalId = await this.person(by);
+    const key = `desk:invoice-payment:${requestId}`;
+    const { row, landed } = await this.tx(async (c) => ({
+      row: (await this.invoiceRows(c, s, id))[0]!,
+      // Money requests are keyed in the person's own scope.
+      landed: (await c.query("select 1 from posting where org_id = $1 and key_scope = $2 and request_key = $3", [this.orgId, principalId, key])).rows.length > 0,
+    }), true);
+    if (record.status !== "approved" || row.itemIds.length !== 1 || !row.customerId) fail("DOCUMENT_STATE", "Only a created invoice takes a payment.");
+    // A retry of a payment that already landed skips the checks below (it would now look like too much):
+    // the ledger answers it with the first result, or refuses it if the request differs.
+    if (!landed) {
+      if (date > this.today()) fail("BAD_INPUT", "The payment date can't be in the future.");
+      if (date < row.issuedOn) fail("BAD_INPUT", "The payment date can't be before the invoice date.");
+      if (cents > row.openCents) fail("BAD_INPUT", `That's more than the $${centsToDecimal(row.openCents)} still owed.`);
+    }
+    posted(await this.payments.record({
+      key, principalId, entityId: s.entityId, partyId: row.customerId!, role: "customer", direction: "in", date, currency: "USD",
+      amount: centsToDecimal(cents), via: { accountId: s.bankAccountId }, applications: [{ itemId: row.itemIds[0]!, amount: centsToDecimal(cents) }],
+      ...(reference ? { reference } : {}),
+    }));
+    return this.getInvoice(by, id);
+  }
+
+  /** Voids a created invoice for good: reverses its journal and keeps its number. Refused once it has a payment. */
+  async void(by: DeskUser, invoiceId: string, input: { expectedVersion?: unknown }): Promise<InvoiceDetail> {
+    this.need(by, "books:post", "void invoices");
+    const id = uuidOf(invoiceId, "invoice");
+    const version = versionOf(input.expectedVersion);
+    const s = await this.settings();
+    const record = await this.loadInvoice(id, s);
+    if (record.status === "approved") {
+      const row = (await this.tx(async (c) => this.invoiceRows(c, s, id), true))[0]!;
+      if (row.openCents < row.totalCents) fail("DOCUMENT_STATE", "This invoice has a payment against it, so it can't be voided.");
+    }
+    saved(await this.documents.void(id, version, await this.person(by)));
+    return this.getInvoice(by, id);
+  }
+}

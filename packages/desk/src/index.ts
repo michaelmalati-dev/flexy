@@ -29,3 +29,5 @@ export { DeskRoadmap } from "./roadmap";
 export type { Roadmap, RoadmapProject } from "./roadmap";
 export { DeskCrm, DEAL_STAGES, OPEN_STAGES, STAGE_ODDS } from "./crm";
 export type { Deal, DealEvent, DealInput, DealStage, Pipeline, PipelineForecast } from "./crm";
+export { DeskBooks, TAPER_CHART, TAPER_ENTITY_CODE, centsToDecimal, ensureBooks } from "./books";
+export type { BookAccount, BooksSettings, InvoiceDetail, InvoiceInput, InvoiceLine, InvoiceList, InvoicePayment, InvoiceRow, InvoiceStatus, PostingLine } from "./books";
