@@ -6,7 +6,7 @@
 // sprint's items by status. Ids come from the caller, so a retried request adds
 // nothing. Viewers read; members and above change things (`work:edit`).
 
-import { deskTimeZone } from "./clock";
+import { deskTimeZone, realDay } from "./clock";
 import { appTransaction, type SqlClient, type SqlPool } from "@flexy/db";
 import { DeskAuthError, type DeskUser } from "./auth";
 import { can } from "./permissions";
@@ -131,7 +131,7 @@ function points(v: unknown): number | null {
   return v as number;
 }
 function day(v: unknown, field: string): string {
-  if (typeof v !== "string" || !DAY.test(v) || Number.isNaN(Date.parse(v))) fail("BAD_INPUT", `The ${field} must be a date.`);
+  if (typeof v !== "string" || !DAY.test(v) || !realDay(v)) fail("BAD_INPUT", `The ${field} must be a date.`);
   return v as string;
 }
 

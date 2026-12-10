@@ -22,6 +22,9 @@ import { activeTeam, mailText, queueMail, ticketTeam } from "./mail";
 
 /** Tickets a client company's logins may open in an hour. */
 export const CLIENT_TICKETS_PER_HOUR = 10;
+/** Messages one client login may write in any CLIENT_WINDOW_MS (QA round 1, M1). */
+export const CLIENT_WINDOW_MS = 10 * 60_000;
+export const CLIENT_MESSAGES_PER_WINDOW = 30;
 export const PRIORITIES = ["highest", "high", "medium", "low"] as const;
 export type Priority = (typeof PRIORITIES)[number];
 export const STATUSES = ["new", "open", "waiting_on_client", "resolved", "closed"] as const;
@@ -446,6 +449,18 @@ export class DeskTickets {
         fail("TICKET_CLOSED", staff ? "This ticket is closed. Reopen it to write to the client." : "This ticket is closed. Open a new ticket.");
       }
       const now = this.now();
+      if (!staff) {
+        // A client login writes at most CLIENT_MESSAGES_PER_WINDOW messages in any ten minutes, so a stuck
+        // script can't flood the team's inboxes. Serialized per login, so parallel requests can't slip past.
+        await c.query("select pg_advisory_xact_lock(hashtext($1))", [`desk-client-messages:${by.id}`]);
+        const { rows: recent } = await c.query(
+          "select count(*)::int as n, min(created_at) as oldest from desk_ticket_message where author_id = $1 and created_at > $2",
+          [by.id, new Date(now.getTime() - CLIENT_WINDOW_MS)]);
+        if (Number(recent[0]!.n) >= CLIENT_MESSAGES_PER_WINDOW) {
+          const wait = Math.max(1, Math.ceil((new Date(recent[0]!.oldest as string).getTime() + CLIENT_WINDOW_MS - now.getTime()) / 1000));
+          throw new DeskAuthError("TOO_MANY", "That's a lot of messages at once. Wait a few minutes before writing again.", wait);
+        }
+      }
       const inserted = await c.query(
         `insert into desk_ticket_message (id, org_id, ticket_id, party_id, author_id, visibility, body, created_at)
          values ($1, $2, $3, $4, $5, $6, $7, $8) on conflict (id) do nothing returning id`,

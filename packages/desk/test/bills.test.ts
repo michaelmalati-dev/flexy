@@ -155,6 +155,21 @@ describe.skipIf(!DATABASE_URL)("Taper Desk books: bills", () => {
     expect((await bills.resubmit(sam, b.id, { expectedVersion: back2.version })).status).toBe("needs_approval");
   });
 
+  it("refuses a bill dated after today (QA M4)", async () => {
+    expect(await code(bills.enter(sam, small({ billDate: "2026-12-10", dueOn: "2026-12-30" })))).toBe("BAD_INPUT");
+  });
+
+  it("never lets whoever changed a sent-back bill approve it (QA H1)", async () => {
+    const b = await bills.enter(sam, small());
+    const back = await bills.sendBack(priya, b.id, { expectedVersion: b.version, note: "Wrong amount" });
+    const changed = await bills.update(ann, b.id, { ...small({ lines: [{ accountId: expense["AI usage"], description: "AI usage", quantity: "1", unitPrice: "450.00" }] }), expectedVersion: back.version });
+    expect(changed).toMatchObject({ status: "needs_approval", totalCents: 45000 });
+    expect((await bills.get(ann, b.id)).cannotApprove).toMatch(/changed this bill/);
+    expect(await code(bills.approve(ann, b.id, { expectedVersion: changed.version }))).toBe("ROLE_NOT_ALLOWED");
+    expect(await code(bills.approve(sam, b.id, { expectedVersion: changed.version }))).toBe("ROLE_NOT_ALLOWED");
+    expect((await bills.approve(priya, b.id, { expectedVersion: changed.version, approveDuplicate: true })).status).toBe("to_pay");
+  });
+
   it("undoes an approval with a reversal before payment, never after", async () => {
     const b = await bills.enter(sam, small());
     const a = await bills.approve(priya, b.id, { expectedVersion: b.version });

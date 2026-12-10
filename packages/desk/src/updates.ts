@@ -8,7 +8,7 @@
 // and the week's numbers. The person edits it before saving.
 
 import { mailText, queueMail } from "./mail";
-import { deskTimeZone, localDay } from "./clock";
+import { deskTimeZone, localDay, realDay } from "./clock";
 import { appTransaction, type SqlClient, type SqlPool } from "@flexy/db";
 import { DeskAuthError, type DeskUser } from "./auth";
 import { can } from "./permissions";
@@ -119,7 +119,7 @@ export class DeskUpdates {
   async draft(by: DeskUser, opts: { weekStart?: unknown } = {}): Promise<UpdateDraft> {
     this.edit(by);
     const today = localDay(this.now());
-    if (opts.weekStart !== undefined && (typeof opts.weekStart !== "string" || !DAY.test(opts.weekStart) || Number.isNaN(Date.parse(opts.weekStart)))) fail("BAD_INPUT", "The week must be a date.");
+    if (opts.weekStart !== undefined && (typeof opts.weekStart !== "string" || !DAY.test(opts.weekStart) || !realDay(opts.weekStart))) fail("BAD_INPUT", "The week must be a date.");
     const weekStart = mondayOf((opts.weekStart as string | undefined) ?? today), weekEnd = plusDays(weekStart, 7);
     const active = await this.projects.list(by, { status: "active" });
     const count = (h: string) => active.filter((p) => p.health === h).length;

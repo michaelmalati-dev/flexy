@@ -33,3 +33,15 @@ export function localDay(t: Date | number | string, tz: string = deskTimeZone())
   if (!f) { f = new Intl.DateTimeFormat("en-CA", { timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit" }); formats.set(tz, f); }
   return f.format(t instanceof Date ? t : new Date(t));
 }
+
+/**
+ * A real calendar day written YYYY-MM-DD, from 1900 to 2999: "2026-02-30" and
+ * "0000-01-01" are not. Checked here so the database never sees a day it refuses (QA M12).
+ */
+export function realDay(v: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(v)) return false;
+  const y = Number(v.slice(0, 4));
+  if (y < 1900 || y > 2999) return false;
+  const t = Date.parse(`${v}T00:00:00Z`);
+  return !Number.isNaN(t) && new Date(t).toISOString().slice(0, 10) === v;
+}

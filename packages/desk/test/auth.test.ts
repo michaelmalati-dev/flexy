@@ -79,6 +79,28 @@ describe.skipIf(!DATABASE_URL)("Taper Desk sign-in", () => {
     expect((await auth.signIn("lock@taper.example", PW)).user.email).toBe("lock@taper.example");
   });
 
+  it("answers an unknown email, a real login and a disabled login identically through a lockout, Retry-After included (QA M8)", async () => {
+    await auth.createUser({ email: "same@taper.example", name: "Same", role: "member", password: PW }, null);
+    const off = await auth.createUser({ email: "off@taper.example", name: "Off", role: "member", password: PW }, null);
+    await db.owner.query("update desk_user set status = 'disabled' where id = $1", [off.id]);
+    const tryAll = async () => Promise.all(["same@taper.example", "ghost@taper.example", "off@taper.example"].map(async (email) => {
+      try { await auth.signIn(email, "wrong wrong wrong"); return "ok"; } catch (e) { const x = e as DeskAuthError; return `${x.code}:${x.retryAfterSeconds ?? ""}`; }
+    }));
+    for (let i = 0; i < 5; i++) {
+      expect(new Set(await tryAll())).toEqual(new Set(["INVALID_CREDENTIALS:"]));
+      clock = new Date(clock.getTime() + 12_000); // spaced out, so a window counted from the first try would show
+    }
+    const locked = await tryAll();
+    expect(new Set(locked).size).toBe(1);
+    expect(locked[0]).toMatch(/^ACCOUNT_LOCKED:/);
+    clock = new Date(clock.getTime() + 60_000);
+    const later = await tryAll(); // tries while locked don't extend it
+    expect(new Set(later).size).toBe(1);
+    expect(Number(later[0]!.split(":")[1])).toBe(Number(locked[0]!.split(":")[1]) - 60);
+    clock = new Date(clock.getTime() + 16 * 60_000);
+    expect((await auth.signIn("same@taper.example", PW)).user.email).toBe("same@taper.example");
+  });
+
   it("refuses short passwords and duplicate emails", async () => {
     expect(await code(auth.createUser({ email: "a@taper.example", name: "A", role: "member", password: "short" }, null))).toBe("WEAK_PASSWORD");
     expect(await code(auth.createUser({ email: "MIKE@taper.example", name: "Dup", role: "member", password: PW }, null))).toBe("EMAIL_TAKEN");

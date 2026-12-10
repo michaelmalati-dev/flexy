@@ -29,7 +29,8 @@ button[type=submit]:disabled { opacity: .6; cursor: default; }
 .content { padding: 1.5rem 1.25rem; overflow-wrap: break-word; }
 .menu-btn { display: none; }
 .menu-close { display: none; }
-@media (max-width: 720px) {
+/* QA round 1, P3: phones held sideways (844 px and below) get the phone layout too. */
+@media (max-width: 900px) {
   .shell { grid-template-columns: minmax(0, 1fr); }
   .main { min-width: 0; }
   .sidebar { display: none; position: static; height: auto; border-right: 0; border-bottom: 1px solid var(--line); padding: .5rem .75rem; }
@@ -56,6 +57,7 @@ button[type=submit]:disabled { opacity: .6; cursor: default; }
   button, .tab { min-height: 2.5rem; }
   .link { min-width: 2.5rem; padding: 0 .4rem; display: inline-flex; align-items: center; justify-content: center; }
   td .link + .link, .who .link + .link { margin-left: .5rem; }
+  .tabs { flex-wrap: wrap; }
   .row { flex-wrap: wrap; }
   input, select, textarea { max-width: 100%; }
 }

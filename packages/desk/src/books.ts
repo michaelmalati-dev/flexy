@@ -16,7 +16,7 @@
 // draft, owed, late (past due with something still open), part paid, paid,
 // voided. Nothing about being paid is typed in.
 
-import { deskTimeZone, localDay } from "./clock";
+import { deskTimeZone, localDay, realDay } from "./clock";
 import { createHash, randomUUID } from "node:crypto";
 import { appTransaction, PgDocumentStore, type SqlClient, type SqlPool } from "@flexy/db";
 import { PostingEngine, parseDecimal, pow10, roundDiv, type Account, type Id, type SetupCommand } from "@flexy/ledger";
@@ -220,7 +220,7 @@ export function uuidOf(v: unknown, what: string): string {
   return v as string;
 }
 export function dayOf(v: unknown, what: string): string {
-  if (typeof v !== "string" || !DAY.test(v) || Number.isNaN(Date.parse(`${v}T00:00:00Z`))) fail("BAD_INPUT", `The ${what} must be a date.`);
+  if (typeof v !== "string" || !DAY.test(v) || !realDay(v)) fail("BAD_INPUT", `The ${what} must be a date.`);
   return v as string;
 }
 export function textOf(v: unknown, what: string, max: number): string | undefined {
@@ -631,6 +631,8 @@ export class DeskBooks {
   private async invoiceRequest(s: BooksSettings, input: InvoiceInput) {
     const customerId = uuidOf(input.customerId, "customer");
     const issuedOn = dayOf(input.issuedOn, "invoice date");
+    // Like expenses: nothing dated after today, so every screen and the statements count the same invoices (QA M4).
+    if (issuedOn > this.core.today()) fail("BAD_INPUT", "An invoice can't be dated in the future. Date it today, and set the due date.");
     await this.core.requirePeriod(s.entityId, issuedOn);
     const dueOn = input.dueOn === undefined || input.dueOn === null || input.dueOn === "" ? undefined : dayOf(input.dueOn, "due date");
     if (dueOn && dueOn < issuedOn) fail("BAD_INPUT", "The due date can't be before the invoice date.");
@@ -695,7 +697,13 @@ export class DeskBooks {
     this.core.need(by, "books:post", "create invoices");
     const id = uuidOf(invoiceId, "invoice");
     const version = versionOf(input.expectedVersion);
-    await this.loadInvoice(id, await this.core.settings());
+    const doc = await this.loadInvoice(id, await this.core.settings());
+    if (doc.status === "draft" || doc.status === "submitted") {
+      // An archived customer takes no new invoices, not even from a draft made before it was archived (QA M7).
+      const v = await this.core.docs.loadVersion(id, version);
+      const partyId = v?.header.partyId as string | undefined;
+      if (partyId && (await this.core.link.store.setup()).party(partyId)?.archived) fail("DOCUMENT_STATE", "This customer is archived. Restore the customer before creating the invoice.");
+    }
     saved(await this.core.documents.approve(id, version, await this.core.person(by)));
     return this.getInvoice(by, id);
   }
