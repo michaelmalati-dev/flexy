@@ -11,7 +11,7 @@ import { randomUUID } from "node:crypto";
 import pg from "pg";
 import { CommandEngine } from "@flexy/ledger";
 import { createOrganization, type SqlPool } from "@flexy/db";
-import { DeskAuth, ensureDeskApp, DeskTickets, DeskProjects, DeskSchedule, DeskTime, DeskCrm, DeskIdeas, DeskUpdates, DeskWork, DeskWorkload, type DeskRole, type DeskUser, type Priority } from "@flexy/desk";
+import { DeskAuth, DeskBooks, ensureBooks, ensureDeskApp, DeskTickets, DeskProjects, DeskSchedule, DeskTime, DeskCrm, DeskIdeas, DeskUpdates, DeskWork, DeskWorkload, type DeskRole, type DeskUser, type Priority } from "@flexy/desk";
 
 const EXAMPLE_PASSWORD = "example-password-123";
 
@@ -65,7 +65,9 @@ for (const name of COMPANIES) {
   } });
 }
 
-await ensureDeskApp({ store: created.store, commands });
+const link = { store: created.store, commands };
+await ensureDeskApp(link);
+await ensureBooks(link, pool, created.orgId);
 const auth = new DeskAuth(pool, created.orgId);
 const users: Record<string, DeskUser> = {};
 for (const [email, name, role] of TEAM) users[email] = await auth.createUser({ email, name, role, password: EXAMPLE_PASSWORD }, null);
@@ -185,6 +187,28 @@ for (const [company, contactName, source, industry, plan, users, , monthly, scor
   if (stage !== "lead") await crm.move(sam, d.id, { stage });
 }
 
-console.log(`Seeded ${COMPANIES.length} companies, ${TEAM.length} team logins, ${CLIENTS.length} client logins, 4 tickets, 9 work items, 3 projects and two weeks of time.`);
+// Example books: invoices in each state, from the Taper chart's revenue accounts.
+const books = new DeskBooks(pool, created.orgId, link);
+const revenue = Object.fromEntries((await books.accounts(mike)).revenue.map((a) => [a.name, a.id]));
+const yearStart = `${day(0).slice(0, 4)}-01-01`;
+const on = (n: number) => (day(n) < yearStart ? yearStart : day(n));
+const invoice = async (company: number, issued: number, lines: [string, string, string, string][], dueIn = 14) => {
+  const d = await books.createDraft(sam, { id: randomUUID(), customerId: ids[company], issuedOn: on(issued), dueOn: on(issued + dueIn),
+    lines: lines.map(([account, description, quantity, unitPrice]) => ({ accountId: revenue[account], description, quantity, unitPrice })) });
+  return d;
+};
+const paidInv = await invoice(0, -40, [["Subscriptions", "Monthly subscription, October", "1", "750.00"], ["Setup fees", "Milestone: bank feed connection", "1", "1500.00"]]);
+await books.create(priya, paidInv.id, { expectedVersion: 1 });
+await books.receivePayment(priya, paidInv.id, { id: randomUUID(), date: on(-20), amountCents: 225000 });
+const lateInv = await invoice(4, -27, [["Support hours", "Support, 14 hours at $150", "14", "150.00"]], 12);
+await books.create(priya, lateInv.id, { expectedVersion: 1 });
+const partInv = await invoice(1, -10, [["Subscriptions", "Monthly subscription, December", "1", "750.00"], ["Support hours", "Support, 3.5 hours at $150", "3.5", "150.00"]]);
+await books.create(priya, partInv.id, { expectedVersion: 1 });
+await books.receivePayment(priya, partInv.id, { id: randomUUID(), date: on(-2), amountCents: 50000 });
+const owedInv = await invoice(2, -3, [["Setup fees", "Setup: data import", "1", "4200.00"]]);
+await books.create(mike, owedInv.id, { expectedVersion: 1 });
+await invoice(0, 0, [["Subscriptions", "Monthly subscription, December", "1", "750.00"], ["Support hours", "Support: HELP-2 fix, 3.5 hours at $150", "3.5", "150.00"]]);
+
+console.log(`Seeded ${COMPANIES.length} companies, ${TEAM.length} team logins, ${CLIENTS.length} client logins, 4 tickets, 9 work items, 3 projects, two weeks of time and five invoices.`);
 console.log(`DESK_ORG_ID=${created.orgId}`);
 await pool.end();

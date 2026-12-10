@@ -289,3 +289,36 @@ export const deals = {
   move: (id: string, stage: DealStage, note?: string) => request<{ deal: Deal }>("POST", `/api/deals/${id}/move`, { stage, note }).then((r) => r.deal),
   contact: (id: string, note?: string) => request<{ deal: Deal }>("POST", `/api/deals/${id}/contact`, { note }).then((r) => r.deal),
 };
+
+export interface BookAccount { id: string; code: string; name: string; type: string }
+export type InvoiceStatus = "draft" | "owed" | "late" | "part_paid" | "paid" | "voided";
+export interface InvoiceRow {
+  id: string; number: string | null; customerId: string | null; customerName: string | null; issuedOn: string; dueOn: string | null;
+  totalCents: number; openCents: number; status: InvoiceStatus; daysLate: number | null; paidOn: string | null; version: number;
+  createdBy: string; createdByName: string | null;
+}
+export interface InvoiceDetail extends InvoiceRow {
+  reference: string | null; memo: string | null;
+  lines: { accountId: string | null; accountName: string | null; description: string; quantity: string; unitPrice: string; amountCents: number }[];
+  posting: { accountId: string; accountCode: string; accountName: string; debitCents: number; creditCents: number }[];
+  payments: { date: string; amountCents: number }[];
+}
+export interface InvoiceList { today: string; invoices: InvoiceRow[]; owedCents: number; lateCents: number; avgDaysToPay: number | null }
+export interface InvoiceFields {
+  customerId: string; issuedOn: string; dueOn?: string | null; reference?: string | null; memo?: string | null;
+  lines: { accountId: string; description: string; quantity: string; unitPrice: string }[];
+}
+export const books = {
+  accounts: () => request<{ revenue: BookAccount[]; expense: BookAccount[] }>("GET", "/api/books/accounts"),
+};
+export const invoices = {
+  list: (status?: string) => request<InvoiceList>("GET", `/api/invoices${status ? `?status=${status}` : ""}`),
+  get: (id: string) => request<{ invoice: InvoiceDetail }>("GET", `/api/invoices/${id}`).then((r) => r.invoice),
+  createDraft: (id: string, f: InvoiceFields) => request<{ invoice: InvoiceDetail }>("POST", "/api/invoices", { id, ...f }).then((r) => r.invoice),
+  updateDraft: (id: string, expectedVersion: number, f: InvoiceFields) => request<{ invoice: InvoiceDetail }>("POST", `/api/invoices/${id}`, { expectedVersion, ...f }).then((r) => r.invoice),
+  deleteDraft: (id: string, expectedVersion: number) => request<{ ok: true }>("POST", `/api/invoices/${id}/delete`, { expectedVersion }),
+  create: (id: string, expectedVersion: number) => request<{ invoice: InvoiceDetail }>("POST", `/api/invoices/${id}/create`, { expectedVersion }).then((r) => r.invoice),
+  void: (id: string, expectedVersion: number) => request<{ invoice: InvoiceDetail }>("POST", `/api/invoices/${id}/void`, { expectedVersion }).then((r) => r.invoice),
+  receivePayment: (id: string, p: { id: string; date: string; amountCents: number; reference?: string }) =>
+    request<{ invoice: InvoiceDetail }>("POST", `/api/invoices/${id}/payment`, p).then((r) => r.invoice),
+};

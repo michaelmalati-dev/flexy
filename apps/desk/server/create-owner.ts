@@ -14,7 +14,7 @@ import pg from "pg";
 import { createOrganization, type SqlPool } from "@flexy/db";
 import { CommandEngine } from "@flexy/ledger";
 import { PgLedgerStore } from "@flexy/db";
-import { DeskAuth, ensureDeskApp } from "@flexy/desk";
+import { DeskAuth, ensureBooks, ensureDeskApp } from "@flexy/desk";
 
 const url = process.env.DATABASE_URL;
 const email = process.env.DESK_OWNER_EMAIL;
@@ -29,7 +29,9 @@ try {
   const password = randomBytes(15).toString("base64url");
   await new DeskAuth(pool, orgId).createUser({ email, name, role: "owner", password }, null);
   const store = new PgLedgerStore(pool, orgId);
-  await ensureDeskApp({ store, commands: new CommandEngine(store) }); // lets Desk write customers through the ledger
+  const link = { store, commands: new CommandEngine(store) };
+  await ensureDeskApp(link); // lets Desk write customers through the ledger
+  await ensureBooks(link, pool, orgId); // Taper's chart, the TAPER entity and open months
   console.log(`DESK_ORG_ID=${orgId}`);
   console.log(`Owner ${email} created. Starting password (shown once): ${password}`);
 } finally {

@@ -9,6 +9,7 @@
   },
   "dependencies": {
     "@flexy/db": "workspace:*",
+    "@flexy/documents": "workspace:*",
     "@flexy/ledger": "workspace:*"
   }
 }

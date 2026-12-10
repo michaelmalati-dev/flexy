@@ -16,6 +16,7 @@ import type { DeskUpdates } from "./updates";
 import type { DeskIdeas } from "./ideas";
 import type { DeskRoadmap } from "./roadmap";
 import type { DeskCrm } from "./crm";
+import type { DeskBooks } from "./books";
 import type { DeskWorkload } from "./workload";
 import type { DeskWork } from "./work";
 import { actionsOf, can, grantableRoles, roleMatrix, type DeskRole } from "./permissions";
@@ -69,10 +70,11 @@ export interface ApiServices {
   ideas?: DeskIdeas;
   roadmap?: DeskRoadmap;
   crm?: DeskCrm;
+  books?: DeskBooks;
 }
 
 export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServices = {}) {
-  const { customers, tickets, work, time, projects, schedule, workload, updates, ideas, roadmap, crm } = services;
+  const { customers, tickets, work, time, projects, schedule, workload, updates, ideas, roadmap, crm, books } = services;
   const setCookie = (token: string, maxAgeSeconds: number) =>
     `${COOKIE}=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAgeSeconds}${options.secureCookies ? "; Secure" : ""}`;
 
@@ -261,6 +263,23 @@ export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServ
         if (method === "POST" && req.path === "/api/time/timer/discard") { await time.discardTimer(user); return json(200, { ok: true }); }
         if (method === "GET" && req.path === "/api/time/report") return json(200, { report: await time.report(user, { from: q.from, to: q.to, groupBy: q.groupBy }) });
       }
+      if (books && (req.path === "/api/books/accounts" || req.path.startsWith("/api/invoices"))) {
+        const q = req.query ?? {};
+        if (method === "GET" && req.path === "/api/books/accounts") return json(200, await books.accounts(user));
+        if (method === "GET" && req.path === "/api/invoices") return json(200, await books.listInvoices(user, { status: q.status }));
+        const fields = { customerId: body.customerId, issuedOn: body.issuedOn, dueOn: body.dueOn, reference: body.reference, memo: body.memo, lines: body.lines };
+        if (method === "POST" && req.path === "/api/invoices") return json(201, { invoice: await books.createDraft(user, { id: body.id, ...fields }) });
+        const im = /^\/api\/invoices\/([0-9a-f-]{36})(?:\/(create|payment|void|delete))?$/.exec(req.path);
+        if (im && method === "GET" && !im[2]) return json(200, { invoice: await books.getInvoice(user, im[1]!) });
+        if (im && method === "POST") {
+          const id = im[1]!;
+          if (!im[2]) return json(200, { invoice: await books.updateDraft(user, id, { expectedVersion: body.expectedVersion, ...fields }) });
+          if (im[2] === "create") return json(200, { invoice: await books.create(user, id, { expectedVersion: body.expectedVersion }) });
+          if (im[2] === "void") return json(200, { invoice: await books.void(user, id, { expectedVersion: body.expectedVersion }) });
+          if (im[2] === "delete") { await books.deleteDraft(user, id, { expectedVersion: body.expectedVersion }); return json(200, { ok: true }); }
+          return json(200, { invoice: await books.receivePayment(user, id, { id: body.id, date: body.date, amountCents: body.amountCents, reference: body.reference }) });
+        }
+      }
       if (customers && method === "POST" && req.path === "/api/customers") {
         return json(201, { customer: await customers.create(user, { id: body.id, name: body.name, email: body.email, taxId: body.taxId, termsDays: body.termsDays, contacts: body.contacts, billingAddress: body.billingAddress }) });
       }
@@ -319,7 +338,7 @@ export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServ
         if (e.code === "ACCOUNT_LOCKED") {
           return json(429, { error: e.code, message: e.message }, e.retryAfterSeconds ? { "retry-after": String(e.retryAfterSeconds) } : {});
         }
-        const status = { ROLE_NOT_ALLOWED: 403, NOT_FOUND: 404, EMAIL_TAKEN: 409, SELF_CHANGE: 409, LAST_OWNER: 409, ID_TAKEN: 409, TICKET_CLOSED: 409, SPRINT_ACTIVE: 409, SPRINT_COMPLETED: 409, TIMESHEET_LOCKED: 409, TIMER_RUNNING: 409, NO_TIMER: 409, VERSION_STALE: 409, UPDATE_PUBLISHED: 409, IDEA_DECIDED: 409, DEAL_CLOSED: 409, NOT_CONFIGURED: 503 }[e.code as string] ?? 400;
+        const status = { ROLE_NOT_ALLOWED: 403, NOT_FOUND: 404, EMAIL_TAKEN: 409, SELF_CHANGE: 409, LAST_OWNER: 409, ID_TAKEN: 409, TICKET_CLOSED: 409, SPRINT_ACTIVE: 409, SPRINT_COMPLETED: 409, TIMESHEET_LOCKED: 409, TIMER_RUNNING: 409, NO_TIMER: 409, VERSION_STALE: 409, UPDATE_PUBLISHED: 409, IDEA_DECIDED: 409, DEAL_CLOSED: 409, DOCUMENT_STATE: 409, NOT_CONFIGURED: 503 }[e.code as string] ?? 400;
         return json(status, { error: e.code, message: e.message });
       }
       return json(500, { error: "SERVER_ERROR", message: "Something went wrong. Try again." });
