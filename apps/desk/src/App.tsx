@@ -5,6 +5,7 @@ import { CustomersScreen } from "./CustomersScreen";
 import { ProjectsScreen } from "./ProjectsScreen";
 import { ScheduleScreen } from "./ScheduleScreen";
 import { IdeasScreen } from "./IdeasScreen";
+import { MyTasksScreen } from "./MyTasksScreen";
 import { LeadsScreen, PipelineScreen } from "./CrmScreens";
 import { RoadmapScreen } from "./RoadmapScreen";
 import { UpdatesScreen } from "./UpdatesScreen";
@@ -68,6 +69,7 @@ function Shell({ me, onSignedOut }: { me: Me; onSignedOut: () => void }) {
   const first = groups[0]?.items[0];
   const [page, setPage] = useState(first?.id ?? "");
   const [account, setAccount] = useState(false);
+  const [menu, setMenu] = useState(false);
   const current = groups.flatMap((g) => g.items).find((i) => i.id === page);
 
   async function signOut() {
@@ -76,19 +78,20 @@ function Shell({ me, onSignedOut }: { me: Me; onSignedOut: () => void }) {
 
   return (
     <div className="shell">
-      <nav className="sidebar" aria-label="Main">
+      <nav className={menu ? "sidebar open" : "sidebar"} aria-label="Main">
         <Logo />
         {groups.map((g) => (
           <div key={g.label} className="group">
             <h2>{g.label}</h2>
             {g.items.map((i) => (
-              <button key={i.id} className={i.id === page ? "item active" : "item"} onClick={() => setPage(i.id)}>{i.label}</button>
+              <button key={i.id} className={i.id === page ? "item active" : "item"} onClick={() => { setPage(i.id); setMenu(false); }}>{i.label}</button>
             ))}
           </div>
         ))}
       </nav>
       <div className="main">
         <header className="topbar">
+          <button className="menu-btn" aria-expanded={menu} onClick={() => setMenu(!menu)}>{menu ? "Close" : "Menu"}</button>
           <span>{me.user.kind === "client" ? "Support portal" : "Taper Desk"}</span>
           <span className="who">{me.user.name} · {me.user.role.replace("_", " ")}
             <button className="link" onClick={() => setAccount(true)}>Password</button>
@@ -98,6 +101,7 @@ function Shell({ me, onSignedOut }: { me: Me; onSignedOut: () => void }) {
         <section className="content">
           {accessMode[page] ? <AccessScreen key={page} me={me} mode={accessMode[page]!} /> : page === "customers" ? <CustomersScreen key={page} me={me} />
             : page === "tickets" || page === "my-tickets" ? <TicketsScreen key={page} me={me} />
+            : page === "my-tasks" ? <MyTasksScreen key={page} me={me} />
             : page === "board" ? <BoardScreen key={page} me={me} />
             : page === "backlog" ? <BacklogScreen key={page} me={me} />
             : page === "projects" ? <ProjectsScreen key={page} me={me} />
