@@ -3,7 +3,7 @@
 
 import { CommandEngine } from "@flexy/ledger";
 import { PgLedgerStore, type SqlPool } from "@flexy/db";
-import { DeskAuth, DeskCustomers, DeskProjects, DeskSchedule, DeskWorkload, DeskTickets, DeskIdeas, DeskRoadmap, DeskCrm, DeskBills, DeskBooks, DeskCollections, DeskExpenses, DeskOverview, DeskStatements, DeskReports, DeskUpdates, DeskTime, DeskWork, deskTimeZone, type ApiServices } from "@flexy/desk";
+import { DeskAuth, DeskCustomers, DeskProjects, DeskSchedule, DeskWorkload, DeskTickets, DeskIdeas, DeskRoadmap, DeskCrm, DeskBills, DeskBooks, DeskCollections, DeskExpenses, DeskOverview, DeskSettings, DeskStatements, DeskReports, DeskUpdates, DeskTime, DeskWork, deskTimeZone, type ApiServices } from "@flexy/desk";
 
 export function createServices(pool: SqlPool, orgId: string): { auth: DeskAuth; services: ApiServices } {
   deskTimeZone(); // a wrong DESK_TIME_ZONE stops the server here, not on the first request
@@ -32,6 +32,7 @@ export function createServices(pool: SqlPool, orgId: string): { auth: DeskAuth; 
       crm: new DeskCrm(pool, orgId, undefined, customers),
       books: new DeskBooks(pool, orgId, link),
       bills, expenses, collections, reports, statements,
+      settings: new DeskSettings(pool, orgId),
       overview: new DeskOverview({ work, tickets, roadmap, workload, ideas, reports, bills, expenses, collections, statements }),
     },
   };

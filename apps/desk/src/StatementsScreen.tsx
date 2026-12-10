@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { ApiError, statements, type AccountLines, type Statements } from "./api";
 import { day, dollars } from "./InvoicesScreen";
+import { download } from "./csv";
 
 const message = (e: unknown) => (e instanceof ApiError ? e.message : "Can't reach the server. Try again.");
 type Tab = "pl" | "bs" | "cf";
@@ -21,17 +22,6 @@ const change = (now: number, before: number) => {
   const d = now - before;
   return d === 0 ? "–" : `${d > 0 ? "+" : ""}${dollars(d)}`;
 };
-
-/** A CSV file of the tab in view, made in the browser from what is on screen. */
-function download(name: string, rows: (string | number)[][]) {
-  const cell = (v: string | number) => (typeof v === "number" ? (v / 100).toFixed(2) : /[",\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v);
-  const blob = new Blob([rows.map((r) => r.map(cell).join(",")).join("\n")], { type: "text/csv" });
-  const a = document.createElement("a");
-  a.href = URL.createObjectURL(blob);
-  a.download = name;
-  a.click();
-  URL.revokeObjectURL(a.href);
-}
 
 function Lines({ accountId, from, to, onClose }: { accountId: string; from: string; to: string; onClose: () => void }) {
   const [data, setData] = useState<AccountLines | null>(null);

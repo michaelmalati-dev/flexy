@@ -14,7 +14,7 @@ import { deskTimeZone, localDay } from "./clock";
 import { appTransaction, type SqlClient, type SqlPool } from "@flexy/db";
 import { DeskAuthError, type DeskUser } from "./auth";
 import { can } from "./permissions";
-import { HOURS_PER_DAY, computeSchedule, workdayDate, workdayIndex, type ScheduleInput } from "./schedule";
+import { HOURS_PER_DAY, companyHolidays, computeSchedule, workdayDate, workdayIndex, type ScheduleInput } from "./schedule";
 
 export const DEFAULT_WEEKLY_HOURS = 40;
 export const WEEKS_SHOWN = 4;
@@ -126,6 +126,8 @@ export class DeskWorkload {
            from desk_user u left join desk_capacity k on k.user_id = u.id and k.org_id = u.org_id
           where u.kind = 'staff' and u.status = 'active' order by lower(u.name)`, [DEFAULT_WEEKLY_HOURS])).rows;
       const offRows = (await c.query("select id, user_id, starts_on, ends_on, note from desk_time_off where ends_on >= $1 and starts_on <= $2 order by starts_on", [workdayDate(first), lastDay])).rows;
+      // A company holiday is a day off for everyone.
+      const holidays = await companyHolidays(c);
       const items = (await c.query(
         `select i.id, i.number, i.title, i.status, i.assignee_id, i.estimate_hours, i.project_id, i.done_at, s.starts_on as sprint_start, s.ends_on as sprint_end
            from desk_work_item i left join desk_sprint s on s.id = i.sprint_id and s.org_id = i.org_id
@@ -145,7 +147,7 @@ export class DeskWorkload {
           doneOn: r.status === "done" ? (r.done_at ? localDay(r.done_at as Date) : today) : null,
           dependsOn: links.filter((l) => l.item_id === r.id).map((l) => l.depends_on_id as string),
         }));
-        for (const t of computeSchedule(inputs, { today, startsOn: p.starts_on ? dateOut(p.starts_on) : null }).tasks) {
+        for (const t of computeSchedule(inputs, { today, startsOn: p.starts_on ? dateOut(p.starts_on) : null, holidays }).tasks) {
           if (!t.done) dated.set(t.id, { startIdx: workdayIndex(t.startsOn), endIdx: workdayIndex(t.finishesOn) });
         }
       }
@@ -175,7 +177,7 @@ export class DeskWorkload {
         const l = loose.get(p.id);
         return {
           ...p,
-          cells: personWeeks(p, tasks, mine.map((o) => ({ userId: p.id, startsOn: dateOut(o.starts_on), endsOn: dateOut(o.ends_on) })), weekIdx),
+          cells: personWeeks(p, tasks, [...mine.map((o) => ({ userId: p.id, startsOn: dateOut(o.starts_on), endsOn: dateOut(o.ends_on) })), ...holidays.map((d) => ({ userId: p.id, startsOn: d, endsOn: d }))], weekIdx),
           unscheduledItems: l?.n ?? 0, unscheduledHours: l?.h ?? 0,
           timeOff: mine.map((o) => ({ id: o.id as string, startsOn: dateOut(o.starts_on), endsOn: dateOut(o.ends_on), note: (o.note as string | null) ?? null })),
         };

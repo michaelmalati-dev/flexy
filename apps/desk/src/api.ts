@@ -471,3 +471,14 @@ export interface Overview {
   todayList: { kind: string; title: string; detail: string; page: string; late: boolean }[];
 }
 export const overview = { get: () => request<Overview>("GET", "/api/overview") };
+
+export interface Settings {
+  timeZone: string; today: string; costRateCents: number; currency: string; canChange: boolean;
+  holidays: { day: string; name: string; byName: string | null }[];
+}
+export const settings = {
+  get: () => request<Settings>("GET", "/api/settings"),
+  setCostRate: (cents: number) => request<Settings>("POST", "/api/settings/cost-rate", { cents }),
+  addHoliday: (day: string, name: string) => request<Settings>("POST", "/api/settings/holidays", { day, name }),
+  removeHoliday: (day: string) => request<Settings>("POST", "/api/settings/holidays/remove", { day }),
+};

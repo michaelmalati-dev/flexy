@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { ApiError, reports, type Reports } from "./api";
 import { day, dollars } from "./InvoicesScreen";
+import { download } from "./csv";
 
 const message = (e: unknown) => (e instanceof ApiError ? e.message : "Can't reach the server. Try again.");
 const short = (iso: string) => new Date(`${iso}T12:00:00`).toLocaleDateString([], { month: "short", day: "numeric" });
@@ -53,6 +54,35 @@ function Bars({ items }: { items: { label: string; value: number; note: string }
   );
 }
 
+/** The tab in view as a CSV. Money columns are cents, written as dollars; other numbers are passed as text. */
+function exportTab(r: Reports, tab: Tab) {
+  const w = `${r.window.from}-to-${r.window.to}`;
+  const n = (v: number | null) => (v === null ? "" : String(v));
+  if (tab === "delivery") {
+    const d = r.delivery;
+    download(`delivery-${w}.csv`, [
+      ["Measure", "This window", "Window before"],
+      ["Items finished", n(d.itemsDone), n(d.priorItemsDone)], ["Points finished", n(d.pointsDone), n(d.priorPointsDone)],
+      ["Median cycle time (days)", n(d.cycleDays), n(d.priorCycleDays)], ["Median wait in review (days)", n(d.reviewDays), n(d.priorReviewDays)],
+      [], ["Sprint", "Status", "Points finished", "Items finished"], ...d.sprints.map((x) => [x.name, x.status, n(x.points), n(x.items)]),
+      ...(d.burndown ? [[], [`${d.burndown.sprintName} day`, "Points left", "Even pace"], ...d.burndown.days.map((x) => [x.date, n(x.left), n(x.ideal)])] : []),
+    ]);
+  } else if (tab === "support") {
+    const s = r.support;
+    download(`support-${w}.csv`, [
+      ["Measure", "This window", "Window before"], ["Tickets opened", n(s.opened), n(s.priorOpened)], ["Tickets solved", n(s.solved), n(s.priorSolved)],
+      [], ["Priority", "Tickets", "Reply target (hours)", "Replies met", "Replies counted", "Fix target (hours)", "Fixes met", "Fixes counted"],
+      ...s.targets.map((x) => [x.priority, n(x.tickets), n(x.replyHours), n(x.replyMet), n(x.replyCounted), n(x.fixHours), n(x.fixMet), n(x.fixCounted)]),
+    ]);
+  } else if (r.money) {
+    download(`money-${w}.csv`, [
+      ["Customer", "Revenue", "Hours", "Time cost", "Revenue less time"],
+      ...r.money.rows.map((x) => [x.customerName, x.revenueCents, String(Math.round(x.minutes / 6) / 10), x.timeCostCents, x.marginCents]),
+      ["Total", r.money.revenueCents, String(Math.round(r.money.minutes / 6) / 10), r.money.timeCostCents, r.money.marginCents],
+    ]);
+  }
+}
+
 export function ReportsScreen() {
   const [days, setDays] = useState(30);
   const [tab, setTab] = useState<Tab>("delivery");
@@ -65,6 +95,7 @@ export function ReportsScreen() {
   return (
     <>
       <div className="row" style={{ flexWrap: "wrap" }}><h1 style={{ margin: 0 }}>Reports</h1><span className="grow" />
+        {r && <button className="secondary" onClick={() => exportTab(r, tab)}>Export</button>}
         <label className="small">Window{" "}
           <select value={days} onChange={(e) => setDays(Number(e.target.value))}>
             <option value={7}>Last 7 days</option><option value={30}>Last 30 days</option><option value={90}>Last 90 days</option>

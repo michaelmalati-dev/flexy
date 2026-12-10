@@ -23,6 +23,7 @@ import type { DeskCollections } from "./collections";
 import type { DeskStatements } from "./statements";
 import type { DeskReports } from "./reports";
 import type { DeskOverview } from "./overview";
+import type { DeskSettings } from "./settings";
 import type { DeskWorkload } from "./workload";
 import type { DeskWork } from "./work";
 import { actionsOf, can, grantableRoles, roleMatrix, type DeskRole } from "./permissions";
@@ -83,10 +84,11 @@ export interface ApiServices {
   statements?: DeskStatements;
   reports?: DeskReports;
   overview?: DeskOverview;
+  settings?: DeskSettings;
 }
 
 export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServices = {}) {
-  const { customers, tickets, work, time, projects, schedule, workload, updates, ideas, roadmap, crm, books, bills, expenses, collections, statements, reports, overview } = services;
+  const { customers, tickets, work, time, projects, schedule, workload, updates, ideas, roadmap, crm, books, bills, expenses, collections, statements, reports, overview, settings } = services;
   const setCookie = (token: string, maxAgeSeconds: number) =>
     `${COOKIE}=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAgeSeconds}${options.secureCookies ? "; Secure" : ""}`;
 
@@ -332,6 +334,12 @@ export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServ
           if (em[2] === "receipt") return json(200, { expense: await expenses.setReceipt(user, id, { receipt: body.receipt }) });
           return json(200, { expense: await expenses.resubmit(user, id, v) });
         }
+      }
+      if (settings && req.path.startsWith("/api/settings")) {
+        if (method === "GET" && req.path === "/api/settings") return json(200, await settings.get(user));
+        if (method === "POST" && req.path === "/api/settings/cost-rate") return json(200, await settings.setCostRate(user, body.cents));
+        if (method === "POST" && req.path === "/api/settings/holidays") return json(200, await settings.addHoliday(user, { day: body.day, name: body.name }));
+        if (method === "POST" && req.path === "/api/settings/holidays/remove") return json(200, await settings.removeHoliday(user, body.day));
       }
       if (overview && method === "GET" && req.path === "/api/overview") return json(200, await overview.get(user));
       if (reports && method === "GET" && req.path === "/api/reports") return json(200, await reports.get(user, { days: (req.query ?? {}).days }));
