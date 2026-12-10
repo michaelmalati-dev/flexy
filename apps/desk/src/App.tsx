@@ -1,4 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
+import { setCompanyTimeZone } from "./today";
 import { ApiError, api, type Me } from "./api";
 import { AccessScreen, AccountDialog, type AccessMode } from "./AccessScreen";
 import { CustomersScreen } from "./CustomersScreen";
@@ -76,6 +77,7 @@ function SignIn({ onSignedIn }: { onSignedIn: (me: Me) => void }) {
 const accessMode: Record<string, AccessMode> = { "client-access": "client", access: "staff", "my-people": "own" };
 
 function Shell({ me, onSignedOut }: { me: Me; onSignedOut: () => void }) {
+  setCompanyTimeZone(me.timeZone); // before any screen works out "today"
   const groups = menuFor(me.user.kind, me.can);
   const first = groups[0]?.items[0];
   const [page, setPage] = useState(first?.id ?? "");

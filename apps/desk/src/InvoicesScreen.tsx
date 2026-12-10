@@ -5,7 +5,8 @@ import { lineCents } from "./money";
 const message = (e: unknown) => (e instanceof ApiError ? e.message : "Can't reach the server. Try again.");
 export const dollars = (cents: number) => `${cents < 0 ? "-" : ""}$${(Math.abs(cents) / 100).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 export const day = (iso: string) => new Date(`${iso}T12:00:00`).toLocaleDateString([], { month: "short", day: "numeric", year: "numeric" });
-export const todayIso = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; };
+import { todayIso } from "./today";
+export { todayIso };
 /** "1,234.5" → 123450 cents, exactly; null if it isn't an amount. */
 export function toCents(text: string): number | null {
   const t = text.replace(/[$,\s]/g, "");

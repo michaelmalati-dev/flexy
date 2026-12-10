@@ -19,7 +19,7 @@
 import { deskTimeZone, localDay } from "./clock";
 import { createHash, randomUUID } from "node:crypto";
 import { appTransaction, PgDocumentStore, type SqlClient, type SqlPool } from "@flexy/db";
-import { PostingEngine, type Account, type Id, type SetupCommand } from "@flexy/ledger";
+import { PostingEngine, parseDecimal, pow10, roundDiv, type Account, type Id, type SetupCommand } from "@flexy/ledger";
 import { DocumentService, PaymentService, type DocumentError, type DocumentResult, type MoneyResult } from "@flexy/documents";
 import { DeskAuthError, type AuthErrorCode, type DeskUser } from "./auth";
 import { ensurePerson, type LedgerLink } from "./ledger-link";
@@ -244,15 +244,25 @@ export function centsToDecimal(cents: number): string {
 }
 
 /** A ledger refusal as a Desk error, keeping the ledger's own words. */
+/** A ledger message as a person should read it: no internal ids (QA round 2). */
+const readable = (m: string) => m.replace(/\s*\b(item|journal|document|party|posting)?\s*[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, "").replace(/\s{2,}/g, " ").trim();
+
 export function refusal(errors: readonly DocumentError[]): never {
   const first = errors[0];
   const codes = errors.map((e) => e.code);
+  // Two payments on the same item at once: the second finds less open than it asked for.
+  if (codes.some((c) => c === "OVERSETTLED" || c === "ITEM_OVERSETTLED" || c === "SETTLEMENT_EXCEEDS_OPEN")) {
+    fail("DOCUMENT_STATE", "Someone else recorded a payment on this at the same time. Reload to see what's still owed.");
+  }
   // Decision 38: nothing posts into a month whose books are closed, a void or undo included (they reverse on the original date).
   if (codes.includes("PERIOD_CLOSED")) fail("DOCUMENT_STATE", "That date falls in a month whose books are closed. A partner or owner can reopen the month in Settings.");
   if (codes.includes("VERSION_STALE")) fail("VERSION_STALE", "Someone changed this since you opened it. Reopen it to see their changes.");
   if (codes.some((c) => c === "NOT_A_DRAFT" || c === "NOT_APPROVED" || c === "SETTLED")) fail("DOCUMENT_STATE", first?.message ?? "This can't be done in its current state.");
   if (codes.includes("DOCUMENT_UNKNOWN")) fail("NOT_FOUND", "No such invoice.");
-  return fail("BAD_INPUT", errors.map((e) => (e.line !== undefined ? `Line ${e.line}: ${e.message}` : e.message)).join(" ") || "The ledger refused this.");
+  // At most five reasons, without internal ids: a hundred bad lines made a 10 KB answer (QA round 2).
+  const said = errors.slice(0, 5).map((e) => readable(e.line !== undefined ? `Line ${e.line}: ${e.message}` : e.message));
+  if (errors.length > 5) said.push(`And ${errors.length - 5} more.`);
+  return fail("BAD_INPUT", said.join(" ").slice(0, 1000) || "The ledger refused this.");
 }
 export function saved(r: DocumentResult): Extract<DocumentResult, { status: "saved" }> {
   if (r.status === "refused") refusal(r.errors);
@@ -322,6 +332,20 @@ export class BooksCore {
   }
 
   today(): string { return localDay(this.now()); }
+  /**
+   * Refuses a date no open period covers (QA round 2): a bill or expense dated
+   * where the books have no period, or in a closed month, would be accepted
+   * and then never approvable. Checked at entry instead.
+   */
+  async requirePeriod(entityId: string, date: string): Promise<void> {
+    const p = await this.tx(async (c) => (await c.query(
+      `select coalesce(s.status, 'open') as status from fiscal_period p join entity e on e.fiscal_calendar_id = p.calendar_id and e.org_id = p.org_id
+         left join period_status s on s.org_id = p.org_id and s.entity_id = e.id and s.period_id = p.id and s.module = 'gl'
+        where e.id = $1 and p.kind = 'normal' and $2::date between p.start_date and p.end_date limit 1`, [entityId, date])).rows[0], true);
+    if (!p) fail("BAD_INPUT", `The books have no period for ${date}. Check the date.`);
+    if (p!.status === "closed") fail("DOCUMENT_STATE", "That date falls in a month whose books are closed. A partner or owner can reopen the month in Settings.");
+    if (p!.status === "not_yet_open") fail("BAD_INPUT", `The books aren't open for ${date} yet. Check the date.`);
+  }
   tx<T>(work: (c: SqlClient) => Promise<T>, readOnly = false): Promise<T> { return staffTx(this.pool, this.orgId, work, readOnly); }
   need(by: DeskUser, action: Action, what: string): void {
     if (by.kind !== "staff" || !can(by, action)) fail("ROLE_NOT_ALLOWED", `You can't ${what}.`);
@@ -397,6 +421,23 @@ export class BooksCore {
   }
 
   /** What journals posted, line by line, debit and credit in cents. */
+  /**
+   * Every journal a document ever posted, oldest first: each approval, and
+   * each reversal of one (a void, an undone approval). The document keeps only
+   * its latest in journal_ids, which lost earlier approvals from the history
+   * (QA round 2).
+   */
+  async documentJournals(c: SqlClient, documentId: string): Promise<{ id: string; reversal: boolean; byName: string | null; at: string }[]> {
+    const { rows } = await c.query(
+      `with own as (select id from journal where org_id = $1 and source_id = $2::text and source_type like 'document.%')
+       select j.id, j.reverses_journal_id is not null as reversal, u.name as by_name, p.committed_at
+         from journal j join posting p on p.org_id = j.org_id and p.id = j.posting_id
+         left join desk_user u on u.org_id = j.org_id and u.id = p.principal_id
+        where j.org_id = $1 and (j.id in (select id from own) or j.reverses_journal_id in (select id from own))
+        order by j.sequence_no`, [this.orgId, documentId]);
+    return rows.map((r) => ({ id: String(r.id), reversal: !!r.reversal, byName: (r.by_name as string | null) ?? null, at: new Date(r.committed_at as string).toISOString() }));
+  }
+
   async posting(c: SqlClient, journalIds: readonly string[]): Promise<PostingLine[]> {
     if (!journalIds.length) return [];
     const setup = await this.link.store.setup();
@@ -431,29 +472,39 @@ export class BooksCore {
     return `desk:${kind}:${runId}:${set}:${partyId}`;
   }
 
+  /**
+   * Whether this person's payment with this key already posted. The ledger
+   * scopes keys by person, so the same key sent by someone else would post a
+   * second payment (QA round 2): a key already used by another person is refused.
+   */
   async landed(principalId: string, key: string): Promise<boolean> {
-    return this.tx(async (c) => (await c.query("select 1 from posting where org_id = $1 and key_scope = $2 and request_key = $3", [this.orgId, principalId, key])).rows.length > 0, true);
+    const scopes = await this.tx(async (c) => (await c.query("select key_scope from posting where org_id = $1 and request_key = $2", [this.orgId, key])).rows.map((r) => String(r.key_scope)), true);
+    if (scopes.some((x) => x !== principalId)) fail("ID_TAKEN", "That payment id was already used for another person's payment. Start again.");
+    return scopes.includes(principalId);
   }
 
   /**
    * Saves a new draft. The caller's request ID makes a retry find the draft
    * its first try saved, instead of saving a second one.
    */
-  async newDraft(by: DeskUser, requestId: string, save: () => Promise<DocumentResult>): Promise<{ documentId: string; replay: boolean }> {
+  async newDraft(by: DeskUser, requestId: string, content: unknown, save: () => Promise<DocumentResult>): Promise<{ documentId: string; replay: boolean }> {
+    // What this request asks for (QA round 2): the same id with different content is refused, as payments are.
+    const hash = createHash("sha256").update(JSON.stringify(content)).digest("hex");
     const claim = await this.tx(async (c) => {
       const ins = await c.query(
-        `insert into desk_books_draft (org_id, request_id, created_by) values ($1, $2, $3) on conflict do nothing returning request_id`,
-        [this.orgId, requestId, by.id]);
+        `insert into desk_books_draft (org_id, request_id, created_by, request_hash) values ($1, $2, $3, $4) on conflict do nothing returning request_id`,
+        [this.orgId, requestId, by.id, hash]);
       if (ins.rows.length) return { mine: true as const };
       const { rows } = await c.query(
-        `select document_id, created_by, claimed_at < now() - interval '2 minutes' as stale from desk_books_draft where org_id = $1 and request_id = $2 for update`,
+        `select document_id, created_by, request_hash, claimed_at < now() - interval '2 minutes' as stale from desk_books_draft where org_id = $1 and request_id = $2 for update`,
         [this.orgId, requestId]);
       const r = rows[0]!;
       if (String(r.created_by) !== by.id) fail("ID_TAKEN", "That request id is already used.");
+      if (r.request_hash && r.request_hash !== hash) fail("ID_TAKEN", "That request id was already used for a different draft. Start a new one.");
       if (r.document_id) return { documentId: String(r.document_id) };
       // A first try that never finished: take the claim over after two minutes.
       if (!r.stale) fail("ID_TAKEN", "This is still being saved. Try again in a moment.");
-      await c.query("update desk_books_draft set claimed_at = now() where org_id = $1 and request_id = $2", [this.orgId, requestId]);
+      await c.query("update desk_books_draft set claimed_at = now(), request_hash = coalesce(request_hash, $3) where org_id = $1 and request_id = $2", [this.orgId, requestId, hash]);
       return { mine: true as const };
     });
     if ("documentId" in claim) return { documentId: claim.documentId, replay: true };
@@ -471,10 +522,13 @@ export class BooksCore {
     if (!Array.isArray(raw) || raw.length === 0) fail("BAD_INPUT", "Add at least one line.");
     if ((raw as unknown[]).length > 100) fail("BAD_INPUT", "A document has at most 100 lines.");
     const setup = await this.link.store.setup();
-    return (raw as LineInput[]).map((l, i) => {
+    // The ledger's own accounts (rounding, exchange gains and losses) take only what the ledger posts (QA round 2).
+    const entity = setup.entity((await this.settings()).entityId);
+    const system = new Set([entity?.roundingAccountId, entity?.realizedFxAccountId, entity?.unrealizedFxAccountId].filter(Boolean));
+    const lines = (raw as LineInput[]).map((l, i) => {
       const accountId = uuidOf(l?.accountId, `line ${i + 1} account`);
       const a = setup.account(accountId);
-      if (!a || a.type !== type || a.controlSubledger || a.activeTo !== undefined) fail("BAD_INPUT", `Line ${i + 1}: pick ${type === "revenue" ? "a revenue" : "an expense"} account.`);
+      if (!a || a.type !== type || a.controlSubledger || a.activeTo !== undefined || system.has(accountId)) fail("BAD_INPUT", `Line ${i + 1}: pick ${type === "revenue" ? "a revenue" : "an expense"} account.`);
       const description = textOf(l.description, `line ${i + 1} description`, 500) ?? fail("BAD_INPUT", `Line ${i + 1} needs a description.`);
       const quantity = typeof l.quantity === "string" ? l.quantity.trim() : typeof l.quantity === "number" ? String(l.quantity) : "";
       const unitPrice = typeof l.unitPrice === "string" ? l.unitPrice.trim() : typeof l.unitPrice === "number" ? String(l.unitPrice) : "";
@@ -482,7 +536,16 @@ export class BooksCore {
       if (!DECIMAL.test(unitPrice) || Number(unitPrice) <= 0) fail("BAD_INPUT", `Line ${i + 1}: the price must be a number above zero.`);
       return { accountId, description, quantity, unitPrice };
     });
+    // A document that comes to $0.00 (0.000001 × 0.000001) saved as a draft and then could never be created (QA round 2).
+    if (lines.every((l) => decimalLineCents(l.quantity, l.unitPrice) === 0n)) fail("BAD_INPUT", "This comes to $0.00. Check the quantities and prices.");
+    return lines;
   }
+}
+
+/** quantity × unit price in cents, as the ledger works it out (half away from zero). */
+export function decimalLineCents(quantity: string, price: string): bigint {
+  const q = parseDecimal(quantity), p = parseDecimal(price);
+  return roundDiv(q.digits * p.digits * pow10(2), pow10(q.scale + p.scale));
 }
 
 export class DeskBooks {
@@ -556,7 +619,8 @@ export class DeskBooks {
       const { itemIds, header, journalIds, ...rest } = row;
       return {
         ...rest, reference: (header.reference as string | undefined) ?? null, memo: (header.memo as string | undefined) ?? null,
-        lines: await this.core.lines(c, id), posting: row.status === "draft" ? [] : await this.core.posting(c, journalIds),
+        // A voided invoice shows what it posted and the reversal, not the reversal alone.
+        lines: await this.core.lines(c, id), posting: row.status === "draft" ? [] : await this.core.posting(c, row.status === "voided" ? (await this.core.documentJournals(c, id)).map((j) => j.id) : journalIds),
         payments: await this.core.settlements(c, itemIds),
       };
     }, true);
@@ -567,6 +631,7 @@ export class DeskBooks {
   private async invoiceRequest(s: BooksSettings, input: InvoiceInput) {
     const customerId = uuidOf(input.customerId, "customer");
     const issuedOn = dayOf(input.issuedOn, "invoice date");
+    await this.core.requirePeriod(s.entityId, issuedOn);
     const dueOn = input.dueOn === undefined || input.dueOn === null || input.dueOn === "" ? undefined : dayOf(input.dueOn, "due date");
     if (dueOn && dueOn < issuedOn) fail("BAD_INPUT", "The due date can't be before the invoice date.");
     const lines = await this.core.lineInputs(input.lines, "revenue");
@@ -587,7 +652,7 @@ export class DeskBooks {
     const s = await this.core.settings();
     const req = await this.invoiceRequest(s, input);
     const principalId = await this.core.person(by);
-    const { documentId } = await this.core.newDraft(by, requestId,
+    const { documentId } = await this.core.newDraft(by, requestId, { kind: "invoice", header: req.header, lines: req.lines },
       () => this.core.documents.saveDraft({ kind: "invoice", direction: "sales", principalId, header: req.header, lines: req.lines }));
     return this.getInvoice(by, documentId);
   }

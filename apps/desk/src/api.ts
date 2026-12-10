@@ -2,7 +2,7 @@ export interface DeskUser {
   id: string; email: string; name: string;
   kind: "staff" | "client"; role: string; partyId: string | null;
 }
-export interface Me { user: DeskUser; can: string[] }
+export interface Me { user: DeskUser; can: string[]; timeZone?: string }
 
 import type { LeadRow } from "./csv";
 

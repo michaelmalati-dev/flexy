@@ -273,11 +273,12 @@ export class DeskExpenses {
     if (date > this.core.today()) fail("BAD_INPUT", "An expense can't be dated in the future.");
     const receipt = textOf(input.receipt, "receipt", 300) ?? null;
     const s = await this.core.settings();
+    await this.core.requirePeriod(s.entityId, date);
     const who = await this.spender(by, input.spenderId);
     const lines = await this.lines(input, paidWith, date);
     const partyId = paidWith === "own" ? await this.employeeParty(s, who) : await this.cardParty(s);
     const principalId = await this.core.person(by);
-    const { documentId, replay } = await this.core.newDraft(by, requestId, () => this.core.documents.saveDraft({
+    const { documentId, replay } = await this.core.newDraft(by, requestId, { kind: "expense", paidWith, spender: who.id, date, lines, receipt }, () => this.core.documents.saveDraft({
       kind: paidWith === "own" ? "expense_claim" : "invoice", direction: "purchase", principalId,
       header: { entityId: s.entityId, partyId, documentDate: date, dueDate: date, currency: "USD", taxMode: "none" }, lines,
     }));
@@ -302,6 +303,7 @@ export class DeskExpenses {
     const date = dayOf(input.date, "date");
     if (date > this.core.today()) fail("BAD_INPUT", "An expense can't be dated in the future.");
     const s = await this.core.settings();
+    await this.core.requirePeriod(s.entityId, date);
     const prior = await this.core.docs.loadVersion(id, doc.currentVersion);
     // Recorded first: if the save then fails, the only effect is that this person can't approve it.
     await this.core.tx((c) => recordChange(c, this.core.orgId, "expense", id, by.id, "edited"));

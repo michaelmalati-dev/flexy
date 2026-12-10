@@ -103,7 +103,8 @@ export class DeskSettings {
   /** Sets the loaded cost of an hour, in cents. Time already logged keeps the cost it was logged at. */
   async setCostRate(by: DeskUser, cents: unknown): Promise<Settings> {
     this.change(by);
-    if (typeof cents !== "number" || !Number.isInteger(cents) || cents < 0 || cents > MAX_RATE_CENTS) fail("BAD_INPUT", "The rate must be whole cents from $0 to $1,000 an hour.");
+    // Above zero (QA round 2): a $0 hour would cost all time logged from then on at nothing.
+    if (typeof cents !== "number" || !Number.isInteger(cents) || cents < 1 || cents > MAX_RATE_CENTS) fail("BAD_INPUT", "The rate must be whole cents above $0 and at most $1,000 an hour.");
     return this.tx(async (c) => {
       await c.query(
         `insert into desk_time_setting (org_id, loaded_cost_minor_per_hour, currency, updated_at) values ($1, $2, 'USD', $3)

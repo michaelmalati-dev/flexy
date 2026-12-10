@@ -21,7 +21,7 @@ export function SettingsScreen() {
   function saveRate(e: FormEvent) {
     e.preventDefault();
     const n = Number(rate);
-    if (!Number.isFinite(n) || n < 0) { setError("The rate must be a number of dollars."); return; }
+    if (!Number.isFinite(n) || n <= 0) { setError("The rate must be a number of dollars above $0."); return; }
     void run(() => api.setCostRate(Math.round(n * 100)), "Cost rate saved. Time logged from now on uses it; earlier time keeps its cost.");
   }
   async function addHoliday(e: FormEvent) {

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState, type DragEvent, type FormEvent } from "react";
+import { companyDay } from "./today";
 import { ApiError, projects, work, type Me, type Priority, type Project, type Sprint, type WorkDetail, type WorkItem, type WorkKind, type WorkPatch, type WorkStatus } from "./api";
 
 const message = (e: unknown) => (e instanceof ApiError ? e.message : "Can't reach the server. Try again.");
@@ -12,8 +13,8 @@ const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 const statusLabel = (s: string) => COLUMNS.find((c) => c.status === s)?.label ?? s;
 const day = (iso: string) => new Date(`${iso}T12:00:00`).toLocaleDateString([], { month: "short", day: "numeric" });
 // The browser's own calendar day, not UTC's.
-const today = () => new Date().toLocaleDateString("en-CA");
-const inDays = (n: number) => new Date(Date.now() + n * 86_400_000).toLocaleDateString("en-CA");
+const today = () => companyDay();
+const inDays = (n: number) => companyDay(new Date(Date.now() + n * 86_400_000));
 
 function Card({ i, onOpen, canEdit, onMove, draggable }: { i: WorkItem; onOpen: () => void; canEdit: boolean; onMove?: (s: WorkStatus) => void; draggable: boolean }) {
   return (
