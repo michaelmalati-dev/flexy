@@ -155,6 +155,15 @@ const SHARED_SET = "c".repeat(64);
 
 interface OldOrg { org: string; cal: string; ent: string; lay: string; book: string; acc: string; dim: string; val: string; par: string; per: string; who: string; set: string }
 
+/**
+ * The 0020 tests build a scratch database from the migrations, waiting their turn for the
+ * migration lock other test files hold, then apply 0020 and every later migration. That
+ * grows with each migration and with the runner's load: it passed CI near vitest's
+ * default 5 s, then timed out once main had 13 more migrations. The timeout covers
+ * building the database; it isn't what the tests check (as in migrations-0042-0043).
+ */
+const BUILD_TIMEOUT = 120_000;
+
 /** A scratch database migrated to just before 0020, and a way to apply the rest. */
 async function oldDatabase() {
   const name = `flexy_it_${randomUUID().replaceAll("-", "").slice(0, 12)}`;
@@ -301,7 +310,7 @@ if (DATABASE_URL) {
       } finally {
         await db.drop();
       }
-    });
+    }, BUILD_TIMEOUT);
 
     it("stops, changing nothing, when a set member joins two organizations", async () => {
       const db = await oldDatabase();
@@ -321,6 +330,6 @@ if (DATABASE_URL) {
       } finally {
         await db.drop();
       }
-    });
+    }, BUILD_TIMEOUT);
   });
 }
