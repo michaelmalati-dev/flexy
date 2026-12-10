@@ -18,8 +18,11 @@ import { can, type DeskRole } from "./permissions";
 export const DESK_APP_NAME = "Taper Desk";
 /** What the app principal may do: create people, and manage customers. */
 export const DESK_APP_ROLES = ["manage_access", "manage_parties"];
-/** What a partner's or owner's ledger person may do: customers and suppliers. Members and viewers hold nothing. */
-export const DESK_PERSON_ROLES = ["manage_parties"];
+/**
+ * What a partner's or owner's ledger person may do: customers and suppliers,
+ * and the mileage rate (Settings). Members and viewers hold nothing.
+ */
+export const DESK_PERSON_ROLES = ["manage_parties", "manage_rates"];
 
 /** Who a desk login is, as far as its ledger roles go. Without a role, its roles are left as they are. */
 export interface LedgerPersonOf { id: string; name: string; kind?: "staff" | "client"; role?: DeskRole; status?: string }

@@ -26,6 +26,8 @@ import { can } from "./permissions";
 /** `on_card`: approved and still owed to the card; `card_paid`: the card was paid for it. */
 export type ExpenseStatus = "draft" | "sent_back" | "needs_approval" | "on_card" | "card_paid" | "to_pay_back" | "paid_back" | "voided";
 export type PaidWith = "card" | "own";
+/** Taper's Mileage account in TAPER_CHART: where a mileage trip goes unless another expense account is picked. */
+export const MILEAGE_ACCOUNT_CODE = "6060";
 
 export interface Expense {
   id: string;
@@ -37,6 +39,8 @@ export interface Expense {
   accountId: string | null;
   accountName: string | null;
   amountCents: number;
+  /** Miles driven, for a mileage trip; null otherwise. The amount is miles times the rate on the date. */
+  miles: string | null;
   /** Still owed back to the person; 0 for card charges. */
   owedCents: number;
   paidWith: PaidWith;
@@ -63,7 +67,8 @@ export interface ExpenseList {
   /** Whom the person asking may add an expense for: everyone on the team for partners and owners, else themselves. */
   team: { id: string; name: string }[];
 }
-export interface ExpenseInput { spenderId?: unknown; date?: unknown; accountId?: unknown; description?: unknown; amountCents?: unknown; receipt?: unknown }
+/** `miles` makes an own-money expense a mileage trip: priced by the ledger at its mileage rate on the date, with no amount typed. */
+export interface ExpenseInput { spenderId?: unknown; date?: unknown; accountId?: unknown; description?: unknown; amountCents?: unknown; receipt?: unknown; miles?: unknown }
 
 /** A stable id from a name, so a retried setup command names the same party. */
 function stableId(name: string): string {
@@ -151,7 +156,7 @@ export class DeskExpenses {
     for (const r of all) {
       const m = byDoc.get(r.id);
       if (!m) continue;
-      const line = (JSON.parse(String(m.lines)) as { accountId?: string; description?: string }[])[0] ?? {};
+      const line = (JSON.parse(String(m.lines)) as { accountId?: string; description?: string; quantity?: string; mileage?: unknown }[])[0] ?? {};
       const paidWith = m.paid_with as PaidWith;
       const e = lastEvent.get(r.id);
       let status: ExpenseStatus;
@@ -164,6 +169,7 @@ export class DeskExpenses {
         id: r.id, number: r.number, spenderId: String(m.spender_id), spenderName: (m.spender_name as string | null) ?? null,
         date: String(r.header.documentDate), description: line.description ?? "", accountId: line.accountId ?? null,
         accountName: line.accountId ? setup.account(line.accountId)?.name ?? null : null, amountCents: r.totalCents,
+        miles: line.mileage ? String(line.quantity) : null,
         owedCents: status === "to_pay_back" || status === "on_card" ? r.openCents : 0, paidWith, receipt: (m.receipt as string | null) ?? null, status, version: r.version,
         enteredByName: r.createdByName, approvedByName: r.journalIds[0] ? approver.get(r.journalIds[0]) ?? null : null,
         sentBackNote: status === "sent_back" && e ? (e.kind === "undone" ? `Approval undone by ${e.actor_name ?? "someone"}` : `Sent back by ${e.actor_name ?? "someone"}: ${e.note ?? ""}`) : null,
@@ -219,10 +225,29 @@ export class DeskExpenses {
     return { id: String(r.id), name: String(r.name) };
   }
 
-  private async lines(input: ExpenseInput) {
+  private async lines(input: ExpenseInput, paidWith: PaidWith, date: string) {
+    if (input.miles !== undefined && input.miles !== null && input.miles !== "") return [await this.mileageLine(input, paidWith, date)];
     const cents = centsOf(input.amountCents, "amount");
     const [line] = await this.core.lineInputs([{ accountId: input.accountId, description: input.description, quantity: "1", unitPrice: centsToDecimal(cents) }], "expense");
     return [line!];
+  }
+
+  /** A mileage trip: the miles are the line's quantity, and the ledger prices it at the mileage rate on the trip date (DOC-15). */
+  private async mileageLine(input: ExpenseInput, paidWith: PaidWith, date: string) {
+    if (paidWith !== "own") fail("BAD_INPUT", "Mileage is paid back to the person who drove; it never goes on the company card.");
+    const miles = typeof input.miles === "number" ? String(input.miles) : typeof input.miles === "string" ? input.miles.trim() : "";
+    if (!/^\d{1,6}(\.\d{1,2})?$/.test(miles) || Number(miles) <= 0) fail("BAD_INPUT", "The miles must be a number above zero, with at most two decimals.");
+    const setup = await this.core.link.store.setup();
+    let accountId: string;
+    if (input.accountId === undefined || input.accountId === null || input.accountId === "") {
+      accountId = setup.allAccounts().find((a) => a.code === MILEAGE_ACCOUNT_CODE && a.activeTo === undefined)?.id ?? fail("NOT_CONFIGURED", "The books have no Mileage account.");
+    } else {
+      accountId = uuidOf(input.accountId, "account");
+      const a = setup.account(accountId);
+      if (!a || a.type !== "expense" || a.controlSubledger || a.activeTo !== undefined) fail("BAD_INPUT", "Pick an expense account.");
+    }
+    const description = textOf(input.description, "description", 500) ?? fail("BAD_INPUT", "Say where the trip was to, and why.");
+    return { accountId, description, quantity: miles, mileage: { unit: "mi" as const, tripDate: date } };
   }
 
   private async load(id: string) {
@@ -246,7 +271,7 @@ export class DeskExpenses {
     const receipt = textOf(input.receipt, "receipt", 300) ?? null;
     const s = await this.core.settings();
     const who = await this.spender(by, input.spenderId);
-    const lines = await this.lines(input);
+    const lines = await this.lines(input, paidWith, date);
     const partyId = paidWith === "own" ? await this.employeeParty(s, who) : await this.cardParty(s);
     const principalId = await this.core.person(by);
     const { documentId, replay } = await this.core.newDraft(by, requestId, () => this.core.documents.saveDraft({
@@ -268,7 +293,7 @@ export class DeskExpenses {
     this.core.need(by, "books:draft", "change expenses");
     const id = uuidOf(expenseId, "expense");
     const expectedVersion = versionOf(input.expectedVersion);
-    const { doc, spenderId } = await this.load(id);
+    const { doc, spenderId, paidWith } = await this.load(id);
     if (spenderId !== by.id && !can(by, "books:post")) fail("ROLE_NOT_ALLOWED", "You can change only your own expenses.");
     if (doc.status !== "draft") fail("DOCUMENT_STATE", "Only an expense that was sent back can be changed.");
     const date = dayOf(input.date, "date");
@@ -277,7 +302,7 @@ export class DeskExpenses {
     const prior = await this.core.docs.loadVersion(id, doc.currentVersion);
     const r = saved(await this.core.documents.saveDraft({
       documentId: id, expectedVersion, kind: doc.kind, direction: "purchase", principalId: await this.core.person(by),
-      header: { entityId: s.entityId, partyId: prior!.header.partyId, documentDate: date, dueDate: date, currency: "USD", taxMode: "none" }, lines: await this.lines(input),
+      header: { entityId: s.entityId, partyId: prior!.header.partyId, documentDate: date, dueDate: date, currency: "USD", taxMode: "none" }, lines: await this.lines(input, paidWith, date),
     }));
     if (input.receipt !== undefined) await this.setReceipt(by, id, { receipt: input.receipt });
     saved(await this.core.documents.submit(id, r.version));

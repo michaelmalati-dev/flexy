@@ -330,7 +330,7 @@ export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServ
       if (expenses && req.path.startsWith("/api/expenses")) {
         const q = req.query ?? {};
         if (method === "GET" && req.path === "/api/expenses") return json(200, await expenses.list(user, { view: q.view }));
-        const fields = { spenderId: body.spenderId, date: body.date, accountId: body.accountId, description: body.description, amountCents: body.amountCents, receipt: body.receipt };
+        const fields = { spenderId: body.spenderId, date: body.date, accountId: body.accountId, description: body.description, amountCents: body.amountCents, receipt: body.receipt, miles: body.miles };
         if (method === "POST" && req.path === "/api/expenses") return json(201, { expense: await expenses.add(user, { id: body.id, paidWith: body.paidWith, ...fields }) });
         if (method === "POST" && req.path === "/api/expenses/pay-back") return json(200, await expenses.payBack(user, { id: body.id, date: body.date, expenseIds: body.expenseIds }));
         if (method === "POST" && req.path === "/api/expenses/pay-card") return json(200, await expenses.payCard(user, { id: body.id, date: body.date, expenseIds: body.expenseIds }));
@@ -350,6 +350,7 @@ export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServ
         if (method === "POST" && req.path === "/api/settings/cost-rate") return json(200, await settings.setCostRate(user, body.cents));
         if (method === "POST" && req.path === "/api/settings/holidays") return json(200, await settings.addHoliday(user, { day: body.day, name: body.name }));
         if (method === "POST" && req.path === "/api/settings/holidays/remove") return json(200, await settings.removeHoliday(user, body.day));
+        if (method === "POST" && req.path === "/api/settings/mileage-rates") return json(200, await settings.addMileageRate(user, { id: body.id, perMile: body.perMile, from: body.from }));
       }
       if (overview && method === "GET" && req.path === "/api/overview") return json(200, await overview.get(user));
       if (reports && method === "GET" && req.path === "/api/reports") return json(200, await reports.get(user, { days: (req.query ?? {}).days }));

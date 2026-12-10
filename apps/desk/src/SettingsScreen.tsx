@@ -10,6 +10,7 @@ export function SettingsScreen() {
   const [notice, setNotice] = useState("");
   const [rate, setRate] = useState("");
   const [holiday, setHoliday] = useState({ day: "", name: "" });
+  const [mileage, setMileage] = useState({ id: crypto.randomUUID(), perMile: "", from: "" });
   useEffect(() => { api.get().then((x) => { setS(x); setRate(String(x.costRateCents / 100)); }, (e) => setError(message(e))); }, []);
 
   async function run(f: () => Promise<Settings>, done: string) {
@@ -25,6 +26,13 @@ export function SettingsScreen() {
   async function addHoliday(e: FormEvent) {
     e.preventDefault();
     if (await run(() => api.addHoliday(holiday.day, holiday.name), `${holiday.name} added.`)) setHoliday({ day: "", name: "" });
+  }
+
+  async function addMileage(e: FormEvent) {
+    e.preventDefault();
+    if (await run(() => api.addMileageRate(mileage.id, mileage.perMile.trim(), mileage.from), `Mileage rate of $${mileage.perMile} a mile added from ${mileage.from}.`)) {
+      setMileage({ id: crypto.randomUUID(), perMile: "", from: "" });
+    }
   }
 
   if (!s) return error ? <p role="alert" className="error">{error}</p> : <p className="muted">Loading…</p>;
@@ -68,6 +76,29 @@ export function SettingsScreen() {
         )}
         {past.length > 0 && <p className="muted small">{past.length} past {past.length === 1 ? "holiday" : "holidays"} kept for earlier schedules.</p>}
       </section>
+
+      {s.mileageRates && (
+        <section className="panel" style={{ margin: "1rem 0" }}>
+          <h2 style={{ marginTop: 0 }}>Mileage rate</h2>
+          <p className="muted small">What a mile driven for Taper is paid back at. A mileage expense uses the rate in force on its trip date. A rate in force never changes; a new one starts on a later date, so trips already paid keep their rate.</p>
+          {s.mileageRates.length === 0 ? <p className="muted">No mileage rate yet, so mileage expenses can't be added.</p> : (
+            <table>
+              <thead><tr><th>From</th><th style={{ textAlign: "right" }}>Per mile</th><th /></tr></thead>
+              <tbody>{s.mileageRates.map((r) => (
+                <tr key={r.from}><td>{day(r.from)}</td><td style={{ textAlign: "right" }}>${Number(r.perMile).toFixed(r.perMile.split(".")[1]?.length && r.perMile.split(".")[1]!.length > 2 ? r.perMile.split(".")[1]!.length : 2)}</td>
+                  <td className="muted small">{r.inForce ? "In force" : r.from > s.today ? "Starts later" : ""}</td></tr>
+              ))}</tbody>
+            </table>
+          )}
+          {s.canChange && (
+            <form className="row" style={{ flexWrap: "wrap" }} onSubmit={addMileage}>
+              <label>Dollars a mile<input required inputMode="decimal" placeholder="0.70" value={mileage.perMile} onChange={(e) => setMileage({ ...mileage, perMile: e.target.value })} style={{ width: "7rem" }} /></label>
+              <label>From<input type="date" required value={mileage.from} onChange={(e) => setMileage({ ...mileage, from: e.target.value })} /></label>
+              <button className="primary">Add rate</button>
+            </form>
+          )}
+        </section>
+      )}
 
       <section className="panel" style={{ margin: "1rem 0" }}>
         <h2 style={{ marginTop: 0 }}>Time zone</h2>

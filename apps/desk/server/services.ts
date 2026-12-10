@@ -32,7 +32,7 @@ export function createServices(pool: SqlPool, orgId: string): { auth: DeskAuth; 
       crm: new DeskCrm(pool, orgId, undefined, customers),
       books: new DeskBooks(pool, orgId, link),
       bills, expenses, collections, reports, statements,
-      settings: new DeskSettings(pool, orgId),
+      settings: new DeskSettings(pool, orgId, undefined, link),
       ledger: link,
       overview: new DeskOverview({ work, tickets, roadmap, workload, ideas, reports, bills, expenses, collections, statements }),
     },
