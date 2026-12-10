@@ -375,18 +375,27 @@ export class DeskExpenses {
     const principalId = await this.core.person(by);
     const rows = await this.core.tx((c) => this.expenseRows(c, s, by), true);
     const chosen = ids.map((id) => rows.find((r) => r.id === id) ?? fail("NOT_FOUND", "No such expense."));
+    if (date > this.core.today()) fail("BAD_INPUT", "The pay date can't be in the future.");
     const byPerson = new Map<string, typeof chosen>();
     for (const e of chosen) byPerson.set(e.spenderId, [...(byPerson.get(e.spenderId) ?? []), e]);
+    // All or nothing, as for bill runs: every person still to pay is checked
+    // before anything posts; a person an earlier try of this same run (same id,
+    // same expenses) already paid is skipped.
+    const plan: { key: string; list: typeof chosen }[] = [];
     for (const [spenderId, list] of [...byPerson.entries()].sort(([a], [b]) => a.localeCompare(b))) {
-      const key = `desk:expense-run:${runId}:${spenderId}`;
+      const key = BooksCore.runKey("expense-run", runId, ids, spenderId);
       if (await this.core.landed(principalId, key)) continue;
       if (spenderId === by.id) fail("ROLE_NOT_ALLOWED", "Someone else pays back your own expenses.");
+      plan.push({ key, list });
+    }
+    for (const { list } of plan) {
       for (const e of list) {
         if (e.paidWith === "card") fail("BAD_INPUT", "A company card purchase is never paid back to a person.");
         if (e.status !== "to_pay_back" || e.raw.itemIds.length !== 1) fail("DOCUMENT_STATE", `${e.number ?? "An expense"} isn't approved and owed back.`);
-        if (date < e.date) fail("BAD_INPUT", "The pay date can't be before the expense.");
+        if (date < e.date) fail("BAD_INPUT", `The pay date can't be before ${e.number ?? "an expense"}'s date.`);
       }
-      if (date > this.core.today()) fail("BAD_INPUT", "The pay date can't be in the future.");
+    }
+    for (const { key, list } of plan) {
       posted(await this.core.payments.record({
         key, principalId, entityId: s.entityId, partyId: list[0]!.raw.partyId!, role: "employee", direction: "out", date, currency: "USD",
         amount: centsToDecimal(list.reduce((t, e) => t + e.owedCents, 0)), via: { accountId: s.bankAccountId },

@@ -221,4 +221,32 @@ describe.skipIf(!DATABASE_URL)("Taper Desk books: expenses", () => {
     const list = await api({ method: "GET", path: "/api/expenses", headers: samH, body: undefined, query: { view: "mine" } });
     expect((list.body as { expenses: { spenderId: string }[] }).expenses.every((x) => x.spenderId === sam.id)).toBe(true);
   });
+
+  // QA round 2, High: as for bills, a refused pay-back run had already paid the
+  // people checked before the one that failed.
+  it("pays a pay-back run all or nothing, and the same run id for other expenses still pays them", async () => {
+    const journals = async () => Number((await db.owner.query("select count(*) from journal where org_id = $1", [org.orgId])).rows[0]!.count);
+    // Payments post in person order, so the expense that fails belongs to the person paid second.
+    const [first, second] = [sam, ann].sort((x, y) => x.id.localeCompare(y.id));
+    const owedBack = async (who: DeskUser, date: string, amountCents: number) => {
+      const e = await expenses.add(who, exp({ paidWith: "own", date, amountCents, receipt: "r.pdf" }));
+      return expenses.approve(priya, e.id, { expectedVersion: e.version });
+    };
+    const a = await owedBack(first!, "2026-12-01", 1111), b = await owedBack(second!, "2026-12-09", 2222), c = await owedBack(first!, "2026-12-02", 3333);
+    const runId = randomUUID();
+    const before = await journals();
+    expect(await code(expenses.payBack(owner, { id: runId, date: "2026-12-05", expenseIds: [a.id, b.id] }))).toBe("BAD_INPUT");
+    expect(await journals()).toBe(before);
+    expect((await expenses.list(val)).expenses.find((e) => e.id === a.id)!.status).toBe("to_pay_back");
+
+    const r = await expenses.payBack(owner, { id: runId, date: "2026-12-05", expenseIds: [c.id] });
+    expect(r.paid.map((e) => [e.id, e.status])).toEqual([[c.id, "paid_back"]]);
+    expect(await journals()).toBe(before + 1);
+    await expenses.payBack(owner, { id: runId, date: "2026-12-05", expenseIds: [c.id] });
+    expect(await journals()).toBe(before + 1);
+
+    const both = await expenses.payBack(owner, { id: randomUUID(), date: "2026-12-09", expenseIds: [a.id, b.id] });
+    expect(both.paid.every((e) => e.status === "paid_back")).toBe(true);
+    expect(await journals()).toBe(before + 3);
+  });
 });

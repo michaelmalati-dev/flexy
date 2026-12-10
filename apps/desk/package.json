@@ -7,7 +7,8 @@
   "scripts": {
     "dev": "vite",
     "api": "tsx server/dev.ts",
-    "build": "vite build"
+    "build": "vite build",
+    "e2e": "bash e2e/run.sh"
   },
   "dependencies": {
     "@flexy/db": "workspace:*",
@@ -18,6 +19,7 @@
     "react-dom": "^19.0.0"
   },
   "devDependencies": {
+    "@playwright/test": "1.57.0",
     "@types/pg": "^8.15.0",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",

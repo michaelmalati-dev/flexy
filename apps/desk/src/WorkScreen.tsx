@@ -134,7 +134,7 @@ export function BacklogScreen({ me }: { me: Me }) {
   const Row = ({ i, sprintOptions }: { i: WorkItem; sprintOptions: boolean }) => (
     <tr>
       <td className="muted">TD-{i.number}</td>
-      <td><button className="link" onClick={() => setOpenId(i.id)}>{i.title}</button>{i.kind !== "task" && <span className={`kind ${i.kind}`}>{i.kind}</span>}{i.ticketNumber != null && <span className="chip">Ticket #{i.ticketNumber}</span>}{i.projectName && !projectFilter && <span className="chip">{i.projectName}</span>}</td>
+      <td><button className="link wtitle" onClick={() => setOpenId(i.id)}>{i.title}</button>{i.kind !== "task" && <span className={`kind ${i.kind}`}>{i.kind}</span>}{i.ticketNumber != null && <span className="chip">Ticket #{i.ticketNumber}</span>}{i.projectName && !projectFilter && <span className="chip">{i.projectName}</span>}</td>
       <td><span className={`prio ${i.priority}`}>{cap(i.priority)}</span></td>
       <td>{i.points ?? <span className="muted">–</span>}</td>
       <td>{i.assigneeName ?? <span className="muted">Unassigned</span>}</td>

@@ -187,7 +187,10 @@ export function BillsScreen({ me }: { me: Me }) {
   const pickedTotal = (list?.bills ?? []).filter((b) => picked.has(b.id)).reduce((t, b) => t + b.openCents, 0);
   async function payPicked() {
     setError("");
-    try { await bills.pay(runId, payDate, [...picked]); setPicked(new Set()); setRunId(crypto.randomUUID()); await load(); } catch (e) { setError(message(e)); }
+    try { await bills.pay(runId, payDate, [...picked]); setPicked(new Set()); setRunId(crypto.randomUUID()); await load(); } catch (e) {
+      // The next try is a new run, and the list shows what is really still to pay.
+      setError(message(e)); setRunId(crypto.randomUUID()); await load();
+    }
   }
   return (
     <>

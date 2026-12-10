@@ -14,7 +14,8 @@
     "db:migrate": "bash packages/db/scripts/migrate.sh",
     "db:test": "bash packages/db/scripts/test.sh",
     "demo:build": "pnpm --filter @flexy/demo build",
-    "desk:build": "pnpm --filter @flexy/desk-app build"
+    "desk:build": "pnpm --filter @flexy/desk-app build",
+    "desk:e2e": "bash apps/desk/e2e/run.sh"
   },
   "devDependencies": {
     "@eslint/js": "^9.39.0",
