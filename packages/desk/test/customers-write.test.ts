@@ -55,7 +55,7 @@ describe.skipIf(!DATABASE_URL)("Taper Desk customer changes", () => {
     expect(c.addresses).toMatchObject([{ kind: "billing", lines: ["1 Office Way"], city: "Austin", country: "US", isDefault: true }]);
     // The ledger knows Priya as a person, and its audit entry names her.
     const setup = await org.store.setup();
-    expect(setup.principal(priya.id)).toMatchObject({ kind: "person", name: "Priya", roles: ["manage_parties"] });
+    expect(setup.principal(priya.id)).toMatchObject({ kind: "person", name: "Priya", roles: ["manage_parties", "manage_rates"] });
     const { rows } = await db.owner.query("select principal_id, command from audit_log where target_id = $1", [id]);
     expect(rows).toEqual([{ principal_id: priya.id, command: "party.create" }]);
   });
