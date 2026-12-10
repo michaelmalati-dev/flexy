@@ -1,4 +1,4 @@
-export { DeskAuth, DeskAuthError } from "./auth";
+export { CLIENT_NEW_LOGINS, DeskAuth, DeskAuthError, personName } from "./auth";
 export type { AuthErrorCode, DeskUser, DeskUserRow, NewDeskUser, SecurityPolicy, Session } from "./auth";
 export { hashPassword, verifyPassword } from "./password";
 export { CLIENT_ROLES, STAFF_ROLES, actionsOf, can, canSeeParty, grantableRoles, roleMatrix, scopeOf } from "./permissions";
@@ -49,5 +49,5 @@ export { DEFAULT_TIME_ZONE, deskTimeZone, isTimeZone, localDay } from "./clock";
 export { DeskSettings, DEFAULT_RATE_CENTS, MAX_RATE_CENTS } from "./settings";
 export type { Holiday, Settings } from "./settings";
 export { workCalendar, companyHolidays } from "./schedule";
-export { DeskOutbox, MAX_ATTEMPTS, resendSender, queueMail, mailText, dollars } from "./mail";
+export { DeskOutbox, MAX_ATTEMPTS, resendSender, queueMail, mailText, dollars, oneLine } from "./mail";
 export type { Mail, MailKind, Outbox, OutboxRow, SendResult, Sender } from "./mail";

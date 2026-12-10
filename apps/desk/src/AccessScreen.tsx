@@ -144,8 +144,8 @@ function AddLogin({ mode, companyId, roles, companies, minLength, onCreated, onE
 
   return (
     <form className="inline-form" onSubmit={submit}>
-      <label>Name<input required value={name} onChange={(e) => setName(e.target.value)} /></label>
-      <label>Email<input type="email" required value={email} onChange={(e) => setEmail(e.target.value)} /></label>
+      <label>Name<input required maxLength={100} value={name} onChange={(e) => setName(e.target.value)} /></label>
+      <label>Email<input type="email" required maxLength={254} value={email} onChange={(e) => setEmail(e.target.value)} /></label>
       <label>Role
         <select value={role} onChange={(e) => setRole(e.target.value)}>{roles.map((r) => <option key={r.role} value={r.role}>{label(r.role)}</option>)}</select>
       </label>

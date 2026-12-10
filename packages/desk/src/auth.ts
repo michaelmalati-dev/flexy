@@ -18,7 +18,7 @@ export type AuthErrorCode =
   | "INVALID_CREDENTIALS" | "ACCOUNT_LOCKED" | "WEAK_PASSWORD"
   | "EMAIL_TAKEN" | "ROLE_NOT_ALLOWED" | "UNKNOWN_COMPANY" | "BAD_INPUT"
   | "NOT_FOUND" | "SELF_CHANGE" | "LAST_OWNER" | "ID_TAKEN" | "TICKET_CLOSED" | "SPRINT_ACTIVE" | "SPRINT_COMPLETED"
-  | "TIMESHEET_LOCKED" | "TIMER_RUNNING" | "NO_TIMER" | "VERSION_STALE" | "UPDATE_PUBLISHED" | "IDEA_DECIDED" | "DEAL_CLOSED" | "DOCUMENT_STATE" | "DUPLICATE_SUSPECTED" | "NOT_CONFIGURED";
+  | "TIMESHEET_LOCKED" | "TIMER_RUNNING" | "NO_TIMER" | "VERSION_STALE" | "UPDATE_PUBLISHED" | "IDEA_DECIDED" | "DEAL_CLOSED" | "DOCUMENT_STATE" | "DUPLICATE_SUSPECTED" | "NOT_CONFIGURED" | "TOO_MANY";
 
 export class DeskAuthError extends Error {
   constructor(readonly code: AuthErrorCode, message: string, readonly retryAfterSeconds?: number) {
@@ -71,6 +71,29 @@ type Row = Record<string, unknown>;
 const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
 const EMAIL = /^[^\s@]+@[^\s@]+$/;
 
+/**
+ * A person's name as Desk stores and emails it (QA round 2, Medium): one line,
+ * at most 100 characters, and nothing that reads as a web address, since the
+ * name is written into emails Taper sends ("Hello <name>,").
+ */
+export function personName(v: unknown): string {
+  if (typeof v !== "string" || !v.trim()) throw new DeskAuthError("BAD_INPUT", "A name is required.");
+  const name = v.trim();
+  // eslint-disable-next-line no-control-regex -- control characters are exactly what this refuses
+  if (/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(name)) throw new DeskAuthError("BAD_INPUT", "A name is one line of text, with no line breaks.");
+  if (name.length > 100) throw new DeskAuthError("BAD_INPUT", "A name can be at most 100 characters.");
+  if (/:\/\/|www\.|[a-z0-9-]\.[a-z]{2,}\/|\.(com|net|org|io|co|us|uk|info|biz|xyz|app|dev|me|ly|ru|cn|top|site|online|link|click|ai|example)\b/i.test(name)) {
+    throw new DeskAuthError("BAD_INPUT", "A name can't contain a web address.");
+  }
+  return name;
+}
+
+/** Mail providers anyone can sign up to: a client admin can't add people by these domains. */
+const FREE_MAIL = new Set(["gmail.com", "googlemail.com", "yahoo.com", "ymail.com", "outlook.com", "hotmail.com", "live.com", "msn.com",
+  "icloud.com", "me.com", "mac.com", "aol.com", "proton.me", "protonmail.com", "gmx.com", "gmx.net", "mail.com", "yandex.com", "zoho.com", "fastmail.com"]);
+/** The most logins a client admin's company may add: an hour, and a day. */
+export const CLIENT_NEW_LOGINS = { hour: 5, day: 20 };
+
 function toUser(r: Row): DeskUser {
   return {
     id: r.id as string, email: r.email as string, name: r.name as string,
@@ -105,8 +128,8 @@ export class DeskAuth {
    */
   async createUser(input: NewDeskUser, by: Actor | null): Promise<DeskUser> {
     const email = input.email.trim();
-    if (!EMAIL.test(email)) throw new DeskAuthError("BAD_INPUT", "That email address is not valid.");
-    if (!input.name.trim()) throw new DeskAuthError("BAD_INPUT", "A name is required.");
+    if (!EMAIL.test(email) || email.length > 254) throw new DeskAuthError("BAD_INPUT", "That email address is not valid.");
+    const name = personName(input.name);
     const isClient = (CLIENT_ROLES as readonly string[]).includes(input.role);
     if (!isClient && !(STAFF_ROLES as readonly string[]).includes(input.role)) throw new DeskAuthError("BAD_INPUT", "Unknown role.");
     // Permission first, so a refusal for a role one may not give is never mistaken for a typo.
@@ -115,6 +138,18 @@ export class DeskAuth {
     if (!isClient && input.partyId) throw new DeskAuthError("BAD_INPUT", "A staff login has no customer company.");
     // A client admin adds people only to their own company.
     if (by?.kind === "client" && by.partyId !== input.partyId) throw new DeskAuthError("ROLE_NOT_ALLOWED", "You can only add people to your own company.");
+    // A client admin adds only addresses at their own email domain, never a
+    // free mail provider's or the team's (QA round 2, Medium). This is checked
+    // before whether the address is taken, so a client admin can't learn
+    // which addresses have a login elsewhere, or take one another company
+    // will need, or have Taper email an address of their choosing.
+    const byLogin = by as (Actor & { id?: string; email?: string }) | null;
+    const ownDomain = (byLogin?.email ?? "").split("@")[1]?.toLowerCase() ?? "";
+    const domain = email.split("@")[1]!.toLowerCase();
+    const outside = () => new DeskAuthError("ROLE_NOT_ALLOWED", ownDomain && !FREE_MAIL.has(ownDomain)
+      ? `You can add people with an @${ownDomain} address that isn't already in use. Ask Taper to add anyone else.`
+      : "Ask Taper to add people to your company.");
+    if (by?.kind === "client" && (!ownDomain || FREE_MAIL.has(ownDomain) || domain !== ownDomain)) throw outside();
 
     const policy = await this.policy();
     this.checkPassword(input.password, policy);
@@ -128,18 +163,35 @@ export class DeskAuth {
           [input.partyId, this.orgId]);
         if (rows.length === 0) throw new DeskAuthError("UNKNOWN_COMPANY", "That customer company doesn't exist.");
       }
-      const taken = await c.query("select 1 from desk_user where org_id = $1 and lower(email) = lower($2)", [this.orgId, email]);
-      if (taken.rows.length > 0) throw new DeskAuthError("EMAIL_TAKEN", "That email address already has a login.");
+      if (by?.kind === "client") {
+        if ((await c.query("select 1 from desk_user where kind = 'staff' and lower(split_part(email, '@', 2)) = $1 limit 1", [domain])).rows.length) throw outside();
+        // One company's additions are counted one at a time, so parallel requests can't slip past the limit.
+        await c.query("select pg_advisory_xact_lock(hashtext($1))", [`desk-new-login:${input.partyId}`]);
+        const { rows: n } = await c.query(
+          `select count(*) filter (where u.created_at > $2)::int as hour, count(*)::int as day
+             from desk_user u join desk_user b on b.id = u.created_by and b.org_id = u.org_id
+            where u.party_id = $1 and b.kind = 'client' and u.created_at > $3`,
+          [input.partyId, new Date(this.now().getTime() - 3_600_000), new Date(this.now().getTime() - 86_400_000)]);
+        if (Number(n[0]!.hour) >= CLIENT_NEW_LOGINS.hour || Number(n[0]!.day) >= CLIENT_NEW_LOGINS.day) {
+          throw new DeskAuthError("TOO_MANY", "Your company has added as many logins as it can for now. Try again later, or ask Taper.");
+        }
+      }
+      const taken = await c.query("select party_id from desk_user where org_id = $1 and lower(email) = lower($2)", [this.orgId, email]);
+      if (taken.rows.length > 0) {
+        // A client admin hears only about their own company's logins, which they can see anyway.
+        if (by?.kind === "client" && taken.rows[0]!.party_id !== input.partyId) throw outside();
+        throw new DeskAuthError("EMAIL_TAKEN", "That email address already has a login.");
+      }
       const { rows } = await c.query(
-        `insert into desk_user (org_id, kind, email, name, role, party_id, status, password_hash)
-         values ($1, $2, $3, $4, $5, $6, 'active', $7) returning *`,
-        [this.orgId, isClient ? "client" : "staff", email, input.name.trim(), input.role, input.partyId ?? null, hash]);
+        `insert into desk_user (org_id, kind, email, name, role, party_id, status, password_hash, created_by, created_at)
+         values ($1, $2, $3, $4, $5, $6, 'active', $7, $8, $9) returning *`,
+        [this.orgId, isClient ? "client" : "staff", email, name, input.role, input.partyId ?? null, hash, byLogin?.id ?? null, this.now()]);
       if (input.notify) {
         // The outbox is the team's: the email is queued in a team scope, in the same transaction (decision 35).
         const company = input.partyId ? String((await c.query("select name from party where id = $1", [input.partyId])).rows[0]?.name ?? "") || null : null;
         await c.query("select set_config('app.desk_scope', 'staff', true)");
-        const m = mailText.newLogin({ name: input.name.trim(), email, company, by: input.notify.byName });
-        await queueMail(c, this.orgId, [{ kind: "new_login", to: { email, name: input.name.trim() }, ...m, refId: String(rows[0]!.id) }]);
+        const m = mailText.newLogin({ name, email, company, by: input.notify.byName });
+        await queueMail(c, this.orgId, [{ kind: "new_login", to: { email, name }, ...m, refId: String(rows[0]!.id) }]);
       }
       return toUser(rows[0]!);
     });
@@ -241,6 +293,13 @@ export class DeskAuth {
   }
 
   /** Change a password, then end every session of that login except the current one. */
+  /**
+   * Changes the signed-in person's own password (QA round 2, Medium): a wrong
+   * current password counts toward the same lockout as sign-in and is logged
+   * like it. When the lockout trips, every session ends, the one asking
+   * included, and the person is emailed. A change ends the other sessions and
+   * emails the person too.
+   */
   async changePassword(userId: string, oldPassword: string, newPassword: string, keepToken?: string): Promise<void> {
     const policy = await this.policy();
     this.checkPassword(newPassword, policy);
@@ -248,17 +307,48 @@ export class DeskAuth {
       const { rows } = await c.query("select password_hash from desk_user where id = $1", [userId]);
       return { stored: rows[0]?.password_hash as string | undefined };
     }, { readOnly: true });
-    if (!stored || !(await verifyPassword(oldPassword, stored))) throw new DeskAuthError("INVALID_CREDENTIALS", "The current password is wrong.");
-    const hash = await hashPassword(newPassword);
-    await appTransaction(this.pool, this.orgId, async (c) => {
-      await c.query("update desk_user set password_hash = $2, version = version + 1 where id = $1", [userId, hash]);
+    const ok = !!stored && await verifyPassword(oldPassword, stored);
+    const hash = ok ? await hashPassword(newPassword) : null;
+    const outcome = await appTransaction(this.pool, this.orgId, async (c): Promise<DeskAuthError | null> => {
+      const { rows } = await c.query("select * from desk_user where id = $1 for update", [userId]);
+      const u = rows[0];
+      if (!u) return new DeskAuthError("INVALID_CREDENTIALS", "The current password is wrong.");
+      const log = (event: string, reason: string | null) =>
+        c.query("insert into desk_sign_in_log (org_id, user_id, email, event, reason) values ($1, $2, $3, $4, $5)", [this.orgId, userId, u.email, event, reason]);
+      const notice = async (what: "password_changed" | "locked") => {
+        await c.query("select set_config('app.desk_scope', 'staff', true)"); // the outbox is the team's
+        await queueMail(c, this.orgId, [{ kind: "security_notice", to: { email: String(u.email), name: String(u.name) }, ...mailText.securityNotice({ name: String(u.name), what, minutes: policy.lockoutMinutes }), refId: userId }]);
+      };
+      const now = this.now();
+      const lockedUntil = u.locked_until ? new Date(u.locked_until as string) : null;
+      if (lockedUntil && lockedUntil > now) {
+        await log("password_change_failed", "locked");
+        return new DeskAuthError("ACCOUNT_LOCKED", "Too many attempts. Try again later.", Math.ceil((lockedUntil.getTime() - now.getTime()) / 1000));
+      }
+      // The hash may have changed since it was read (another change, or a reset).
+      if (!ok || u.password_hash !== stored) {
+        const attempts = (u.failed_attempts as number) + 1;
+        if (attempts >= policy.maxFailedAttempts) {
+          const until = new Date(now.getTime() + policy.lockoutMinutes * 60_000);
+          await c.query("update desk_user set failed_attempts = 0, locked_until = $2 where id = $1", [userId, until]);
+          await c.query("update desk_session set revoked_at = $2 where user_id = $1 and revoked_at is null", [userId, now]);
+          await log("locked", `after ${attempts} wrong current passwords on Change password`);
+          await notice("locked");
+          return new DeskAuthError("ACCOUNT_LOCKED", "Too many attempts. You've been signed out; try again later.", policy.lockoutMinutes * 60);
+        }
+        await c.query("update desk_user set failed_attempts = $2 where id = $1", [userId, attempts]);
+        await log("password_change_failed", "wrong_password");
+        return new DeskAuthError("INVALID_CREDENTIALS", "The current password is wrong.");
+      }
+      await c.query("update desk_user set password_hash = $2, failed_attempts = 0, locked_until = null, version = version + 1 where id = $1", [userId, hash]);
       await c.query(
         "update desk_session set revoked_at = $2 where user_id = $1 and revoked_at is null and ($3::text is null or token_hash <> $3)",
-        [userId, this.now(), keepToken ? sha256(keepToken) : null]);
-      const { rows } = await c.query("select email from desk_user where id = $1", [userId]);
-      await c.query("insert into desk_sign_in_log (org_id, user_id, email, event) values ($1, $2, $3, 'password_changed')",
-        [this.orgId, userId, rows[0]!.email]);
+        [userId, now, keepToken ? sha256(keepToken) : null]);
+      await log("password_changed", null);
+      await notice("password_changed");
+      return null;
     });
+    if (outcome) throw outcome;
   }
 
   /**
