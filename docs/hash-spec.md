@@ -146,6 +146,8 @@ Setup commands (CTL-6) write one audit entry each, chained the same way: the org
 
 Reference implementation: `auditHash()` in `packages/ledger/src/commands.ts`; verifier: `verifyAuditChains()` in `packages/ledger/src/verify.ts`.
 
+A command's `requestHash` is `SHA-256(canonicalJson({ keyScope, command }))` over the command as sent (`requestHashInput()` in `commands.ts`). It sits in the audit entry, where anyone who reads the log can try inputs against it, so it holds nothing the entry masks. A bank-detail proposal (`bankDetails.propose`, CTL-7) is hashed with its details tidied and masked as its `newValue` shows them: account numbers and IBANs to their last four characters. A retry under the same key is then also compared, in full, with the request it names, which holds the details; other hidden digits are `IDEMPOTENCY_CONFLICT` (review of #129, B1).
+
 ## Verifying a chain
 
 `verifyChains(journals, heads)` and `verifyAuditChains(entries, heads)` recompute every chain from the stored rows and check it against the heads stored beside them (`entity_chain` and `audit_chain`), read in the same snapshot. A chain passes when:
@@ -200,5 +202,5 @@ An organization has one base layer and an entity's functional currency never cha
 
 A stored hash is compared with the hash of the retry, so changing this form makes every retry of a key stored under the old form conflict. It fails closed: an honest retry is refused, never posted twice.
 
-- The form changed in #52 (intent hashes) and in #79 (defaults filled in). No production data existed at either change, so neither kept the older form.
+- The form changed in #52 (intent hashes) and in #79 (defaults filled in). No production data existed at either change, so neither kept the older form. A bank-detail proposal's command hash took its masked form in #129, before any was stored.
 - **Once there is production data, a change of form keeps the old form as a fallback:** on a mismatch, hash the retry in each older form and accept a match. Each form's hash covers the whole request, so this needs no stored version number. It does need the old form to stay in the code, and this section to list every form.

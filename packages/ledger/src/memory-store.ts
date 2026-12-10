@@ -479,6 +479,7 @@ export class InMemoryLedgerStore implements LedgerStore {
       journals: new Set(plan.journalIds),
       audit: new Set((plan.auditScopes ?? []).map((x) => x ?? "")),
       command: plan.commandKey ? `${plan.commandKey.keyScope}\u0000${plan.commandKey.key}` : undefined,
+      auditTargets: new Set((plan.auditTargets ?? []).map((t) => `${t.targetType}\u0000${t.targetId}`)),
       documents: new Set(plan.documentIds ?? []),
       numberKeys: new Set(plan.numberKeys ?? []),
       openItems: new Set(plan.openItemIds ?? []),
@@ -567,6 +568,10 @@ export class InMemoryLedgerStore implements LedgerStore {
         need(listed.audit.has(scope ?? ""), `audit chain ${scope ?? "of the organization"}`);
         return staged.auditHeads.get(scope ?? "") ?? store.auditHead(scope);
       },
+      auditOf(targetType: string, targetId: Id) {
+        need(listed.auditTargets.has(`${targetType}\u0000${targetId}`), `audit of ${targetType} ${targetId}`);
+        return store.audit.filter((a) => a.targetType === targetType && a.targetId === targetId);
+      },
       appendAudit(a: AuditEntry) {
         const head = this.auditHead(a.scopeEntityId);
         if (a.sequenceNo !== head.sequenceNo + 1 || a.prevHash !== head.hash) {
@@ -582,7 +587,7 @@ export class InMemoryLedgerStore implements LedgerStore {
           const problem = store.lockEpochProblem(change.entityId, change.periodId, change.status, change.module, change.layerId, change.lockHolderId, change.lockEpoch);
           if (problem) throw new Error(problem);
         }
-        // Refused as the database refuses the row (0047): decided once, and versions in order.
+        // Refused as the database refuses the row (0057): decided once, and versions in order.
         if (change.kind === "bankDetailsRequest" || change.kind === "bankDetailsVersion") {
           const problem = bankDetailsChangeProblem(store, change, staged.setup);
           if (problem) throw new Error(problem);

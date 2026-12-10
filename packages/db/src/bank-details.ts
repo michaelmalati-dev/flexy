@@ -1,4 +1,4 @@
-// A party's payment details on Postgres (CTL-7; migration 0047). Requests and
+// A party's payment details on Postgres (CTL-7; migration 0057). Requests and
 // versions are setup: loaded with it, under the commit's locks, and written by
 // the commands that change them, on the commit's own connection.
 
@@ -42,8 +42,27 @@ export async function loadBankDetails(q: (sql: string) => Promise<Row[]>, s: InM
   }
 }
 
-/** Writes what a bank-detail command decided: a new request, a decision, or the version an approval makes. */
+/**
+ * Writes what a bank-detail command decided: a new request, a decision, or the version an approval makes.
+ * An error comes back without the row: Postgres puts a refused row, details and all, in the error's DETAIL
+ * ("Failing row contains ..."), and errors travel to logs and callers (review of #129, N3).
+ */
 export async function saveBankDetailsChange(c: SqlClient, orgId: string, change: BankDetailsChange): Promise<void> {
+  try {
+    await write(c, orgId, change);
+  } catch (e) {
+    throw withoutRow(e);
+  }
+}
+
+/** A database error with its message, code and constraint only: never its DETAIL, its context or its cause. */
+function withoutRow(e: unknown): unknown {
+  if (!(e instanceof Error) || !("code" in e)) return e;
+  const x = e as Error & { code?: unknown; constraint?: unknown };
+  return Object.assign(new Error(x.message), { code: x.code, ...(typeof x.constraint === "string" ? { constraint: x.constraint } : {}) });
+}
+
+async function write(c: SqlClient, orgId: string, change: BankDetailsChange): Promise<void> {
   if (change.kind === "bankDetailsVersion") {
     const v = change.version;
     await c.query(

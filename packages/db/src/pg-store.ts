@@ -355,6 +355,11 @@ export class PgLedgerStore implements LedgerStore {
           [plan.commandKey.keyScope, plan.commandKey.key]);
         if (prior) commands.set(keyOf(prior.keyScope, prior.key), prior);
       }
+      const targetAudit = new Map<string, AuditEntry[]>();
+      for (const t of plan.auditTargets ?? []) {
+        targetAudit.set(keyOf(t.targetType, t.targetId),
+          await loadAudit(client, this.orgId, "and target_type = $2 and target_id = $3", [t.targetType, t.targetId]));
+      }
 
       // Run the engine's commit step, collecting its writes.
       const writes = {
@@ -407,6 +412,11 @@ export class PgLedgerStore implements LedgerStore {
         storeText: (digest: string, salt: string, body: string) => { writes.texts.push({ digest, salt, body }); },
         saveProposal: (p: Proposal) => { writes.proposals.push(p); },
         findCommand: (keyScope: string, key: string) => commands.get(keyOf(keyScope, key)),
+        auditOf: (targetType: string, targetId: Id) => {
+          const entries = targetAudit.get(keyOf(targetType, targetId));
+          if (!entries) throw new Error(`Not in the commit plan: audit of ${targetType} ${targetId}`);
+          return entries;
+        },
         auditHead: (scope: Id | undefined) => {
           const h = auditHeads.get(scope ?? "");
           if (!h) throw new Error("That audit chain was not locked for this commit");

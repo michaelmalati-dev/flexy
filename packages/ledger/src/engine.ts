@@ -103,7 +103,7 @@ export class PostingEngine {
     // agent's posting is a proposal, which someone else releases. The commit checks again, by each item's own party.
     if (request.mode !== "propose" && principal.kind !== "ai_agent") errors.push(...ownRecordProblems(setup, request, [principal]));
     // Nothing pays or settles with a party while a change to its bank details waits (CTL-7). The commit checks again.
-    errors.push(...paymentHoldProblems(setup, request));
+    errors.push(...paymentHoldProblems(setup, request, snapshot.journals));
     // A request that outranks a waiting proposal is told its own errors, not that the key is taken.
     if (errors.length > 0) return (await this.replayBeforeRefusal(request, keyScope, requestHash, outranked)) ?? { status: "refused", errors };
 
@@ -376,7 +376,7 @@ export class PostingEngine {
         // A direct post is its poster's own approval: never of an entry on their own records, by each item's own party.
         if (!proposal && poster) recheck.push(...ownRecordProblems(tx, request, [poster], itemOf));
         // A party put on payment hold since validation, or a proposal released while its party is held (CTL-7).
-        recheck.push(...paymentHoldProblems(tx, request, itemOf));
+        recheck.push(...paymentHoldProblems(tx, request, snapshot.journals, { itemOf, itemOpening: (id) => tx.itemOpening(id) }));
         recheck.push(...checkOwnedJournalReversals(tx, snapshot, settlements));
         recheck.push(...checkSettlements(tx, snapshot, settlements, opened));
         recheck.push(...checkSettlementValues(tx, snapshot, settlements, opened));

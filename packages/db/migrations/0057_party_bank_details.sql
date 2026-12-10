@@ -1,4 +1,4 @@
--- 0047_party_bank_details.sql
+-- 0057_party_bank_details.sql
 -- A party's payment details (CTL-7; documents design, "Parties"): the bank
 -- account it is paid into and its remittance address, as dated versions that
 -- never change. A change is a request. Anyone in the organization may ask;
@@ -15,7 +15,9 @@
 --     path). An approval names a call-back made by a person between the
 --     request and the decision, to a number the request recorded as on file.
 --     Neither the approver nor the caller is whoever asked, or the person an
---     asking agent belongs to. A rejection says why.
+--     asking agent belongs to, or whoever put that number on file (the
+--     request notes who did, from the party's audit entries). A rejection
+--     says why.
 --   * A version is never changed or removed. Each comes from its own approved
 --     request, as decided (party, approver, moment, the version it replaced),
 --     and follows the party's last one: version 1, then 2, with no gaps.
@@ -38,7 +40,8 @@ create table bank_details_request (
   document_id        uuid,
   proposed_by        uuid not null,
   proposed_at        timestamptz not null,
-  -- The numbers the party had on file when it was asked: [{"contactId": ..., "phone": ...}].
+  -- The numbers the party had on file when it was asked, and who put each there when on record:
+  -- [{"contactId": ..., "phone": ..., "recordedBy": ..., "recordedAt": ...}].
   phones_on_file     jsonb not null check (jsonb_typeof(phones_on_file) = 'array'),
   state              text not null check (state in ('waiting', 'approved', 'rejected')),
   decided_by         uuid,
@@ -71,6 +74,9 @@ create table bank_details_request (
 
 create unique index bank_details_request_one_waiting on bank_details_request (org_id, party_id) where state = 'waiting';
 
+-- A request reads its party's audit entries, to note who put each number on file.
+create index audit_log_by_target on audit_log (org_id, target_type, target_id);
+
 create table party_bank_details (
   org_id            uuid not null references organization(id),
   party_id          uuid not null,
@@ -97,13 +103,14 @@ create table party_bank_details (
 
 -- A request starts waiting and is decided once by a person; what it asked never changes.
 -- The search path is pinned and principal is read as public.principal, so a temp table
--- can't stand in for it (see 047b).
+-- can't stand in for it (see 057b).
 create function bank_details_request_guard() returns trigger language plpgsql
   set search_path = pg_catalog, public, pg_temp as $$
 declare
   decider_kind text;
   caller_kind text;
   asker_owner uuid;
+  recorder text;
 begin
   if tg_op = 'DELETE' then
     raise exception 'APPEND_ONLY: a bank-detail change request is never removed' using errcode = 'P0001';
@@ -132,6 +139,18 @@ begin
     select p.owner_principal_id into asker_owner from public.principal p where p.org_id = new.org_id and p.id = new.proposed_by;
     if new.decided_by = asker_owner or new.called_by = asker_owner then
       raise exception 'SELF_APPROVAL: the person an asking agent belongs to neither approves the change nor makes the call-back' using errcode = 'P0001';
+    end if;
+    -- A call to a number you chose proves nothing: whoever put it on file neither approves nor calls.
+    select lower(n.phone ->> 'recordedBy') into recorder
+      from jsonb_array_elements(new.phones_on_file) as n(phone)
+     where n.phone ->> 'contactId' = new.called_contact_id::text and n.phone ->> 'phone' = new.called_phone
+     limit 1;
+    -- (A number not on file at all is refused by bank_details_request_number_on_file.)
+    if found and recorder is null then
+      raise exception 'CALL_BACK_NUMBER_NOT_ON_FILE: nobody is on record as putting the number called on file' using errcode = 'P0001';
+    end if;
+    if recorder in (new.decided_by::text, new.called_by::text) then
+      raise exception 'SELF_APPROVAL: whoever put the number called on file neither approves the change nor makes the call-back' using errcode = 'P0001';
     end if;
   end if;
   return new;

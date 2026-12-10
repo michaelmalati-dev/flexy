@@ -170,6 +170,8 @@ export interface CommitPlan {
   auditScopes?: readonly (Id | null)[] | undefined;
   /** A command's key, loaded under the locks for replay. */
   commandKey?: { keyScope: string; key: string } | undefined;
+  /** Targets whose audit entries the commit reads under the locks (auditOf), such as a party's for who recorded its numbers. */
+  auditTargets?: readonly { targetType: string; targetId: Id }[] | undefined;
   /** Documents the commit moves, locked for the commit (invariant 12). */
   documentIds?: readonly Id[] | undefined;
   /** Open items the commit's lines name. */
@@ -216,6 +218,8 @@ export interface CommitTx extends LedgerSetup {
   findCommand(keyScope: string, key: string): AuditEntry | undefined;
   auditHead(scopeEntityId: Id | undefined): ChainHead;
   appendAudit(entry: AuditEntry): void;
+  /** The audit entries about a target, oldest first, as committed: answered for the plan's auditTargets. */
+  auditOf(targetType: string, targetId: Id): readonly AuditEntry[];
   applySetup(change: SetupChange): void;
   documentState(id: Id): DocumentState | undefined;
   setDocumentState(state: DocumentState): void;
