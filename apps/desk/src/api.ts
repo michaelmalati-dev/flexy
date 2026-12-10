@@ -322,3 +322,36 @@ export const invoices = {
   receivePayment: (id: string, p: { id: string; date: string; amountCents: number; reference?: string }) =>
     request<{ invoice: InvoiceDetail }>("POST", `/api/invoices/${id}/payment`, p).then((r) => r.invoice),
 };
+
+export type BillStatus = "draft" | "sent_back" | "needs_approval" | "to_pay" | "late" | "part_paid" | "paid" | "voided";
+export interface PossibleDuplicate { id: string; number: string | null; reference: string | null; supplierName: string | null; billDate: string; totalCents: number; status: BillStatus; reason: string }
+export interface BillRow {
+  id: string; number: string | null; supplierId: string | null; supplierName: string | null; reference: string | null; billDate: string; dueOn: string | null;
+  totalCents: number; openCents: number; status: BillStatus; daysLate: number | null; paidOn: string | null; version: number;
+  enteredBy: string; enteredByName: string | null; approvedByName: string | null; sentBackNote: string | null;
+  duplicates: PossibleDuplicate[]; approvalTier: "member" | "partner"; cannotApprove: string | null;
+}
+export interface BillDetail extends BillRow {
+  memo: string | null; lines: InvoiceDetail["lines"]; posting: InvoiceDetail["posting"]; payments: InvoiceDetail["payments"];
+  history: { kind: "entered" | "approved" | "sent_back" | "undone" | "duplicate_approved"; note: string | null; actorName: string | null; at: string }[];
+}
+export interface BillList { today: string; bills: BillRow[]; needsApprovalCount: number; needsApprovalCents: number; toPayCents: number; lateCents: number }
+export interface Supplier { id: string; name: string; email: string | null; termsDays: number; defaultAccountId: string | null; defaultAccountName: string | null }
+export interface BillFields {
+  supplierId: string; reference?: string | null; billDate: string; dueOn?: string | null; memo?: string | null;
+  lines: { accountId: string; description: string; quantity: string; unitPrice: string }[];
+}
+export const bills = {
+  list: (view?: string) => request<BillList>("GET", `/api/bills${view ? `?view=${view}` : ""}`),
+  get: (id: string) => request<{ bill: BillDetail }>("GET", `/api/bills/${id}`).then((r) => r.bill),
+  enter: (id: string, f: BillFields) => request<{ bill: BillDetail }>("POST", "/api/bills", { id, ...f }).then((r) => r.bill),
+  update: (id: string, expectedVersion: number, f: BillFields) => request<{ bill: BillDetail }>("POST", `/api/bills/${id}`, { expectedVersion, ...f }).then((r) => r.bill),
+  approve: (id: string, expectedVersion: number, approveDuplicate = false) => request<{ bill: BillDetail }>("POST", `/api/bills/${id}/approve`, { expectedVersion, approveDuplicate }).then((r) => r.bill),
+  sendBack: (id: string, expectedVersion: number, note: string) => request<{ bill: BillDetail }>("POST", `/api/bills/${id}/send-back`, { expectedVersion, note }).then((r) => r.bill),
+  undo: (id: string, expectedVersion: number) => request<{ bill: BillDetail }>("POST", `/api/bills/${id}/undo`, { expectedVersion }).then((r) => r.bill),
+  resubmit: (id: string, expectedVersion: number) => request<{ bill: BillDetail }>("POST", `/api/bills/${id}/resubmit`, { expectedVersion }).then((r) => r.bill),
+  pay: (id: string, date: string, billIds: string[]) => request<{ paid: BillRow[] }>("POST", "/api/bills/pay", { id, date, billIds }),
+  suppliers: () => request<{ suppliers: Supplier[] }>("GET", "/api/suppliers").then((r) => r.suppliers),
+  addSupplier: (s: { id: string; name: string; email?: string | null; termsDays?: number; defaultAccountId?: string | null }) =>
+    request<{ supplier: Supplier }>("POST", "/api/suppliers", s).then((r) => r.supplier),
+};
