@@ -17,6 +17,7 @@ import type { DeskIdeas } from "./ideas";
 import type { DeskRoadmap } from "./roadmap";
 import type { DeskCrm } from "./crm";
 import type { DeskBooks } from "./books";
+import type { DeskBills } from "./bills";
 import type { DeskWorkload } from "./workload";
 import type { DeskWork } from "./work";
 import { actionsOf, can, grantableRoles, roleMatrix, type DeskRole } from "./permissions";
@@ -71,10 +72,11 @@ export interface ApiServices {
   roadmap?: DeskRoadmap;
   crm?: DeskCrm;
   books?: DeskBooks;
+  bills?: DeskBills;
 }
 
 export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServices = {}) {
-  const { customers, tickets, work, time, projects, schedule, workload, updates, ideas, roadmap, crm, books } = services;
+  const { customers, tickets, work, time, projects, schedule, workload, updates, ideas, roadmap, crm, books, bills } = services;
   const setCookie = (token: string, maxAgeSeconds: number) =>
     `${COOKIE}=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAgeSeconds}${options.secureCookies ? "; Secure" : ""}`;
 
@@ -280,6 +282,27 @@ export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServ
           return json(200, { invoice: await books.receivePayment(user, id, { id: body.id, date: body.date, amountCents: body.amountCents, reference: body.reference }) });
         }
       }
+      if (bills && (req.path.startsWith("/api/bills") || req.path.startsWith("/api/suppliers"))) {
+        const q = req.query ?? {};
+        if (method === "GET" && req.path === "/api/suppliers") return json(200, { suppliers: await bills.suppliers(user) });
+        if (method === "POST" && req.path === "/api/suppliers") {
+          return json(201, { supplier: await bills.addSupplier(user, { id: body.id, name: body.name, email: body.email, termsDays: body.termsDays, defaultAccountId: body.defaultAccountId }) });
+        }
+        if (method === "GET" && req.path === "/api/bills") return json(200, await bills.list(user, { view: q.view }));
+        const fields = { supplierId: body.supplierId, reference: body.reference, billDate: body.billDate, dueOn: body.dueOn, memo: body.memo, lines: body.lines };
+        if (method === "POST" && req.path === "/api/bills") return json(201, { bill: await bills.enter(user, { id: body.id, ...fields }) });
+        if (method === "POST" && req.path === "/api/bills/pay") return json(200, await bills.pay(user, { id: body.id, date: body.date, billIds: body.billIds }));
+        const bm = /^\/api\/bills\/([0-9a-f-]{36})(?:\/(approve|send-back|undo|resubmit))?$/.exec(req.path);
+        if (bm && method === "GET" && !bm[2]) return json(200, { bill: await bills.get(user, bm[1]!) });
+        if (bm && method === "POST") {
+          const id = bm[1]!, v = { expectedVersion: body.expectedVersion };
+          if (!bm[2]) return json(200, { bill: await bills.update(user, id, { ...v, ...fields }) });
+          if (bm[2] === "approve") return json(200, { bill: await bills.approve(user, id, { ...v, approveDuplicate: body.approveDuplicate }) });
+          if (bm[2] === "send-back") return json(200, { bill: await bills.sendBack(user, id, { ...v, note: body.note }) });
+          if (bm[2] === "undo") return json(200, { bill: await bills.undoApproval(user, id, v) });
+          return json(200, { bill: await bills.resubmit(user, id, v) });
+        }
+      }
       if (customers && method === "POST" && req.path === "/api/customers") {
         return json(201, { customer: await customers.create(user, { id: body.id, name: body.name, email: body.email, taxId: body.taxId, termsDays: body.termsDays, contacts: body.contacts, billingAddress: body.billingAddress }) });
       }
@@ -338,7 +361,7 @@ export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServ
         if (e.code === "ACCOUNT_LOCKED") {
           return json(429, { error: e.code, message: e.message }, e.retryAfterSeconds ? { "retry-after": String(e.retryAfterSeconds) } : {});
         }
-        const status = { ROLE_NOT_ALLOWED: 403, NOT_FOUND: 404, EMAIL_TAKEN: 409, SELF_CHANGE: 409, LAST_OWNER: 409, ID_TAKEN: 409, TICKET_CLOSED: 409, SPRINT_ACTIVE: 409, SPRINT_COMPLETED: 409, TIMESHEET_LOCKED: 409, TIMER_RUNNING: 409, NO_TIMER: 409, VERSION_STALE: 409, UPDATE_PUBLISHED: 409, IDEA_DECIDED: 409, DEAL_CLOSED: 409, DOCUMENT_STATE: 409, NOT_CONFIGURED: 503 }[e.code as string] ?? 400;
+        const status = { ROLE_NOT_ALLOWED: 403, NOT_FOUND: 404, EMAIL_TAKEN: 409, SELF_CHANGE: 409, LAST_OWNER: 409, ID_TAKEN: 409, TICKET_CLOSED: 409, SPRINT_ACTIVE: 409, SPRINT_COMPLETED: 409, TIMESHEET_LOCKED: 409, TIMER_RUNNING: 409, NO_TIMER: 409, VERSION_STALE: 409, UPDATE_PUBLISHED: 409, IDEA_DECIDED: 409, DEAL_CLOSED: 409, DOCUMENT_STATE: 409, DUPLICATE_SUSPECTED: 409, NOT_CONFIGURED: 503 }[e.code as string] ?? 400;
         return json(status, { error: e.code, message: e.message });
       }
       return json(500, { error: "SERVER_ERROR", message: "Something went wrong. Try again." });

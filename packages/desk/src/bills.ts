@@ -1,0 +1,438 @@
+// Bills: what Taper owes its suppliers. A bill is a ledger purchase invoice
+// (packages/documents); approving it is the ledger posting (expense debit by
+// line, accounts payable credit) and opens what Taper owes. Paying bills is a
+// ledger payment out of the operating account, one per supplier.
+//
+// The approval rules (decision 21 in the status doc, from the mockups and
+// Wellhead Payables):
+//   - whoever entered a bill never approves it;
+//   - a bill over $500 needs a partner or owner; at $500 or less any member
+//     and above may approve it;
+//   - a bill that looks like a duplicate is approved only when the approver
+//     says so on purpose, and that choice is recorded.
+// Members and above enter bills (`books:draft`); partners and owners add
+// suppliers and pay bills (`books:post`).
+//
+// A possible duplicate is worked out on read against every other bill that
+// isn't deleted or voided: the same supplier and bill number; the same
+// supplier and amount within 45 days; or the same bill number and amount at
+// another supplier.
+
+import type { SqlClient, SqlPool } from "@flexy/db";
+import type { Party } from "@flexy/ledger";
+import type { DeskUser } from "./auth";
+import {
+  BooksCore, centsToDecimal, dayOf, daysBetween, fail, posted, saved, textOf, uuidOf, versionOf,
+  type BooksSettings, type DocRow, type InvoiceLine, type InvoicePayment, type PostingLine,
+} from "./books";
+import type { LedgerLink } from "./ledger-link";
+import { can } from "./permissions";
+
+/** Bills above this need a partner or owner to approve them ($500). */
+export const BILL_APPROVAL_LIMIT_CENTS = 50_000;
+export const DUPLICATE_WINDOW_DAYS = 45;
+
+export type BillStatus = "draft" | "sent_back" | "needs_approval" | "to_pay" | "late" | "part_paid" | "paid" | "voided";
+
+export interface PossibleDuplicate { id: string; number: string | null; reference: string | null; supplierName: string | null; billDate: string; totalCents: number; status: BillStatus; reason: string }
+
+export interface BillRow {
+  id: string;
+  number: string | null;
+  supplierId: string | null;
+  supplierName: string | null;
+  /** The supplier's own invoice number. */
+  reference: string | null;
+  billDate: string;
+  dueOn: string | null;
+  totalCents: number;
+  openCents: number;
+  status: BillStatus;
+  daysLate: number | null;
+  paidOn: string | null;
+  version: number;
+  enteredBy: string;
+  enteredByName: string | null;
+  approvedByName: string | null;
+  /** Why it was sent back, or that its approval was undone. */
+  sentBackNote: string | null;
+  duplicates: PossibleDuplicate[];
+  /** "partner" over $500, else "member". */
+  approvalTier: "member" | "partner";
+  /** Why the person asking can't approve it, or null if they can (only while it needs approval). */
+  cannotApprove: string | null;
+}
+
+export interface BillEvent { kind: "entered" | "approved" | "sent_back" | "undone" | "duplicate_approved"; note: string | null; actorName: string | null; at: string }
+export interface BillDetail extends BillRow {
+  memo: string | null;
+  lines: InvoiceLine[];
+  posting: PostingLine[];
+  payments: InvoicePayment[];
+  history: BillEvent[];
+}
+export interface BillList {
+  today: string;
+  bills: BillRow[];
+  needsApprovalCount: number;
+  needsApprovalCents: number;
+  toPayCents: number;
+  lateCents: number;
+}
+export interface Supplier { id: string; name: string; email: string | null; termsDays: number; defaultAccountId: string | null; defaultAccountName: string | null }
+
+export interface BillInput { supplierId?: unknown; reference?: unknown; billDate?: unknown; dueOn?: unknown; memo?: unknown; lines?: unknown }
+
+const norm = (s: string | null) => (s ?? "").trim().toLowerCase();
+
+/** The other bills this one may duplicate, with the reason, by the three rules above. */
+export function possibleDuplicates(bill: { id: string; supplierId: string | null; reference: string | null; billDate: string; totalCents: number },
+  others: readonly { id: string; number: string | null; supplierId: string | null; supplierName: string | null; reference: string | null; billDate: string; totalCents: number; status: BillStatus }[]): PossibleDuplicate[] {
+  const out: PossibleDuplicate[] = [];
+  for (const o of others) {
+    if (o.id === bill.id || o.status === "voided") continue;
+    const sameSupplier = o.supplierId !== null && o.supplierId === bill.supplierId;
+    const sameRef = norm(bill.reference) !== "" && norm(o.reference) === norm(bill.reference);
+    const sameAmount = o.totalCents === bill.totalCents;
+    let reason: string | null = null;
+    if (sameSupplier && sameRef) reason = "Same supplier and bill number.";
+    else if (sameSupplier && sameAmount && Math.abs(daysBetween(o.billDate, bill.billDate)) <= DUPLICATE_WINDOW_DAYS) reason = `Same supplier and amount within ${DUPLICATE_WINDOW_DAYS} days.`;
+    else if (!sameSupplier && sameRef && sameAmount) reason = "Same bill number and amount at another supplier.";
+    if (reason) {
+      const { supplierId: _s, ...rest } = o;
+      out.push({ ...rest, reason });
+    }
+  }
+  return out;
+}
+
+export class DeskBills {
+  readonly core: BooksCore;
+
+  constructor(pool: SqlPool, orgId: string, link: LedgerLink, now: () => Date = () => new Date()) {
+    this.core = new BooksCore(pool, orgId, link, now);
+  }
+
+  /** Why `by` can't approve a bill entered by `enteredBy` for this amount, or null if they can. */
+  static cannotApprove(by: DeskUser, bill: { enteredBy: string; totalCents: number }): string | null {
+    if (by.kind !== "staff" || !can(by, "books:draft")) return "You can't approve bills.";
+    if (by.id === bill.enteredBy) return "You entered this bill, so someone else approves it.";
+    if (bill.totalCents > BILL_APPROVAL_LIMIT_CENTS && !can(by, "books:approve_bill")) return "Bills over $500 need a partner or owner to approve them.";
+    return null;
+  }
+
+  // -- reading ---------------------------------------------------------------
+
+  private async billRows(c: SqlClient, s: BooksSettings, by: DeskUser, onlyId?: string): Promise<(BillRow & { raw: DocRow })[]> {
+    const today = this.core.today();
+    const all = await this.core.rows(c, { kind: "invoice", direction: "purchase", controlAccountId: s.payablesAccountId, entityId: s.entityId });
+    const ids = all.map((r) => r.id);
+    const lastEvent = new Map<string, { kind: string; note: string | null; actorName: string | null }>();
+    if (ids.length) {
+      const { rows } = await c.query(
+        `select distinct on (e.document_id) e.document_id, e.kind, e.note, u.name as actor_name from desk_bill_event e
+           left join desk_user u on u.org_id = e.org_id and u.id = e.actor_id
+          where e.org_id = $1 and e.document_id = any($2::uuid[]) and e.kind in ('sent_back', 'undone')
+          order by e.document_id, e.seq desc`, [this.core.orgId, ids]);
+      for (const r of rows) lastEvent.set(String(r.document_id), { kind: String(r.kind), note: (r.note as string | null) ?? null, actorName: (r.actor_name as string | null) ?? null });
+    }
+    const approver = new Map<string, string>();
+    const firstJournals = all.filter((r) => r.docStatus === "approved" && r.journalIds[0]).map((r) => r.journalIds[0]!);
+    if (firstJournals.length) {
+      const { rows } = await c.query(
+        `select j.id, u.name from journal j join posting p on p.org_id = j.org_id and p.id = j.posting_id
+           left join desk_user u on u.org_id = j.org_id and u.id = p.principal_id
+          where j.org_id = $1 and j.id = any($2::uuid[])`, [this.core.orgId, firstJournals]);
+      for (const r of rows) approver.set(String(r.id), (r.name as string | null) ?? "someone");
+    }
+    const base = all.map((r) => {
+      const due = (r.header.dueDate as string | undefined) ?? null;
+      const ev = lastEvent.get(r.id);
+      let status: BillStatus;
+      if (r.docStatus === "voided") status = "voided";
+      else if (r.docStatus === "submitted") status = "needs_approval";
+      else if (r.docStatus === "draft") status = ev ? "sent_back" : "draft";
+      else if (r.openCents <= 0) status = "paid";
+      else if (due && due < today) status = "late";
+      else if (r.openCents < r.totalCents) status = "part_paid";
+      else status = "to_pay";
+      return {
+        raw: r, id: r.id, number: r.number, supplierId: r.partyId, supplierName: r.partyName,
+        reference: (r.header.reference as string | undefined) ?? null, billDate: String(r.header.documentDate), dueOn: due,
+        totalCents: r.totalCents, openCents: ["draft", "sent_back", "needs_approval", "voided"].includes(status) ? 0 : r.openCents, status,
+        daysLate: status === "late" ? daysBetween(due!, today) : null, paidOn: status === "paid" ? r.lastSettledOn : null,
+        version: r.version, enteredBy: r.createdBy, enteredByName: r.createdByName,
+        approvedByName: r.docStatus === "approved" && r.journalIds[0] ? approver.get(r.journalIds[0]) ?? null : null,
+        sentBackNote: status === "sent_back" && ev ? (ev.kind === "undone" ? `Approval undone by ${ev.actorName ?? "someone"}` : `Sent back by ${ev.actorName ?? "someone"}: ${ev.note ?? ""}`) : null,
+        approvalTier: r.totalCents > BILL_APPROVAL_LIMIT_CENTS ? "partner" as const : "member" as const,
+      };
+    });
+    return base.filter((b) => !onlyId || b.id === onlyId).map((b) => ({
+      ...b,
+      duplicates: b.status === "voided" ? [] : possibleDuplicates(b, base),
+      cannotApprove: b.status === "needs_approval" ? DeskBills.cannotApprove(by, b) : null,
+    }));
+  }
+
+  async list(by: DeskUser, filter: { view?: unknown } = {}): Promise<BillList> {
+    this.core.need(by, "books:view", "see the books");
+    return this.core.tx(async (c) => {
+      const s = await this.core.settings(c);
+      const all = (await this.billRows(c, s, by)).map(({ raw: _r, ...b }) => b);
+      const waiting = all.filter((b) => b.status === "needs_approval");
+      const unpaid = all.filter((b) => b.status === "to_pay" || b.status === "late" || b.status === "part_paid");
+      const view = filter.view;
+      const shown = view === "inbox" ? all.filter((b) => ["draft", "sent_back", "needs_approval"].includes(b.status))
+        : view === "to_pay" ? unpaid
+        : view === "paid" ? all.filter((b) => b.status === "paid" || b.status === "voided")
+        : all;
+      return {
+        today: this.core.today(), bills: shown,
+        needsApprovalCount: waiting.length, needsApprovalCents: waiting.reduce((t, b) => t + b.totalCents, 0),
+        toPayCents: unpaid.reduce((t, b) => t + b.openCents, 0), lateCents: unpaid.filter((b) => b.status === "late").reduce((t, b) => t + b.openCents, 0),
+      };
+    }, true);
+  }
+
+  async get(by: DeskUser, billId: string): Promise<BillDetail> {
+    this.core.need(by, "books:view", "see the books");
+    const id = uuidOf(billId, "bill");
+    return this.core.tx(async (c) => {
+      const s = await this.core.settings(c);
+      const row = (await this.billRows(c, s, by, id))[0] ?? fail("NOT_FOUND", "No such bill.");
+      const { raw, ...rest } = row;
+      const history: BillEvent[] = [{ kind: "entered", note: null, actorName: row.enteredByName, at: "" }];
+      const { rows: created } = await c.query("select created_at from document where org_id = $1 and id = $2", [this.core.orgId, id]);
+      history[0]!.at = new Date(created[0]!.created_at as string).toISOString();
+      const { rows: ev } = await c.query(
+        `select e.kind, e.note, u.name as actor_name, e.created_at from desk_bill_event e left join desk_user u on u.org_id = e.org_id and u.id = e.actor_id
+          where e.org_id = $1 and e.document_id = $2 order by e.seq`, [this.core.orgId, id]);
+      for (const e of ev) history.push({ kind: e.kind as BillEvent["kind"], note: (e.note as string | null) ?? null, actorName: (e.actor_name as string | null) ?? null, at: new Date(e.created_at as string).toISOString() });
+      if (row.approvedByName && raw.journalIds[0]) {
+        const { rows: p } = await c.query(
+          "select p.committed_at from journal j join posting p on p.org_id = j.org_id and p.id = j.posting_id where j.org_id = $1 and j.id = $2", [this.core.orgId, raw.journalIds[0]]);
+        if (p[0]) history.push({ kind: "approved", note: null, actorName: row.approvedByName, at: new Date(p[0].committed_at as string).toISOString() });
+      }
+      history.sort((a, b) => a.at.localeCompare(b.at));
+      return {
+        ...rest, memo: (raw.header.memo as string | undefined) ?? null, lines: await this.core.lines(c, id),
+        posting: raw.docStatus === "approved" || raw.docStatus === "voided" ? await this.core.posting(c, raw.journalIds) : [],
+        payments: await this.core.settlements(c, raw.itemIds), history,
+      };
+    }, true);
+  }
+
+  async suppliers(by: DeskUser): Promise<Supplier[]> {
+    this.core.need(by, "books:view", "see the books");
+    const s = await this.core.settings();
+    const setup = await this.core.link.store.setup();
+    return setup.parties()
+      .filter((p) => !p.archived && p.roles.some((r) => r.role === "supplier" && r.controlAccountId === s.payablesAccountId))
+      .map((p) => {
+        const role = p.roles.find((r) => r.role === "supplier")!;
+        return { id: p.id, name: p.name, email: p.email ?? null, termsDays: role.termsDays, defaultAccountId: role.defaultAccountId ?? null, defaultAccountName: role.defaultAccountId ? setup.account(role.defaultAccountId)?.name ?? null : null };
+      })
+      .sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  /** Adds a supplier: a ledger party with a supplier role on accounts payable. The id makes a retry a no-op. */
+  async addSupplier(by: DeskUser, input: { id?: unknown; name?: unknown; email?: unknown; termsDays?: unknown; defaultAccountId?: unknown }): Promise<Supplier> {
+    this.core.need(by, "books:post", "add suppliers");
+    const id = uuidOf(input.id, "supplier");
+    const name = textOf(input.name, "name", 200) ?? fail("BAD_INPUT", "A supplier needs a name.");
+    const email = textOf(input.email, "email", 320);
+    const termsDays = input.termsDays === undefined || input.termsDays === null || input.termsDays === "" ? 30 : input.termsDays;
+    if (typeof termsDays !== "number" || !Number.isInteger(termsDays) || termsDays < 0 || termsDays > 365) fail("BAD_INPUT", "Payment terms are a whole number of days, 0 to 365.");
+    const s = await this.core.settings();
+    const setup = await this.core.link.store.setup();
+    let defaultAccountId: string | undefined;
+    if (input.defaultAccountId !== undefined && input.defaultAccountId !== null && input.defaultAccountId !== "") {
+      defaultAccountId = uuidOf(input.defaultAccountId, "account");
+      const a = setup.account(defaultAccountId);
+      if (!a || a.type !== "expense" || a.controlSubledger) fail("BAD_INPUT", "The usual account must be an expense account.");
+    }
+    const existing = setup.party(id);
+    if (existing && !existing.roles.some((r) => r.role === "supplier")) fail("ID_TAKEN", "That id is already used.");
+    if (!existing) {
+      const party: Omit<Party, "archived" | "version"> = {
+        id, name, ...(email ? { email } : {}),
+        roles: [{ role: "supplier", controlAccountId: s.payablesAccountId, termsDays: termsDays as number, ...(defaultAccountId ? { defaultAccountId } : {}) }],
+        contacts: [], addresses: [], defaultRecipients: {},
+      };
+      const r = await this.core.link.commands.execute({ key: `desk-supplier-create-${id}`, keyScope: "natural", principalId: await this.core.person(by), command: { type: "party.create", party } });
+      if (r.status !== "done") fail("BAD_INPUT", r.status === "refused" ? r.errors.map((e) => e.message).join(" ") : "The ledger refused this supplier.");
+    }
+    return (await this.suppliers(by)).find((x) => x.id === id) ?? fail("NOT_FOUND", "No such supplier.");
+  }
+
+  // -- writing ---------------------------------------------------------------
+
+  private async request(s: BooksSettings, input: BillInput) {
+    const supplierId = uuidOf(input.supplierId, "supplier");
+    const party = (await this.core.link.store.setup()).party(supplierId);
+    if (!party || party.archived || !party.roles.some((r) => r.role === "supplier" && r.controlAccountId === s.payablesAccountId)) fail("BAD_INPUT", "Pick a supplier.");
+    const billDate = dayOf(input.billDate, "bill date");
+    const dueOn = input.dueOn === undefined || input.dueOn === null || input.dueOn === "" ? undefined : dayOf(input.dueOn, "due date");
+    if (dueOn && dueOn < billDate) fail("BAD_INPUT", "The due date can't be before the bill date.");
+    const lines = await this.core.lineInputs(input.lines, "expense");
+    return {
+      header: {
+        entityId: s.entityId, partyId: supplierId, documentDate: billDate, ...(dueOn ? { dueDate: dueOn } : {}), currency: "USD", taxMode: "none" as const,
+        reference: textOf(input.reference, "bill number", 100), memo: textOf(input.memo, "note", 1000),
+      },
+      lines,
+    };
+  }
+
+  private async load(id: string, s: BooksSettings) {
+    const r = await this.core.docs.loadDocument(id);
+    if (!r || r.kind !== "invoice" || r.direction !== "purchase" || r.entityId !== s.entityId || r.status === "deleted") fail("NOT_FOUND", "No such bill.");
+    return r!;
+  }
+
+  private async event(documentId: string, kind: "sent_back" | "undone" | "duplicate_approved", by: DeskUser, note: string | null): Promise<void> {
+    await this.core.tx((c) => c.query("insert into desk_bill_event (org_id, document_id, kind, note, actor_id) values ($1, $2, $3, $4, $5)", [this.core.orgId, documentId, kind, note, by.id]));
+  }
+
+  /**
+   * Enters a bill and sends it for approval. Nothing posts until it is
+   * approved. A retry with the same request id finds the first bill.
+   */
+  async enter(by: DeskUser, input: BillInput & { id?: unknown }): Promise<BillDetail> {
+    this.core.need(by, "books:draft", "enter bills");
+    const requestId = uuidOf(input.id, "request");
+    const s = await this.core.settings();
+    const req = await this.request(s, input);
+    const principalId = await this.core.person(by);
+    const { documentId, replay } = await this.core.newDraft(by, requestId,
+      () => this.core.documents.saveDraft({ kind: "invoice", direction: "purchase", principalId, header: req.header, lines: req.lines }));
+    const doc = await this.load(documentId, s);
+    // A first try that saved the bill but never sent it: send it now. A bill sent back since stays with its preparer.
+    if (doc.status === "draft" && (!replay || !(await this.hasEvents(documentId)))) saved(await this.core.documents.submit(documentId, doc.currentVersion));
+    return this.get(by, documentId);
+  }
+
+  private async hasEvents(documentId: string): Promise<boolean> {
+    return this.core.tx(async (c) => (await c.query("select 1 from desk_bill_event where org_id = $1 and document_id = $2 limit 1", [this.core.orgId, documentId])).rows.length > 0, true);
+  }
+
+  /** Fixes a bill that was sent back (or whose approval was undone) and sends it for approval again. */
+  async update(by: DeskUser, billId: string, input: BillInput & { expectedVersion?: unknown }): Promise<BillDetail> {
+    this.core.need(by, "books:draft", "change bills");
+    const id = uuidOf(billId, "bill");
+    const expectedVersion = versionOf(input.expectedVersion);
+    const s = await this.core.settings();
+    const doc = await this.load(id, s);
+    if (doc.status !== "draft") fail("DOCUMENT_STATE", "Only a bill that was sent back can be changed. Send it back first.");
+    const req = await this.request(s, input);
+    const r = saved(await this.core.documents.saveDraft({ documentId: id, expectedVersion, kind: "invoice", direction: "purchase", principalId: await this.core.person(by), header: req.header, lines: req.lines }));
+    saved(await this.core.documents.submit(id, r.version));
+    return this.get(by, id);
+  }
+
+  /** Sends a bill that was sent back, unchanged, for approval again. */
+  async resubmit(by: DeskUser, billId: string, input: { expectedVersion?: unknown }): Promise<BillDetail> {
+    this.core.need(by, "books:draft", "send bills for approval");
+    const id = uuidOf(billId, "bill");
+    const version = versionOf(input.expectedVersion);
+    const doc = await this.load(id, await this.core.settings());
+    if (doc.status === "submitted" && doc.currentVersion === version) return this.get(by, id);
+    saved(await this.core.documents.submit(id, version));
+    return this.get(by, id);
+  }
+
+  /**
+   * Approves a bill: one commit posts its journal (expense debit by line,
+   * accounts payable credit), issues its number and opens what Taper owes.
+   * A possible duplicate needs `approveDuplicate: true`, which is recorded.
+   */
+  async approve(by: DeskUser, billId: string, input: { expectedVersion?: unknown; approveDuplicate?: unknown }): Promise<BillDetail> {
+    this.core.need(by, "books:draft", "approve bills");
+    const id = uuidOf(billId, "bill");
+    const version = versionOf(input.expectedVersion);
+    const s = await this.core.settings();
+    const doc = await this.load(id, s);
+    let overrode = false;
+    if (doc.status === "submitted") {
+      const row = (await this.core.tx((c) => this.billRows(c, s, by, id), true))[0]!;
+      const no = DeskBills.cannotApprove(by, row);
+      if (no) fail("ROLE_NOT_ALLOWED", no);
+      if (row.duplicates.length) {
+        if (input.approveDuplicate !== true) fail("DUPLICATE_SUSPECTED", `This may be a duplicate of ${row.duplicates.map((d) => d.number ?? d.reference ?? "a draft bill").join(", ")}. ${row.duplicates[0]!.reason} Check it, then approve it anyway if it isn't.`);
+        overrode = true;
+      }
+    } else if (doc.status !== "approved") {
+      fail("DOCUMENT_STATE", "Only a bill waiting for approval can be approved.");
+    }
+    // An approved bill here is a retry: the ledger answers it with the first approval, or refuses it.
+    saved(await this.core.documents.approve(id, version, await this.core.person(by)));
+    if (overrode) await this.event(id, "duplicate_approved", by, null);
+    return this.get(by, id);
+  }
+
+  /** Sends a bill waiting for approval back to whoever entered it, with the reason. Nothing had posted. */
+  async sendBack(by: DeskUser, billId: string, input: { expectedVersion?: unknown; note?: unknown }): Promise<BillDetail> {
+    this.core.need(by, "books:draft", "send bills back");
+    const id = uuidOf(billId, "bill");
+    const version = versionOf(input.expectedVersion);
+    const note = textOf(input.note, "reason", 1000) ?? fail("BAD_INPUT", "Say why it's going back.");
+    const doc = await this.load(id, await this.core.settings());
+    if (doc.status !== "submitted") fail("DOCUMENT_STATE", "Only a bill waiting for approval can be sent back.");
+    saved(await this.core.documents.withdraw(id, version));
+    await this.event(id, "sent_back", by, note);
+    return this.get(by, id);
+  }
+
+  /** Undoes an approval before anything is paid: reverses the journal and keeps the number. The bill goes back to its preparer. */
+  async undoApproval(by: DeskUser, billId: string, input: { expectedVersion?: unknown }): Promise<BillDetail> {
+    this.core.need(by, "books:approve_bill", "undo approvals");
+    const id = uuidOf(billId, "bill");
+    const version = versionOf(input.expectedVersion);
+    const s = await this.core.settings();
+    const doc = await this.load(id, s);
+    if (doc.status !== "approved") fail("DOCUMENT_STATE", "Only an approved bill can have its approval undone.");
+    const row = (await this.core.tx((c) => this.billRows(c, s, by, id), true))[0]!;
+    if (row.openCents < row.totalCents) fail("DOCUMENT_STATE", "This bill has been paid, so its approval can't be undone.");
+    saved(await this.core.documents.unapprove(id, version, await this.core.person(by)));
+    await this.event(id, "undone", by, null);
+    return this.get(by, id);
+  }
+
+  /**
+   * Pays approved bills in full from the operating account on one date: one
+   * ledger payment per supplier, each applied to that supplier's bills. The
+   * run's id makes each supplier's payment idempotent, so a retry pays nothing twice.
+   */
+  async pay(by: DeskUser, input: { id?: unknown; date?: unknown; billIds?: unknown }): Promise<{ paid: BillRow[] }> {
+    this.core.need(by, "books:post", "pay bills");
+    const runId = uuidOf(input.id, "payment run");
+    const date = dayOf(input.date, "pay date");
+    if (!Array.isArray(input.billIds) || input.billIds.length === 0) fail("BAD_INPUT", "Pick the bills to pay.");
+    if ((input.billIds as unknown[]).length > 200) fail("BAD_INPUT", "Pay at most 200 bills at once.");
+    const ids = [...new Set((input.billIds as unknown[]).map((b) => uuidOf(b, "bill")))];
+    const s = await this.core.settings();
+    const principalId = await this.core.person(by);
+    const rows = await this.core.tx((c) => this.billRows(c, s, by), true);
+    const chosen = ids.map((id) => rows.find((r) => r.id === id) ?? fail("NOT_FOUND", "No such bill."));
+    const bySupplier = new Map<string, typeof chosen>();
+    for (const b of chosen) bySupplier.set(b.supplierId!, [...(bySupplier.get(b.supplierId!) ?? []), b]);
+    for (const [supplierId, bills] of [...bySupplier.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+      const key = `desk:bill-run:${runId}:${supplierId}`;
+      // This supplier was paid by an earlier try of the same run: nothing more to do for them.
+      if (await this.core.landed(principalId, key)) continue;
+      for (const b of bills) {
+        if (!["to_pay", "late", "part_paid"].includes(b.status) || b.raw.itemIds.length !== 1) fail("DOCUMENT_STATE", `${b.number ?? "A bill"} isn't approved and unpaid.`);
+        if (date < b.billDate) fail("BAD_INPUT", `The pay date can't be before ${b.number}'s bill date.`);
+      }
+      if (date > this.core.today()) fail("BAD_INPUT", "The pay date can't be in the future. Pay on the day the money leaves.");
+      const total = bills.reduce((t, b) => t + b.openCents, 0);
+      posted(await this.core.payments.record({
+        key, principalId, entityId: s.entityId, partyId: supplierId, role: "supplier", direction: "out", date, currency: "USD",
+        amount: centsToDecimal(total), via: { accountId: s.bankAccountId },
+        applications: bills.map((b) => ({ itemId: b.raw.itemIds[0]!, amount: centsToDecimal(b.openCents) })),
+      }));
+    }
+    const after = await this.core.tx((c) => this.billRows(c, s, by), true);
+    return { paid: after.filter((r) => ids.includes(r.id)).map(({ raw: _r, ...b }) => b) };
+  }
+}

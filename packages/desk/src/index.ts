@@ -31,3 +31,5 @@ export { DeskCrm, DEAL_STAGES, OPEN_STAGES, STAGE_ODDS } from "./crm";
 export type { Deal, DealEvent, DealInput, DealStage, Pipeline, PipelineForecast } from "./crm";
 export { DeskBooks, TAPER_CHART, TAPER_ENTITY_CODE, centsToDecimal, ensureBooks } from "./books";
 export type { BookAccount, BooksSettings, InvoiceDetail, InvoiceInput, InvoiceLine, InvoiceList, InvoicePayment, InvoiceRow, InvoiceStatus, PostingLine } from "./books";
+export { DeskBills, BILL_APPROVAL_LIMIT_CENTS, DUPLICATE_WINDOW_DAYS, possibleDuplicates } from "./bills";
+export type { BillDetail, BillEvent, BillInput, BillList, BillRow, BillStatus, PossibleDuplicate, Supplier } from "./bills";

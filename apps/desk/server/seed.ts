@@ -11,7 +11,7 @@ import { randomUUID } from "node:crypto";
 import pg from "pg";
 import { CommandEngine } from "@flexy/ledger";
 import { createOrganization, type SqlPool } from "@flexy/db";
-import { DeskAuth, DeskBooks, ensureBooks, ensureDeskApp, DeskTickets, DeskProjects, DeskSchedule, DeskTime, DeskCrm, DeskIdeas, DeskUpdates, DeskWork, DeskWorkload, type DeskRole, type DeskUser, type Priority } from "@flexy/desk";
+import { DeskAuth, DeskBills, DeskBooks, ensureBooks, ensureDeskApp, DeskTickets, DeskProjects, DeskSchedule, DeskTime, DeskCrm, DeskIdeas, DeskUpdates, DeskWork, DeskWorkload, type DeskRole, type DeskUser, type Priority } from "@flexy/desk";
 
 const EXAMPLE_PASSWORD = "example-password-123";
 
@@ -209,6 +209,27 @@ const owedInv = await invoice(2, -3, [["Setup fees", "Setup: data import", "1", 
 await books.create(mike, owedInv.id, { expectedVersion: 1 });
 await invoice(0, 0, [["Subscriptions", "Monthly subscription, December", "1", "750.00"], ["Support hours", "Support: HELP-2 fix, 3.5 hours at $150", "3.5", "150.00"]]);
 
-console.log(`Seeded ${COMPANIES.length} companies, ${TEAM.length} team logins, ${CLIENTS.length} client logins, 4 tickets, 9 work items, 3 projects, two weeks of time and five invoices.`);
+// Example bills: suppliers on accounts payable, two bills waiting for approval
+// (one a likely duplicate of a bill paid last month), two approved, one paid.
+const billsDesk = new DeskBills(pool, created.orgId, link);
+const exp = Object.fromEntries((await books.accounts(mike)).expense.map((a) => [a.name, a.id]));
+const supplier = async (name: string, termsDays: number, account: string) => (await billsDesk.addSupplier(priya, { id: randomUUID(), name, termsDays, defaultAccountId: exp[account] })).id;
+const dev2 = await supplier("Developer 2 contracting", 7, "Contract developers");
+const dev3 = await supplier("Developer 3 contracting", 7, "Contract developers");
+const softSup = await supplier("Software subscriptions", 15, "Software and other");
+const aiSup = await supplier("AI provider", 15, "AI usage");
+const enterBill = (supplierId: string, ref: string, billed: number, due: number, account: string, description: string, quantity: string, unitPrice: string) =>
+  billsDesk.enter(sam, { id: randomUUID(), supplierId, reference: ref, billDate: on(billed), dueOn: on(due), lines: [{ accountId: exp[account], description, quantity, unitPrice }] });
+const oldBill = await enterBill(dev2, "D2-1116", -24, -17, "Contract developers", "Engineering, Nov 16 to Nov 30", "80", "30.00");
+await billsDesk.approve(priya, oldBill.id, { expectedVersion: oldBill.version });
+await billsDesk.pay(priya, { id: randomUUID(), date: on(-9), billIds: [oldBill.id] });
+const soft = await enterBill(softSup, "SUB-2291", -8, 6, "Software and other", "Software subscriptions, December", "1", "350.00");
+await billsDesk.approve(priya, soft.id, { expectedVersion: soft.version });
+const ai = await enterBill(aiSup, "AI-NOV", -6, 11, "AI usage", "AI usage, November", "1", "200.00");
+await billsDesk.approve(mike, ai.id, { expectedVersion: ai.version });
+await enterBill(dev2, "D2-1201", -4, 13, "Contract developers", "Engineering, Dec 1 to Dec 15", "80", "30.00");
+await enterBill(dev3, "D3-1201", -4, 13, "Contract developers", "Engineering, Dec 1 to Dec 15", "40", "30.00");
+
+console.log(`Seeded ${COMPANIES.length} companies, ${TEAM.length} team logins, ${CLIENTS.length} client logins, 4 tickets, 9 work items, 3 projects, two weeks of time, five invoices and five bills.`);
 console.log(`DESK_ORG_ID=${created.orgId}`);
 await pool.end();

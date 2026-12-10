@@ -197,7 +197,7 @@ export function InvoicesScreen({ me }: { me: Me }) {
           <div className="panel"><div className="muted small">Average days to get paid</div><strong>{list.avgDaysToPay ?? "–"}</strong></div>
         </div>
       )}
-      <div className="tabs" role="tablist">{TABS.map((t) => <button key={t.id} role="tab" className={`tab${tab === t.id ? " on" : ""}`} onClick={() => setTab(t.id)}>{t.label}</button>)}</div>
+      <div className="tabs" role="tablist">{TABS.map((t) => <button key={t.id} role="tab" className={`tab${tab === t.id ? " on" : ""}`} onClick={() => { setTab(t.id); setOpen(null); }}>{t.label}</button>)}</div>
       {open && !form && <InvoicePanel key={open} id={open} me={me} onChanged={() => void load()} onEdit={(i) => setForm({ existing: i })} onGone={() => setOpen(null)} />}
       {!list ? <p className="muted">Loading…</p> : list.invoices.length === 0 ? <p className="muted">No invoices here yet.</p> : (
         <table style={{ marginTop: "1rem" }}>
