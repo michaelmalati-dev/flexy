@@ -11,6 +11,7 @@ import type { DeskCustomers } from "./customers";
 import type { DeskTickets } from "./tickets";
 import type { DeskTime } from "./time";
 import type { DeskProjects } from "./projects";
+import type { DeskSchedule } from "./schedule";
 import type { DeskWork } from "./work";
 import { actionsOf, can, grantableRoles, roleMatrix, type DeskRole } from "./permissions";
 
@@ -57,10 +58,11 @@ export interface ApiServices {
   work?: DeskWork;
   time?: DeskTime;
   projects?: DeskProjects;
+  schedule?: DeskSchedule;
 }
 
 export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServices = {}) {
-  const { customers, tickets, work, time, projects } = services;
+  const { customers, tickets, work, time, projects, schedule } = services;
   const setCookie = (token: string, maxAgeSeconds: number) =>
     `${COOKIE}=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAgeSeconds}${options.secureCookies ? "; Secure" : ""}`;
 
@@ -174,6 +176,15 @@ export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServ
         }
         if (pm && method === "POST" && pm[2] === "items") return json(200, { project: await projects.addItem(user, pm[1]!, body.workItemId) });
         if (pm && method === "POST" && pm[2] === "remove-item") return json(200, { project: await projects.removeItem(user, pm[1]!, body.workItemId) });
+      }
+      if (schedule && req.path.startsWith("/api/schedule/")) {
+        const q = req.query ?? {};
+        const sp = /^\/api\/schedule\/projects\/([^/]+)$/.exec(req.path);
+        if (sp && method === "GET") return json(200, await schedule.get(sp[1]!, user, q.slip ? { itemId: q.slip, days: q.days } : undefined));
+        const se = /^\/api\/schedule\/items\/([^/]+)\/estimate$/.exec(req.path);
+        if (se && method === "POST") { await schedule.setEstimate(user, se[1]!, body.hours); return json(200, { ok: true }); }
+        if (method === "POST" && req.path === "/api/schedule/links") { await schedule.addLink(user, body.itemId, body.dependsOnId); return json(200, { ok: true }); }
+        if (method === "POST" && req.path === "/api/schedule/links/remove") { await schedule.removeLink(user, body.itemId, body.dependsOnId); return json(200, { ok: true }); }
       }
       if (time && req.path.startsWith("/api/time/")) {
         const q = req.query ?? {};

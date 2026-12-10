@@ -3,6 +3,7 @@ import { ApiError, api, type Me } from "./api";
 import { AccessScreen, AccountDialog, type AccessMode } from "./AccessScreen";
 import { CustomersScreen } from "./CustomersScreen";
 import { ProjectsScreen } from "./ProjectsScreen";
+import { ScheduleScreen } from "./ScheduleScreen";
 import { TargetsScreen, TicketsScreen } from "./TicketsScreen";
 import { TimeReportScreen, TimeScreen, TimesheetsScreen } from "./TimeScreen";
 import { BacklogScreen, BoardScreen } from "./WorkScreen";
@@ -95,6 +96,7 @@ function Shell({ me, onSignedOut }: { me: Me; onSignedOut: () => void }) {
             : page === "board" ? <BoardScreen key={page} me={me} />
             : page === "backlog" ? <BacklogScreen key={page} me={me} />
             : page === "projects" ? <ProjectsScreen key={page} me={me} />
+            : page === "schedule" ? <ScheduleScreen key={page} me={me} />
             : page === "time" ? <TimeScreen key={page} me={me} />
             : page === "timesheets" ? <TimesheetsScreen key={page} me={me} />
             : page === "time-report" ? <TimeReportScreen key={page} />
