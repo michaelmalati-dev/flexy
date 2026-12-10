@@ -1,4 +1,4 @@
--- 0044_tax_registrations.sql
+-- 0060_tax_registrations.sql
 -- Tax authorities and registrations (LED-15, LED-16; documents design, "Tax
 -- codes" and "Return periods").
 --
@@ -205,7 +205,7 @@ begin
     having bool_or(c.due_on is not distinct from 'payment') and not bool_and(c.due_on is not distinct from 'payment' and c.pending is not null)
      order by c.org_id, c.authority
   loop
-    raise notice '0044: organization %: % is carried over with its tax due on the invoice, though % said on payment; register it again on payment if that is right',
+    raise notice '0060: organization %: % is carried over with its tax due on the invoice, though % said on payment; register it again on payment if that is right',
       r.org_id, r.authority, r.codes;
   end loop;
 end;

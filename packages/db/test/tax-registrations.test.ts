@@ -2,7 +2,7 @@
 // They are audited setup that reads back exactly as the memory store holds
 // it; a code charges only an authority the entity is registered with on the
 // tax date; tax falls due on payment when the registration says so; a return
-// filed for a registration records it; and migration 0044 carries a setup
+// filed for a registration records it; and migration 0060 carries a setup
 // written before it over, so it keeps working and nothing posted changes.
 
 import { randomUUID } from "node:crypto";
@@ -210,8 +210,8 @@ if (!DATABASE_URL) {
     });
   });
 
-  // Its own database: it takes the schema back to before 0044 and runs 0044 again.
-  describe("migration 0044 on a setup written before it", () => {
+  // Its own database: it takes the schema back to before 0060 and runs 0060 again.
+  describe("migration 0060 on a setup written before it", () => {
     it("registers each entity with each authority it posted tax for, on the basis its components said, reports a mixed basis, and nothing posted changes", async () => {
       const old = await scratchDatabase();
       try {
@@ -257,7 +257,7 @@ if (!DATABASE_URL) {
         const journalsBefore = (await old.owner.query("select count(*)::int as n, string_agg(hash, ',' order by entity_id, sequence_no) as h from journal where org_id = $1", [o.orgId])).rows[0];
         const entriesBefore = (await old.owner.query("select count(*)::int as n from tax_entry where org_id = $1", [o.orgId])).rows[0];
 
-        // The schema as it was before 0044, with the components as they were written then: each said whether its tax fell due on payment.
+        // The schema as it was before 0060, with the components as they were written then: each said whether its tax fell due on payment.
         const c = await old.owner.connect();
         try {
           await c.query("begin");
@@ -281,12 +281,12 @@ if (!DATABASE_URL) {
         const m = await old.owner.connect();
         try {
           (m as unknown as { on(event: "notice", f: (n: { message?: string }) => void): void }).on("notice", (n) => notices.push(n.message ?? ""));
-          await m.query(readFileSync(join(migrations, "0044_tax_registrations.sql"), "utf8"));
+          await m.query(readFileSync(join(migrations, "0060_tax_registrations.sql"), "utf8"));
         } finally {
           m.release();
         }
         // State's components disagreed: it is carried over on the invoice basis, and the migration says so.
-        expect(notices).toEqual([`0044: organization ${o.orgId}: State is carried over with its tax due on the invoice, though STATE_CASH said on payment; register it again on payment if that is right`]);
+        expect(notices).toEqual([`0060: organization ${o.orgId}: State is carried over with its tax due on the invoice, though STATE_CASH said on payment; register it again on payment if that is right`]);
 
         // Every authority a component or entry names, by its code, with nothing yet known of its level, parent or currency.
         // (HMRC, which taxSetup made but no code or entry names, isn't one.)

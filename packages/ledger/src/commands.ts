@@ -1130,7 +1130,7 @@ export function normalizeTaxComponents(components: readonly TaxComponent[]): Tax
     try { return normalizeDecimal(text); } catch { return text; }
   };
   return components.map((c) => {
-    // A component stored before registrations (migration 0044) may still say whether its tax fell due on
+    // A component stored before registrations (migration 0060) may still say whether its tax fell due on
     // payment. Its registration says so now, so both stores read it without that (LED-15).
     const { dueOn: _carriedOver, ...x } = c as TaxComponent & { dueOn?: unknown };
     return {
