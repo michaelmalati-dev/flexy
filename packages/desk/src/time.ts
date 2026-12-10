@@ -1,0 +1,519 @@
+// Time tracking: entries, a running timer, weekly timesheets and their approval.
+//
+// Time is internal (cost and capacity, not client billing). Team only. Members
+// log their own time and see only their own; partners and owners (`time:approve`)
+// see everyone's, approve timesheets and run the report. Nobody approves their
+// own timesheet. Money is integer minor units: each entry keeps the cost it
+// was worth when logged (minutes at the loaded hourly cost then in force).
+//
+// A week is Monday to Sunday and one timesheet per person. Submitted or
+// approved weeks are locked (migration 0047 enforces it as well). Ids come from
+// the caller, so a retried request adds nothing.
+
+import { appTransaction, type SqlClient, type SqlPool } from "@flexy/db";
+import { DeskAuthError, type DeskUser } from "./auth";
+import { can } from "./permissions";
+
+export interface TimeEntry {
+  id: string;
+  userId: string;
+  userName: string;
+  workDate: string;
+  minutes: number;
+  partyId: string | null;
+  companyName: string | null;
+  workItemId: string | null;
+  workItemNumber: number | null;
+  workItemTitle: string | null;
+  ticketId: string | null;
+  ticketNumber: number | null;
+  description: string | null;
+  costMinor: number;
+  currency: string;
+}
+
+export type SheetStatus = "open" | "submitted" | "approved" | "rejected";
+
+export interface Week {
+  weekStart: string;
+  userId: string;
+  userName: string;
+  status: SheetStatus;
+  decidedByName: string | null;
+  decidedAt: string | null;
+  decisionNote: string | null;
+  entries: TimeEntry[];
+  /** Minutes per day, Monday first. */
+  days: number[];
+  minutes: number;
+  costMinor: number;
+  currency: string;
+}
+
+export interface TimerState {
+  startedAt: string;
+  partyId: string | null;
+  companyName: string | null;
+  workItemId: string | null;
+  workItemNumber: number | null;
+  workItemTitle: string | null;
+  ticketId: string | null;
+  ticketNumber: number | null;
+  description: string | null;
+}
+
+export interface PendingSheet {
+  userId: string;
+  userName: string;
+  weekStart: string;
+  submittedAt: string;
+  minutes: number;
+  costMinor: number;
+  currency: string;
+}
+
+export interface ReportRow {
+  key: string;
+  label: string;
+  minutes: number;
+  approvedMinutes: number;
+  costMinor: number;
+  entries: number;
+}
+
+export interface TimeReport {
+  from: string;
+  to: string;
+  groupBy: "customer" | "person" | "work_item";
+  rows: ReportRow[];
+  minutes: number;
+  approvedMinutes: number;
+  costMinor: number;
+  currency: string;
+  /** False when the report covers only the caller's own time. */
+  everyone: boolean;
+}
+
+export interface TimeTarget {
+  partyId?: unknown;
+  workItemId?: unknown;
+  ticketId?: unknown;
+  description?: unknown;
+}
+
+type Row = Record<string, unknown>;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const DATE = /^\d{4}-\d{2}-\d{2}$/;
+const DAY_MS = 86_400_000;
+const iso = (v: unknown) => (v instanceof Date ? v.toISOString() : new Date(v as string).toISOString());
+const date = (v: unknown) => (typeof v === "string" ? v.slice(0, 10) : (v as Date).toISOString().slice(0, 10));
+const fail = (code: ConstructorParameters<typeof DeskAuthError>[0], message: string): never => {
+  throw new DeskAuthError(code, message);
+};
+
+function id(v: unknown, what: string): string {
+  if (typeof v !== "string" || !UUID.test(v)) fail("BAD_INPUT", `That ${what} id isn't valid.`);
+  return v as string;
+}
+function optionalId(v: unknown, what: string): string | null {
+  return v === undefined || v === null || v === "" ? null : id(v, what);
+}
+function day(v: unknown, field: string): string {
+  if (typeof v !== "string" || !DATE.test(v) || Number.isNaN(Date.parse(`${v}T00:00:00Z`)) || new Date(`${v}T00:00:00Z`).toISOString().slice(0, 10) !== v) {
+    fail("BAD_INPUT", `The ${field} must be a date like 2026-12-09.`);
+  }
+  return v as string;
+}
+function minutesOf(v: unknown): number {
+  if (typeof v !== "number" || !Number.isInteger(v) || v < 1 || v > 1440) fail("BAD_INPUT", "Time must be a whole number of minutes, from 1 to 1,440.");
+  return v as number;
+}
+function note(v: unknown, max: number): string | null {
+  if (v === undefined || v === null || (typeof v === "string" && v.trim() === "")) return null;
+  if (typeof v !== "string") fail("BAD_INPUT", "That note isn't text.");
+  const t = (v as string).trim();
+  if (t.length > max) fail("BAD_INPUT", `A note can be at most ${max} characters.`);
+  return t;
+}
+
+/** The Monday of the week a date falls in. */
+export function weekStartOf(d: string): string {
+  const t = new Date(`${d}T00:00:00Z`);
+  const dow = (t.getUTCDay() + 6) % 7; // Monday = 0
+  return new Date(t.getTime() - dow * DAY_MS).toISOString().slice(0, 10);
+}
+const addDays = (d: string, n: number) => new Date(new Date(`${d}T00:00:00Z`).getTime() + n * DAY_MS).toISOString().slice(0, 10);
+
+const ENTRY_SQL = `
+  select e.*, u.name as user_name, p.name as company_name, w.number as work_item_number, w.title as work_item_title, t.number as ticket_number
+    from desk_time_entry e
+    join desk_user u on u.id = e.user_id and u.org_id = e.org_id
+    left join party p on p.id = e.party_id and p.org_id = e.org_id
+    left join desk_work_item w on w.id = e.work_item_id and w.org_id = e.org_id
+    left join desk_ticket t on t.id = e.ticket_id and t.org_id = e.org_id`;
+
+const entry = (r: Row): TimeEntry => ({
+  id: r.id as string, userId: r.user_id as string, userName: r.user_name as string, workDate: date(r.work_date), minutes: r.minutes as number,
+  partyId: (r.party_id as string | null) ?? null, companyName: (r.company_name as string | null) ?? null,
+  workItemId: (r.work_item_id as string | null) ?? null, workItemNumber: (r.work_item_number as number | null) ?? null, workItemTitle: (r.work_item_title as string | null) ?? null,
+  ticketId: (r.ticket_id as string | null) ?? null, ticketNumber: (r.ticket_number as number | null) ?? null,
+  description: (r.description as string | null) ?? null, costMinor: Number(r.cost_minor), currency: (r.currency as string).trim(),
+});
+
+export class DeskTime {
+  constructor(private readonly pool: SqlPool, private readonly orgId: string, private readonly now: () => Date = () => new Date()) {}
+
+  private tx<T>(work: (c: SqlClient) => Promise<T>, readOnly = false): Promise<T> {
+    return appTransaction(this.pool, this.orgId, async (c) => {
+      await c.query("select set_config('app.desk_scope', 'staff', true)");
+      return work(c);
+    }, { readOnly });
+  }
+
+  private track(by: DeskUser): void {
+    if (by.kind !== "staff" || !can(by, "time:track")) fail("ROLE_NOT_ALLOWED", "You can't track time.");
+  }
+  private approver(by: DeskUser): boolean {
+    return by.kind === "staff" && can(by, "time:approve");
+  }
+  private today(): string {
+    return this.now().toISOString().slice(0, 10);
+  }
+
+  private async rate(c: SqlClient): Promise<{ perHour: number; currency: string }> {
+    const { rows } = await c.query("select loaded_cost_minor_per_hour, currency from desk_time_setting");
+    // No row yet: the $90 an hour decided for everyone.
+    return rows[0] ? { perHour: rows[0].loaded_cost_minor_per_hour as number, currency: (rows[0].currency as string).trim() } : { perHour: 9000, currency: "USD" };
+  }
+  private cost(minutes: number, perHour: number): number {
+    return Math.floor((minutes * perHour + 30) / 60);
+  }
+
+  /** What an entry can be tied to, resolved and checked. A ticket brings its company along. */
+  private async target(c: SqlClient, t: TimeTarget): Promise<{ partyId: string | null; workItemId: string | null; ticketId: string | null; description: string | null }> {
+    let partyId = optionalId(t.partyId, "customer");
+    const workItemId = optionalId(t.workItemId, "work item");
+    const ticketId = optionalId(t.ticketId, "ticket");
+    const description = note(t.description, 500);
+    if (partyId) {
+      const p = await c.query(
+        `select 1 from party p join party_role r on r.party_id = p.id and r.org_id = p.org_id and r.role = 'customer' where p.id = $1 and not p.archived`, [partyId]);
+      if (!p.rows[0]) fail("UNKNOWN_COMPANY", "No such customer.");
+    }
+    if (workItemId && !(await c.query("select 1 from desk_work_item where id = $1", [workItemId])).rows[0]) fail("NOT_FOUND", "No such work item.");
+    if (ticketId) {
+      const t2 = await c.query("select party_id from desk_ticket where id = $1", [ticketId]);
+      if (!t2.rows[0]) fail("NOT_FOUND", "No such ticket.");
+      partyId = partyId ?? (t2.rows[0]!.party_id as string);
+    }
+    return { partyId, workItemId, ticketId, description };
+  }
+
+  // ---- choices for the entry form ------------------------------------------------
+
+  async choices(by: DeskUser): Promise<{ customers: { id: string; name: string }[]; workItems: { id: string; number: number; title: string }[]; tickets: { id: string; number: number; subject: string; companyName: string }[] }> {
+    this.track(by);
+    return this.tx(async (c) => {
+      const cs = await c.query(
+        `select p.id, p.name from party p join party_role r on r.party_id = p.id and r.org_id = p.org_id and r.role = 'customer'
+          where not p.archived order by lower(p.name)`);
+      const ws = await c.query("select id, number, title from desk_work_item where status <> 'done' order by number desc limit 200");
+      const ts = await c.query(
+        `select t.id, t.number, t.subject, p.name as company from desk_ticket t join party p on p.id = t.party_id and p.org_id = t.org_id
+          where t.status in ('new', 'open', 'waiting_on_client') order by t.number desc limit 200`);
+      return {
+        customers: cs.rows.map((r) => ({ id: r.id as string, name: r.name as string })),
+        workItems: ws.rows.map((r) => ({ id: r.id as string, number: r.number as number, title: r.title as string })),
+        tickets: ts.rows.map((r) => ({ id: r.id as string, number: r.number as number, subject: r.subject as string, companyName: r.company as string })),
+      };
+    }, true);
+  }
+
+  // ---- entries ------------------------------------------------------------------
+
+  async addEntry(by: DeskUser, input: TimeTarget & { id: unknown; workDate: unknown; minutes: unknown }): Promise<TimeEntry> {
+    this.track(by);
+    const eid = id(input.id, "entry");
+    const workDate = day(input.workDate, "date");
+    const minutes = minutesOf(input.minutes);
+    if (workDate > this.today()) fail("BAD_INPUT", "You can't log time for a day that hasn't happened yet.");
+    return this.tx(async (c) => {
+      const again = await c.query("select user_id from desk_time_entry where id = $1", [eid]);
+      if (again.rows[0]) {
+        if (again.rows[0].user_id !== by.id) fail("ID_TAKEN", "That entry id is already used.");
+        return entry((await c.query(`${ENTRY_SQL} where e.id = $1`, [eid])).rows[0]!);
+      }
+      await this.requireOpenWeek(c, by.id, workDate);
+      await this.checkDayRoom(c, by.id, workDate, minutes, null);
+      const t = await this.target(c, input);
+      const r = await this.rate(c);
+      await c.query(
+        `insert into desk_time_entry (id, org_id, user_id, work_date, minutes, party_id, work_item_id, ticket_id, description, cost_minor, currency, created_at, updated_at)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $12)`,
+        [eid, this.orgId, by.id, workDate, minutes, t.partyId, t.workItemId, t.ticketId, t.description, this.cost(minutes, r.perHour), r.currency, this.now()]);
+      return entry((await c.query(`${ENTRY_SQL} where e.id = $1`, [eid])).rows[0]!);
+    });
+  }
+
+  async updateEntry(by: DeskUser, entryId: string, patch: TimeTarget & { workDate?: unknown; minutes?: unknown }): Promise<TimeEntry> {
+    this.track(by);
+    const eid = id(entryId, "entry");
+    return this.tx(async (c) => {
+      const { rows } = await c.query("select * from desk_time_entry where id = $1 and user_id = $2 for update", [eid, by.id]);
+      const cur = rows[0];
+      if (!cur) fail("NOT_FOUND", "No such time entry.");
+      const workDate = patch.workDate === undefined ? date(cur!.work_date) : day(patch.workDate, "date");
+      const minutes = patch.minutes === undefined ? (cur!.minutes as number) : minutesOf(patch.minutes);
+      if (workDate > this.today()) fail("BAD_INPUT", "You can't log time for a day that hasn't happened yet.");
+      await this.requireOpenWeek(c, by.id, date(cur!.work_date));
+      await this.requireOpenWeek(c, by.id, workDate);
+      await this.checkDayRoom(c, by.id, workDate, minutes, eid);
+      const touched = ["partyId", "workItemId", "ticketId", "description"].some((k) => k in patch);
+      const t = touched
+        ? await this.target(c, { partyId: "partyId" in patch ? patch.partyId : cur!.party_id, workItemId: "workItemId" in patch ? patch.workItemId : cur!.work_item_id, ticketId: "ticketId" in patch ? patch.ticketId : cur!.ticket_id, description: "description" in patch ? patch.description : cur!.description })
+        : { partyId: cur!.party_id as string | null, workItemId: cur!.work_item_id as string | null, ticketId: cur!.ticket_id as string | null, description: cur!.description as string | null };
+      const r = await this.rate(c);
+      await c.query(
+        `update desk_time_entry set work_date = $2, minutes = $3, party_id = $4, work_item_id = $5, ticket_id = $6, description = $7,
+                cost_minor = $8, currency = $9, updated_at = $10, version = version + 1 where id = $1`,
+        [eid, workDate, minutes, t.partyId, t.workItemId, t.ticketId, t.description, this.cost(minutes, r.perHour), r.currency, this.now()]);
+      return entry((await c.query(`${ENTRY_SQL} where e.id = $1`, [eid])).rows[0]!);
+    });
+  }
+
+  async deleteEntry(by: DeskUser, entryId: string): Promise<void> {
+    this.track(by);
+    const eid = id(entryId, "entry");
+    await this.tx(async (c) => {
+      const { rows } = await c.query("select work_date from desk_time_entry where id = $1 and user_id = $2 for update", [eid, by.id]);
+      if (!rows[0]) return; // already gone: deleting twice is fine
+      await this.requireOpenWeek(c, by.id, date(rows[0].work_date));
+      await c.query("delete from desk_time_entry where id = $1", [eid]);
+    });
+  }
+
+  private async requireOpenWeek(c: SqlClient, userId: string, workDate: string): Promise<void> {
+    const { rows } = await c.query("select status from desk_timesheet where user_id = $1 and week_start = $2", [userId, weekStartOf(workDate)]);
+    const st = rows[0]?.status as string | undefined;
+    if (st === "submitted" || st === "approved") fail("TIMESHEET_LOCKED", `The week of ${weekStartOf(workDate)} is ${st}. It takes no changes.`);
+  }
+
+  private async checkDayRoom(c: SqlClient, userId: string, workDate: string, minutes: number, except: string | null): Promise<void> {
+    const { rows } = await c.query(
+      "select coalesce(sum(minutes), 0) as total from desk_time_entry where user_id = $1 and work_date = $2 and ($3::uuid is null or id <> $3)",
+      [userId, workDate, except]);
+    if (Number(rows[0]!.total) + minutes > 1440) fail("BAD_INPUT", "That would be more than 24 hours on one day.");
+  }
+
+  // ---- the week -----------------------------------------------------------------
+
+  /** One person's week. Anyone sees their own; an approver sees anyone's. */
+  async week(by: DeskUser, weekStart: unknown, userId?: unknown): Promise<Week> {
+    this.track(by);
+    const ws = weekStartOf(day(weekStart, "week"));
+    const uid = userId === undefined || userId === by.id ? by.id : id(userId, "person");
+    if (uid !== by.id && !this.approver(by)) fail("ROLE_NOT_ALLOWED", "You can see only your own time.");
+    return this.tx(async (c) => {
+      const u = await c.query("select id, name from desk_user where id = $1 and kind = 'staff'", [uid]);
+      if (!u.rows[0]) fail("NOT_FOUND", "No such person.");
+      const e = await c.query(`${ENTRY_SQL} where e.user_id = $1 and e.work_date between $2 and $3 order by e.work_date, e.created_at, e.id`, [uid, ws, addDays(ws, 6)]);
+      const s = await c.query(
+        `select s.*, d.name as decided_by_name from desk_timesheet s left join desk_user d on d.id = s.decided_by and d.org_id = s.org_id
+          where s.user_id = $1 and s.week_start = $2`, [uid, ws]);
+      const entries = e.rows.map(entry);
+      const days = [0, 1, 2, 3, 4, 5, 6].map((n) => entries.filter((x) => x.workDate === addDays(ws, n)).reduce((a, x) => a + x.minutes, 0));
+      const r = await this.rate(c);
+      const sh = s.rows[0];
+      return {
+        weekStart: ws, userId: uid, userName: u.rows[0]!.name as string,
+        status: (sh?.status as SheetStatus | undefined) ?? "open",
+        decidedByName: (sh?.decided_by_name as string | null) ?? null,
+        decidedAt: sh?.decided_at ? iso(sh.decided_at) : null,
+        decisionNote: (sh?.decision_note as string | null) ?? null,
+        entries, days, minutes: days.reduce((a, b) => a + b, 0), costMinor: entries.reduce((a, x) => a + x.costMinor, 0), currency: entries[0]?.currency ?? r.currency,
+      };
+    }, true);
+  }
+
+  /** Send the week for approval. An empty week can't be submitted; a rejected one can be sent again. */
+  async submitWeek(by: DeskUser, weekStart: unknown): Promise<Week> {
+    this.track(by);
+    const ws = weekStartOf(day(weekStart, "week"));
+    if (ws > weekStartOf(this.today())) fail("BAD_INPUT", "That week hasn't started yet.");
+    await this.tx(async (c) => {
+      const { rows } = await c.query("select status from desk_timesheet where user_id = $1 and week_start = $2 for update", [by.id, ws]);
+      const st = rows[0]?.status as string | undefined;
+      if (st === "submitted" || st === "approved") fail("TIMESHEET_LOCKED", `That week is already ${st}.`);
+      const total = await c.query("select coalesce(sum(minutes), 0) as m from desk_time_entry where user_id = $1 and work_date between $2 and $3", [by.id, ws, addDays(ws, 6)]);
+      const minutes = Number(total.rows[0]!.m);
+      if (minutes === 0) fail("BAD_INPUT", "There's no time in that week to submit.");
+      const now = this.now();
+      if (st === "rejected") {
+        await c.query("update desk_timesheet set status = 'submitted', submitted_at = $3, decided_by = null, decided_at = null, decision_note = null, version = version + 1 where user_id = $1 and week_start = $2", [by.id, ws, now]);
+      } else {
+        await c.query("insert into desk_timesheet (org_id, user_id, week_start, status, submitted_at) values ($1, $2, $3, 'submitted', $4)", [this.orgId, by.id, ws, now]);
+      }
+      await c.query("insert into desk_timesheet_event (org_id, user_id, week_start, actor_id, event, minutes, created_at) values ($1, $2, $3, $2, 'submitted', $4, $5)", [this.orgId, by.id, ws, minutes, now]);
+    });
+    return this.week(by, ws);
+  }
+
+  /** Weeks waiting for a decision. Approvers only. */
+  async pending(by: DeskUser): Promise<PendingSheet[]> {
+    if (!this.approver(by)) fail("ROLE_NOT_ALLOWED", "You can't approve timesheets.");
+    return this.tx(async (c) => {
+      const { rows } = await c.query(
+        `select s.user_id, s.week_start, s.submitted_at, u.name,
+                (select coalesce(sum(e.minutes), 0) from desk_time_entry e where e.user_id = s.user_id and e.work_date between s.week_start and s.week_start + 6) as minutes,
+                (select coalesce(sum(e.cost_minor), 0) from desk_time_entry e where e.user_id = s.user_id and e.work_date between s.week_start and s.week_start + 6) as cost
+           from desk_timesheet s join desk_user u on u.id = s.user_id and u.org_id = s.org_id
+          where s.status = 'submitted' order by s.week_start, lower(u.name)`);
+      const r = await this.rate(c);
+      return rows.map((x) => ({
+        userId: x.user_id as string, userName: x.name as string, weekStart: date(x.week_start), submittedAt: iso(x.submitted_at),
+        minutes: Number(x.minutes), costMinor: Number(x.cost), currency: r.currency,
+      }));
+    }, true);
+  }
+
+  /** Approve or reject a submitted week. Nobody decides their own. */
+  async decide(by: DeskUser, userId: unknown, weekStart: unknown, decision: unknown, decisionNote?: unknown): Promise<Week> {
+    if (!this.approver(by)) fail("ROLE_NOT_ALLOWED", "You can't approve timesheets.");
+    const uid = id(userId, "person");
+    const ws = weekStartOf(day(weekStart, "week"));
+    if (decision !== "approve" && decision !== "reject") fail("BAD_INPUT", "Decide to approve or reject.");
+    const text = note(decisionNote, 500);
+    if (decision === "reject" && !text) fail("BAD_INPUT", "Say why you're sending it back.");
+    if (uid === by.id) fail("SELF_CHANGE", "You can't approve or reject your own timesheet.");
+    await this.tx(async (c) => {
+      const { rows } = await c.query("select status from desk_timesheet where user_id = $1 and week_start = $2 for update", [uid, ws]);
+      if (!rows[0]) fail("NOT_FOUND", "No such timesheet.");
+      if (rows[0]!.status !== "submitted") fail("BAD_INPUT", `That timesheet is already ${rows[0]!.status as string}.`);
+      const now = this.now();
+      const status = decision === "approve" ? "approved" : "rejected";
+      const total = await c.query("select coalesce(sum(minutes), 0) as m from desk_time_entry where user_id = $1 and work_date between $2 and $3", [uid, ws, addDays(ws, 6)]);
+      await c.query(
+        "update desk_timesheet set status = $3, decided_by = $4, decided_at = $5, decision_note = $6, version = version + 1 where user_id = $1 and week_start = $2",
+        [uid, ws, status, by.id, now, text]);
+      await c.query(
+        "insert into desk_timesheet_event (org_id, user_id, week_start, actor_id, event, note, minutes, created_at) values ($1, $2, $3, $4, $5, $6, $7, $8)",
+        [this.orgId, uid, ws, by.id, status, text, Number(total.rows[0]!.m), now]);
+    });
+    return this.week(by, ws, uid);
+  }
+
+  // ---- the timer ----------------------------------------------------------------
+
+  async timer(by: DeskUser): Promise<TimerState | null> {
+    this.track(by);
+    return this.tx(async (c) => this.loadTimer(c, by.id), true);
+  }
+
+  private async loadTimer(c: SqlClient, userId: string): Promise<TimerState | null> {
+    const { rows } = await c.query(
+      `select m.*, p.name as company_name, w.number as work_item_number, w.title as work_item_title, t.number as ticket_number
+         from desk_timer m
+         left join party p on p.id = m.party_id and p.org_id = m.org_id
+         left join desk_work_item w on w.id = m.work_item_id and w.org_id = m.org_id
+         left join desk_ticket t on t.id = m.ticket_id and t.org_id = m.org_id
+        where m.user_id = $1`, [userId]);
+    const r = rows[0];
+    if (!r) return null;
+    return {
+      startedAt: iso(r.started_at), partyId: (r.party_id as string | null) ?? null, companyName: (r.company_name as string | null) ?? null,
+      workItemId: (r.work_item_id as string | null) ?? null, workItemNumber: (r.work_item_number as number | null) ?? null, workItemTitle: (r.work_item_title as string | null) ?? null,
+      ticketId: (r.ticket_id as string | null) ?? null, ticketNumber: (r.ticket_number as number | null) ?? null, description: (r.description as string | null) ?? null,
+    };
+  }
+
+  async startTimer(by: DeskUser, input: TimeTarget = {}): Promise<TimerState> {
+    this.track(by);
+    return this.tx(async (c) => {
+      if ((await c.query("select 1 from desk_timer where user_id = $1 for update", [by.id])).rows[0]) {
+        fail("TIMER_RUNNING", "A timer is already running. Stop it first.");
+      }
+      const t = await this.target(c, input);
+      await c.query(
+        "insert into desk_timer (user_id, org_id, started_at, party_id, work_item_id, ticket_id, description) values ($1, $2, $3, $4, $5, $6, $7)",
+        [by.id, this.orgId, this.now(), t.partyId, t.workItemId, t.ticketId, t.description]);
+      return (await this.loadTimer(c, by.id))!;
+    });
+  }
+
+  /**
+   * Stop the timer and log it as an entry, rounded up to the next minute. The
+   * day is the caller's local date (the server doesn't know the time zone);
+   * it can't be in the future or more than a day before the timer started.
+   */
+  async stopTimer(by: DeskUser, input: { id: unknown; workDate?: unknown }): Promise<TimeEntry> {
+    this.track(by);
+    const eid = id(input.id, "entry");
+    return this.tx(async (c) => {
+      const { rows } = await c.query("select * from desk_timer where user_id = $1 for update", [by.id]);
+      const t = rows[0];
+      if (!t) {
+        // Stopping twice (a retry) answers with the entry it already made.
+        const made = await c.query(`${ENTRY_SQL} where e.id = $1 and e.user_id = $2`, [eid, by.id]);
+        if (made.rows[0]) return entry(made.rows[0]);
+        fail("NO_TIMER", "No timer is running.");
+      }
+      const started = new Date(t!.started_at as string);
+      const now = this.now();
+      const minutes = Math.max(1, Math.ceil((now.getTime() - started.getTime()) / 60_000));
+      if (minutes > 1440) fail("BAD_INPUT", "That timer has run for more than 24 hours. Discard it and enter the time by hand.");
+      const workDate = input.workDate === undefined ? started.toISOString().slice(0, 10) : day(input.workDate, "date");
+      if (workDate > addDays(this.today(), 1) || workDate < addDays(started.toISOString().slice(0, 10), -1)) fail("BAD_INPUT", "That date doesn't fit when the timer ran.");
+      await this.requireOpenWeek(c, by.id, workDate);
+      await this.checkDayRoom(c, by.id, workDate, minutes, null);
+      const r = await this.rate(c);
+      await c.query(
+        `insert into desk_time_entry (id, org_id, user_id, work_date, minutes, party_id, work_item_id, ticket_id, description, cost_minor, currency, created_at, updated_at)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $12)`,
+        [eid, this.orgId, by.id, workDate, minutes, t!.party_id, t!.work_item_id, t!.ticket_id, t!.description, this.cost(minutes, r.perHour), r.currency, now]);
+      await c.query("delete from desk_timer where user_id = $1", [by.id]);
+      return entry((await c.query(`${ENTRY_SQL} where e.id = $1`, [eid])).rows[0]!);
+    });
+  }
+
+  async discardTimer(by: DeskUser): Promise<void> {
+    this.track(by);
+    await this.tx(async (c) => { await c.query("delete from desk_timer where user_id = $1", [by.id]); });
+  }
+
+  // ---- report -------------------------------------------------------------------
+
+  /** Time by customer, person or work item over a date range, with approved time apart. */
+  async report(by: DeskUser, input: { from: unknown; to: unknown; groupBy?: unknown }): Promise<TimeReport> {
+    this.track(by);
+    const from = day(input.from, "from date"), to = day(input.to, "to date");
+    if (to < from) fail("BAD_INPUT", "The report can't end before it starts.");
+    if (new Date(`${to}T00:00:00Z`).getTime() - new Date(`${from}T00:00:00Z`).getTime() > 366 * DAY_MS) fail("BAD_INPUT", "A report covers at most a year.");
+    const g = input.groupBy === undefined ? "customer" : input.groupBy;
+    if (g !== "customer" && g !== "person" && g !== "work_item") fail("BAD_INPUT", "Group by customer, person or work item.");
+    const groupBy = g as "customer" | "person" | "work_item";
+    const everyone = this.approver(by);
+    const key = { customer: "coalesce(e.party_id::text, '')", person: "e.user_id::text", work_item: "coalesce(e.work_item_id::text, '')" }[groupBy];
+    const label = {
+      customer: "coalesce(p.name, 'No customer')", person: "u.name",
+      work_item: "case when w.id is null then 'No work item' else 'TD-' || w.number || ' ' || w.title end",
+    }[groupBy];
+    return this.tx(async (c) => {
+      const { rows } = await c.query(
+        `select ${key} as k, ${label} as label, sum(e.minutes) as minutes, sum(e.cost_minor) as cost, count(*) as entries,
+                coalesce(sum(e.minutes) filter (where s.status = 'approved'), 0) as approved
+           from desk_time_entry e
+           join desk_user u on u.id = e.user_id and u.org_id = e.org_id
+           left join party p on p.id = e.party_id and p.org_id = e.org_id
+           left join desk_work_item w on w.id = e.work_item_id and w.org_id = e.org_id
+           left join desk_timesheet s on s.user_id = e.user_id and s.week_start = date_trunc('week', e.work_date)::date
+          where e.work_date between $1 and $2 and ($3 or e.user_id = $4)
+          group by 1, 2 order by sum(e.minutes) desc, 2`, [from, to, everyone, by.id]);
+      const r = await this.rate(c);
+      const out = rows.map((x) => ({ key: x.k as string, label: x.label as string, minutes: Number(x.minutes), approvedMinutes: Number(x.approved), costMinor: Number(x.cost), entries: Number(x.entries) }));
+      return {
+        from, to, groupBy, rows: out, everyone, currency: r.currency,
+        minutes: out.reduce((a, x) => a + x.minutes, 0), approvedMinutes: out.reduce((a, x) => a + x.approvedMinutes, 0), costMinor: out.reduce((a, x) => a + x.costMinor, 0),
+      };
+    }, true);
+  }
+}
