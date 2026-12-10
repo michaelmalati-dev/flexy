@@ -26,7 +26,9 @@ export type { UpdateContent, UpdateDraft, UpdateHealth, UpdateStats, WeeklyUpdat
 export { DeskIdeas, ideaScore } from "./ideas";
 export type { Idea, IdeaInput, IdeaStatus, IdeaDemand } from "./ideas";
 export { DeskRoadmap } from "./roadmap";
-export type { Roadmap, RoadmapProject } from "./roadmap";
+export type { Roadmap, RoadmapMilestone, RoadmapProject } from "./roadmap";
+export { DeskMilestones, milestoneState } from "./milestones";
+export type { Milestone, MilestoneItem, MilestonePatch, MilestoneState, NewMilestone } from "./milestones";
 export { DeskCrm, DEAL_STAGES, OPEN_STAGES, STAGE_ODDS } from "./crm";
 export type { Deal, DealEvent, DealInput, DealStage, Pipeline, PipelineForecast } from "./crm";
 export { DeskBooks, TAPER_CHART, TAPER_ENTITY_CODE, centsToDecimal, ensureBooks } from "./books";

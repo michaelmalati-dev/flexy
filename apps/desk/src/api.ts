@@ -273,11 +273,31 @@ export const ideas = {
   decide: (id: string, decision: "approve" | "park" | "decline", note?: string) => request<{ idea: Idea }>("POST", `/api/ideas/${id}/decide`, { decision, note }).then((r) => r.idea),
 };
 
+export type MilestoneState = "reached" | "on_track" | "late" | "missed";
+export interface RoadmapMilestone {
+  id: string; name: string; dueOn: string; state: MilestoneState; reachedOn: string | null; forecastOn: string | null; daysLate: number | null; items: number; doneItems: number;
+}
 export interface RoadmapProject {
   id: string; name: string; status: "active" | "planned"; health: string; ownerName: string | null; companyName: string | null;
   startsOn: string | null; targetOn: string | null; forecastOn: string | null; daysLate: number | null; because: string;
+  milestones: RoadmapMilestone[];
 }
-export interface Roadmap { today: string; from: string; to: string; projects: RoadmapProject[]; lateCount: number; latestTarget: string | null; latestForecast: string | null }
+export interface Roadmap {
+  today: string; from: string; to: string; projects: RoadmapProject[]; lateCount: number; latestTarget: string | null; latestForecast: string | null;
+  upcoming: (RoadmapMilestone & { projectId: string; projectName: string })[]; behindCount: number;
+}
+export interface Milestone {
+  id: string; projectId: string; name: string; dueOn: string; state: MilestoneState; reachedOn: string | null; forecastOn: string | null; daysLate: number | null;
+  items: { id: string; number: number; title: string; status: string }[]; doneItems: number; markedReached: boolean; version: number;
+}
+export const milestones = {
+  list: (projectId: string) => request<{ milestones: Milestone[] }>("GET", `/api/projects/${projectId}/milestones`).then((r) => r.milestones),
+  create: (projectId: string, m: { name: string; dueOn: string; itemIds: string[] }) =>
+    request<{ milestone: Milestone }>("POST", `/api/projects/${projectId}/milestones`, { id: crypto.randomUUID(), ...m }).then((r) => r.milestone),
+  update: (id: string, patch: { name?: string; dueOn?: string; itemIds?: string[]; reached?: boolean; expectedVersion?: number }) =>
+    request<{ milestone: Milestone }>("POST", `/api/milestones/${id}`, patch).then((r) => r.milestone),
+  remove: (id: string) => request<{ ok: true }>("POST", `/api/milestones/${id}/delete`, {}),
+};
 export const roadmap = { get: () => request<Roadmap>("GET", "/api/roadmap") };
 
 export type DealStage = "lead" | "demo" | "trial" | "proposal" | "won" | "lost";
