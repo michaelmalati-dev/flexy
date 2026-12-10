@@ -10,7 +10,7 @@
 // Until both are set the function answers 503 and says so, and the sign-in page shows that error.
 
 import pg from "pg";
-import { createApi, isTimeZone } from "@flexy/desk";
+import { createApi, isTimeZone, siteUrlProblem } from "@flexy/desk";
 import type { SqlPool } from "@flexy/db";
 import { createServices } from "./services";
 import { toWebHandler } from "./web";
@@ -29,6 +29,13 @@ export function createDeskFunction(env: Env): (req: Request) => Promise<Response
   if (tz && !isTimeZone(tz)) {
     return async () => new Response(
       JSON.stringify({ error: "NOT_CONFIGURED", message: `Taper Desk's time zone setting (DESK_TIME_ZONE "${tz}") isn't a time zone it knows. Use a name like America/Chicago.` }),
+      { status: 503, headers: { "content-type": "application/json", "cache-control": "no-store" } });
+  }
+  const site = env.DESK_SITE_URL?.trim();
+  const siteProblem = site ? siteUrlProblem(site) : null;
+  if (siteProblem) {
+    return async () => new Response(
+      JSON.stringify({ error: "NOT_CONFIGURED", message: `Taper Desk's site address setting isn't right: ${siteProblem}` }),
       { status: 503, headers: { "content-type": "application/json", "cache-control": "no-store" } });
   }
   // One small pool per warm function instance: a function holds few connections, and the database is shared.

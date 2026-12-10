@@ -49,5 +49,5 @@ export { DEFAULT_TIME_ZONE, deskTimeZone, isTimeZone, localDay } from "./clock";
 export { DeskSettings, DEFAULT_RATE_CENTS, MAX_RATE_CENTS } from "./settings";
 export type { Holiday, Settings } from "./settings";
 export { workCalendar, companyHolidays } from "./schedule";
-export { DeskOutbox, MAX_ATTEMPTS, SendError, resendSender, retryDelayMinutes, queueMail, mailText, dollars, oneLine } from "./mail";
+export { DeskOutbox, MAX_ATTEMPTS, SendError, checkSiteUrl, deepLink, resendSender, retryDelayMinutes, queueMail, mailText, dollars, oneLine, siteUrl, siteUrlProblem } from "./mail";
 export type { Mail, MailKind, Outbox, OutboxRow, SendResult, Sender } from "./mail";

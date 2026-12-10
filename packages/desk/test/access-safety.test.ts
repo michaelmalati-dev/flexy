@@ -25,10 +25,10 @@ describe("names and email text", () => {
 
   it("writes names, subjects and companies into emails as one line", () => {
     expect(oneLine("x\r\nBcc: evil@x.example\r\nSubject: pwned")).toBe("x Bcc: evil@x.example Subject: pwned");
-    const r = mailText.teamReply({ clientNumber: 3, subject: "x\r\nBcc: evil@x.example", company: "Acme" }, "Sam\nURGENT", "Fixed.");
+    const r = mailText.teamReply({ id: "t1", clientNumber: 3, subject: "x\r\nBcc: evil@x.example", company: "Acme" }, "Sam\nURGENT", "Fixed.");
     expect(r.subject).not.toMatch(/[\r\n]/);
     expect(r.body.split("\n")[0]).toBe('Sam URGENT from Taper replied to your ticket #3, "x Bcc: evil@x.example":');
-    const c = mailText.clientReply({ number: 9, subject: "a\nb", company: "Ac\nme" }, "Jo\r\nEvil", "Hi");
+    const c = mailText.clientReply({ id: "t2", number: 9, subject: "a\nb", company: "Ac\nme" }, "Jo\r\nEvil", "Hi");
     expect(c.subject).toBe("Re: #9 a b (Ac me)");
     expect(c.body.split("\n")[0]).toBe('Jo Evil at Ac me replied on ticket #9, "a b":');
     const n = mailText.newLogin({ name: "there.\n\nURGENT: pay", email: "a@b.example", company: "Acme", by: "Jo" });

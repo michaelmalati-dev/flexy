@@ -75,16 +75,16 @@ function Editor({ draft, existing, onSaved, onCancel }: { draft: UpdateDraft; ex
   );
 }
 
-export function UpdatesScreen({ me }: { me: Me }) {
+export function UpdatesScreen({ me, openFirst = null }: { me: Me; openFirst?: string | null }) {
   const canEdit = me.can.includes("plan:edit");
   const canPublish = me.can.includes("updates:publish");
   const [list, setList] = useState<WeeklyUpdate[] | null>(null);
-  const [open, setOpen] = useState<string | null>(null);
+  const [open, setOpen] = useState<string | null>(openFirst);
   const [editing, setEditing] = useState<{ draft: UpdateDraft; existing: WeeklyUpdate | null } | null>(null);
   const [error, setError] = useState("");
 
   const load = useCallback(async () => {
-    try { const l = await updates.list(); setList(l); setOpen((o) => o ?? l[0]?.id ?? null); } catch (e) { setError(message(e)); setList([]); }
+    try { const l = await updates.list(); setList(l); setOpen((o) => (o && l.some((u) => u.id === o) ? o : l[0]?.id ?? null)); } catch (e) { setError(message(e)); setList([]); }
   }, []);
   useEffect(() => { void load(); }, [load]);
 
