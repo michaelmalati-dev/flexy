@@ -1,5 +1,6 @@
 // Domain types for the ledger kernel. Mirrors packages/db/migrations/0001.
 
+import type { BankDetailsChange, BankDetailsCommand, BankDetailsErrorCode } from "./bank-details";
 import type { DefaultRecipients, PartyAddress, PartyContact, PartyDetailErrorCode } from "./party-contacts";
 
 export type Id = string;
@@ -211,8 +212,8 @@ export interface PartyRole {
 
 /**
  * One record per counterparty, however many roles it plays (DOC-1). Bank
- * details are not here: they change only by an approved command with a
- * payment hold (CTL-7), which arrives with payments.
+ * details are not here: they are dated versions that change only by an
+ * approved request, with a payment hold while it waits (CTL-7, bank-details.ts).
  */
 export interface Party {
   id: Id;
@@ -669,7 +670,9 @@ export interface RevaluationRun extends RevaluationStart {
 
 /**
  * What a posting does for a revaluation run: start it, with what it read,
- * or post one of its parts. The engine rechecks both under the locks.
+ * or post one of its parts. The engine rechecks both under the locks. A
+ * start carries no journals: the engine adds the reversals of what earlier
+ * runs of the period left standing when it commits (#124).
  */
 export interface RevaluationEvent {
   job: RevaluationJob;
@@ -739,6 +742,14 @@ export interface PostingRequest {
   taxReturn?: TaxReturnEvent | undefined;
   /** A revaluation run started, or one of its parts posted, in the same commit (LED-9). */
   revaluation?: RevaluationEvent | undefined;
+  /**
+   * The parties this posting pays money out to, such as a payment or spend
+   * money. The engine refuses it while any of them is on payment hold, as it
+   * refuses a settlement of a held party's item (CTL-7). Set by the services
+   * from what the request does; an API boundary builds it the same way, never
+   * from what a client sends.
+   */
+  paysParties?: readonly Id[] | undefined;
   /**
    * A hash of what the caller asked for, set by a service that builds the
    * posting from the ledger's state (LED-12). When present it is the request
@@ -918,7 +929,8 @@ export type ErrorCode =
   | "TAX_ENTRY_FILED" | "TAX_ENTRY_REPORTED" | "TAX_ENTRY_UNKNOWN" | "TAX_RETURN_INVALID" | "TAX_RETURN_STALE" | "OPEN_ITEM_PAST_ZERO" | "DUPLICATE_RECORD"
   | "JOURNAL_OWNED_BY_SETTLEMENT" | "REALIZED_FX_ACCOUNT_MISSING" | "EMPLOYEE_SIGN_IN_UNKNOWN"
   | "REVALUATION_ACCOUNT_MISSING" | "REVALUATION_ACCOUNT_INVALID" | "REVALUATION_INVALID" | "REVALUATION_STALE"
-  | "REVALUATION_SUPERSEDED" | "REVALUATION_OVERLAP" | "REVALUATION_POSITION_SPLIT" | "REVALUATION_OUT_OF_ORDER";
+  | "REVALUATION_SUPERSEDED" | "REVALUATION_OVERLAP" | "REVALUATION_POSITION_SPLIT" | "REVALUATION_OUT_OF_ORDER" | "REVALUATION_BUSY"
+  | "PAYMENT_HOLD";
 
 export interface LedgerError {
   code: ErrorCode;
@@ -1011,7 +1023,9 @@ export type SetupCommand =
    */
   | { type: "party.setSignIn"; partyId: Id; principalId?: Id | undefined; noSignIn?: true | undefined; expectedVersion?: number | undefined }
   | { type: "item.create"; item: Omit<Item, "version" | "archived"> }
-  | { type: "item.update"; itemId: Id; changes: Partial<Omit<Item, "id" | "version">> };
+  | { type: "item.update"; itemId: Id; changes: Partial<Omit<Item, "id" | "version">> }
+  /** A request to change a party's bank details, and its decision (CTL-7). */
+  | BankDetailsCommand;
 
 export interface CommandRequest {
   key: string;
@@ -1040,7 +1054,8 @@ export type SetupChange =
   | { kind: "book"; book: Book }
   | { kind: "principal"; principal: Principal }
   | { kind: "party"; party: Party }
-  | { kind: "item"; item: Item };
+  | { kind: "item"; item: Item }
+  | BankDetailsChange;
 
 export interface AuditEntry {
   id: Id;
@@ -1076,7 +1091,7 @@ export type CommandErrorCode =
   | "REASON_REQUIRED" | "REASON_INVALID" | "LOCK_HOLDER_UNCHANGED" | "LOCK_HOLDER_NOT_PERSON" | "MILEAGE_RATE_INVALID" | "MILEAGE_RATE_DATE" | "MILEAGE_RATE_UNKNOWN" | "MILEAGE_RATE_IN_FORCE"
   | "SIGN_IN_UNCHANGED"
   | "PARTY_EXISTS" | "PARTY_UNKNOWN" | "PARTY_INVALID" | "ITEM_EXISTS" | "ITEM_UNKNOWN" | "ITEM_INVALID"
-  | "ID_IN_USE" | "VERSION_STALE" | "VERSION_REQUIRED" | "ENTITY_FIELD_FIXED" | "ENTITY_INVALID" | PartyDetailErrorCode;
+  | "ID_IN_USE" | "VERSION_STALE" | "VERSION_REQUIRED" | "ENTITY_FIELD_FIXED" | "ENTITY_INVALID" | PartyDetailErrorCode | BankDetailsErrorCode;
 
 export interface CommandError {
   code: CommandErrorCode;

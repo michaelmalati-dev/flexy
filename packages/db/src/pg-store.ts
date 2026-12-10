@@ -26,6 +26,7 @@ import {
 } from "@flexy/ledger";
 import { beginAppTransaction } from "./app-role";
 import { fromJson, toJson } from "./json";
+import { loadBankDetails, saveBankDetailsChange } from "./bank-details";
 import { loadPartyDetails, savePartyDetails } from "./party-contacts";
 
 /** The part of node-postgres this store uses, so tests can swap the driver. */
@@ -84,6 +85,14 @@ export class PgLedgerStore implements LedgerStore {
   /** What a revaluation run reads, in one read-only transaction: one snapshot. */
   async loadRevaluationRead(scope: RevaluationScope): Promise<RevaluationRead> {
     return this.withClient((c) => loadRevaluationRead(c, this.orgId, scope));
+  }
+
+  /** The journals of a job's runs for an entity and period that no journal reverses, in the order they posted. */
+  async loadStandingRevaluationJournals(job: RevaluationJob, entityId: Id, periodId: Id): Promise<PostedJournal[]> {
+    return this.withClient(async (c) => {
+      const { rows } = await c.query(STANDING_REVALUATION_SQL, [this.orgId, job, entityId, periodId]);
+      return (await loadJournals(c, this.orgId, rows.map((r) => str(r.id)))).sort((a, b) => a.sequenceNo - b.sequenceNo);
+    });
   }
 
   /** Foreign-currency balances per account, layer and currency on a date: what a run reports it left alone. */
@@ -321,12 +330,8 @@ export class PgLedgerStore implements LedgerStore {
       // stand, and what the run reads, all under the entity's lock, which every posting to it takes.
       const rv = plan.revaluation;
       const runs = rv ? await loadRevaluationRuns(client, this.orgId, "and job = $2 and entity_id = $3 and period_id = $4", [rv.job, rv.entityId, rv.periodId], (id) => id === rv.runId) : [];
-      const standing = rv ? (await client.query(
-        `select j.id, j.source_id from journal j
-          where j.org_id = $1 and j.entity_id = $3 and j.journal_type = 'revaluation' and j.source_type = $2
-            and j.source_id in (select r.id::text from revaluation_run r where r.org_id = $1 and r.job = $2 and r.entity_id = $3 and r.period_id = $4)
-            and not exists (select 1 from journal x where x.org_id = $1 and x.reverses_journal_id = j.id)`,
-        [this.orgId, rv.job, rv.entityId, rv.periodId])).rows.map((r) => ({ journalId: str(r.id), runId: str(r.source_id) })) : [];
+      const standing = rv ? (await client.query(STANDING_REVALUATION_SQL, [this.orgId, rv.job, rv.entityId, rv.periodId]))
+        .rows.map((r) => ({ journalId: str(r.id), runId: str(r.source_id) })) : [];
       const read = rv ? await loadRevaluationRead(client, this.orgId, rv) : undefined;
       // A balances run's other periods: the latest run of each, and how many of its parts have posted.
       const elsewhere = rv?.job === "revaluation.balances" ? (await client.query(
@@ -352,6 +357,11 @@ export class PgLedgerStore implements LedgerStore {
         const [prior] = await loadAudit(client, this.orgId, "and key_scope = $2 and request_key = $3",
           [plan.commandKey.keyScope, plan.commandKey.key]);
         if (prior) commands.set(keyOf(prior.keyScope, prior.key), prior);
+      }
+      const targetAudit = new Map<string, AuditEntry[]>();
+      for (const t of plan.auditTargets ?? []) {
+        targetAudit.set(keyOf(t.targetType, t.targetId),
+          await loadAudit(client, this.orgId, "and target_type = $2 and target_id = $3", [t.targetType, t.targetId]));
       }
 
       // Run the engine's commit step, collecting its writes.
@@ -405,6 +415,11 @@ export class PgLedgerStore implements LedgerStore {
         storeText: (digest: string, salt: string, body: string) => { writes.texts.push({ digest, salt, body }); },
         saveProposal: (p: Proposal) => { writes.proposals.push(p); },
         findCommand: (keyScope: string, key: string) => commands.get(keyOf(keyScope, key)),
+        auditOf: (targetType: string, targetId: Id) => {
+          const entries = targetAudit.get(keyOf(targetType, targetId));
+          if (!entries) throw new Error(`Not in the commit plan: audit of ${targetType} ${targetId}`);
+          return entries;
+        },
         auditHead: (scope: Id | undefined) => {
           const h = auditHeads.get(scope ?? "");
           if (!h) throw new Error("That audit chain was not locked for this commit");
@@ -793,6 +808,8 @@ export async function loadSetup(c: SqlClient, orgId: Id): Promise<InMemoryLedger
       parentId: opt(r.parent_id), archived: r.archived === true, version: Number(r.version),
     });
   }
+  // Payment details and their change requests (CTL-7): a payment's commit reads its party's hold from here.
+  await loadBankDetails(q, s);
   for (const r of await q(`select id, code, name, unit, sale_price::text, purchase_price::text, currency, income_account_id,
                                   expense_account_id, sales_tax_code, purchase_tax_code, tracked, archived, version
                              from item where org_id = $1`)) {
@@ -1331,6 +1348,10 @@ async function applySetup(c: SqlClient, orgId: Id, change: SetupChange): Promise
          i.expenseAccountId ?? null, i.salesTaxCode ?? null, i.purchaseTaxCode ?? null, i.tracked, i.archived, i.version]);
       return;
     }
+    case "bankDetailsRequest":
+    case "bankDetailsVersion":
+      await saveBankDetailsChange(c, orgId, change);
+      return;
     case "principal": {
       const p = change.principal;
       await own(c, "principal", `insert into principal (id, org_id, kind, name, owner_principal_id, roles) values ($1, $2, $3, $4, $5, $6::text[])
@@ -1390,6 +1411,13 @@ async function insertRevaluationRun(c: SqlClient, orgId: Id, run: RevaluationRun
      p.map((x) => JSON.stringify(x.dimensions)), p.map((x) => x.currency), p.map((x) => String(x.tx)), p.map((x) => String(x.functional)),
      p.map((x) => x.part)]);
 }
+
+/** The journals of a job's runs for an entity and period (type revaluation) that no journal reverses: $1 org, $2 job, $3 entity, $4 period. */
+const STANDING_REVALUATION_SQL = `
+  select j.id, j.source_id from journal j
+   where j.org_id = $1 and j.entity_id = $3 and j.journal_type = 'revaluation' and j.source_type = $2
+     and j.source_id in (select r.id::text from revaluation_run r where r.org_id = $1 and r.job = $2 and r.entity_id = $3 and r.period_id = $4)
+     and not exists (select 1 from journal x where x.org_id = $1 and x.reverses_journal_id = j.id)`;
 
 /**
  * What a revaluation run reads (RevaluationRead): the foreign-currency items

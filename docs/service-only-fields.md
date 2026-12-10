@@ -13,6 +13,8 @@ The same goes for `keyScope: "natural"` on `CommandRequest`.
 
 These four are the fields added for the services' own replay and races. The rest of a `PostingRequest` is trusted in the same way: `documentEvent` (a caller who could send it could set any document's status, version, number or due date), `openItems`, `settlements`, `taxEntries`, `taxReturn` and `correctionId`. So a boundary should not be written as "reject these four". `revaluation` belongs to the revaluation service too: the engine rechecks a run against the ledger under the locks, but only that service starts runs.
 
+`paysParties` is the other way round: the engine refuses a posting while a party it names is on payment hold (CTL-7), so a client gains nothing by sending it and could skip the check by leaving it out. A boundary sets it from what the posting does (money out names its payee), never from what the client sends. Settlements need no such field: the engine reads each settled item's party under the locks. Nor does a payee the lines show: the engine finds the parties a posting pays from its lines on cash, bank and card accounts and money in transit (`partiesPaid`), so a boundary that forgets the field still can't pay a held party there. The field covers what the lines can't show, such as money paid from an account whose kind says nothing about money.
+
 ## Rule for any API boundary
 
 When an HTTP or RPC layer first accepts a posting from a client, it must build the `PostingRequest` itself from a short list of fields it accepts (for a manual journal: `mode`, `key`, `token`, `source`, `module` and `journals`), and leave everything else unset. Accepting a short list fails closed when a new trusted field is added; rejecting a list of named fields does not.

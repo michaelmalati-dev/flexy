@@ -1,3 +1,4 @@
+import type { BankDetailsRequest, PartyBankDetails } from "./bank-details";
 import type {
   Account, AuditEntry, Book, DocumentState, ItemBalance, ItemDueDate, OpenItem, Settlement, TaxCode, TaxEntry, TaxReturn, BookLayer, Currency, Dimension, DimensionValue, Entity, FiscalCalendar, FiscalPeriod, Id, IsoDate,
   Item, MileageRate, Organization, Party, PeriodStatus, PostedJournal, PostingRecord, Principal, Proposal, Rate, ReopenRequest, RevaluationJob, RevaluationRun, RevaluationScope, SetupChange,
@@ -57,6 +58,9 @@ export interface LedgerSetup {
   codeOwner(code: string): Id | undefined;
   /** Every module status recorded for one entity, period and layer. */
   periodStatuses(entityId: Id, periodId: Id, layerId: Id): readonly { module: string; status: PeriodStatus }[];
+  /** A party's payment details: its versions and its change requests, oldest first (CTL-7). */
+  bankDetails(partyId: Id): PartyBankDetails;
+  bankDetailsRequest(id: Id): BankDetailsRequest | undefined;
 }
 
 /**
@@ -163,6 +167,8 @@ export interface CommitPlan {
   auditScopes?: readonly (Id | null)[] | undefined;
   /** A command's key, loaded under the locks for replay. */
   commandKey?: { keyScope: string; key: string } | undefined;
+  /** Targets whose audit entries the commit reads under the locks (auditOf), such as a party's for who recorded its numbers. */
+  auditTargets?: readonly { targetType: string; targetId: Id }[] | undefined;
   /** Documents the commit moves, locked for the commit (invariant 12). */
   documentIds?: readonly Id[] | undefined;
   /** Open items the commit's lines name. */
@@ -209,6 +215,8 @@ export interface CommitTx extends LedgerSetup {
   findCommand(keyScope: string, key: string): AuditEntry | undefined;
   auditHead(scopeEntityId: Id | undefined): ChainHead;
   appendAudit(entry: AuditEntry): void;
+  /** The audit entries about a target, oldest first, as committed: answered for the plan's auditTargets. */
+  auditOf(targetType: string, targetId: Id): readonly AuditEntry[];
   applySetup(change: SetupChange): void;
   documentState(id: Id): DocumentState | undefined;
   setDocumentState(state: DocumentState): void;
@@ -302,6 +310,12 @@ export interface LedgerStore {
   loadRevaluationRun(id: Id): Promise<RevaluationRun | undefined>;
   /** What a revaluation run reads, in one snapshot (RevaluationRead). `runId` isn't used. */
   loadRevaluationRead(scope: RevaluationScope): Promise<RevaluationRead>;
+  /**
+   * The journals of a job's runs for an entity and period (type revaluation)
+   * that no journal reverses, in the order they posted: what a new run's
+   * start reverses (LED-9). The commit checks it again under the locks.
+   */
+  loadStandingRevaluationJournals(job: RevaluationJob, entityId: Id, periodId: Id): Promise<PostedJournal[]>;
   /**
    * Balances in a currency other than the entity's on the date, per account,
    * book layer and currency, for these accounts: what a revaluation run
