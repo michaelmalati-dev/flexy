@@ -19,7 +19,9 @@
 // positions again and refuses a run whose reading has changed, a run a later
 // run has replaced, and a part that posts anything but what the run computed.
 // A run's start reverses everything earlier runs of the period left
-// standing, in the same commit; nothing else reverses a revaluation journal.
+// standing when it commits, in the same commit; the engine works that out,
+// and builds the start again if another run changes it first (#124).
+// Nothing else reverses a revaluation journal.
 //
 // The run reads the base book layer only, and reports what it leaves alone:
 // balances in other layers, on accounts nobody has classified, and items
@@ -587,10 +589,12 @@ export function checkRevaluation(
     }
     // It reverses exactly what earlier runs left standing, in this commit: a rerun replaces the
     // earlier run whole or not at all, and nothing else reverses a revaluation (review of #103, S1, S4).
+    // The engine built the reversals from what stood then; if another run has changed that since,
+    // the engine builds them again (#124).
     const standing = tx.standingRevaluationJournals().map((x) => x.journalId).sort();
-    const reversing = request.journals.flatMap((j) => (j.reversesJournalId ? [j.reversesJournalId] : [])).sort();
+    const reversing = snapshot.journals.flatMap((j) => (j.reversesJournalId ? [j.reversesJournalId] : [])).sort();
     if (canonicalJson(standing) !== canonicalJson(reversing)) {
-      return [{ code: "REVALUATION_OVERLAP", message: "A run starts by reversing every journal earlier runs of the period left standing, and those changed; read again", field: "revaluation" }];
+      return [{ code: "REVALUATION_OVERLAP", message: "A run starts by reversing every journal earlier runs of the period left standing, and another run changed those while it started", field: "revaluation" }];
     }
     return partProblems(tx, entity, event.start).map((message) => invalid(message)[0]!);
   }
@@ -601,7 +605,11 @@ export function checkRevaluation(
   }
   const later = tx.revaluationRuns().filter((r) => r.runNumber > run.runNumber).map((r) => r.runNumber);
   if (later.length) {
-    return [{ code: "REVALUATION_SUPERSEDED", message: `Run ${Math.max(...later)} started after this one, for the same entity and period, and replaces it`, field: "revaluation" }];
+    const n = Math.max(...later);
+    return [{
+      code: "REVALUATION_SUPERSEDED", field: "revaluation",
+      message: `Run ${n} of this entity and period started after this one and replaces it; nothing this run posted still stands. If run ${n} didn't finish, run the revaluation again with a new request key`,
+    }];
   }
   const standing = tx.standingRevaluationJournals().filter((x) => x.runId !== run.id);
   if (standing.length) {

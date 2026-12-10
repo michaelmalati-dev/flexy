@@ -35,3 +35,5 @@ export { DeskBills, BILL_APPROVAL_LIMIT_CENTS, DUPLICATE_WINDOW_DAYS, possibleDu
 export type { BillDetail, BillEvent, BillInput, BillList, BillRow, BillStatus, PossibleDuplicate, Supplier } from "./bills";
 export { DeskExpenses } from "./expenses";
 export type { Expense, ExpenseInput, ExpenseList, ExpenseStatus, PaidWith } from "./expenses";
+export { DeskCollections, AGING_BUCKETS, REMINDER_SCHEDULE, bucketOf, nextStep } from "./collections";
+export type { AgingBucket, CollectionRow, Collections, NextStep, ReminderStep } from "./collections";

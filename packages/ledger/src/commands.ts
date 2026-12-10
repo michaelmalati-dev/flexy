@@ -4,6 +4,7 @@
 // committed under locks with a hash-chained audit entry holding the old and
 // new values (8). Nothing here touches a journal.
 
+import { decideBankDetails, proposalForHash, sameProposal } from "./bank-details";
 import { canonicalJson, hashOf, sha256Hex, uuidv7 } from "./canonical";
 import type {
   Account, AuditEntry, Entity, Party, PartyRole, FiscalCalendar, FiscalPeriod, ReopenRequest, CommandError, CommandRequest, CommandResult, FilingFrequency, Id, IsoDate, MileageRate, MileageUnit, PeriodStatus, Principal,
@@ -56,6 +57,9 @@ const ROLE_FOR: Record<SetupCommand["type"], string | null> = {
   "party.setSignIn": "manage_access",
   "item.create": "manage_items",
   "item.update": "manage_items",
+  // Anyone may ask for a bank-detail change: asking changes nothing and holds payment until a person decides (CTL-7).
+  "bankDetails.propose": null,
+  "bankDetails.decide": "manage_parties",
 };
 
 /** What party.update may change. */
@@ -88,9 +92,10 @@ export class CommandEngine {
     const principal = setup.principal(request.principalId);
     if (!principal) return refused({ code: "PRINCIPAL_UNKNOWN", message: "Unknown principal" });
     const keyScope = request.keyScope === "natural" ? "natural" : principal.id;
-    const requestHash = hashOf({ keyScope, command: request.command });
+    const requestHash = hashOf(requestHashInput(keyScope, request.command));
     const prior = await this.store.loadCommand(keyScope, request.key);
-    if (prior) return replayOf(prior, requestHash);
+    // A proposal's details are compared in full with its request, read after the entry that wrote it.
+    if (prior) return replayOf(prior, requestHash, request.command, prior.command === "bankDetails.propose" ? await this.store.setup() : setup);
 
     // ---- 6. Authorize ----------------------------------------------------
     const auth = authorize(principal, request.command);
@@ -98,8 +103,9 @@ export class CommandEngine {
 
     // ---- 7. Decide, before taking locks: refuse early what can't pass ------
     // The day the command runs, in UTC: mileage rates dated on or before it are in force.
-    const today = this.now().slice(0, 10);
-    const early = decide(setup, request.command, principal.id, today);
+    const at = this.now();
+    const today = at.slice(0, 10);
+    const early = decide(setup, request.command, principal.id, today, at);
     if ("errors" in early) return { status: "refused", errors: early.errors };
 
     // ---- 8. Commit -------------------------------------------------------
@@ -111,17 +117,19 @@ export class CommandEngine {
       orgLock: scope ? "shared" : "exclusive",
       auditScopes: [scope ?? null],
       commandKey: { keyScope, key: request.key },
+      // A bank-detail request notes who put each of the party's numbers on file, from its audit entries (CTL-7).
+      ...(request.command.type === "bankDetails.propose" ? { auditTargets: [{ targetType: "party", targetId: request.command.partyId }] } : {}),
     };
     try {
       return await this.store.commit(plan, (tx) => {
         const again = tx.findCommand(keyScope, request.key);
-        if (again) return replayOf(again, requestHash);
+        if (again) return replayOf(again, requestHash, request.command, tx);
         // Authorize and decide again under the locks: roles and setup may have changed since.
         const actor = tx.principal(principal.id);
         if (!actor) return refused({ code: "PRINCIPAL_UNKNOWN", message: "Unknown principal" });
         const authNow = authorize(actor, request.command);
         if (authNow.length > 0) return { status: "refused", errors: authNow } as const;
-        const d = decide(tx, request.command, principal.id, today);
+        const d = decide(tx, request.command, principal.id, today, at, (type, id) => tx.auditOf(type, id));
         if ("errors" in d) return { status: "refused", errors: d.errors } as const;
         for (const c of d.changes) tx.applySetup(c);
         const entry = this.auditEntry(tx, scope, principal.id, request, keyScope, requestHash, d);
@@ -131,7 +139,7 @@ export class CommandEngine {
     } catch (e) {
       if (e instanceof Error && e.message.startsWith("Unique violation")) {
         const winner = await this.store.loadCommand(keyScope, request.key);
-        if (winner) return replayOf(winner, requestHash);
+        if (winner) return replayOf(winner, requestHash, request.command, await this.store.setup());
       }
       // A caller-chosen ID that another organization already uses: nothing was written.
       if (e instanceof Error && e.message.startsWith("ID_IN_USE")) {
@@ -172,8 +180,18 @@ function refused(error: CommandError): CommandResult {
   return { status: "refused", errors: [error] };
 }
 
-function replayOf(prior: AuditEntry, requestHash: string): CommandResult {
-  if (prior.requestHash !== requestHash) {
+/**
+ * What a command's request hash is taken over (CTL-6). The hash is kept in
+ * the audit log, so it holds nothing the log masks: a bank-detail proposal's
+ * details go in masked (proposalForHash), and a retry is told from another
+ * request by its full details, which stay with the request (review of #129, B1).
+ */
+export function requestHashInput(keyScope: string, command: SetupCommand): unknown {
+  return { keyScope, command: command.type === "bankDetails.propose" ? proposalForHash(command) : command };
+}
+
+function replayOf(prior: AuditEntry, requestHash: string, command: SetupCommand, s: LedgerSetup): CommandResult {
+  if (prior.requestHash !== requestHash || (command.type === "bankDetails.propose" && !sameProposal(s, command))) {
     return refused({ code: "IDEMPOTENCY_CONFLICT", message: "This request key was used for a different command" });
   }
   return { status: "done", auditId: prior.id, replay: true };
@@ -188,8 +206,9 @@ function auditScope(c: SetupCommand, s: LedgerSetup): Id | undefined {
 }
 
 function authorize(principal: Principal, c: SetupCommand): CommandError[] {
-  if (principal.kind === "ai_agent") {
-    // Setup changes by AI arrive as proposals with M3's approvals (AI-4).
+  // Setup changes by AI arrive as proposals with M3's approvals (AI-4). An agent may ask for a bank-detail
+  // change, as when a captured bill's details differ (BNK-5): that only holds payment, and a person decides.
+  if (principal.kind === "ai_agent" && c.type !== "bankDetails.propose") {
     return [{ code: "AI_PROPOSE_ONLY", message: "AI agents can't change setup directly" }];
   }
   const role = ROLE_FOR[c.type];
@@ -208,8 +227,13 @@ function authorize(principal: Principal, c: SetupCommand): CommandError[] {
   return [];
 }
 
-/** Checks a command against setup and works out the rows it writes. */
-function decide(s: LedgerSetup, c: SetupCommand, actorId: Id, today: IsoDate): Decision | { errors: CommandError[] } {
+/**
+ * Checks a command against setup and works out the rows it writes. `now` is the command's clock, as an ISO
+ * timestamp. `auditOf` reads the plan's audit targets under the locks; before them it is absent.
+ */
+function decide(
+  s: LedgerSetup, c: SetupCommand, actorId: Id, today: IsoDate, now: string, auditOf?: (targetType: string, targetId: Id) => readonly AuditEntry[],
+): Decision | { errors: CommandError[] } {
   const errors: CommandError[] = [];
   const fail = (code: CommandError["code"], message: string, field?: string) => errors.push({ code, message, field });
 
@@ -742,6 +766,10 @@ function decide(s: LedgerSetup, c: SetupCommand, actorId: Id, today: IsoDate): D
         newValue: c.type === "item.update" ? pick(item, Object.keys(c.changes)) : item,
       };
     }
+
+    case "bankDetails.propose":
+    case "bankDetails.decide":
+      return decideBankDetails(s, c, actorId, now, auditOf);
 
     case "taxCode.create": {
       if (s.taxCodeExists(c.code)) return { errors: [{ code: "TAX_CODE_EXISTS", message: `Tax code ${c.code} exists`, field: "code" }] };

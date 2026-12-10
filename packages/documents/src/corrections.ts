@@ -368,6 +368,9 @@ async function cashCorrection(
         status: "approved", number: { key: type.prefix, prefix: type.prefix }, version: { number: next.version, payload: next },
         documentJournals: [replacementIndex],
       },
+      // The replacement pays its party straight from the bank, as spend money does at approval: while the party is
+      // on payment hold the correction waits, even one that only recodes (CTL-7; review of #129, B2).
+      paysParties: record.kind === "cash" && record.direction === "purchase" && next.header.partyId ? [next.header.partyId] : undefined,
     },
   };
 }

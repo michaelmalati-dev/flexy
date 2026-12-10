@@ -1,3 +1,4 @@
+import { bankDetailsChangeProblem, type BankDetailsRequest, type BankDetailsVersion, type PartyBankDetails } from "./bank-details";
 import { ZERO_HASH } from "./canonical";
 import { normalizeTaxComponents } from "./commands";
 import { byDateUnitCurrency } from "./mileage";
@@ -29,6 +30,9 @@ export class InMemoryLedgerStore implements LedgerStore {
   private readonly lockEpochs = new Map<string, number>();
   private readonly reopenRequests = new Map<Id, ReopenRequest>();
   private readonly partyMap = new Map<Id, Party>();
+  /** Bank-detail change requests, in the order they were made, and each party's versions, oldest first (CTL-7). */
+  private readonly bankRequests = new Map<Id, BankDetailsRequest>();
+  private readonly bankVersions = new Map<Id, BankDetailsVersion[]>();
   private readonly itemMap = new Map<Id, Item>();
   private readonly rates: Rate[] = [];
   private readonly mileage: MileageRate[] = [];
@@ -142,6 +146,11 @@ export class InMemoryLedgerStore implements LedgerStore {
   }
   addReopenRequest(r: ReopenRequest): this { this.reopenRequests.set(r.id, r); return this; }
   addParty(p: Party): this { this.partyMap.set(p.id, p); return this; }
+  addBankDetailsRequest(r: BankDetailsRequest): this { this.bankRequests.set(r.id, r); return this; }
+  addBankDetailsVersion(v: BankDetailsVersion): this {
+    this.bankVersions.set(v.partyId, [...(this.bankVersions.get(v.partyId) ?? []), v]);
+    return this;
+  }
   addItem(i: Item): this { this.itemMap.set(i.id, i); return this; }
   addRate(r: Rate): this { this.rates.push(r); return this; }
   addMileageRate(r: MileageRate): this { this.mileage.push(r); return this; }
@@ -201,6 +210,13 @@ export class InMemoryLedgerStore implements LedgerStore {
   reopenRequest(id: Id): ReopenRequest | undefined { return this.reopenRequests.get(id); }
   party(id: Id): Party | undefined { return this.partyMap.get(id); }
   parties(): readonly Party[] { return [...this.partyMap.values()]; }
+  bankDetails(partyId: Id): PartyBankDetails {
+    return {
+      versions: [...(this.bankVersions.get(partyId) ?? [])],
+      requests: [...this.bankRequests.values()].filter((r) => r.partyId === partyId),
+    };
+  }
+  bankDetailsRequest(id: Id): BankDetailsRequest | undefined { return this.bankRequests.get(id); }
   item(id: Id): Item | undefined { return this.itemMap.get(id); }
   items(): readonly Item[] { return [...this.itemMap.values()]; }
   rate(from: string, to: string, date: IsoDate): Rate | undefined {
@@ -256,6 +272,9 @@ export class InMemoryLedgerStore implements LedgerStore {
   async loadRevaluationRuns(job: RevaluationJob, entityId: Id, periodId: Id) { return structuredClone(this.runsOf({ job, entityId, periodId })); }
   async loadRevaluationRun(id: Id) { const r = this.runs.find((x) => x.id === id); return r && structuredClone(r); }
   async loadRevaluationRead(scope: RevaluationScope) { return this.revaluationReadNow(scope); }
+  async loadStandingRevaluationJournals(job: RevaluationJob, entityId: Id, periodId: Id) {
+    return structuredClone(this.standingRevaluation({ job, entityId, periodId }));
+  }
   async loadForeignBalances(entityId: Id, accountIds: readonly Id[], asOf: IsoDate) {
     const currency = this.entity(entityId)?.functionalCurrency;
     const wanted = new Set(accountIds);
@@ -341,6 +360,13 @@ export class InMemoryLedgerStore implements LedgerStore {
 
   private runsOf(scope: Pick<RevaluationScope, "job" | "entityId" | "periodId">): RevaluationRun[] {
     return this.runs.filter((r) => r.job === scope.job && r.entityId === scope.entityId && r.periodId === scope.periodId);
+  }
+
+  /** The journals of a job's runs for an entity and period (type revaluation) that no journal reverses, in the order they posted. */
+  private standingRevaluation(scope: Pick<RevaluationScope, "job" | "entityId" | "periodId">): PostedJournal[] {
+    const runs = new Set(this.runsOf(scope).map((r) => r.id));
+    return this.allJournals().filter((j) => j.type === "revaluation" && j.entityId === scope.entityId && j.source.type === scope.job
+      && j.source.id !== undefined && runs.has(j.source.id) && !this.isReversed(j.id));
   }
 
   /**
@@ -466,6 +492,7 @@ export class InMemoryLedgerStore implements LedgerStore {
       journals: new Set(plan.journalIds),
       audit: new Set((plan.auditScopes ?? []).map((x) => x ?? "")),
       command: plan.commandKey ? `${plan.commandKey.keyScope}\u0000${plan.commandKey.key}` : undefined,
+      auditTargets: new Set((plan.auditTargets ?? []).map((t) => `${t.targetType}\u0000${t.targetId}`)),
       documents: new Set(plan.documentIds ?? []),
       numberKeys: new Set(plan.numberKeys ?? []),
       openItems: new Set(plan.openItemIds ?? []),
@@ -554,6 +581,10 @@ export class InMemoryLedgerStore implements LedgerStore {
         need(listed.audit.has(scope ?? ""), `audit chain ${scope ?? "of the organization"}`);
         return staged.auditHeads.get(scope ?? "") ?? store.auditHead(scope);
       },
+      auditOf(targetType: string, targetId: Id) {
+        need(listed.auditTargets.has(`${targetType}\u0000${targetId}`), `audit of ${targetType} ${targetId}`);
+        return store.audit.filter((a) => a.targetType === targetType && a.targetId === targetId);
+      },
       appendAudit(a: AuditEntry) {
         const head = this.auditHead(a.scopeEntityId);
         if (a.sequenceNo !== head.sequenceNo + 1 || a.prevHash !== head.hash) {
@@ -567,6 +598,11 @@ export class InMemoryLedgerStore implements LedgerStore {
         if (change.kind === "periodStatus") {
           // Refused here, before anything is kept, as the database refuses the row.
           const problem = store.lockEpochProblem(change.entityId, change.periodId, change.status, change.module, change.layerId, change.lockHolderId, change.lockEpoch);
+          if (problem) throw new Error(problem);
+        }
+        // Refused as the database refuses the row (0057): decided once, and versions in order.
+        if (change.kind === "bankDetailsRequest" || change.kind === "bankDetailsVersion") {
+          const problem = bankDetailsChangeProblem(store, change, staged.setup);
           if (problem) throw new Error(problem);
         }
         staged.setup.push(structuredClone(change));
@@ -643,11 +679,7 @@ export class InMemoryLedgerStore implements LedgerStore {
         return r && structuredClone(r);
       },
       standingRevaluationJournals() {
-        const scope = revaluationScope();
-        const runs = new Set(store.runsOf(scope).map((r) => r.id));
-        return store.allJournals()
-          .filter((j) => j.type === "revaluation" && j.entityId === scope.entityId && j.source.type === scope.job && j.source.id !== undefined && runs.has(j.source.id) && !store.isReversed(j.id))
-          .map((j) => ({ journalId: j.id, runId: j.source.id! }));
+        return store.standingRevaluation(revaluationScope()).map((j) => ({ journalId: j.id, runId: j.source.id! }));
       },
       revaluationRead() { return store.revaluationReadNow(revaluationScope()); },
       revaluationRunsElsewhere() {
@@ -837,6 +869,8 @@ export class InMemoryLedgerStore implements LedgerStore {
       case "principal": this.addPrincipal(c.principal); break;
       case "party": this.addParty(c.party); break;
       case "item": this.addItem(c.item); break;
+      case "bankDetailsRequest": this.addBankDetailsRequest(c.request); break;
+      case "bankDetailsVersion": this.addBankDetailsVersion(c.version); break;
     }
   }
 }

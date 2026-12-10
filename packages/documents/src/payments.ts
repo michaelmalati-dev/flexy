@@ -354,6 +354,8 @@ export class PaymentService {
       source: { type: `money.${req.direction}`, id: moneyItem.id },
       module: control.controlSubledger === "receivables" || control.controlSubledger?.startsWith("customer_") ? "receivables" : "payables",
       journals, openItems: items, settlements, taxEntries,
+      // Money out pays the party: refused while it is on payment hold (CTL-7).
+      paysParties: req.direction === "out" ? [party.id] : undefined,
     }, items.map((x) => x.id), settlements.map((x) => x.id));
   }
 
