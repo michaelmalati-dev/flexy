@@ -105,6 +105,7 @@ export interface WorkItem {
   id: string; number: number; kind: WorkKind; title: string; description: string | null; status: WorkStatus; priority: Priority;
   assigneeId: string | null; assigneeName: string | null; sprintId: string | null; sprintName: string | null; points: number | null;
   ticketId: string | null; ticketNumber: number | null; createdByName: string; createdAt: string; updatedAt: string; doneAt: string | null;
+  projectId: string | null; projectName: string | null;
 }
 export interface Sprint {
   id: string; name: string; goal: string | null; startsOn: string; endsOn: string; status: "planned" | "active" | "completed";
@@ -200,6 +201,8 @@ export const projects = {
   update: (id: string, p: ProjectInput) => request<{ project: Project }>("POST", `/api/projects/${id}`, p).then((r) => r.project),
   addItem: (id: string, workItemId: string) => request<{ project: Project }>("POST", `/api/projects/${id}/items`, { workItemId }).then((r) => r.project),
   removeItem: (id: string, workItemId: string) => request<{ project: Project }>("POST", `/api/projects/${id}/remove-item`, { workItemId }).then((r) => r.project),
+  /** Put a work item in a project, move it to another, or take it out (null). */
+  moveItem: (workItemId: string, projectId: string | null) => request<{ projectId: string | null }>("POST", `/api/work/items/${workItemId}/project`, { projectId }),
 };
 
 export interface ScheduleTask {
@@ -278,15 +281,17 @@ export interface DealInput { company: string; contactName: string | null; contac
 export interface Deal extends DealInput {
   id: string; currency: string; stage: DealStage; odds: number | null; ownerName: string | null; lastContactOn: string | null; quietDays: number | null;
   lostReason: string | null; createdAt: string; closedAt: string | null; version: number;
+  customerId: string | null; customerName: string | null;
 }
 export interface DealEvent { kind: "created" | "stage" | "contact"; fromStage: DealStage | null; toStage: DealStage | null; note: string | null; actorName: string; createdAt: string }
-export interface Pipeline { today: string; deals: Deal[]; forecast: { openDeals: number; monthlyCents: number; weightedCents: number; winRatePct: number | null; closedLast90: number; avgDaysToClose: number | null } }
+export interface Pipeline { today: string; deals: Deal[]; forecast: { openDeals: number; monthlyCents: number; weightedCents: number; winRatePct: number | null; closedLast90: number; avgDaysToClose: number | null }; team: { id: string; name: string }[] }
 export const deals = {
   pipeline: () => request<Pipeline>("GET", "/api/deals"),
   get: (id: string) => request<{ deal: Deal; events: DealEvent[] }>("GET", `/api/deals/${id}`),
   create: (d: DealInput & { id: string; lastContactOn?: string | null }) => request<{ deal: Deal }>("POST", "/api/deals", d).then((r) => r.deal),
   update: (id: string, d: DealInput & { expectedVersion: number }) => request<{ deal: Deal }>("POST", `/api/deals/${id}`, d).then((r) => r.deal),
-  move: (id: string, stage: DealStage, note?: string) => request<{ deal: Deal }>("POST", `/api/deals/${id}/move`, { stage, note }).then((r) => r.deal),
+  move: (id: string, stage: DealStage, note?: string, customer?: { customerId?: string; newCustomer?: boolean }) =>
+    request<{ deal: Deal }>("POST", `/api/deals/${id}/move`, { stage, note, ...customer }).then((r) => r.deal),
   contact: (id: string, note?: string) => request<{ deal: Deal }>("POST", `/api/deals/${id}/contact`, { note }).then((r) => r.deal),
 };
 

@@ -33,6 +33,9 @@ export interface WorkItem {
   points: number | null;
   ticketId: string | null;
   ticketNumber: number | null;
+  /** The project the item belongs to, if any. */
+  projectId: string | null;
+  projectName: string | null;
   createdByName: string;
   createdAt: string;
   updatedAt: string;
@@ -133,8 +136,9 @@ function day(v: unknown, field: string): string {
 }
 
 const ITEM_SQL = `
-  select i.*, a.name as assignee_name, s.name as sprint_name, t.number as ticket_number, c.name as created_by_name
+  select i.*, a.name as assignee_name, s.name as sprint_name, t.number as ticket_number, c.name as created_by_name, pr.name as project_name
     from desk_work_item i
+    left join desk_project pr on pr.id = i.project_id and pr.org_id = i.org_id
     join desk_user c on c.id = i.created_by and c.org_id = i.org_id
     left join desk_user a on a.id = i.assignee_id and a.org_id = i.org_id
     left join desk_sprint s on s.id = i.sprint_id and s.org_id = i.org_id
@@ -155,6 +159,7 @@ const item = (r: Row): WorkItem => ({
   sprintId: (r.sprint_id as string | null) ?? null, sprintName: (r.sprint_name as string | null) ?? null,
   points: (r.points as number | null) ?? null,
   ticketId: (r.ticket_id as string | null) ?? null, ticketNumber: (r.ticket_number as number | null) ?? null,
+  projectId: (r.project_id as string | null) ?? null, projectName: (r.project_name as string | null) ?? null,
   createdByName: r.created_by_name as string, createdAt: iso(r.created_at), updatedAt: iso(r.updated_at),
   doneAt: r.done_at == null ? null : iso(r.done_at),
 });

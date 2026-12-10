@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
-import { ApiError, projects, type Me, type Project, type ProjectDetail, type ProjectHealth, type ProjectInput } from "./api";
+import { ApiError, projects, schedule, type Me, type Project, type ProjectDetail, type ProjectHealth, type ProjectInput, type ProjectSchedule } from "./api";
 
 const message = (e: unknown) => (e instanceof ApiError ? e.message : "Can't reach the server. Try again.");
 const HEALTH: Record<ProjectHealth, string> = { on_track: "On track", at_risk: "At risk", late: "Late", planned: "Planned", done: "Done" };
@@ -91,7 +91,12 @@ function ProjectPage({ id, canEdit, onBack }: { id: string; canEdit: boolean; on
   const [editing, setEditing] = useState(false);
   const [add, setAdd] = useState("");
 
-  const load = useCallback(() => projects.get(id).then(setD, (e) => setError(message(e))), [id]);
+  const [forecast, setForecast] = useState<ProjectSchedule | null>(null);
+  const load = useCallback(() => {
+    // The finish date comes from the Schedule; a project page still loads if the schedule can't.
+    schedule.get(id).then(setForecast, () => setForecast(null));
+    return projects.get(id).then(setD, (e) => setError(message(e)));
+  }, [id]);
   useEffect(() => { void load(); }, [load]);
 
   async function run(fn: () => Promise<unknown>) {
@@ -117,6 +122,7 @@ function ProjectPage({ id, canEdit, onBack }: { id: string; canEdit: boolean; on
             <dt>Owner</dt><dd>{p.ownerName ?? "–"}</dd>
             <dt>Customer</dt><dd>{p.companyName ?? "Internal"}</dd>
             <dt>Dates</dt><dd>{day(p.startsOn)} to {day(p.targetOn)}</dd>
+            <dt>Forecast</dt><dd>{forecast?.releaseOn ? <>{day(forecast.releaseOn)}{p.targetOn && forecast.releaseOn > p.targetOn ? <span className="error" style={{ marginLeft: ".4rem" }}>after the target</span> : null} <span className="muted small">· {forecast.because}</span></> : <span className="muted">No open work to schedule</span>}</dd>
             <dt>Progress</dt><dd><Bar pct={p.progress} /> {p.progress}% · {p.doneItems} of {p.items} items</dd>
             <dt>Hours</dt><dd>{p.hoursUsed}{p.budgetHours ? ` of ${p.budgetHours}` : ""}</dd>
           </dl>

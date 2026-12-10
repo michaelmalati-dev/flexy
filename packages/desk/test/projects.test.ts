@@ -6,7 +6,7 @@ import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { appTransaction } from "@flexy/db";
 import { DATABASE_URL, newOrg, scratchDatabase, type Org, type ScratchDatabase } from "../../db/test/support";
-import { DeskAuth, DeskAuthError, DeskProjects, DeskTime, DeskWork, createApi, healthOf, type DeskUser } from "../src";
+import { DeskAuth, DeskAuthError, DeskProjects, DeskSchedule, DeskTime, DeskWork, createApi, healthOf, type DeskUser } from "../src";
 
 const PW = "correct horse battery";
 async function code(p: Promise<unknown>): Promise<string> {
@@ -116,6 +116,23 @@ describe.skipIf(!DATABASE_URL)("Taper Desk projects", () => {
     expect((await projects.addItem(sam, p2, w.id)).items).toBe(1);
     expect(await code(projects.addItem(sam, randomUUID(), w.id))).toBe("NOT_FOUND");
     expect(await code(projects.addItem(sam, p1, randomUUID()))).toBe("NOT_FOUND");
+  });
+
+  it("moves an item straight from one project to another, dropping its links there", async () => {
+    const p1 = randomUUID(), p2 = randomUUID();
+    await projects.create(sam, { id: p1, name: "Wave 1" }); await projects.create(sam, { id: p2, name: "Wave 2" });
+    const a = await work.create(sam, { id: randomUUID(), title: "Export" });
+    const b = await work.create(sam, { id: randomUUID(), title: "Import" });
+    await projects.addItem(sam, p1, a.id); await projects.addItem(sam, p1, b.id);
+    await new DeskSchedule(db.pool, org.orgId).addLink(sam, b.id, a.id);
+    expect((await work.get(b.id, sam)).item).toMatchObject({ projectId: p1, projectName: "Wave 1" });
+    expect(await projects.moveItem(sam, b.id, p2)).toEqual({ projectId: p2 });
+    expect((await work.get(b.id, sam)).item).toMatchObject({ projectId: p2, projectName: "Wave 2" });
+    expect(Number((await db.owner.query("select count(*) from desk_work_dependency where item_id = $1", [b.id])).rows[0]!.count)).toBe(0);
+    expect(await projects.moveItem(sam, b.id, p2)).toEqual({ projectId: p2 }); // already there: nothing changes
+    expect(await projects.moveItem(sam, b.id, null)).toEqual({ projectId: null });
+    expect(await code(projects.moveItem(sam, b.id, randomUUID()))).toBe("NOT_FOUND");
+    expect(await code(projects.moveItem(val, b.id, p1))).toBe("ROLE_NOT_ALLOWED");
   });
 
   it("edits, refuses a stale version, and marks a project done", async () => {
