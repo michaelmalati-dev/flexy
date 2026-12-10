@@ -11,7 +11,7 @@ import { randomUUID } from "node:crypto";
 import pg from "pg";
 import { CommandEngine } from "@flexy/ledger";
 import { createOrganization, type SqlPool } from "@flexy/db";
-import { DeskAuth, ensureDeskApp, DeskTickets, DeskProjects, DeskSchedule, DeskTime, DeskWork, type DeskRole, type DeskUser, type Priority } from "@flexy/desk";
+import { DeskAuth, ensureDeskApp, DeskTickets, DeskProjects, DeskSchedule, DeskTime, DeskWork, DeskWorkload, type DeskRole, type DeskUser, type Priority } from "@flexy/desk";
 
 const EXAMPLE_PASSWORD = "example-password-123";
 
@@ -147,6 +147,11 @@ await time.submitWeek(sam, lm(0));
 await time.submitWeek(priya, lm(0));
 await time.decide(priya, sam.id, lm(0), "approve");
 await logTime(sam, day(0), 90, { partyId: ids[0], workItemId: w1.id, description: "Follow up with Jo" });
+
+// Example workload: Sam works 32 hours a week and has a day off next week.
+const workload = new DeskWorkload(pool, created.orgId);
+await workload.setWeeklyHours(priya, sam.id, 32);
+await workload.addTimeOff(sam, { id: randomUUID(), startsOn: day(7), endsOn: day(7), note: "Day off" });
 
 console.log(`Seeded ${COMPANIES.length} companies, ${TEAM.length} team logins, ${CLIENTS.length} client logins, 4 tickets, 9 work items, 3 projects and two weeks of time.`);
 console.log(`DESK_ORG_ID=${created.orgId}`);

@@ -12,6 +12,7 @@ import type { DeskTickets } from "./tickets";
 import type { DeskTime } from "./time";
 import type { DeskProjects } from "./projects";
 import type { DeskSchedule } from "./schedule";
+import type { DeskWorkload } from "./workload";
 import type { DeskWork } from "./work";
 import { actionsOf, can, grantableRoles, roleMatrix, type DeskRole } from "./permissions";
 
@@ -59,10 +60,11 @@ export interface ApiServices {
   time?: DeskTime;
   projects?: DeskProjects;
   schedule?: DeskSchedule;
+  workload?: DeskWorkload;
 }
 
 export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServices = {}) {
-  const { customers, tickets, work, time, projects, schedule } = services;
+  const { customers, tickets, work, time, projects, schedule, workload } = services;
   const setCookie = (token: string, maxAgeSeconds: number) =>
     `${COOKIE}=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAgeSeconds}${options.secureCookies ? "; Secure" : ""}`;
 
@@ -185,6 +187,17 @@ export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServ
         if (se && method === "POST") { await schedule.setEstimate(user, se[1]!, body.hours); return json(200, { ok: true }); }
         if (method === "POST" && req.path === "/api/schedule/links") { await schedule.addLink(user, body.itemId, body.dependsOnId); return json(200, { ok: true }); }
         if (method === "POST" && req.path === "/api/schedule/links/remove") { await schedule.removeLink(user, body.itemId, body.dependsOnId); return json(200, { ok: true }); }
+      }
+      if (workload && req.path.startsWith("/api/workload")) {
+        const q = req.query ?? {};
+        if (method === "GET" && req.path === "/api/workload") return json(200, await workload.get(user, q.from ? { from: q.from } : {}));
+        if (method === "POST" && req.path === "/api/workload/hours") { await workload.setWeeklyHours(user, body.userId, body.weeklyHours); return json(200, { ok: true }); }
+        if (method === "POST" && req.path === "/api/workload/time-off") {
+          await workload.addTimeOff(user, { id: body.id, userId: body.userId, startsOn: body.startsOn, endsOn: body.endsOn, note: body.note });
+          return json(201, { ok: true });
+        }
+        const to = /^\/api\/workload\/time-off\/([^/]+)\/remove$/.exec(req.path);
+        if (to && method === "POST") { await workload.removeTimeOff(user, to[1]!); return json(200, { ok: true }); }
       }
       if (time && req.path.startsWith("/api/time/")) {
         const q = req.query ?? {};
