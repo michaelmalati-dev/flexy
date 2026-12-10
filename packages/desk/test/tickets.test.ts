@@ -291,6 +291,28 @@ describe.skipIf(!DATABASE_URL)("Taper Desk tickets", () => {
     });
   });
 
+  it("numbers tickets per company for clients, and keeps one number across companies for the team", async () => {
+    const a = await tickets.create(jo, { id: randomUUID(), subject: "Numbering A", body: "x" }) as { id: string; number: number };
+    const g = await tickets.create(bob, { id: randomUUID(), subject: "Numbering G", body: "x" }) as { id: string; number: number };
+    const aStaff = (await tickets.list(owner, { view: "all" })).find((t) => t.id === a.id) as unknown as { number: number; clientNumber: number };
+    const gStaff = (await tickets.list(owner, { view: "all" })).find((t) => t.id === g.id) as unknown as { number: number; clientNumber: number };
+    // Each client's number counts only its own company's tickets.
+    const acmeCount = (await tickets.list(jo, { view: "all" })).length, globexCount = (await tickets.list(bob, { view: "all" })).length;
+    expect(a.number).toBe(acmeCount);
+    expect(g.number).toBe(globexCount);
+    expect(aStaff.clientNumber).toBe(a.number);
+    expect(gStaff.clientNumber).toBe(g.number);
+    // The team's numbers are one sequence across companies.
+    expect(gStaff.number).toBe(aStaff.number + 1);
+    expect((await tickets.list(jo, { view: "all" })).map((t) => t.number).sort((x, y) => x - y)).toEqual(Array.from({ length: acmeCount }, (_, i) => i + 1));
+    // A client session reaches only its own company's counter.
+    const seen = await appTransaction(db.pool, org.orgId, async (c) => {
+      await c.query("select set_config('app.desk_scope', $1, true)", [acme]);
+      return (await c.query("select party_id from desk_ticket_client_counter")).rows.map((r) => String(r.party_id));
+    }, { readOnly: true });
+    expect(seen).toEqual([acme]);
+  });
+
   it("serves tickets through the API with the same lines", async () => {
     const api = createApi(auth, { secureCookies: false }, { tickets });
     const login = async (email: string) => {
