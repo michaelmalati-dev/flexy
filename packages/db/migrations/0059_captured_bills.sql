@@ -1,4 +1,4 @@
--- 0049_captured_bills.sql
+-- 0059_captured_bills.sql
 -- Captured bills (BNK-5). A bill read from an inbox or an upload is a draft
 -- whose header carries what it was made from (the message, the model, the
 -- amounts and bank details as read, and the checks a person cleared), inside
