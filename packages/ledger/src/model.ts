@@ -1,5 +1,6 @@
 // Domain types for the ledger kernel. Mirrors packages/db/migrations/0001.
 
+import type { DimensionDefaultsChange, DimensionDefaultsCommand, DimensionDefaultsErrorCode } from "./dimension-defaults";
 import type { DefaultRecipients, PartyAddress, PartyContact, PartyDetailErrorCode } from "./party-contacts";
 
 export type Id = string;
@@ -1011,7 +1012,9 @@ export type SetupCommand =
    */
   | { type: "party.setSignIn"; partyId: Id; principalId?: Id | undefined; noSignIn?: true | undefined; expectedVersion?: number | undefined }
   | { type: "item.create"; item: Omit<Item, "version" | "archived"> }
-  | { type: "item.update"; itemId: Id; changes: Partial<Omit<Item, "id" | "version">> };
+  | { type: "item.update"; itemId: Id; changes: Partial<Omit<Item, "id" | "version">> }
+  /** An account's or a person's dimension defaults, replaced whole (DIM-3, DIM-5). */
+  | DimensionDefaultsCommand;
 
 export interface CommandRequest {
   key: string;
@@ -1040,7 +1043,8 @@ export type SetupChange =
   | { kind: "book"; book: Book }
   | { kind: "principal"; principal: Principal }
   | { kind: "party"; party: Party }
-  | { kind: "item"; item: Item };
+  | { kind: "item"; item: Item }
+  | DimensionDefaultsChange;
 
 export interface AuditEntry {
   id: Id;
@@ -1076,7 +1080,7 @@ export type CommandErrorCode =
   | "REASON_REQUIRED" | "REASON_INVALID" | "LOCK_HOLDER_UNCHANGED" | "LOCK_HOLDER_NOT_PERSON" | "MILEAGE_RATE_INVALID" | "MILEAGE_RATE_DATE" | "MILEAGE_RATE_UNKNOWN" | "MILEAGE_RATE_IN_FORCE"
   | "SIGN_IN_UNCHANGED"
   | "PARTY_EXISTS" | "PARTY_UNKNOWN" | "PARTY_INVALID" | "ITEM_EXISTS" | "ITEM_UNKNOWN" | "ITEM_INVALID"
-  | "ID_IN_USE" | "VERSION_STALE" | "VERSION_REQUIRED" | "ENTITY_FIELD_FIXED" | "ENTITY_INVALID" | PartyDetailErrorCode;
+  | "ID_IN_USE" | "VERSION_STALE" | "VERSION_REQUIRED" | "ENTITY_FIELD_FIXED" | "ENTITY_INVALID" | PartyDetailErrorCode | DimensionDefaultsErrorCode;
 
 export interface CommandError {
   code: CommandErrorCode;

@@ -13,6 +13,8 @@ The same goes for `keyScope: "natural"` on `CommandRequest`.
 
 These four are the fields added for the services' own replay and races. The rest of a `PostingRequest` is trusted in the same way: `documentEvent` (a caller who could send it could set any document's status, version, number or due date), `openItems`, `settlements`, `taxEntries`, `taxReturn` and `correctionId`. So a boundary should not be written as "reject these four". `revaluation` belongs to the revaluation service too: the engine rechecks a run against the ledger under the locks, but only that service starts runs.
 
+The same goes for two inputs of a draft line that say where its values came from, `DraftLineInput.origin` (a bank rule or a template) and `DraftLineInput.aiSuggestions`: the accuracy count (AI-1) trusts them. A client that could send them could claim a rule's or an agent's accuracy for values a person typed, and so earn an AI policy autonomy it hasn't. Only the adapters that apply bank rules and templates, and the agents' own adapters, send them; a boundary drops them from what a person's client sends.
+
 ## Rule for any API boundary
 
 When an HTTP or RPC layer first accepts a posting from a client, it must build the `PostingRequest` itself from a short list of fields it accepts (for a manual journal: `mode`, `key`, `token`, `source`, `module` and `journals`), and leave everything else unset. Accepting a short list fails closed when a new trusted field is added; rejecting a list of named fields does not.

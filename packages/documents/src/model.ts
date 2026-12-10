@@ -4,6 +4,7 @@
 
 import type { Id, IsoDate, MileageUnit, PostalAddress } from "@flexy/ledger";
 import type { AddressInputs } from "./addresses";
+import type { AiSuggestion, FieldSuggestion, LineOrigin } from "./field-sources";
 
 export type DocumentKind = "invoice" | "credit_note" | "quote" | "order" | "expense_claim" | "cash" | "transfer";
 /** Sales goes out to a customer; purchase comes in from a supplier or employee. */
@@ -24,8 +25,14 @@ export const DOCUMENT_TYPES: Readonly<Record<DocumentKind, Partial<Record<Direct
   transfer: { purchase: { label: "Transfer", prefix: "TRF" } },
 };
 
-/** Where a filled-in field's value came from, shown beside the field. A mileage line's unit price is its mileage rate. */
-export type FieldSource = "entered" | "item" | "party" | "mileage_rate";
+/**
+ * Where a filled-in field's value came from, shown beside the field, in the
+ * design's order: entered, the item, the party, the account's or the person's
+ * defaults, this party's history, an AI suggestion (DIM-5). A mileage line's
+ * unit price is its mileage rate. Bank rules and templates count as entered;
+ * the line's suggestion record names them (field-sources.ts).
+ */
+export type FieldSource = "entered" | "item" | "party" | "mileage_rate" | "account" | "user" | "history" | "ai";
 
 export interface DocumentHeader {
   entityId: Id;
@@ -83,6 +90,14 @@ export interface DocumentLine {
    * trip date when the line was priced, which the claim keeps once approved.
    */
   mileage?: { unit: MileageUnit; tripDate: IsoDate } | undefined;
+  /** Stays with the line from version to version, so a field's suggestion follows its line (field-sources.ts). */
+  lineId?: Id | undefined;
+  /**
+   * What the system suggested for each field it filled, with the rule, template
+   * or model version behind it: kept until approval, where it counts as kept or
+   * changed (AI-1). Absent when nothing was suggested.
+   */
+  suggestions?: Readonly<Record<string, FieldSuggestion>> | undefined;
 }
 
 /** The full document as saved. A version never changes. */
@@ -136,6 +151,12 @@ export interface DraftLineInput {
    * the trip date, so it isn't typed.
    */
   mileage?: { unit: MileageUnit; tripDate: IsoDate } | undefined;
+  /** The line's ID from the version the editor started from, so its suggestions follow it. Left out, lines match by position. */
+  lineId?: Id | undefined;
+  /** A new line's values came from a bank rule or a template: they count as entered, with it named. Read only on a new line. */
+  origin?: LineOrigin | undefined;
+  /** AI suggestions, used only for fields nothing else fills, each with its reason, source text and model version (AI-2). */
+  aiSuggestions?: readonly AiSuggestion[] | undefined;
 }
 
 export interface SaveDraftRequest {
@@ -159,7 +180,8 @@ export type DocumentErrorCode =
   | "PARTY_REQUIRED" | "ACCOUNT_REQUIRED" | "ACCOUNT_NOT_ALLOWED" | "DOCUMENT_EMPTY" | "NOT_APPROVED" | "SETTLED" | "TAX_RATE_MISSING" | "TAX_CODE_INVALID"
   | "POSTING_REFUSED" | "TOTAL_CHANGES_SIDE" | "TOTAL_WRONG_SIGN" | "AMOUNT_TOO_LARGE"
   | "ADDRESS_INVALID" | "ADDRESS_UNKNOWN" | "ADDRESS_NOT_APPLICABLE" | "COUNTRY_UNKNOWN"
-  | "MILEAGE_INVALID" | "MILEAGE_RATE_MISSING" | "MILEAGE_RATE_CHANGED" | "MILEAGE_TRIP_AHEAD" | "RECEIPT_INVALID" | "CONTROL_ACCOUNT_INVALID";
+  | "MILEAGE_INVALID" | "MILEAGE_RATE_MISSING" | "MILEAGE_RATE_CHANGED" | "MILEAGE_TRIP_AHEAD" | "RECEIPT_INVALID" | "CONTROL_ACCOUNT_INVALID"
+  | "LINE_UNKNOWN" | "SUGGESTION_INVALID";
 
 export interface DocumentError {
   /** A document code, or the posting engine's own code where the engine refused. */

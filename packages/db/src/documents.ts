@@ -5,8 +5,10 @@
 
 import type { Id, LedgerSetup, PostedJournal, Settlement, TaxEntry, TaxReturn } from "@flexy/ledger";
 import type {
-  DocumentRecord, DocumentStatus, DocumentStore, DocumentVersion, DueDateEntry, ExpectedState, OpenItemBalance, OpenItemFilter,
+  Direction, DocumentKind, DocumentRecord, DocumentStatus, DocumentStore, DocumentVersion, DueDateEntry, ExpectedState, HistoryEntry, OpenItemBalance,
+  OpenItemFilter, SuggestionOutcome,
 } from "@flexy/documents";
+import { loadOutcomes, partyHistory, saveOutcomes } from "./field-sources";
 import { beginAppTransaction } from "./app-role";
 import { fromJson, toJson } from "./json";
 import {
@@ -76,6 +78,18 @@ export class PgDocumentStore implements DocumentStore {
         [version.documentId, version.version, this.orgId, toJson(version.header), toJson(version.lines), String(version.subtotal),
          version.savedBy, version.savedAt]);
     });
+  }
+
+  partyHistory(filter: { entityId: Id; partyId: Id; kind: DocumentKind; direction: Direction; limit: number }): Promise<HistoryEntry[]> {
+    return this.tx((c) => partyHistory(c, this.orgId, filter), true);
+  }
+
+  saveOutcomes(outcomes: readonly SuggestionOutcome[]): Promise<void> {
+    return this.tx((c) => saveOutcomes(c, this.orgId, outcomes));
+  }
+
+  outcomes(filter: { entityId?: Id; partyId?: Id }): Promise<SuggestionOutcome[]> {
+    return this.tx((c) => loadOutcomes(c, this.orgId, filter), true);
   }
 
   setStatus(id: Id, from: DocumentStatus, to: DocumentStatus, version: number): Promise<void> {
