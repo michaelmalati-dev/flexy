@@ -65,8 +65,10 @@ describe.skipIf(!DATABASE_URL)("Taper Desk tickets", () => {
     expect(Object.keys(t).sort()).toEqual(["companyName", "createdAt", "id", "number", "openedBy", "priority", "resolvedAt", "status", "subject", "updatedAt"]);
     const s = staffDetail(await tickets.get(t.id, owner)).ticket;
     expect(s.partyId).toBe(acme);
+    // Business hours, 8 to 5 in Tulsa (decision 34). Opened Wednesday at 9 am: a reply by 1 pm, a fix
+    // by 3 pm Friday (8 hours Wednesday, 9 Thursday, 7 Friday).
     expect(new Date(s.replyDueAt).getTime() - clock.getTime()).toBe(4 * HOUR);
-    expect(new Date(s.fixDueAt).getTime() - clock.getTime()).toBe(24 * HOUR);
+    expect(s.fixDueAt).toBe("2026-12-11T21:00:00.000Z");
   });
 
   it("never lets a client reach another company's tickets", async () => {
@@ -207,9 +209,9 @@ describe.skipIf(!DATABASE_URL)("Taper Desk tickets", () => {
   });
 
   it("works out overdue replies and fixes against the targets, and moves them with the priority", async () => {
-    clock = new Date("2026-12-10T09:00:00Z");
+    clock = new Date("2026-12-10T15:00:00Z"); // Thursday, 9 am in Tulsa
     const t = await open(jo, "Site down", { priority: "highest" });
-    clock = new Date("2026-12-10T10:30:00Z");
+    clock = new Date("2026-12-10T16:30:00Z"); // 10:30 am: the 1-hour reply target has passed, the 8-hour fix hasn't
     let s = staffDetail(await tickets.get(t.id, owner)).ticket;
     expect([s.replyOverdue, s.fixOverdue]).toEqual([true, false]);
     const row = (await tickets.targets(owner)).find((r) => r.priority === "highest")!;
@@ -217,8 +219,9 @@ describe.skipIf(!DATABASE_URL)("Taper Desk tickets", () => {
     // Lowered to low: the targets run from when it was opened.
     s = await tickets.update(owner, t.id, { priority: "low" });
     expect(s.replyOverdue).toBe(false);
-    expect(s.replyDueAt).toBe("2026-12-11T09:00:00.000Z");
-    expect(s.fixDueAt).toBe("2026-12-17T09:00:00.000Z");
+    // 24 business hours from Thursday 9 am: 8 Thursday, 9 Friday, 7 Monday.
+    expect(s.replyDueAt).toBe("2026-12-14T21:00:00.000Z");
+    expect(s.fixDueAt).toBe("2027-01-05T21:00:00.000Z");
   });
 
   describe("in the database itself", () => {

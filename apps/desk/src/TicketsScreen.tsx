@@ -337,11 +337,11 @@ export function TargetsScreen() {
   const [rows, setRows] = useState<TargetRow[] | null>(null);
   const [error, setError] = useState("");
   useEffect(() => { ticketsApi.targets().then(setRows).catch((e) => setError(message(e))); }, []);
-  const hours = (h: number) => (h < 48 ? `${h} hour${h === 1 ? "" : "s"}` : `${h / 24} days`);
+  const hours = (h: number) => `${h} business hour${h === 1 ? "" : "s"}`;
   return (
     <>
       <h1>Targets</h1>
-      <p className="muted">Response targets by priority, counted from when a ticket is opened, and the open tickets against them now.</p>
+      <p className="muted">Response targets by priority, in business hours (8 am to 5 pm, Monday to Friday, skipping company holidays) from when a ticket is opened, and the open tickets against them now.</p>
       {error && <p role="alert" className="error">{error}</p>}
       {!rows && !error && <p className="muted">Loading…</p>}
       {rows && (

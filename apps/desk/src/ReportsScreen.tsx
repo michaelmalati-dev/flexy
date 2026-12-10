@@ -6,7 +6,7 @@ import { download } from "./csv";
 const message = (e: unknown) => (e instanceof ApiError ? e.message : "Can't reach the server. Try again.");
 const short = (iso: string) => new Date(`${iso}T12:00:00`).toLocaleDateString([], { month: "short", day: "numeric" });
 const pct = (met: number, counted: number) => (counted ? `${Math.round((met / counted) * 100)}%` : "–");
-const hours = (h: number) => (h % 24 === 0 && h >= 24 ? `${h / 24} ${h === 24 ? "day" : "days"}` : `${h} ${h === 1 ? "hour" : "hours"}`);
+const hours = (h: number) => `${h} business ${h === 1 ? "hour" : "hours"}`;
 const daysText = (d: number | null) => (d === null ? "–" : `${d} ${d === 1 ? "day" : "days"}`);
 function versus(now: number | null, before: number | null, unit = "") {
   if (now === null || before === null) return before === null ? "Nothing to compare with" : `${before}${unit} before`;

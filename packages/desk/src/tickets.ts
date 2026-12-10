@@ -17,6 +17,7 @@ import { deskTimeZone } from "./clock";
 import { appTransaction, type SqlClient, type SqlPool } from "@flexy/db";
 import { DeskAuthError, type DeskUser } from "./auth";
 import { can } from "./permissions";
+import { addBusinessHours } from "./business-hours";
 
 export const PRIORITIES = ["highest", "high", "medium", "low"] as const;
 export type Priority = (typeof PRIORITIES)[number];
@@ -35,7 +36,6 @@ export const TARGETS: Record<Priority, { replyHours: number; fixHours: number }>
 const OPEN: TicketStatus[] = ["new", "open", "waiting_on_client"];
 const DONE: TicketStatus[] = ["resolved", "closed"];
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-const HOUR = 3_600_000;
 
 /** What a client may see of a ticket. */
 export interface ClientTicket {
@@ -144,6 +144,24 @@ export class DeskTickets {
       await c.query("select set_config('TimeZone', $1, true)", [deskTimeZone()]);
       return work(c);
     }, { readOnly });
+  }
+
+  /**
+   * The company holidays, read in a team transaction of their own: a client's
+   * session can't read the holidays table, and response targets skip holidays
+   * whoever opens the ticket.
+   */
+  private holidays(): Promise<string[]> {
+    return appTransaction(this.pool, this.orgId, async (c) => {
+      await c.query("select set_config('app.desk_scope', 'staff', true)");
+      return (await c.query("select day::text as day from desk_holiday")).rows.map((r) => String(r.day));
+    }, { readOnly: true });
+  }
+
+  /** When a ticket's reply and fix fall due: its targets in business hours from when it was opened (decision 34). */
+  private dueTimes(created: Date, prio: Priority, holidays: readonly string[]): { reply: Date; fix: Date } {
+    const t = TARGETS[prio];
+    return { reply: addBusinessHours(created, t.replyHours, holidays), fix: addBusinessHours(created, t.fixHours, holidays) };
   }
 
   /** A client's company, for the code's own filter; null for the team. */
@@ -281,6 +299,7 @@ export class DeskTickets {
     const subject = text(input.subject, "subject", 200);
     const prio = input.priority === undefined ? "medium" : priority(input.priority);
     const body = text(input.body, "message", 10000);
+    const holidays = await this.holidays();
 
     return this.tx(by, async (c) => {
       const again = await this.retried(c, by, tid);
@@ -294,14 +313,14 @@ export class DeskTickets {
            on conflict (org_id) do update set last_number = desk_ticket_counter.last_number + 1
          returning last_number`, [this.orgId]);
       const now = this.now();
-      const t = TARGETS[prio];
+      const due = this.dueTimes(now, prio, holidays);
       const inserted = await c.query(
         `insert into desk_ticket (id, org_id, number, party_id, subject, priority, status, created_by, created_at,
                                   reply_due_at, fix_due_at, first_response_at, last_activity_at, client_activity_at)
          values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $9, $9)
          on conflict (id) do nothing returning id`,
         [tid, this.orgId, n.rows[0]!.last_number, partyId, subject, prio, staff ? "open" : "new", by.id, now,
-         new Date(now.getTime() + t.replyHours * HOUR), new Date(now.getTime() + t.fixHours * HOUR), staff ? now : null]);
+         due.reply, due.fix, staff ? now : null]);
       // The id belongs to a ticket this login can't see, or didn't open.
       if (!inserted.rows[0]) fail("ID_TAKEN", "That ticket id is already used.");
       await c.query(
@@ -395,6 +414,7 @@ export class DeskTickets {
     }
     const prio = patch.priority === undefined ? undefined : priority(patch.priority);
     const assignee = patch.assigneeId === undefined ? undefined : patch.assigneeId === null ? null : id(patch.assigneeId, "assignee");
+    const holidays = await this.holidays();
 
     return this.tx(by, async (c) => {
       const { rows } = await c.query("select * from desk_ticket where id = $1 for update", [tid]);
@@ -410,8 +430,7 @@ export class DeskTickets {
         priority: prio ?? (t!.priority as Priority),
         assignee: assignee === undefined ? (t!.assignee_id as string | null) : assignee,
       };
-      const created = new Date(t!.created_at as string).getTime();
-      const target = TARGETS[next.priority];
+      const due = this.dueTimes(new Date(t!.created_at as string), next.priority, holidays);
       await c.query(
         `update desk_ticket set
             status = $2, priority = $3, assignee_id = $4,
@@ -422,7 +441,7 @@ export class DeskTickets {
             version = version + 1
           where id = $1`,
         [tid, next.status, next.priority, next.assignee, now,
-         new Date(created + target.replyHours * HOUR), new Date(created + target.fixHours * HOUR)]);
+         due.reply, due.fix]);
       if (next.status !== t!.status) await this.event(c, t!, by, "status", t!.status as string, next.status, now);
       if (next.priority !== t!.priority) await this.event(c, t!, by, "priority", t!.priority as string, next.priority, now);
       if (next.assignee !== t!.assignee_id) await this.event(c, t!, by, "assignee", await this.nameOf(c, t!.assignee_id), await this.nameOf(c, next.assignee), now);
