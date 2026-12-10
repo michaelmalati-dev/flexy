@@ -212,4 +212,29 @@ describe.skipIf(!DATABASE_URL)("Taper Desk CRM", () => {
     expect(d.ownerName).toBe("Mike");
     expect((await crm.update(sam, d.id, { ...deal({ ownerId: sam.id }), expectedVersion: d.version })).ownerName).toBe("Sam");
   });
+
+  it("imports leads all or nothing, skips companies already in the pipeline, and a retry adds nothing", async () => {
+    const before = (await crm.pipeline(val)).deals.length;
+    const rows = [
+      { company: "Import One", contactName: "Ann", contactEmail: "ann@one.example", monthlyCents: 20000, score: 40 },
+      { company: "Prairie Bakery" }, // already in the pipeline from the first test
+      { company: "Import Two", source: "Trade show", lastContactOn: "2026-12-01" },
+    ];
+    expect(await code(crm.importLeads(val, { id: randomUUID(), rows }))).toBe("ROLE_NOT_ALLOWED");
+    const bad = await crm.importLeads(sam, { id: randomUUID(), rows: [...rows, { company: " " }, { company: "X", contactEmail: "nope" }] }).catch((e: Error) => e.message);
+    expect(bad).toMatch(/Row 4: .*Row 5: /);
+    expect((await crm.pipeline(val)).deals.length).toBe(before); // nothing added
+    expect(await code(crm.importLeads(sam, { id: randomUUID(), rows: [{ company: "Later", lastContactOn: "2026-12-31" }] }))).toBe("BAD_INPUT");
+    const req = { id: randomUUID(), rows };
+    const r = await crm.importLeads(sam, req);
+    expect(r).toEqual({ added: 2, skipped: [{ row: 2, company: "Prairie Bakery", reason: "already in the pipeline" }] });
+    expect(await crm.importLeads(sam, req)).toEqual({ added: 0, skipped: [{ row: 2, company: "Prairie Bakery", reason: "already in the pipeline" }] });
+    const p = await crm.pipeline(val);
+    expect(p.deals.length).toBe(before + 2);
+    const one = p.deals.find((d) => d.company === "Import One")!;
+    expect(one).toMatchObject({ stage: "lead", source: "Import", contactEmail: "ann@one.example", monthlyCents: 20000, score: 40 });
+    expect(p.deals.find((d) => d.company === "Import Two")).toMatchObject({ source: "Trade show", lastContactOn: "2026-12-01" });
+    expect((await crm.get(val, one.id)).events[0]).toMatchObject({ kind: "created", note: "Imported", actorName: "Sam" });
+    expect(await code(crm.importLeads(sam, { id: randomUUID(), rows: Array.from({ length: 501 }, (_, i) => ({ company: `C${i}` })) }))).toBe("BAD_INPUT");
+  });
 });

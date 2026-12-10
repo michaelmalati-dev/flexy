@@ -228,6 +228,7 @@ export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServ
       if (crm && req.path.startsWith("/api/deals")) {
         if (method === "GET" && req.path === "/api/deals") return json(200, await crm.pipeline(user));
         if (method === "POST" && req.path === "/api/deals") return json(200, { deal: await crm.create(user, { ...body, id: body.id }) });
+        if (method === "POST" && req.path === "/api/deals/import") return json(200, await crm.importLeads(user, { id: body.id, rows: body.rows }));
         const dm = /^\/api\/deals\/([^/]+)(?:\/(move|contact))?$/.exec(req.path);
         if (dm && method === "GET" && !dm[2]) return json(200, await crm.get(user, dm[1]!));
         if (dm && method === "POST" && !dm[2]) return json(200, { deal: await crm.update(user, dm[1]!, body) });
