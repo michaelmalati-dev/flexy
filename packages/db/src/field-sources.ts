@@ -1,4 +1,4 @@
-// Defaults and the accuracy count on Postgres (migration 0048). Dimension
+// Defaults and the accuracy count on Postgres (migration 0058). Dimension
 // defaults are setup: loaded with it and replaced whole, set by set, inside a
 // command's commit. Suggestion outcomes are written just before an approval's
 // posting and read back only where that posting exists (countedOutcomes).
