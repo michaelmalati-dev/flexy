@@ -217,10 +217,9 @@ export class DeskBills {
         `select e.kind, e.note, u.name as actor_name, e.created_at from desk_bill_event e left join desk_user u on u.org_id = e.org_id and u.id = e.actor_id
           where e.org_id = $1 and e.document_id = $2 order by e.seq`, [this.core.orgId, id]);
       for (const e of ev) history.push({ kind: e.kind as BillEvent["kind"], note: (e.note as string | null) ?? null, actorName: (e.actor_name as string | null) ?? null, at: new Date(e.created_at as string).toISOString() });
-      if (row.approvedByName && raw.journalIds[0]) {
-        const { rows: p } = await c.query(
-          "select p.committed_at from journal j join posting p on p.org_id = j.org_id and p.id = j.posting_id where j.org_id = $1 and j.id = $2", [this.core.orgId, raw.journalIds[0]]);
-        if (p[0]) history.push({ kind: "approved", note: null, actorName: row.approvedByName, at: new Date(p[0].committed_at as string).toISOString() });
+      // Every approval, including one later undone (the undo is its own event above).
+      for (const j of await this.core.documentJournals(c, id)) {
+        if (!j.reversal) history.push({ kind: "approved", note: null, actorName: j.byName ?? "someone", at: j.at });
       }
       history.sort((a, b) => a.at.localeCompare(b.at));
       return {
@@ -354,6 +353,7 @@ export class DeskBills {
     const party = (await this.core.link.store.setup()).party(supplierId);
     if (!party || party.archived || !party.roles.some((r) => r.role === "supplier" && r.controlAccountId === s.payablesAccountId)) fail("BAD_INPUT", "Pick a supplier.");
     const billDate = dayOf(input.billDate, "bill date");
+    await this.core.requirePeriod(s.entityId, billDate);
     const dueOn = input.dueOn === undefined || input.dueOn === null || input.dueOn === "" ? undefined : dayOf(input.dueOn, "due date");
     if (dueOn && dueOn < billDate) fail("BAD_INPUT", "The due date can't be before the bill date.");
     const lines = await this.core.lineInputs(input.lines, "expense");
@@ -389,7 +389,7 @@ export class DeskBills {
     const s = await this.core.settings();
     const req = await this.request(s, input);
     const principalId = await this.core.person(by);
-    const { documentId, replay } = await this.core.newDraft(by, requestId,
+    const { documentId, replay } = await this.core.newDraft(by, requestId, { kind: "bill", header: req.header, lines: req.lines },
       () => this.core.documents.saveDraft({ kind: "invoice", direction: "purchase", principalId, header: req.header, lines: req.lines }));
     const doc = await this.load(documentId, s);
     // A first try that saved the bill but never sent it: send it now. A bill sent back since stays with its preparer.

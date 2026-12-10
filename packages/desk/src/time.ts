@@ -250,9 +250,9 @@ export class DeskTime {
       const t = await this.target(c, input);
       const r = await this.rate(c);
       await c.query(
-        `insert into desk_time_entry (id, org_id, user_id, work_date, minutes, party_id, work_item_id, ticket_id, description, cost_minor, currency, created_at, updated_at)
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $12)`,
-        [eid, this.orgId, by.id, workDate, minutes, t.partyId, t.workItemId, t.ticketId, t.description, this.cost(minutes, r.perHour), r.currency, this.now()]);
+        `insert into desk_time_entry (id, org_id, user_id, work_date, minutes, party_id, work_item_id, ticket_id, description, cost_minor, currency, created_at, updated_at, rate_minor_per_hour)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $12, $13)`,
+        [eid, this.orgId, by.id, workDate, minutes, t.partyId, t.workItemId, t.ticketId, t.description, this.cost(minutes, r.perHour), r.currency, this.now(), r.perHour]);
       return entry((await c.query(`${ENTRY_SQL} where e.id = $1`, [eid])).rows[0]!);
     });
   }
@@ -274,11 +274,19 @@ export class DeskTime {
       const t = touched
         ? await this.target(c, { partyId: "partyId" in patch ? patch.partyId : cur!.party_id, workItemId: "workItemId" in patch ? patch.workItemId : cur!.work_item_id, ticketId: "ticketId" in patch ? patch.ticketId : cur!.ticket_id, description: "description" in patch ? patch.description : cur!.description })
         : { partyId: cur!.party_id as string | null, workItemId: cur!.work_item_id as string | null, ticketId: cur!.ticket_id as string | null, description: cur!.description as string | null };
-      const r = await this.rate(c);
+      // An entry keeps the rate it was logged at (decision 29): a later rate
+      // change never reprices it, and new minutes are priced from that rate,
+      // not by scaling the already rounded cost (QA round 2). An entry logged
+      // before rates were kept on entries keeps its cost unless its minutes change.
+      const rate = cur!.rate_minor_per_hour as number | null;
+      const oldMinutes = cur!.minutes as number;
+      const cost = rate !== null ? this.cost(minutes, rate)
+        : minutes === oldMinutes ? Number(cur!.cost_minor)
+        : this.cost(minutes, Math.round((Number(cur!.cost_minor) * 60) / oldMinutes));
       await c.query(
         `update desk_time_entry set work_date = $2, minutes = $3, party_id = $4, work_item_id = $5, ticket_id = $6, description = $7,
-                cost_minor = $8, currency = $9, updated_at = $10, version = version + 1 where id = $1`,
-        [eid, workDate, minutes, t.partyId, t.workItemId, t.ticketId, t.description, this.cost(minutes, r.perHour), r.currency, this.now()]);
+                cost_minor = $8, updated_at = $9, version = version + 1 where id = $1`,
+        [eid, workDate, minutes, t.partyId, t.workItemId, t.ticketId, t.description, cost, this.now()]);
       return entry((await c.query(`${ENTRY_SQL} where e.id = $1`, [eid])).rows[0]!);
     });
   }
@@ -469,9 +477,9 @@ export class DeskTime {
       await this.checkDayRoom(c, by.id, workDate, minutes, null);
       const r = await this.rate(c);
       await c.query(
-        `insert into desk_time_entry (id, org_id, user_id, work_date, minutes, party_id, work_item_id, ticket_id, description, cost_minor, currency, created_at, updated_at)
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $12)`,
-        [eid, this.orgId, by.id, workDate, minutes, t!.party_id, t!.work_item_id, t!.ticket_id, t!.description, this.cost(minutes, r.perHour), r.currency, now]);
+        `insert into desk_time_entry (id, org_id, user_id, work_date, minutes, party_id, work_item_id, ticket_id, description, cost_minor, currency, created_at, updated_at, rate_minor_per_hour)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $12, $13)`,
+        [eid, this.orgId, by.id, workDate, minutes, t!.party_id, t!.work_item_id, t!.ticket_id, t!.description, this.cost(minutes, r.perHour), r.currency, now, r.perHour]);
       await c.query("delete from desk_timer where user_id = $1", [by.id]);
       return entry((await c.query(`${ENTRY_SQL} where e.id = $1`, [eid])).rows[0]!);
     });

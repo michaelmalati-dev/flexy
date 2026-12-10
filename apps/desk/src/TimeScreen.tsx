@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { companyDay } from "./today";
 import { ApiError, time, type Me, type PendingSheet, type TimeChoices, type TimeEntry, type TimeReport, type Timer, type Week } from "./api";
 
 const message = (e: unknown) => (e instanceof ApiError ? e.message : "Can't reach the server. Try again.");
@@ -70,7 +71,7 @@ const targetBody = (v: typeof blank) => ({
 
 export function TimeScreen({ me }: { me: Me }) {
   void me;
-  const todayIso = localDate(new Date());
+  const todayIso = companyDay();
   const [weekStart, setWeekStart] = useState(() => mondayOf(todayIso));
   const [week, setWeek] = useState<Week | null>(null);
   const [timer, setTimer] = useState<Timer | null>(null);
@@ -141,7 +142,7 @@ export function TimeScreen({ me }: { me: Me }) {
               <div>{targetLabel(timer)}{timer.description ? ` — ${timer.description}` : ""}</div>
             </div>
             <span className="grow" />
-            <button className="primary" disabled={busy} onClick={() => run(() => time.stop(crypto.randomUUID(), localDate(new Date())))}>Stop and log</button>
+            <button className="primary" disabled={busy} onClick={() => run(() => time.stop(crypto.randomUUID(), companyDay()))}>Stop and log</button>
             <button className="link" disabled={busy} onClick={() => run(() => time.discard())}>Discard</button>
           </div>
         ) : (
@@ -267,7 +268,7 @@ export function TimesheetsScreen({ me }: { me: Me }) {
 // ---- Report --------------------------------------------------------------------------
 
 export function TimeReportScreen() {
-  const today = localDate(new Date());
+  const today = companyDay();
   const [from, setFrom] = useState(() => addDays(today, -29));
   const [to, setTo] = useState(today);
   const [groupBy, setGroupBy] = useState("customer");

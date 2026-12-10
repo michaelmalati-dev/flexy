@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { companyDay } from "./today";
 import { ApiError, statements, type AccountLines, type Statements } from "./api";
 import { day, dollars } from "./InvoicesScreen";
 import { download } from "./csv";
@@ -8,7 +9,7 @@ type Tab = "pl" | "bs" | "cf";
 type Period = "month" | "last_month" | "year" | "custom";
 
 /** The browser's own calendar day (the server's "today" replaces it once loaded). */
-const iso = (d: Date) => d.toLocaleDateString("en-CA");
+const iso = (d: Date) => companyDay(d);
 /** A date built with Date.UTC, as its own calendar day. */
 const utcDay = (ms: number) => new Date(ms).toISOString().slice(0, 10);
 function rangeOf(p: Period, today: string, custom: { from: string; to: string }): { from: string; to: string } {
