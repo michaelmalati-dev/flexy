@@ -11,7 +11,7 @@ import { randomUUID } from "node:crypto";
 import pg from "pg";
 import { CommandEngine } from "@flexy/ledger";
 import { createOrganization, type SqlPool } from "@flexy/db";
-import { DeskAuth, DeskBills, DeskBooks, DeskExpenses, ensureBooks, ensureDeskApp, DeskTickets, DeskProjects, DeskSchedule, DeskTime, DeskCrm, DeskIdeas, DeskUpdates, DeskWork, DeskWorkload, type DeskRole, type DeskUser, type Priority } from "@flexy/desk";
+import { DeskAuth, DeskBills, DeskBooks, DeskCollections, DeskExpenses, ensureBooks, ensureDeskApp, DeskTickets, DeskProjects, DeskSchedule, DeskTime, DeskCrm, DeskIdeas, DeskUpdates, DeskWork, DeskWorkload, type DeskRole, type DeskUser, type Priority } from "@flexy/desk";
 
 const EXAMPLE_PASSWORD = "example-password-123";
 
@@ -243,6 +243,14 @@ await spend(priya, sam, "own", 3, "Travel and meals", "Mileage, 64 miles to Init
 const domain = await spend(mike, mike, "card", 2, "Software and other", "Domain renewal", 3800, "domain.pdf");
 await expensesDesk.approve(priya, domain.id, { expectedVersion: domain.version });
 
-console.log(`Seeded ${COMPANIES.length} companies, ${TEAM.length} team logins, ${CLIENTS.length} client logins, 4 tickets, 9 work items, 3 projects, two weeks of time, five invoices, five bills and five expenses.`);
+// Example collections: the late Hooli invoice got its first reminder, and an older Acme
+// invoice is on hold while Acme's blank-PDF ticket is open.
+const coll = new DeskCollections(pool, created.orgId, link);
+await coll.logStep(sam, lateInv.id, { id: randomUUID(), step: "day_1", note: "Emailed their accounts payable" });
+const heldInv = await invoice(0, -45, [["Setup fees", "Milestone: client chat", "1", "2775.00"]], 12);
+await books.create(priya, heldInv.id, { expectedVersion: 1 });
+await coll.hold(priya, heldInv.id, { id: randomUUID(), reason: "Acme asked us to wait until the blank PDF fix ships", ticketNumber: 1 });
+
+console.log(`Seeded ${COMPANIES.length} companies, ${TEAM.length} team logins, ${CLIENTS.length} client logins, 4 tickets, 9 work items, 3 projects, two weeks of time, six invoices, five bills and five expenses.`);
 console.log(`DESK_ORG_ID=${created.orgId}`);
 await pool.end();

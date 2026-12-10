@@ -19,6 +19,7 @@ import type { DeskCrm } from "./crm";
 import type { DeskBooks } from "./books";
 import type { DeskBills } from "./bills";
 import type { DeskExpenses } from "./expenses";
+import type { DeskCollections } from "./collections";
 import type { DeskWorkload } from "./workload";
 import type { DeskWork } from "./work";
 import { actionsOf, can, grantableRoles, roleMatrix, type DeskRole } from "./permissions";
@@ -75,10 +76,11 @@ export interface ApiServices {
   books?: DeskBooks;
   bills?: DeskBills;
   expenses?: DeskExpenses;
+  collections?: DeskCollections;
 }
 
 export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServices = {}) {
-  const { customers, tickets, work, time, projects, schedule, workload, updates, ideas, roadmap, crm, books, bills, expenses } = services;
+  const { customers, tickets, work, time, projects, schedule, workload, updates, ideas, roadmap, crm, books, bills, expenses, collections } = services;
   const setCookie = (token: string, maxAgeSeconds: number) =>
     `${COOKIE}=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAgeSeconds}${options.secureCookies ? "; Secure" : ""}`;
 
@@ -320,6 +322,17 @@ export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServ
           if (em[2] === "send-back") return json(200, { expense: await expenses.sendBack(user, id, { ...v, note: body.note }) });
           if (em[2] === "receipt") return json(200, { expense: await expenses.setReceipt(user, id, { receipt: body.receipt }) });
           return json(200, { expense: await expenses.resubmit(user, id, v) });
+        }
+      }
+      if (collections && req.path.startsWith("/api/collections")) {
+        if (method === "GET" && req.path === "/api/collections") return json(200, await collections.get(user));
+        const cm2 = /^\/api\/collections\/([0-9a-f-]{36})\/(step|note|hold|release)$/.exec(req.path);
+        if (cm2 && method === "POST") {
+          const id = cm2[1]!;
+          if (cm2[2] === "step") return json(200, await collections.logStep(user, id, { id: body.id, step: body.step, note: body.note }));
+          if (cm2[2] === "note") return json(200, await collections.note(user, id, { id: body.id, note: body.note }));
+          if (cm2[2] === "hold") return json(200, await collections.hold(user, id, { id: body.id, reason: body.reason, ticketNumber: body.ticketNumber }));
+          return json(200, await collections.release(user, id, { id: body.id }));
         }
       }
       if (customers && method === "POST" && req.path === "/api/customers") {
