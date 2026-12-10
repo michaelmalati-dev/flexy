@@ -3,7 +3,7 @@
 
 import { CommandEngine } from "@flexy/ledger";
 import { PgLedgerStore, type SqlPool } from "@flexy/db";
-import { DeskAuth, DeskCustomers, DeskProjects, DeskSchedule, DeskWorkload, DeskTickets, DeskIdeas, DeskRoadmap, DeskCrm, DeskBills, DeskBooks, DeskUpdates, DeskTime, DeskWork, type ApiServices } from "@flexy/desk";
+import { DeskAuth, DeskCustomers, DeskProjects, DeskSchedule, DeskWorkload, DeskTickets, DeskIdeas, DeskRoadmap, DeskCrm, DeskBills, DeskBooks, DeskExpenses, DeskUpdates, DeskTime, DeskWork, type ApiServices } from "@flexy/desk";
 
 export function createServices(pool: SqlPool, orgId: string): { auth: DeskAuth; services: ApiServices } {
   const store = new PgLedgerStore(pool, orgId);
@@ -24,6 +24,7 @@ export function createServices(pool: SqlPool, orgId: string): { auth: DeskAuth; 
       crm: new DeskCrm(pool, orgId),
       books: new DeskBooks(pool, orgId, link),
       bills: new DeskBills(pool, orgId, link),
+      expenses: new DeskExpenses(pool, orgId, link),
     },
   };
 }

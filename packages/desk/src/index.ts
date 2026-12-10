@@ -33,3 +33,5 @@ export { DeskBooks, TAPER_CHART, TAPER_ENTITY_CODE, centsToDecimal, ensureBooks 
 export type { BookAccount, BooksSettings, InvoiceDetail, InvoiceInput, InvoiceLine, InvoiceList, InvoicePayment, InvoiceRow, InvoiceStatus, PostingLine } from "./books";
 export { DeskBills, BILL_APPROVAL_LIMIT_CENTS, DUPLICATE_WINDOW_DAYS, possibleDuplicates } from "./bills";
 export type { BillDetail, BillEvent, BillInput, BillList, BillRow, BillStatus, PossibleDuplicate, Supplier } from "./bills";
+export { DeskExpenses } from "./expenses";
+export type { Expense, ExpenseInput, ExpenseList, ExpenseStatus, PaidWith } from "./expenses";

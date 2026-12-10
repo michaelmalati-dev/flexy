@@ -24,7 +24,7 @@ export interface LedgerLink {
   commands: CommandEngine;
 }
 
-async function appPrincipalId(store: LedgerStore): Promise<Id | undefined> {
+export async function appPrincipalId(store: LedgerStore): Promise<Id | undefined> {
   return (await store.setup()).principals().find((p) => p.kind === "app" && p.name === DESK_APP_NAME)?.id;
 }
 

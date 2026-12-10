@@ -125,7 +125,8 @@ export class DeskBills {
 
   private async billRows(c: SqlClient, s: BooksSettings, by: DeskUser, onlyId?: string): Promise<(BillRow & { raw: DocRow })[]> {
     const today = this.core.today();
-    const all = await this.core.rows(c, { kind: "invoice", direction: "purchase", controlAccountId: s.payablesAccountId, entityId: s.entityId });
+    // Card charges are purchase invoices too, but they are expenses, not bills.
+    const all = await this.core.rows(c, { kind: "invoice", direction: "purchase", controlAccountId: s.payablesAccountId, entityId: s.entityId, expenses: "exclude" });
     const ids = all.map((r) => r.id);
     const lastEvent = new Map<string, { kind: string; note: string | null; actorName: string | null }>();
     if (ids.length) {
@@ -287,6 +288,9 @@ export class DeskBills {
   private async load(id: string, s: BooksSettings) {
     const r = await this.core.docs.loadDocument(id);
     if (!r || r.kind !== "invoice" || r.direction !== "purchase" || r.entityId !== s.entityId || r.status === "deleted") fail("NOT_FOUND", "No such bill.");
+    // A company card charge is a purchase invoice too, but it is an expense, not a bill.
+    const isExpense = await this.core.tx(async (c) => (await c.query("select 1 from desk_expense where org_id = $1 and document_id = $2", [this.core.orgId, id])).rows.length > 0, true);
+    if (isExpense) fail("NOT_FOUND", "No such bill.");
     return r!;
   }
 

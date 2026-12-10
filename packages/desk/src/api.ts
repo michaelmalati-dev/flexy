@@ -18,6 +18,7 @@ import type { DeskRoadmap } from "./roadmap";
 import type { DeskCrm } from "./crm";
 import type { DeskBooks } from "./books";
 import type { DeskBills } from "./bills";
+import type { DeskExpenses } from "./expenses";
 import type { DeskWorkload } from "./workload";
 import type { DeskWork } from "./work";
 import { actionsOf, can, grantableRoles, roleMatrix, type DeskRole } from "./permissions";
@@ -73,10 +74,11 @@ export interface ApiServices {
   crm?: DeskCrm;
   books?: DeskBooks;
   bills?: DeskBills;
+  expenses?: DeskExpenses;
 }
 
 export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServices = {}) {
-  const { customers, tickets, work, time, projects, schedule, workload, updates, ideas, roadmap, crm, books, bills } = services;
+  const { customers, tickets, work, time, projects, schedule, workload, updates, ideas, roadmap, crm, books, bills, expenses } = services;
   const setCookie = (token: string, maxAgeSeconds: number) =>
     `${COOKIE}=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAgeSeconds}${options.secureCookies ? "; Secure" : ""}`;
 
@@ -301,6 +303,23 @@ export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServ
           if (bm[2] === "send-back") return json(200, { bill: await bills.sendBack(user, id, { ...v, note: body.note }) });
           if (bm[2] === "undo") return json(200, { bill: await bills.undoApproval(user, id, v) });
           return json(200, { bill: await bills.resubmit(user, id, v) });
+        }
+      }
+      if (expenses && req.path.startsWith("/api/expenses")) {
+        const q = req.query ?? {};
+        if (method === "GET" && req.path === "/api/expenses") return json(200, await expenses.list(user, { view: q.view }));
+        const fields = { spenderId: body.spenderId, date: body.date, accountId: body.accountId, description: body.description, amountCents: body.amountCents, receipt: body.receipt };
+        if (method === "POST" && req.path === "/api/expenses") return json(201, { expense: await expenses.add(user, { id: body.id, paidWith: body.paidWith, ...fields }) });
+        if (method === "POST" && req.path === "/api/expenses/pay-back") return json(200, await expenses.payBack(user, { id: body.id, date: body.date, expenseIds: body.expenseIds }));
+        const em = /^\/api\/expenses\/([0-9a-f-]{36})(?:\/(approve|send-back|resubmit|receipt))?$/.exec(req.path);
+        if (em && method === "GET" && !em[2]) return json(200, { expense: await expenses.get(user, em[1]!) });
+        if (em && method === "POST") {
+          const id = em[1]!, v = { expectedVersion: body.expectedVersion };
+          if (!em[2]) return json(200, { expense: await expenses.update(user, id, { ...v, ...fields }) });
+          if (em[2] === "approve") return json(200, { expense: await expenses.approve(user, id, v) });
+          if (em[2] === "send-back") return json(200, { expense: await expenses.sendBack(user, id, { ...v, note: body.note }) });
+          if (em[2] === "receipt") return json(200, { expense: await expenses.setReceipt(user, id, { receipt: body.receipt }) });
+          return json(200, { expense: await expenses.resubmit(user, id, v) });
         }
       }
       if (customers && method === "POST" && req.path === "/api/customers") {
