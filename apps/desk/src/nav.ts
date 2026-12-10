@@ -7,6 +7,7 @@ export interface NavGroup { label: string; items: NavItem[] }
 export const STAFF_NAV: NavGroup[] = [
   { label: "Overview", items: [{ id: "overview", label: "Overview", needs: "work:view" }] },
   { label: "Work", items: [
+    { id: "my-tasks", label: "My tasks", needs: "work:view" },
     { id: "board", label: "Board", needs: "work:view" },
     { id: "backlog", label: "Backlog", needs: "work:view" },
   ] },
