@@ -27,3 +27,5 @@ export { DeskIdeas, ideaScore } from "./ideas";
 export type { Idea, IdeaInput, IdeaStatus, IdeaDemand } from "./ideas";
 export { DeskRoadmap } from "./roadmap";
 export type { Roadmap, RoadmapProject } from "./roadmap";
+export { DeskCrm, DEAL_STAGES, OPEN_STAGES, STAGE_ODDS } from "./crm";
+export type { Deal, DealEvent, DealInput, DealStage, Pipeline, PipelineForecast } from "./crm";
