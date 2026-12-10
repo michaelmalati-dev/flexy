@@ -24,6 +24,7 @@ import type { DeskStatements } from "./statements";
 import type { DeskReports } from "./reports";
 import type { DeskOverview } from "./overview";
 import type { DeskSettings } from "./settings";
+import { syncPersonRoles, type LedgerLink } from "./ledger-link";
 import type { DeskWorkload } from "./workload";
 import type { DeskWork } from "./work";
 import { actionsOf, can, grantableRoles, roleMatrix, type DeskRole } from "./permissions";
@@ -85,10 +86,12 @@ export interface ApiServices {
   reports?: DeskReports;
   overview?: DeskOverview;
   settings?: DeskSettings;
+  /** The ledger, to keep each login's ledger roles in line with its desk role. */
+  ledger?: LedgerLink;
 }
 
 export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServices = {}) {
-  const { customers, tickets, work, time, projects, schedule, workload, updates, ideas, roadmap, crm, books, bills, expenses, collections, statements, reports, overview, settings } = services;
+  const { customers, tickets, work, time, projects, schedule, workload, updates, ideas, roadmap, crm, books, bills, expenses, collections, statements, reports, overview, settings, ledger } = services;
   const setCookie = (token: string, maxAgeSeconds: number) =>
     `${COOKIE}=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAgeSeconds}${options.secureCookies ? "; Secure" : ""}`;
 
@@ -417,6 +420,11 @@ export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServ
           const password = str("password");
           if (!password) return json(400, { error: "BAD_REQUEST", message: "A password is required." });
           await auth.resetPassword(id, password, user, user.id);
+        }
+        if (ledger && action !== "password") {
+          // A demoted or disabled login loses what it could change in the ledger; a promoted one gains it.
+          const changed = (await auth.listUsers(user)).find((u) => u.id === id);
+          if (changed) await syncPersonRoles(ledger, changed);
         }
         return json(200, { ok: true });
       }
