@@ -16,7 +16,7 @@ import { EMPLOYEE_CLAIMS_SUBLEDGER } from "./model";
 import { AMOUNT_MAX, QUANTITY_MAX_SCALE, RATE_MAX_SCALE, abs, convert, isFraction, normalizeDecimal, parseDecimal, pow10, rateProblem, ratio, roundDiv, sum, withinAmountCap } from "./money";
 import { checkRevaluation, mayRevalue, revaluationJournalProblems, revaluationRequestProblems, revaluationScope, REVALUATION_JOBS, REVALUATION_ROLES } from "./revaluation";
 import { dimensionSetId, isActiveOn, isIsoDate } from "./setup";
-import { authoritiesFiledBy, movesWaitingTax, needsRegistration, registrationFor, unregisteredTaxEntries } from "./tax-setup";
+import { authoritiesFiledBy, needsRegistration, registrationFor, unregisteredTaxEntries, waitingTaxMoves } from "./tax-setup";
 import { isStorableText } from "./text";
 import type { CommitPlan, CommitTx, LedgerSetup, LedgerStore, TaxEntryScope } from "./store";
 
@@ -57,7 +57,7 @@ interface RequestFacts {
   /** The request's settlements: each settlement journal belongs to exactly one. */
   settlements: readonly SettlementDraft[];
   taxEntries: readonly TaxEntryDraft[];
-  /** Tax entries that move tax their document's stored entries left waiting (movesWaitingTax). */
+  /** Tax entries that move tax their document's stored entries left waiting (waitingTaxMoves). */
   moves: ReadonlySet<Id>;
   taxReturn?: TaxReturnEvent | undefined;
   revaluation?: PostingRequest["revaluation"];
@@ -130,13 +130,14 @@ export class PostingEngine {
 
     // ---- 2. Derive (manual journals: the drafts are the journals) ---------
     // ---- 3. Enrich and 4. Balance ----------------------------------------
-    const built = buildSnapshot(setup, request);
+    const moves = await this.movesOf(setup, request.taxEntries ?? []);
+    const built = buildSnapshot(setup, request, moves);
     const snapshot = built.snapshot;
     const token = hashOf(snapshot);
 
     // ---- 5. Validate ------------------------------------------------------
     const reversals = await this.reversalFacts(snapshot);
-    const errors = [...built.errors, ...validate(setup, snapshot, principal, reversals, factsOf(request, await this.movesOf(setup, request.taxEntries ?? [])))];
+    const errors = [...built.errors, ...validate(setup, snapshot, principal, reversals, factsOf(request, moves))];
 
     // ---- 6. Authorize ----------------------------------------------------
     errors.push(...authorize(principal));
@@ -177,7 +178,7 @@ export class PostingEngine {
     }
 
     // ---- 8. Commit --------------------------------------------------------
-    return this.commit(request, snapshot, token, keyScope, requestHash, principal.id, []);
+    return this.commit(request, snapshot, token, keyScope, requestHash, principal.id, [], undefined, undefined, moves);
     // ---- 9. Publish: change feed, webhooks and outbox arrive with M5/M7. ---
   }
 
@@ -212,10 +213,10 @@ export class PostingEngine {
 
     // Release reruns validation and authorization; it never re-enriches into
     // something different. If the snapshot no longer matches, it goes back.
-    const built = buildSnapshot(setup, proposal.request);
+    const moves = await this.movesOf(setup, proposal.request.taxEntries ?? []);
+    const built = buildSnapshot(setup, proposal.request, moves);
     const token = hashOf(built.snapshot);
     const reversals = await this.reversalFacts(built.snapshot);
-    const moves = await this.movesOf(setup, proposal.request.taxEntries ?? []);
     const errors = [...built.errors, ...validate(setup, built.snapshot, proposer ?? approver, reversals, factsOf(proposal.request, moves))];
     if (errors.length > 0) return { status: "refused", errors };
     if (token !== proposal.snapshotHash) {
@@ -223,7 +224,7 @@ export class PostingEngine {
     }
     return this.commit(
       proposal.request, built.snapshot, token, proposal.keyScope, proposal.requestHash,
-      proposal.proposedBy, [approver.id], proposal,
+      proposal.proposedBy, [approver.id], proposal, undefined, moves,
     );
   }
 
@@ -325,18 +326,17 @@ export class PostingEngine {
 
   /**
    * The request's tax entries that move tax stored entries of their document
-   * left waiting (movesWaitingTax), read only for entries the backstop would
-   * otherwise refuse. Stored entries never change, so this holds at commit.
+   * left waiting (waitingTaxMoves), read only for documents with an entry the
+   * backstop would otherwise refuse. Stored entries never change, so what is
+   * read here holds at commit; another move landing first only lowers what
+   * waits, and the commit's ledger balances still hold.
    */
   private async movesOf(s: LedgerSetup, entries: readonly TaxEntryDraft[]): Promise<ReadonlySet<Id>> {
-    const out = new Set<Id>();
-    const stored = new Map<Id, TaxEntry[]>();
-    for (const e of entries) {
-      if (e.documentId === undefined || !needsRegistration(e) || unregisteredTaxEntries(s, [e]).length === 0) continue;
-      if (!stored.has(e.documentId)) stored.set(e.documentId, await this.store.loadTaxEntriesFor(e.documentId));
-      if (movesWaitingTax(e, stored.get(e.documentId)!)) out.add(e.id);
-    }
-    return out;
+    const docs = [...new Set(entries.flatMap((e) => (e.documentId !== undefined && needsRegistration(e) && unregisteredTaxEntries(s, [e]).length ? [e.documentId] : [])))];
+    if (!docs.length) return new Set();
+    const stored: TaxEntry[] = [];
+    for (const id of docs) stored.push(...(await this.store.loadTaxEntriesFor(id)));
+    return waitingTaxMoves(entries.filter((e) => e.documentId !== undefined && docs.includes(e.documentId)), stored);
   }
 
   /**
@@ -349,7 +349,7 @@ export class PostingEngine {
    */
   private async commit(
     request: PostingRequest, snapshot: Snapshot, token: string, keyScope: string, requestHash: string,
-    postedBy: Id, approvedBy: Id[], proposal?: Proposal, logReturn?: boolean,
+    postedBy: Id, approvedBy: Id[], proposal?: Proposal, logReturn?: boolean, moves: ReadonlySet<Id> = new Set(),
   ): Promise<PostingResult> {
     const mayReturn = !proposal && request.returnAgentProposal === true;
     const lockAudit = mayReturn && (logReturn ?? (await this.store.loadProposalByKey(keyScope, request.key)) !== undefined);
@@ -458,6 +458,8 @@ export class PostingEngine {
         recheck.push(...checkDifferenceAccounts(tx, snapshot, settlements, opened, ev));
         recheck.push(...checkItemsPastZero(tx, snapshot, settlements, opened));
         recheck.push(...checkTaxEntries(snapshot, request.taxEntries ?? []));
+        // Each charge needs a registration in force on its tax date as the commit sees it, whatever was read before (LED-15).
+        recheck.push(...unregisteredTaxEntries(tx, request.taxEntries ?? [], moves));
         const functionalBases = functionalBasesOf(tx, snapshot, request.taxEntries ?? [], recheck);
         const tr = request.taxReturn;
         if (tr?.action === "file") {
@@ -608,7 +610,7 @@ export class PostingEngine {
       });
     } catch (e) {
       if (e instanceof ReturnNotLogged && !lockAudit) {
-        return this.commit(request, snapshot, token, keyScope, requestHash, postedBy, approvedBy, proposal, true);
+        return this.commit(request, snapshot, token, keyScope, requestHash, postedBy, approvedBy, proposal, true, moves);
       }
       const answer = await this.afterUniqueViolation(e, keyScope, request.key, requestHash);
       if (answer) return answer;
@@ -644,7 +646,7 @@ export class PostingEngine {
 // ---------------------------------------------------------------------------
 
 /** Fill periods, rates, amounts, tax codes and dimension sets; add engine lines. */
-function buildSnapshot(s: LedgerSetup, request: PostingRequest): { snapshot: Snapshot; errors: LedgerError[] } {
+function buildSnapshot(s: LedgerSetup, request: PostingRequest, moves: ReadonlySet<Id> = new Set()): { snapshot: Snapshot; errors: LedgerError[] } {
   const errors: LedgerError[] = requestShapeErrors(request);
   const org = s.organization();
   const module = request.module ?? "gl";
@@ -814,9 +816,10 @@ function buildSnapshot(s: LedgerSetup, request: PostingRequest): { snapshot: Sna
   });
 
   // The registration each charge relies on, by entity, authority and tax date, read again under the commit's locks (LED-15).
+  // A move of tax a document left waiting relies on the charge it continues (waitingTaxMoves).
   for (const e of (Array.isArray(request.taxEntries) ? request.taxEntries : []) as unknown[]) {
     if (!isRecord(e) || typeof e.entityId !== "string" || typeof e.taxDate !== "string" || typeof e.authority !== "string") continue;
-    if (!needsRegistration(e as unknown as TaxEntryDraft)) continue;
+    if (!needsRegistration(e as unknown as TaxEntryDraft) || (typeof e.id === "string" && moves.has(e.id))) continue;
     const r = registrationFor(s, e.entityId, e.authority, e.taxDate);
     setupVersions[registrationKey(e.entityId, e.authority, e.taxDate, r?.id)] = r?.version ?? 0;
   }
@@ -1387,10 +1390,11 @@ function recheckUnderLock(tx: CommitTx, snapshot: Snapshot, principalId: Id): Le
   else errors.push(...authorize(principal));
   for (const [key, version] of Object.entries(snapshot.setupVersions)) {
     if (key.startsWith(REGISTRATION_KEY)) {
-      // The same registration still covers the charge, unchanged: a change could end it or change its basis.
+      // The same registration still covers the charge, unchanged: a change could change its basis. One that no
+      // longer covers it at all is the commit's own check of each charge (unregisteredTaxEntries) to report.
       const [entityId, authority, date, id] = JSON.parse(key.slice(REGISTRATION_KEY.length)) as [Id, string, IsoDate, Id | null];
       const now = registrationFor(tx, entityId, authority, date);
-      if ((now?.id ?? null) !== id || (now?.version ?? 0) !== version) {
+      if (now !== undefined && (now.id !== id || now.version !== version)) {
         errors.push({ code: "SNAPSHOT_STALE", message: `Setup changed while posting (the registration covering ${authority} for ${tx.entity(entityId)?.name ?? entityId} on ${date}); validate again` });
       }
       continue;

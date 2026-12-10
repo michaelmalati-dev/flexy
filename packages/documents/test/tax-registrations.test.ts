@@ -6,8 +6,8 @@
 // registration, and keeps the ID a return of the same scope always had.
 
 import { describe, expect, it } from "vitest";
-import { checkInvariants, trialBalance, type SetupCommand, type TaxRegistration } from "@flexy/ledger";
-import { TaxReturnService, type DocumentResult, type MoneyResult, type PreparedReturn } from "../src";
+import { PostingEngine, checkInvariants, trialBalance, type SetupCommand, type TaxRegistration } from "@flexy/ledger";
+import { DocumentService, TaxReturnService, type DocumentResult, type MoneyResult, type PreparedReturn } from "../src";
 import { A, MICHAEL, UK, US } from "../../ledger/test/fixtures";
 import { ACME, PAPERCO, world } from "./world";
 
@@ -193,6 +193,27 @@ describe("due on payment comes from the registration (LED-15)", () => {
     // A new invoice can't charge Austin's tax until the entity registers with Austin.
     expect(refusals(await sell(w, "2026-12-11", "100.00"))).toEqual([["TAX_NOT_REGISTERED", 1, "taxCode"]]);
     expect(checkInvariants(w.store)).toEqual([]);
+  });
+});
+
+describe("a registration changing while a document posts (review of #125, round 2)", () => {
+  it("refuses tax on a day no registration covers when the registration ends between the document's read and the engine's", async () => {
+    const w = await texasWorld();
+    await w.register();
+    let cut = false;
+    const gated = new Proxy(w.store, { get: (t, p) => {
+      if (p !== "setup") { const v = Reflect.get(t, p); return typeof v === "function" ? v.bind(t) : v; }
+      return async () => {
+        if (!cut) { cut = true; await w.run({ type: "taxRegistration.update", registrationId: "reg-us-tx", changes: { validTo: "2026-12-02" } }); }
+        return t.setup();
+      };
+    } });
+    const service = new DocumentService(w.docs, new PostingEngine(gated));
+    const d = saved(await w.draft("invoice", "sales", { header: { entityId: US, partyId: ACME, documentDate: "2026-12-10" },
+      lines: [{ accountId: A.software, description: "Goods", quantity: "1", unitPrice: "1000.00", taxCode: "TXAUS" }] }));
+    const r = await service.approve(d.documentId, 1, MICHAEL);
+    expect(r.status === "refused" && r.errors.map((e) => e.code)).toEqual(["TAX_NOT_REGISTERED", "TAX_NOT_REGISTERED"]);
+    expect([w.store.allJournals(), w.store.allTaxEntries()]).toEqual([[], []]);
   });
 });
 

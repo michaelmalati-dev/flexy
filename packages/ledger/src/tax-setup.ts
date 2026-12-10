@@ -88,44 +88,58 @@ export function heldRegistration(s: Pick<LedgerSetup, "taxAuthority" | "taxRegis
 }
 
 /**
- * Whether an entry moves tax that stored entries of its document left
- * waiting (LED-15): out of not-yet-due (the opposite sign to what waits), or
- * due on payment (a "due:" base group, the sign of what waits). A payment or a
- * write-off does this for tax charged before; it continues that charge, so it
+ * The entries of a posting that move tax stored entries of their document
+ * left waiting (LED-15): a payment's move takes it out of not-yet-due (the
+ * opposite sign to what waits) and makes the same amount due (a "due:" base
+ * group, the sign of what waits); a write-off's takes it out and makes none
+ * due. Per document, authority, component and code, what leaves is no more
+ * than waits, and what falls due is what leaves; otherwise none of that
+ * group's entries is a move. A move continues a charge made before, so it
  * needs no registration of its own, as an entry that undoes one doesn't.
- * `stored` holds the document's stored entries.
+ * `stored` holds the documents' stored entries.
  */
-export function movesWaitingTax(e: TaxEntryDraft, stored: readonly TaxEntry[]): boolean {
-  if (e.documentId === undefined || e.tax === 0n || !(e.notYetDue || e.baseGroup?.startsWith("due:"))) return false;
-  const waiting = stored.filter((x) => x.notYetDue && x.documentId === e.documentId && x.entityId === e.entityId && x.authority === e.authority
-    && x.componentId === e.componentId && x.taxCode === e.taxCode).reduce((t, x) => t + x.tax, 0n);
-  if (waiting === 0n) return false;
-  return e.notYetDue ? (e.tax > 0n) !== (waiting > 0n) : (e.tax > 0n) === (waiting > 0n);
+export function waitingTaxMoves(entries: readonly TaxEntryDraft[], stored: readonly TaxEntry[]): Set<Id> {
+  const keyOf = (e: Pick<TaxEntry, "documentId" | "entityId" | "authority" | "componentId" | "taxCode">) =>
+    JSON.stringify([e.documentId, e.entityId, e.authority, e.componentId, e.taxCode]);
+  const groups = new Map<string, TaxEntryDraft[]>();
+  for (const e of entries) {
+    if (e.documentId === undefined || e.reverses?.length || e.tax === 0n) continue;
+    groups.set(keyOf(e), [...(groups.get(keyOf(e)) ?? []), e]);
+  }
+  const out = new Set<Id>();
+  for (const [key, group] of groups) {
+    const waiting = stored.filter((x) => x.notYetDue && keyOf(x) === key).reduce((t, x) => t + x.tax, 0n);
+    if (waiting === 0n) continue;
+    const leaving = group.filter((e) => e.notYetDue && (e.tax > 0n) !== (waiting > 0n));
+    const falling = group.filter((e) => !e.notYetDue && e.baseGroup?.startsWith("due:") && (e.tax > 0n) === (waiting > 0n));
+    const left = -leaving.reduce((t, e) => t + e.tax, 0n);
+    const fell = falling.reduce((t, e) => t + e.tax, 0n);
+    const abs = (v: bigint) => (v < 0n ? -v : v);
+    if (left === 0n || abs(left) > abs(waiting) || (fell !== 0n && fell !== left)) continue;
+    for (const e of [...leaving, ...falling]) out.add(e.id);
+  }
+  return out;
 }
 
 /**
- * Tax entries for an authority with which the entity has no registration at
- * all, for it or an authority above it (LED-15): a code charges only an
+ * Tax entries that need a registration and have none in force on their tax
+ * date, for their authority or one above it (LED-15): a code charges only an
  * authority the entity is registered with, unless it is self-assessed. The
- * documents check that the registration is in force on the tax date, where
- * tax is charged. Here every posting is held to there being one: tax that a
- * later payment makes due may fall after a registration has ended, or after
- * one was withdrawn or cut short once documents had used it, and is let
- * through; tax for an authority the entity never had a registration with
- * isn't. Entries `moves` names move tax a document was charged before, as
- * after its authority moved out from under the one registered, and pass.
+ * documents check this where tax is charged; the engine checks it again,
+ * before and under the commit's locks (with `s` the commit's setup). Entries
+ * `moves` names move tax a document was charged before (waitingTaxMoves), as
+ * after its registration ended or its authority moved out from under the one
+ * registered, and pass; so do entries that undo stored ones.
  */
 export function unregisteredTaxEntries(
   s: Pick<LedgerSetup, "taxAuthority" | "taxRegistrations">, entries: readonly TaxEntryDraft[], moves: ReadonlySet<Id> = new Set(),
 ): LedgerError[] {
   const errors: LedgerError[] = [];
   entries.forEach((e, i) => {
-    if (!needsRegistration(e) || moves.has(e.id)) return;
-    const lineage = authorityLineage(s, e.authority!);
-    if (s.taxRegistrations(e.entityId).some((r) => lineage.includes(r.authority))) return;
+    if (!needsRegistration(e) || moves.has(e.id) || registrationFor(s, e.entityId, e.authority!, e.taxDate) !== undefined) return;
     errors.push({
       code: "TAX_NOT_REGISTERED", field: `taxEntries.${i}`, journal: e.journal, line: e.lineNo,
-      message: `The entity isn't registered with ${s.taxAuthority(e.authority!)?.name ?? e.authority}, so it can't charge or recover its tax`,
+      message: `The entity isn't registered with ${s.taxAuthority(e.authority!)?.name ?? e.authority} on ${e.taxDate}, so it can't charge or recover its tax`,
     });
   });
   return errors;

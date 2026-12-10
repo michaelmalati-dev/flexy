@@ -28,10 +28,11 @@
 --     its tax stays in each registered entity's own currency, as all tax was;
 --   - each entity is registered with each authority it posted tax entries
 --     for that need a registration now (sales, and purchase tax it
---     recovered), from the first day of its calendar, with no end, number or
+--     recovered) or that it self-assessed (use tax, which it files a return
+--     for), from the first day of its calendar, with no end, number or
 --     filing frequency recorded: those tell a carried-over registration apart.
---     Its documents still correct, void and settle. An authority it never
---     charged needs a registration made first;
+--     Its documents still correct, void and settle, and its returns go on. An
+--     authority it never charged needs a registration made first;
 --   - such a registration has tax due on payment when every taxable component
 --     naming its authority said so (each had its own not-yet-due account, and
 --     the registration takes the first by ID), and on the invoice otherwise.
@@ -175,7 +176,7 @@ select t.org_id, t.code, c.value ->> 'authority' as authority, c.value ->> 'dueO
   from public.tax_code t cross join lateral jsonb_array_elements(case when jsonb_typeof(t.components) = 'array' then t.components else '[]'::jsonb end) c
  where t.kind = 'taxable' and c.value ->> 'authority' is not null and btrim(c.value ->> 'authority') <> '';
 
--- Registrations for what posted before, each on the basis its components said.
+-- Registrations for what posted before, each on the basis its components said (self-assessed tax only: the invoice).
 with basis as (
   select org_id, authority, bool_and(due_on is not distinct from 'payment' and pending is not null) as on_payment, min(pending) as pending
     from carried_components
@@ -183,7 +184,8 @@ with basis as (
 ),
 pairs as (
   select distinct x.org_id, x.entity_id, x.authority from public.tax_entry x
-   where x.authority is not null and btrim(x.authority) <> '' and (x.direction = 'sales' or (x.direction = 'purchase' and x.tax <> 0))
+   where x.authority is not null and btrim(x.authority) <> ''
+     and (x.direction in ('sales', 'self_assessed_output', 'self_assessed_input') or (x.direction = 'purchase' and x.tax <> 0))
 )
 insert into tax_registration (id, org_id, entity_id, authority, valid_from, due_on, not_yet_due_account_id)
 select gen_random_uuid(), p.org_id, p.entity_id, p.authority,

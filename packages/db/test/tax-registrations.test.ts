@@ -154,9 +154,20 @@ if (!DATABASE_URL) {
       expect(await balances(o, t)).toEqual([-8250n, 0n, 0n]);
       // B2: an invoice's tax waits; Austin moves out from under Texas; the payment still makes it due.
       const later = saved(await t.sell("2026-12-12", "1000.00"));
+      const other = saved(await t.sell("2026-12-12", "100.00"));
       await t.must({ type: "taxAuthority.update", code: "AUSTIN", changes: { parent: null } });
+      // A raw move of Austin's tax on the other invoice that makes a hundred times what waits due is refused (round 2).
+      const austin = { entityId: o.ids.us!, documentId: other.documentId, taxCode: "TXAUS", componentId: "austin", authority: "AUSTIN", direction: "sales", kind: "taxable",
+        rate: "0.02", currency: "USD", taxDate: "2026-12-14", journal: 0 } as const;
+      const raw = await o.engine.submit({ mode: "post", key: "hundredfold", principalId: o.ids.michael!, source: { type: "manual_journal" },
+        journals: [{ entityId: o.ids.us!, effectiveDate: "2026-12-14", lines: [
+          { accountId: t.pending, amount: 200n, taxCode: "TXAUS" }, { accountId: t.tax, amount: -20000n, taxCode: "TXAUS" }, { accountId: o.ids.cash!, amount: 19800n }] }],
+        taxEntries: [
+          { ...austin, id: randomUUID(), base: 10000n, tax: 200n, notYetDue: true, lineNo: 1 },
+          { ...austin, id: randomUUID(), base: -1000000n, tax: -20000n, lineNo: 2, baseGroup: `due:${other.documentId}:TXAUS:raw` }] });
+      expect(codes(raw)).toEqual(["TAX_NOT_REGISTERED", "TAX_NOT_REGISTERED"]);
       expect((await pay(o, t, "p2", (await t.docs.openItemsFor(later.documentId))[0]!.item.id, "2026-12-15", "1082.50")).status).toBe("posted");
-      expect(await balances(o, t)).toEqual([-16500n, 0n, 0n]);
+      expect(await balances(o, t)).toEqual([-16500n, -825n, 10825n]);
       expect(codes(await t.sell("2026-12-16", "100.00"))).toEqual(["TAX_NOT_REGISTERED"]);
       expect(checkInvariants(await o.store.reader())).toEqual([]);
     });
@@ -205,8 +216,27 @@ if (!DATABASE_URL) {
       const d = saved(await service.saveDraft({ kind: "invoice", direction: "sales", principalId: o.ids.michael!, header: { entityId: o.ids.us!, partyId: t.acme, documentDate: "2026-12-10" },
         lines: [{ accountId: o.ids.software!, description: "Goods", quantity: "1", unitPrice: "1000.00", taxCode: "TXAUS" }] }));
       const r = await service.approve(d.documentId, 1, o.ids.michael!);
-      expect(codes(r)).toEqual(["SNAPSHOT_STALE", "SNAPSHOT_STALE"]);
+      expect(codes(r)).toEqual(["TAX_NOT_REGISTERED", "TAX_NOT_REGISTERED"]);
       expect((await t.docs.taxEntriesFor(d.documentId))).toEqual([]);
+    });
+
+    it("refuses tax on a day no registration covers when the registration ends between the document's read and the engine's (round 2)", async () => {
+      const o = await newOrg(db.pool);
+      const t = await texas(o, db.pool);
+      await t.register({ validFrom: "2026-12-01" });
+      let cut = false;
+      const gated = new Proxy(o.store, { get: (target, p) => {
+        if (p !== "setup") { const v = Reflect.get(target, p); return typeof v === "function" ? v.bind(target) : v; }
+        return async () => {
+          if (!cut) { cut = true; await t.must({ type: "taxRegistration.update", registrationId: t.reg, changes: { validTo: "2026-12-05" } }); }
+          return target.setup();
+        };
+      } });
+      const service = new DocumentService(t.docs, new PostingEngine(gated));
+      const d = saved(await service.saveDraft({ kind: "invoice", direction: "sales", principalId: o.ids.michael!, header: { entityId: o.ids.us!, partyId: t.acme, documentDate: "2026-12-10" },
+        lines: [{ accountId: o.ids.software!, description: "Goods", quantity: "1", unitPrice: "1000.00", taxCode: "TXAUS" }] }));
+      expect(codes(await service.approve(d.documentId, 1, o.ids.michael!))).toEqual(["TAX_NOT_REGISTERED", "TAX_NOT_REGISTERED"]);
+      expect(await t.docs.taxEntriesFor(d.documentId)).toEqual([]);
     });
   });
 
@@ -251,6 +281,19 @@ if (!DATABASE_URL) {
           id: randomUUID(), entityId: o.ids.us!, authority: "Cash", validFrom: "2020-01-01", filingFrequency: "monthly", dueOn: "payment", notYetDueAccountId: ids.pending } });
         await sell("SALES");
         await sell("CASH", "2026-12-02");
+        // Use tax the US entity self-assessed, and returned the old way: which took a registration then too, so one is made
+        // here, and dropped with the rest below; 0060 carries the pair over because the entity posted its tax (round 2).
+        await must({ type: "taxRegistration.create", registration: {
+          id: randomUUID(), entityId: o.ids.us!, authority: "Use", validFrom: "2020-01-01", filingFrequency: "monthly", dueOn: "invoice" } });
+        const vendor = randomUUID(), ap = randomUUID();
+        await must({ type: "account.create", account: { id: ap, code: "2000", name: "Accounts payable", type: "liability", statistical: false, activeFrom: "2020-01-01", dimensionRules: {}, controlSubledger: "payables" } });
+        await must({ type: "party.create", party: { id: vendor, name: "Out-of-state vendor", roles: [{ role: "supplier", controlAccountId: ap, termsDays: 30 }] } });
+        const bill = saved(await service.saveDraft({ kind: "invoice", direction: "purchase", principalId: o.ids.michael!, header: { entityId: o.ids.us!, partyId: vendor, documentDate: "2026-12-04" },
+          lines: [{ accountId: o.ids.supplies!, description: "Parts", quantity: "1", unitPrice: "100.00", taxCode: "USE" }] }));
+        saved(await service.approve(bill.documentId, 1, o.ids.michael!));
+        const use = await returns.prepare({ entityId: o.ids.us!, authorities: ["Use"], from: "2026-12-01", to: "2026-12-10" });
+        if (use.status !== "prepared") throw new Error(show(use));
+        expect((await returns.file({ prepared: use, principalId: o.ids.michael!, filedOn: "2026-12-11" })).status).toBe("filed");
         const p = await returns.prepare({ entityId: o.ids.us!, authorities: ["State", "City"], from: "2026-12-01", to: "2026-12-10" });
         if (p.status !== "prepared") throw new Error(show(p));
         expect((await returns.file({ prepared: p, principalId: o.ids.michael!, filedOn: "2026-12-11" })).status).toBe("filed");
@@ -295,12 +338,16 @@ if (!DATABASE_URL) {
         // Each entity with each authority it posted sales or recovered purchase tax for, from its calendar's first day:
         // State on the invoice, as not all its components said payment. The UK entity posted none, so it has none.
         const regs = (entityId: string) => s.taxRegistrations(entityId).map((r) => [r.authority, r.validFrom, r.validTo, r.filingFrequency, r.dueOn, r.notYetDueAccountId]);
+        // Use tax it only self-assessed counts too: it files a return for it (round 2).
         expect(regs(o.ids.us!)).toEqual([
           ["Cash", "2026-01-01", undefined, undefined, "payment", ids.pending],
           ["City", "2026-01-01", undefined, undefined, "invoice", undefined],
           ["State", "2026-01-01", undefined, undefined, "invoice", undefined],
+          ["Use", "2026-01-01", undefined, undefined, "invoice", undefined],
         ]);
         expect(regs(o.ids.uk!)).toEqual([]);
+        // So the next period's use-tax return can be prepared, the old way.
+        expect((await returns.prepare({ entityId: o.ids.us!, authorities: ["Use"], from: "2026-12-11", to: "2026-12-31" })).status).toBe("prepared");
         // Components read without the flag, and keep their own not-yet-due accounts.
         expect(s.taxCode("CASH")!.components[0]).toEqual({ id: "cash", name: "Cash", authority: "Cash", accountId: ids.tax, notYetDueAccountId: ids.pending, rates: [{ from: "2026-01-01", rate: "0.1" }] });
         // Nothing posted changed, and the filed return stands, with no registration and the ID it had.
