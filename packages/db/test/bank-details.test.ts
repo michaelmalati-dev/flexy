@@ -2,7 +2,7 @@
 // the memory store keeps them, a payment's commit reads its party's hold under
 // the locks, and the audit chain stays whole. Nothing in the audit log or in an
 // error gives back an account number. The guards themselves are in
-// 047_bank_details.sql, as flexy_app.
+// 057_bank_details.sql, as flexy_app.
 
 import { randomUUID } from "node:crypto";
 import { afterAll, describe, expect, it } from "vitest";

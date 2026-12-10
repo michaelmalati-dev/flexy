@@ -576,7 +576,7 @@ export class InMemoryLedgerStore implements LedgerStore {
           const problem = store.lockEpochProblem(change.entityId, change.periodId, change.status, change.module, change.layerId, change.lockHolderId, change.lockEpoch);
           if (problem) throw new Error(problem);
         }
-        // Refused as the database refuses the row (0047): decided once, and versions in order.
+        // Refused as the database refuses the row (0057): decided once, and versions in order.
         if (change.kind === "bankDetailsRequest" || change.kind === "bankDetailsVersion") {
           const problem = bankDetailsChangeProblem(store, change, staged.setup);
           if (problem) throw new Error(problem);

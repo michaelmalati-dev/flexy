@@ -1,4 +1,4 @@
-// A party's payment details on Postgres (CTL-7; migration 0047). Requests and
+// A party's payment details on Postgres (CTL-7; migration 0057). Requests and
 // versions are setup: loaded with it, under the commit's locks, and written by
 // the commands that change them, on the commit's own connection.
 

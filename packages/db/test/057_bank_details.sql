@@ -1,18 +1,18 @@
--- What the database itself holds to for bank-detail changes (migration 0047;
+-- What the database itself holds to for bank-detail changes (migration 0057;
 -- CTL-7, AI-4). Run as flexy_app, the role every store transaction uses, with
 -- the organization set; then as the owner, to show the triggers hold for any
 -- writer. Each attempt must fail with the error named beside it.
 
-\set org    '''00000000-0000-0000-0000-0000000047a1'''
-\set org2   '''00000000-0000-0000-0000-0000000047a2'''
-\set anna   '''00000000-0000-0000-0000-0000000047b1'''
-\set ben    '''00000000-0000-0000-0000-0000000047b2'''
-\set bot    '''00000000-0000-0000-0000-0000000047b3'''
-\set mallory '''00000000-0000-0000-0000-0000000047b4'''
-\set carol  '''00000000-0000-0000-0000-0000000047b5'''
-\set acme   '''00000000-0000-0000-0000-0000000047c1'''
-\set other  '''00000000-0000-0000-0000-0000000047c2'''
-\set jo     '''00000000-0000-0000-0000-0000000047d1'''
+\set org    '''00000000-0000-0000-0000-0000000057a1'''
+\set org2   '''00000000-0000-0000-0000-0000000057a2'''
+\set anna   '''00000000-0000-0000-0000-0000000057b1'''
+\set ben    '''00000000-0000-0000-0000-0000000057b2'''
+\set bot    '''00000000-0000-0000-0000-0000000057b3'''
+\set mallory '''00000000-0000-0000-0000-0000000057b4'''
+\set carol  '''00000000-0000-0000-0000-0000000057b5'''
+\set acme   '''00000000-0000-0000-0000-0000000057c1'''
+\set other  '''00000000-0000-0000-0000-0000000057c2'''
+\set jo     '''00000000-0000-0000-0000-0000000057d1'''
 
 insert into organization (id, name, reporting_currency) values (:org, 'Bank Org', 'USD'), (:org2, 'Other Org', 'USD');
 insert into principal (id, org_id, kind, name, owner_principal_id) values
@@ -21,28 +21,28 @@ insert into principal (id, org_id, kind, name, owner_principal_id) values
 insert into party (id, org_id, name) values (:acme, :org, 'Acme'), (:other, :org2, 'Other');
 
 set role flexy_app;
-select set_config('app.org_id', '00000000-0000-0000-0000-0000000047a1', false);
+select set_config('app.org_id', '00000000-0000-0000-0000-0000000057a1', false);
 
 -- r1 asked by Anna, r2 by the agent Anna owns (each for its own party row below). Carol put
 -- Jo's number on file; nobody is on record as putting Sam's there.
 insert into bank_details_request (id, org_id, party_id, details, base_version, proposed_by, proposed_at, phones_on_file, state) values
-  ('00000000-0000-0000-0000-0000000047e1', :org, :acme, '{"bankAccount": {"accountName": "Acme", "country": "US"}}', 0, :anna,
-   '2026-12-03 20:00:00+00', '[{"contactId": "00000000-0000-0000-0000-0000000047d1", "phone": "+1 918 555 0100", "recordedBy": "00000000-0000-0000-0000-0000000047b5", "recordedAt": "2026-12-01T09:00:00.000Z"},
-                               {"contactId": "00000000-0000-0000-0000-0000000047d2", "phone": "+1 918 555 0111"}]', 'waiting');
+  ('00000000-0000-0000-0000-0000000057e1', :org, :acme, '{"bankAccount": {"accountName": "Acme", "country": "US"}}', 0, :anna,
+   '2026-12-03 20:00:00+00', '[{"contactId": "00000000-0000-0000-0000-0000000057d1", "phone": "+1 918 555 0100", "recordedBy": "00000000-0000-0000-0000-0000000057b5", "recordedAt": "2026-12-01T09:00:00.000Z"},
+                               {"contactId": "00000000-0000-0000-0000-0000000057d2", "phone": "+1 918 555 0111"}]', 'waiting');
 
 do $$
 declare
-  org uuid := '00000000-0000-0000-0000-0000000047a1';
-  org2 uuid := '00000000-0000-0000-0000-0000000047a2';
-  anna uuid := '00000000-0000-0000-0000-0000000047b1';
-  ben uuid := '00000000-0000-0000-0000-0000000047b2';
-  bot uuid := '00000000-0000-0000-0000-0000000047b3';
-  carol uuid := '00000000-0000-0000-0000-0000000047b5';
-  acme uuid := '00000000-0000-0000-0000-0000000047c1';
-  other uuid := '00000000-0000-0000-0000-0000000047c2';
-  r1 uuid := '00000000-0000-0000-0000-0000000047e1';
-  jo text := '00000000-0000-0000-0000-0000000047d1';
-  sam text := '00000000-0000-0000-0000-0000000047d2';
+  org uuid := '00000000-0000-0000-0000-0000000057a1';
+  org2 uuid := '00000000-0000-0000-0000-0000000057a2';
+  anna uuid := '00000000-0000-0000-0000-0000000057b1';
+  ben uuid := '00000000-0000-0000-0000-0000000057b2';
+  bot uuid := '00000000-0000-0000-0000-0000000057b3';
+  carol uuid := '00000000-0000-0000-0000-0000000057b5';
+  acme uuid := '00000000-0000-0000-0000-0000000057c1';
+  other uuid := '00000000-0000-0000-0000-0000000057c2';
+  r1 uuid := '00000000-0000-0000-0000-0000000057e1';
+  jo text := '00000000-0000-0000-0000-0000000057d1';
+  sam text := '00000000-0000-0000-0000-0000000057d2';
   ask text := 'insert into bank_details_request (id, org_id, party_id, details, base_version, proposed_by, proposed_at, phones_on_file, state) values (%L, %L, %L, %L, 0, %L, ''2026-12-03 20:00:00+00'', ''[]'', %L)';
   approve text := 'update bank_details_request set state = ''approved'', decided_by = %L, decided_at = ''2026-12-03 20:30:00+00'', called_by = %L, called_at = %L, called_phone = %L, called_contact_id = %L where id = %L';
   attempt record;
@@ -90,15 +90,15 @@ $$;
 update bank_details_request set state = 'approved', decided_by = :ben, decided_at = '2026-12-03 20:30:00+00',
   called_by = :ben, called_at = '2026-12-03 20:15:00+00', called_phone = '+1 918 555 0100', called_contact_id = :jo,
   second_factor = '{"method": "face_id", "verifiedAt": "2026-12-03T20:29:00.000Z"}'
-  where id = '00000000-0000-0000-0000-0000000047e1';
+  where id = '00000000-0000-0000-0000-0000000057e1';
 
 do $$
 declare
-  org uuid := '00000000-0000-0000-0000-0000000047a1';
-  anna uuid := '00000000-0000-0000-0000-0000000047b1';
-  ben uuid := '00000000-0000-0000-0000-0000000047b2';
-  acme uuid := '00000000-0000-0000-0000-0000000047c1';
-  r1 uuid := '00000000-0000-0000-0000-0000000047e1';
+  org uuid := '00000000-0000-0000-0000-0000000057a1';
+  anna uuid := '00000000-0000-0000-0000-0000000057b1';
+  ben uuid := '00000000-0000-0000-0000-0000000057b2';
+  acme uuid := '00000000-0000-0000-0000-0000000057c1';
+  r1 uuid := '00000000-0000-0000-0000-0000000057e1';
   version text := 'insert into party_bank_details (org_id, party_id, version, base_version, request_id, approved_by, effective_from) values (%L, %L, %s, %s, %L, %L, %L)';
   attempt record;
   got text;
@@ -126,7 +126,7 @@ end;
 $$;
 
 insert into party_bank_details (org_id, party_id, version, base_version, request_id, approved_by, effective_from)
-  values (:org, :acme, 1, 0, '00000000-0000-0000-0000-0000000047e1', :ben, '2026-12-03 20:30:00+00');
+  values (:org, :acme, 1, 0, '00000000-0000-0000-0000-0000000057e1', :ben, '2026-12-03 20:30:00+00');
 
 do $$
 declare
@@ -135,14 +135,14 @@ begin
   -- A second version from the same request, and changes to the version: refused.
   begin
     insert into party_bank_details (org_id, party_id, version, base_version, request_id, approved_by, effective_from)
-      values ('00000000-0000-0000-0000-0000000047a1', '00000000-0000-0000-0000-0000000047c1', 2, 1,
-              '00000000-0000-0000-0000-0000000047e1', '00000000-0000-0000-0000-0000000047b2', '2026-12-03 20:30:00+00');
+      values ('00000000-0000-0000-0000-0000000057a1', '00000000-0000-0000-0000-0000000057c1', 2, 1,
+              '00000000-0000-0000-0000-0000000057e1', '00000000-0000-0000-0000-0000000057b2', '2026-12-03 20:30:00+00');
     raise exception 'FAILED: a second version from one request';
   exception when others then
     if sqlstate not in ('23503', '23505') then raise exception 'FAILED: second version gave %: %', sqlstate, sqlerrm; end if;
   end;
   begin
-    update party_bank_details set approved_by = '00000000-0000-0000-0000-0000000047b1';
+    update party_bank_details set approved_by = '00000000-0000-0000-0000-0000000057b1';
     raise exception 'FAILED: a version was changed';
   exception when others then
     if sqlstate <> '42501' then raise exception 'FAILED: changing a version gave %: %', sqlstate, sqlerrm; end if;
@@ -158,26 +158,26 @@ $$;
 
 -- The agent Anna owns asks; neither Anna nor her agent approves it, Ben does.
 insert into bank_details_request (id, org_id, party_id, details, base_version, proposed_by, proposed_at, phones_on_file, state) values
-  ('00000000-0000-0000-0000-0000000047e2', :org, :acme, '{"bankAccount": {"accountName": "Acme 2", "country": "US"}}', 1, :bot,
-   '2026-12-04 09:00:00+00', '[{"contactId": "00000000-0000-0000-0000-0000000047d1", "phone": "+1 918 555 0100", "recordedBy": "00000000-0000-0000-0000-0000000047b5"}]', 'waiting');
+  ('00000000-0000-0000-0000-0000000057e2', :org, :acme, '{"bankAccount": {"accountName": "Acme 2", "country": "US"}}', 1, :bot,
+   '2026-12-04 09:00:00+00', '[{"contactId": "00000000-0000-0000-0000-0000000057d1", "phone": "+1 918 555 0100", "recordedBy": "00000000-0000-0000-0000-0000000057b5"}]', 'waiting');
 do $$
 declare
   got text;
 begin
   begin
-    update bank_details_request set state = 'approved', decided_by = '00000000-0000-0000-0000-0000000047b1', decided_at = '2026-12-04 10:00:00+00',
-      called_by = '00000000-0000-0000-0000-0000000047b2', called_at = '2026-12-04 09:30:00+00', called_phone = '+1 918 555 0100',
-      called_contact_id = '00000000-0000-0000-0000-0000000047d1'
-      where id = '00000000-0000-0000-0000-0000000047e2';
+    update bank_details_request set state = 'approved', decided_by = '00000000-0000-0000-0000-0000000057b1', decided_at = '2026-12-04 10:00:00+00',
+      called_by = '00000000-0000-0000-0000-0000000057b2', called_at = '2026-12-04 09:30:00+00', called_phone = '+1 918 555 0100',
+      called_contact_id = '00000000-0000-0000-0000-0000000057d1'
+      where id = '00000000-0000-0000-0000-0000000057e2';
     raise exception 'FAILED: the owner of the asking agent approved';
   exception when others then
     if sqlerrm not like 'SELF_APPROVAL:%' then raise exception 'FAILED: owner approval gave %: %', sqlstate, sqlerrm; end if;
   end;
   begin
-    update bank_details_request set state = 'approved', decided_by = '00000000-0000-0000-0000-0000000047b2', decided_at = '2026-12-04 10:00:00+00',
-      called_by = '00000000-0000-0000-0000-0000000047b1', called_at = '2026-12-04 09:30:00+00', called_phone = '+1 918 555 0100',
-      called_contact_id = '00000000-0000-0000-0000-0000000047d1'
-      where id = '00000000-0000-0000-0000-0000000047e2';
+    update bank_details_request set state = 'approved', decided_by = '00000000-0000-0000-0000-0000000057b2', decided_at = '2026-12-04 10:00:00+00',
+      called_by = '00000000-0000-0000-0000-0000000057b1', called_at = '2026-12-04 09:30:00+00', called_phone = '+1 918 555 0100',
+      called_contact_id = '00000000-0000-0000-0000-0000000057d1'
+      where id = '00000000-0000-0000-0000-0000000057e2';
     raise exception 'FAILED: the owner of the asking agent made the call-back';
   exception when others then
     if sqlerrm not like 'SELF_APPROVAL:%' then raise exception 'FAILED: owner call-back gave %: %', sqlstate, sqlerrm; end if;
@@ -185,11 +185,11 @@ begin
 end;
 $$;
 -- Whoever asked may withdraw it.
-update bank_details_request set state = 'rejected', decided_by = '00000000-0000-0000-0000-0000000047b1', decided_at = '2026-12-04 09:10:00+00',
-  decision_reason = 'Withdrawn: not from Acme' where id = '00000000-0000-0000-0000-0000000047e2';
+update bank_details_request set state = 'rejected', decided_by = '00000000-0000-0000-0000-0000000057b1', decided_at = '2026-12-04 09:10:00+00',
+  decision_reason = 'Withdrawn: not from Acme' where id = '00000000-0000-0000-0000-0000000057e2';
 
 -- Another organization sees and changes nothing.
-select set_config('app.org_id', '00000000-0000-0000-0000-0000000047a2', false);
+select set_config('app.org_id', '00000000-0000-0000-0000-0000000057a2', false);
 do $$
 begin
   if (select count(*) from bank_details_request) <> 0 or (select count(*) from party_bank_details) <> 0 then
@@ -209,8 +209,8 @@ declare
 begin
   for attempt in
     select * from (values
-      ('changing what was asked', 'update bank_details_request set details = ''{"y": 2}'' where id = ''00000000-0000-0000-0000-0000000047e1'''),
-      ('removing a request', 'delete from bank_details_request where id = ''00000000-0000-0000-0000-0000000047e1'''),
+      ('changing what was asked', 'update bank_details_request set details = ''{"y": 2}'' where id = ''00000000-0000-0000-0000-0000000057e1'''),
+      ('removing a request', 'delete from bank_details_request where id = ''00000000-0000-0000-0000-0000000057e1'''),
       ('changing a version', 'update party_bank_details set effective_from = now()'),
       ('removing a version', 'delete from party_bank_details'),
       ('truncating requests', 'truncate bank_details_request cascade'),

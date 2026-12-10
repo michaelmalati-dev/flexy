@@ -700,7 +700,7 @@ function decideRequest(s: LedgerSetup, c: Extract<BankDetailsCommand, { type: "b
  * Why a store must refuse a bank-detail row, in the database's words: a
  * request starts waiting and is decided once, and what it asks never changes;
  * a version is the next of its party's, made by its own approved request.
- * The memory store refuses with this, as Postgres refuses the row (0047).
+ * The memory store refuses with this, as Postgres refuses the row (0057).
  * `staged` is what the same commit wrote before it, which it sees as written.
  */
 export function bankDetailsChangeProblem(

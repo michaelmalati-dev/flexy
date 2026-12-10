@@ -1,4 +1,4 @@
--- 0047_party_bank_details.sql
+-- 0057_party_bank_details.sql
 -- A party's payment details (CTL-7; documents design, "Parties"): the bank
 -- account it is paid into and its remittance address, as dated versions that
 -- never change. A change is a request. Anyone in the organization may ask;
@@ -103,7 +103,7 @@ create table party_bank_details (
 
 -- A request starts waiting and is decided once by a person; what it asked never changes.
 -- The search path is pinned and principal is read as public.principal, so a temp table
--- can't stand in for it (see 047b).
+-- can't stand in for it (see 057b).
 create function bank_details_request_guard() returns trigger language plpgsql
   set search_path = pg_catalog, public, pg_temp as $$
 declare
