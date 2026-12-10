@@ -42,14 +42,15 @@ export function OutboxScreen() {
       {o.configured && <p className="muted small">Sending from {o.from}.</p>}
       {error && <p role="alert" className="error">{error}</p>}
       {notice && <p role="status" className="notice">{notice}</p>}
-      <div className="row" style={{ margin: "0.75rem 0" }}>
-        {TABS.map(([id, label]) => (
-          <button key={id} className={tab === id ? "primary" : ""} onClick={() => setTab(id)}>
-            {label}{id === "queued" && o.queued ? ` (${o.queued})` : id === "failed" && o.failed ? ` (${o.failed})` : ""}
-          </button>
-        ))}
-        <span style={{ flex: 1 }} />
-        {o.configured && <button onClick={() => void sendNow()} disabled={o.queued === 0}>Send now</button>}
+      <div className="row" style={{ alignItems: "flex-end" }}>
+        <div className="tabs" role="tablist" style={{ flex: 1 }}>
+          {TABS.map(([id, label]) => (
+            <button key={id} role="tab" className={`tab${tab === id ? " on" : ""}`} onClick={() => setTab(id)}>
+              {label}{id === "queued" && o.queued ? ` (${o.queued})` : id === "failed" && o.failed ? ` (${o.failed})` : ""}
+            </button>
+          ))}
+        </div>
+        {o.configured && <button className="secondary" style={{ marginBottom: "1rem" }} onClick={() => void sendNow()} disabled={o.queued === 0}>Send now</button>}
       </div>
       {o.rows.length === 0 ? <p className="muted">No emails here.</p> : (
         <table>
