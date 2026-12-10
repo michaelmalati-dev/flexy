@@ -11,7 +11,7 @@ import { randomUUID } from "node:crypto";
 import pg from "pg";
 import { CommandEngine } from "@flexy/ledger";
 import { createOrganization, type SqlPool } from "@flexy/db";
-import { DeskAuth, DeskBills, DeskBooks, ensureBooks, ensureDeskApp, DeskTickets, DeskProjects, DeskSchedule, DeskTime, DeskCrm, DeskIdeas, DeskUpdates, DeskWork, DeskWorkload, type DeskRole, type DeskUser, type Priority } from "@flexy/desk";
+import { DeskAuth, DeskBills, DeskBooks, DeskExpenses, ensureBooks, ensureDeskApp, DeskTickets, DeskProjects, DeskSchedule, DeskTime, DeskCrm, DeskIdeas, DeskUpdates, DeskWork, DeskWorkload, type DeskRole, type DeskUser, type Priority } from "@flexy/desk";
 
 const EXAMPLE_PASSWORD = "example-password-123";
 
@@ -230,6 +230,19 @@ await billsDesk.approve(mike, ai.id, { expectedVersion: ai.version });
 await enterBill(dev2, "D2-1201", -4, 13, "Contract developers", "Engineering, Dec 1 to Dec 15", "80", "30.00");
 await enterBill(dev3, "D3-1201", -4, 13, "Contract developers", "Engineering, Dec 1 to Dec 15", "40", "30.00");
 
-console.log(`Seeded ${COMPANIES.length} companies, ${TEAM.length} team logins, ${CLIENTS.length} client logins, 4 tickets, 9 work items, 3 projects, two weeks of time, five invoices and five bills.`);
+// Example expenses, as in the mockup: card charges (one with no receipt) and own money to pay back.
+const expensesDesk = new DeskExpenses(pool, created.orgId, link);
+const spend = (by: typeof mike, spender: typeof mike, paidWith: "card" | "own", ago: number, account: string, description: string, cents: number, receipt?: string) =>
+  expensesDesk.add(by, { id: randomUUID(), spenderId: spender.id, paidWith, date: on(-ago), accountId: exp[account], description, amountCents: cents, ...(receipt ? { receipt } : {}) });
+const hotel = await spend(mike, mike, "card", 6, "Travel and meals", "Hotel, Acme site visit", 41200, "hotel-acme.pdf");
+await expensesDesk.approve(priya, hotel.id, { expectedVersion: hotel.version });
+await spend(mike, mike, "card", 5, "Travel and meals", "Lunch with Acme", 6200);
+const license = await spend(sam, sam, "own", 4, "Software and other", "Software license, one year", 8900, "license.pdf");
+await expensesDesk.approve(priya, license.id, { expectedVersion: license.version });
+await spend(priya, sam, "own", 3, "Travel and meals", "Mileage, 64 miles to Initech", 4480, "trip-log.txt");
+const domain = await spend(mike, mike, "card", 2, "Software and other", "Domain renewal", 3800, "domain.pdf");
+await expensesDesk.approve(priya, domain.id, { expectedVersion: domain.version });
+
+console.log(`Seeded ${COMPANIES.length} companies, ${TEAM.length} team logins, ${CLIENTS.length} client logins, 4 tickets, 9 work items, 3 projects, two weeks of time, five invoices, five bills and five expenses.`);
 console.log(`DESK_ORG_ID=${created.orgId}`);
 await pool.end();

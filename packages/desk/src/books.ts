@@ -43,7 +43,7 @@ export const TAPER_CHART: readonly { code: string; name: string; type: Account["
   { code: "1020", name: "Operating account", type: "asset", role: "bank" },
   { code: "1100", name: "Accounts receivable", type: "asset", control: "receivables", role: "receivables" },
   { code: "2000", name: "Accounts payable", type: "liability", control: "payables", role: "payables" },
-  { code: "2050", name: "Company card", type: "liability", role: "card" },
+  { code: "2050", name: "Company card", type: "liability", control: "payables", role: "card" },
   { code: "2150", name: "Owed to people", type: "liability", control: "employee_claims", role: "claims" },
   { code: "3000", name: "Owner's equity", type: "equity", role: null },
   { code: "4000", name: "Subscriptions", type: "revenue", role: null },
@@ -333,7 +333,7 @@ export class BooksCore {
   }
 
   /** Documents of one kind and direction with what is still open on the items they opened on `controlAccountId`. */
-  async rows(c: SqlClient, q: { kind: string; direction: "sales" | "purchase"; controlAccountId: string; entityId: string; onlyId?: string | undefined }): Promise<DocRow[]> {
+  async rows(c: SqlClient, q: { kind: string; direction: "sales" | "purchase"; controlAccountId: string; entityId: string; onlyId?: string | undefined; expenses?: "only" | "exclude" | undefined }): Promise<DocRow[]> {
     const { rows } = await c.query(
       `select d.id, d.status, d.number, d.current_version, d.created_by, v.header::text as header, v.subtotal::text as subtotal,
               p.name as party_name, u.name as created_by_name, coalesce(to_json(d.journal_ids)::text, '[]') as journal_ids,
@@ -346,8 +346,9 @@ export class BooksCore {
          left join desk_user u on u.org_id = d.org_id and u.id = d.created_by
         where d.org_id = $1 and d.entity_id = $2 and d.kind = $5 and d.direction = $6 and d.status <> 'deleted'
           and ($4::uuid is null or d.id = $4)
+          and ($7::text is null or ($7 = 'only') = exists (select 1 from desk_expense e where e.org_id = d.org_id and e.document_id = d.id))
         order by (v.header->>'documentDate') desc, d.number desc nulls first, d.created_at desc`,
-      [this.orgId, q.entityId, q.controlAccountId, q.onlyId ?? null, q.kind, q.direction]);
+      [this.orgId, q.entityId, q.controlAccountId, q.onlyId ?? null, q.kind, q.direction, q.expenses ?? null]);
     const itemIds = rows.flatMap((r) => r.item_ids as string[]);
     const open = await itemBalances(c, this.orgId, itemIds);
     const settledOn = new Map<string, string>();

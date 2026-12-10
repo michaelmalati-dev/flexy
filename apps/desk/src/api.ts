@@ -355,3 +355,25 @@ export const bills = {
   addSupplier: (s: { id: string; name: string; email?: string | null; termsDays?: number; defaultAccountId?: string | null }) =>
     request<{ supplier: Supplier }>("POST", "/api/suppliers", s).then((r) => r.supplier),
 };
+
+export type ExpenseStatus = "draft" | "sent_back" | "needs_approval" | "on_card" | "to_pay_back" | "paid_back" | "voided";
+export interface Expense {
+  id: string; number: string | null; spenderId: string; spenderName: string | null; date: string; description: string;
+  accountId: string | null; accountName: string | null; amountCents: number; owedCents: number; paidWith: "card" | "own"; receipt: string | null;
+  status: ExpenseStatus; version: number; enteredByName: string | null; approvedByName: string | null; sentBackNote: string | null; cannotApprove: string | null;
+}
+export interface ExpenseList {
+  today: string; expenses: Expense[]; waitingCount: number; waitingCents: number; toPayBackCents: number; toPayBackPeople: number;
+  cardWithoutReceiptCount: number; cardWithoutReceiptCents: number; team: { id: string; name: string }[];
+}
+export interface ExpenseFields { spenderId?: string | null; date: string; accountId: string; description: string; amountCents: number; receipt?: string | null }
+export const expenses = {
+  list: (view?: string) => request<ExpenseList>("GET", `/api/expenses${view ? `?view=${view}` : ""}`),
+  add: (id: string, paidWith: "card" | "own", f: ExpenseFields) => request<{ expense: Expense }>("POST", "/api/expenses", { id, paidWith, ...f }).then((r) => r.expense),
+  update: (id: string, expectedVersion: number, f: ExpenseFields) => request<{ expense: Expense }>("POST", `/api/expenses/${id}`, { expectedVersion, ...f }).then((r) => r.expense),
+  approve: (id: string, expectedVersion: number) => request<{ expense: Expense }>("POST", `/api/expenses/${id}/approve`, { expectedVersion }).then((r) => r.expense),
+  sendBack: (id: string, expectedVersion: number, note: string) => request<{ expense: Expense }>("POST", `/api/expenses/${id}/send-back`, { expectedVersion, note }).then((r) => r.expense),
+  resubmit: (id: string, expectedVersion: number) => request<{ expense: Expense }>("POST", `/api/expenses/${id}/resubmit`, { expectedVersion }).then((r) => r.expense),
+  setReceipt: (id: string, receipt: string) => request<{ expense: Expense }>("POST", `/api/expenses/${id}/receipt`, { receipt }).then((r) => r.expense),
+  payBack: (id: string, date: string, expenseIds: string[]) => request<{ paid: Expense[] }>("POST", "/api/expenses/pay-back", { id, date, expenseIds }),
+};
