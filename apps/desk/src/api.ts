@@ -432,3 +432,24 @@ export const statements = {
   get: (from?: string, to?: string) => request<Statements>("GET", `/api/statements${range(from, to)}`),
   lines: (accountId: string, from?: string, to?: string) => request<AccountLines>("GET", `/api/books/accounts/${accountId}/lines${range(from, to)}`),
 };
+
+export interface Reports {
+  today: string;
+  window: { days: number; from: string; to: string; priorFrom: string; priorTo: string };
+  delivery: {
+    itemsDone: number; priorItemsDone: number; pointsDone: number; priorPointsDone: number;
+    cycleDays: number | null; priorCycleDays: number | null; reviewDays: number | null; priorReviewDays: number | null;
+    sprints: { id: string; name: string; status: "active" | "completed"; points: number; items: number }[];
+    burndown: { sprintName: string; startsOn: string; endsOn: string; totalPoints: number; days: { date: string; left: number; ideal: number }[] } | null;
+  };
+  support: {
+    opened: number; priorOpened: number; solved: number; priorSolved: number;
+    perWeek: { weekOf: string; opened: number; solved: number }[];
+    targets: { priority: string; replyHours: number; fixHours: number; tickets: number; replyMet: number; replyCounted: number; fixMet: number; fixCounted: number }[];
+  };
+  money: {
+    rows: { customerId: string | null; customerName: string; revenueCents: number; minutes: number; timeCostCents: number; marginCents: number }[];
+    revenueCents: number; timeCostCents: number; marginCents: number; minutes: number;
+  } | null;
+}
+export const reports = { get: (days: number) => request<Reports>("GET", `/api/reports?days=${days}`) };
