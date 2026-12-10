@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { ApiError, bills, books, type BillDetail, type BillFields, type BillList, type BillRow, type BillStatus, type BookAccount, type Me, type Supplier } from "./api";
 import { day, dollars, todayIso } from "./InvoicesScreen";
+import { lineCents } from "./money";
 
 const message = (e: unknown) => (e instanceof ApiError ? e.message : "Can't reach the server. Try again.");
 const LABEL: Record<BillStatus, string> = {
   draft: "Not sent", sent_back: "Sent back", needs_approval: "Needs approval", to_pay: "Approved", late: "Overdue", part_paid: "Part paid", paid: "Paid", voided: "Voided",
 };
 const CLASS: Record<BillStatus, string> = { draft: "", sent_back: "rejected", needs_approval: "submitted", to_pay: "approved", late: "rejected", part_paid: "submitted", paid: "approved", voided: "" };
-function lineCents(q: string, p: string) { const a = Number(q), b = Number(p); return Number.isFinite(a) && Number.isFinite(b) ? Math.round(a * b * 100) : 0; }
 
 function SupplierForm({ accounts, onDone, onCancel }: { accounts: BookAccount[]; onDone: (s: Supplier) => void; onCancel: () => void }) {
   const [id] = useState(() => crypto.randomUUID());

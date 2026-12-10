@@ -247,6 +247,8 @@ export function centsToDecimal(cents: number): string {
 export function refusal(errors: readonly DocumentError[]): never {
   const first = errors[0];
   const codes = errors.map((e) => e.code);
+  // Decision 38: nothing posts into a month whose books are closed, a void or undo included (they reverse on the original date).
+  if (codes.includes("PERIOD_CLOSED")) fail("DOCUMENT_STATE", "That date falls in a month whose books are closed. A partner or owner can reopen the month in Settings.");
   if (codes.includes("VERSION_STALE")) fail("VERSION_STALE", "Someone changed this since you opened it. Reopen it to see their changes.");
   if (codes.some((c) => c === "NOT_A_DRAFT" || c === "NOT_APPROVED" || c === "SETTLED")) fail("DOCUMENT_STATE", first?.message ?? "This can't be done in its current state.");
   if (codes.includes("DOCUMENT_UNKNOWN")) fail("NOT_FOUND", "No such invoice.");

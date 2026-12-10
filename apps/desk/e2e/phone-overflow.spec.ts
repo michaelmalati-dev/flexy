@@ -35,7 +35,7 @@ test("Backlog wraps a long unbroken title on screen instead of cutting it off", 
   expect(await overflow(page)).toBeLessThanOrEqual(0);
 });
 
-for (const screen of ["Schedule", "Overview", "Backlog"]) {
+for (const screen of ["Schedule", "Overview", "Backlog", "Settings"]) {
   test(`${screen} fits a 375 px phone`, async ({ page }) => {
     await signIn(page, "mike@taper.example");
     await open(page, screen);

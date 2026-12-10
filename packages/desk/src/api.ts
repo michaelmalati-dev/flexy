@@ -372,6 +372,8 @@ export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServ
         if (method === "POST" && req.path === "/api/settings/cost-rate") return json(200, await settings.setCostRate(user, body.cents));
         if (method === "POST" && req.path === "/api/settings/holidays") return json(200, await settings.addHoliday(user, { day: body.day, name: body.name }));
         if (method === "POST" && req.path === "/api/settings/holidays/remove") return json(200, await settings.removeHoliday(user, body.day));
+        if (method === "POST" && req.path === "/api/settings/close") return json(200, await settings.closeBooks(user, { through: body.through }));
+        if (method === "POST" && req.path === "/api/settings/reopen") return json(200, await settings.reopenBooks(user, { through: body.through ?? null }));
         if (method === "POST" && req.path === "/api/settings/mileage-rates") return json(200, await settings.addMileageRate(user, { id: body.id, perMile: body.perMile, from: body.from }));
       }
       if (overview && method === "GET" && req.path === "/api/overview") return json(200, await overview.get(user));
