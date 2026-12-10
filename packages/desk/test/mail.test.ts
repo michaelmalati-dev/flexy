@@ -253,8 +253,9 @@ describe.skipIf(!DATABASE_URL)("Taper Desk email", () => {
     const sender: Sender = async (m) => { if (m.to === dead) throw new SendError("Resend answered 503: busy", true); sent.push(m.to); return "re_ok"; };
     let now = new Date("2026-12-10T16:00:00Z");
     const outbox = new DeskOutbox(db.pool, org.orgId, { sender, from: "Taper Desk <desk@taper.example>" }, () => now);
-    // The first round tries 50 of the dead ones; they wait a minute, then 2, 4 ...
-    expect(await outbox.send(50)).toMatchObject({ sent: 0, retrying: 50 });
+    // The first round tries the dead address once and leaves its other emails for later (QA round 3, L-5);
+    // a failed one waits a minute, then 2, 4 ...
+    expect(await outbox.send(50)).toMatchObject({ sent: 0, retrying: 1 });
     await queue(1, "good@acme.example");
     // Five minutes later (the next scheduled round): fresh email goes before retries, so the good one is sent now.
     now = new Date(now.getTime() + 5 * 60_000);
@@ -263,7 +264,7 @@ describe.skipIf(!DATABASE_URL)("Taper Desk email", () => {
     expect(second.sent).toBe(1);
     // No retry comes before its wait: the next try of each is 1 minute after its last, then 2, then 4.
     const waits = (await db.owner.query(
-      "select attempts, round(extract(epoch from next_attempt_at - $2::timestamptz) / 60) as mins from desk_outbox where org_id = $1 and to_email = $3 and status = 'queued' group by 1, 2 order by 1",
+      "select attempts, round(extract(epoch from next_attempt_at - $2::timestamptz) / 60) as mins from desk_outbox where org_id = $1 and to_email = $3 and status = 'queued' and attempts > 0 group by 1, 2 order by 1",
       [org.orgId, now, dead])).rows.map((r) => [Number(r.attempts), Number(r.mins)]);
     expect(waits.every(([a, m]) => m! <= retryDelayMinutes(a!))).toBe(true);
     expect(retryDelayMinutes(1)).toBe(1);
