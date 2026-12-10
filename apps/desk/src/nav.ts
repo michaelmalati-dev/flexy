@@ -45,6 +45,7 @@ export const STAFF_NAV: NavGroup[] = [
   ] },
   { label: "More", items: [
     { id: "reports", label: "Reports", needs: "books:view" },
+    { id: "settings", label: "Settings", needs: "plan:view" },
     { id: "access", label: "Access", needs: "access:manage" },
   ] },
 ];

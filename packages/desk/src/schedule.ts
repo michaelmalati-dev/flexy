@@ -54,13 +54,38 @@ export function workdayDate(idx: number): string {
 }
 
 /**
+ * Working days that skip company holidays as well as weekends. `index` numbers
+ * working days the way `workdayIndex` does, less the holidays before them (a
+ * holiday rolls to the next working day); `date` turns such a number back into
+ * its day. With no holidays they are `workdayIndex` and `workdayDate`.
+ */
+export function workCalendar(holidays: readonly string[] = []): { index: (d: string) => number; date: (i: number) => string } {
+  const hol = [...new Set(holidays.filter((d) => workdayDate(workdayIndex(d)) === d).map(workdayIndex))].sort((a, b) => a - b);
+  const isHoliday = new Set(hol);
+  const before = (w: number) => { let lo = 0, hi = hol.length; while (lo < hi) { const m = (lo + hi) >> 1; if (hol[m]! < w) lo = m + 1; else hi = m; } return lo; };
+  return {
+    index: (d) => { let w = workdayIndex(d); while (isHoliday.has(w)) w++; return w - before(w); },
+    date: (i) => {
+      let w = i;
+      for (;;) {
+        while (isHoliday.has(w)) w++;
+        const v = w - before(w);
+        if (v === i) return workdayDate(w);
+        w += i - v;
+      }
+    },
+  };
+}
+
+/**
  * Forward pass for start and finish, backward pass for slack. `slip` adds
  * working days to one task, for the what-if. Throws if the links loop.
  */
 export function computeSchedule(
-  inputs: ScheduleInput[], opts: { today: string; startsOn?: string | null; slip?: { id: string; days: number } },
+  inputs: ScheduleInput[], opts: { today: string; startsOn?: string | null; slip?: { id: string; days: number }; holidays?: readonly string[] },
 ): ScheduleResult {
-  const base = workdayIndex(opts.startsOn && opts.startsOn > opts.today ? opts.startsOn : opts.today);
+  const cal = workCalendar(opts.holidays);
+  const base = cal.index(opts.startsOn && opts.startsOn > opts.today ? opts.startsOn : opts.today);
   const byId = new Map(inputs.map((t) => [t.id, t]));
   const deps = (t: ScheduleInput) => t.dependsOn.filter((d) => byId.has(d));
   const days = (t: ScheduleInput) => (t.doneOn ? 0 : Math.max(1, Math.ceil((t.hours ?? HOURS_PER_DAY) / HOURS_PER_DAY)) + (opts.slip?.id === t.id ? opts.slip.days : 0));
@@ -98,10 +123,15 @@ export function computeSchedule(
     const d = days(t), slack = backward(t.id) - days(t) - es.get(t.id)!;
     return {
       id: t.id, done: false, estimated: t.hours !== null, days: d,
-      startsOn: workdayDate(es.get(t.id)!), finishesOn: workdayDate(ef.get(t.id)! - 1), slackDays: slack, critical: slack === 0,
+      startsOn: cal.date(es.get(t.id)!), finishesOn: cal.date(ef.get(t.id)! - 1), slackDays: slack, critical: slack === 0,
     };
   });
-  return { tasks, releaseOn: open.length === 0 ? null : workdayDate(end - 1) };
+  return { tasks, releaseOn: open.length === 0 ? null : cal.date(end - 1) };
+}
+
+/** The company holidays, as days, read in the caller's transaction. */
+export async function companyHolidays(c: SqlClient): Promise<string[]> {
+  return (await c.query("select day::text as day from desk_holiday order by day")).rows.map((r) => String(r.day));
 }
 
 export interface ScheduleTask extends ScheduledTask {
@@ -176,7 +206,9 @@ export class DeskSchedule {
         dependsOn: links.filter((l) => l.item_id === r.id).map((l) => l.depends_on_id as string),
       }));
       const startsOn = dateOut(p!.starts_on);
-      const run = (s?: { id: string; days: number }) => computeSchedule(inputs, { today, startsOn, ...(s ? { slip: s } : {}) });
+      const holidays = await companyHolidays(c);
+      const cal = workCalendar(holidays);
+      const run = (s?: { id: string; days: number }) => computeSchedule(inputs, { today, startsOn, holidays, ...(s ? { slip: s } : {}) });
       const base = run(), result = slipArg ? run(slipArg) : base;
       const byId = new Map(items.map((r) => [r.id as string, r]));
       const tasks = result.tasks.map((t): ScheduleTask => {
@@ -185,7 +217,7 @@ export class DeskSchedule {
           assigneeName: (r.assignee_name as string | null) ?? null, hours: (r.estimate_hours as number | null) ?? null,
           dependsOn: inputs.find((i) => i.id === t.id)!.dependsOn };
       });
-      const shift = base.releaseOn && result.releaseOn ? workdayIndex(result.releaseOn) - workdayIndex(base.releaseOn) : 0;
+      const shift = base.releaseOn && result.releaseOn ? cal.index(result.releaseOn) - cal.index(base.releaseOn) : 0;
       const crit = tasks.filter((t) => t.critical).sort((x, y) => x.startsOn.localeCompare(y.startsOn) || x.number - y.number);
       const because = result.releaseOn === null ? "Everything in this project is done."
         : crit.length === 0 ? "Nothing is waiting on anything else."
