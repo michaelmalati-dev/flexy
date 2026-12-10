@@ -140,7 +140,8 @@ export class DeskTickets {
     const scope = by.kind === "staff" ? "staff" : by.partyId;
     if (!scope) fail("ROLE_NOT_ALLOWED", "This login has no company.");
     return appTransaction(this.pool, this.orgId, async (c) => {
-      await c.query("select set_config('app.desk_scope', $1, true)", [scope]); await c.query("select set_config('TimeZone', $1, true)", [deskTimeZone()]);
+      await c.query("select set_config('app.desk_scope', $1, true)", [scope]);
+      await c.query("select set_config('TimeZone', $1, true)", [deskTimeZone()]);
       return work(c);
     }, { readOnly });
   }

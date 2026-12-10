@@ -124,7 +124,8 @@ export class DeskProjects {
 
   private tx<T>(work: (c: SqlClient) => Promise<T>, readOnly = false): Promise<T> {
     return appTransaction(this.pool, this.orgId, async (c) => {
-      await c.query("select set_config('app.desk_scope', 'staff', true)"); await c.query("select set_config('TimeZone', $1, true)", [deskTimeZone()]);
+      await c.query("select set_config('app.desk_scope', 'staff', true)");
+      await c.query("select set_config('TimeZone', $1, true)", [deskTimeZone()]);
       return work(c);
     }, { readOnly });
   }
