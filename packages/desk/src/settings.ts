@@ -6,13 +6,20 @@
 //               from then on and never rewrites earlier entries.
 //   Holidays    days nobody works. Schedule skips them like a weekend and
 //               Workload takes them out of everyone's hours.
+//   Mileage     the rate a mile driven is paid back at, from a date. Kept in the
+//               ledger, which never changes a rate in force: a new rate starts
+//               on a later date (DOC-15). Mileage expenses are priced at the
+//               rate in force on the trip date.
 //   Time zone   shown only: it is the site's DESK_TIME_ZONE setting.
 
 import { appTransaction, type SqlClient, type SqlPool } from "@flexy/db";
+import { standingMileageRates } from "@flexy/ledger";
 import type { DeskUser } from "./auth";
 import { DeskAuthError } from "./auth";
 import { deskTimeZone, localDay } from "./clock";
 import { can } from "./permissions";
+import { readSettings } from "./books";
+import { ensurePerson, type LedgerLink } from "./ledger-link";
 
 const fail = (code: ConstructorParameters<typeof DeskAuthError>[0], message: string): never => { throw new DeskAuthError(code, message); };
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
@@ -21,7 +28,12 @@ export const MAX_RATE_CENTS = 100_000;
 export const DEFAULT_RATE_CENTS = 9000;
 
 export interface Holiday { day: string; name: string; byName: string | null }
-export interface Settings { timeZone: string; today: string; costRateCents: number; currency: string; holidays: Holiday[]; canChange: boolean }
+export interface MileageRateRow { from: string; perMile: string; inForce: boolean }
+export interface Settings {
+  timeZone: string; today: string; costRateCents: number; currency: string; holidays: Holiday[]; canChange: boolean;
+  /** Mileage rates per mile in US dollars, oldest first; null when Desk isn't linked to the books. */
+  mileageRates: MileageRateRow[] | null;
+}
 
 function dayIn(v: unknown): string {
   if (typeof v !== "string" || !DAY.test(v) || Number.isNaN(Date.parse(`${v}T00:00:00Z`)) || new Date(`${v}T00:00:00Z`).toISOString().slice(0, 10) !== v) fail("BAD_INPUT", "The day must be a date like 2026-12-25.");
@@ -29,7 +41,7 @@ function dayIn(v: unknown): string {
 }
 
 export class DeskSettings {
-  constructor(private readonly pool: SqlPool, private readonly orgId: string, private readonly now: () => Date = () => new Date()) {}
+  constructor(private readonly pool: SqlPool, private readonly orgId: string, private readonly now: () => Date = () => new Date(), private readonly link?: LedgerLink) {}
 
   private tx<T>(work: (c: SqlClient) => Promise<T>, readOnly = false): Promise<T> {
     return appTransaction(this.pool, this.orgId, async (c) => {
@@ -46,7 +58,16 @@ export class DeskSettings {
     const holidays = (await c.query(
       `select h.day::text as day, h.name, u.name as by_name from desk_holiday h
          left join desk_user u on u.id = h.created_by and u.org_id = h.org_id order by h.day`)).rows;
+    const books = this.link ? await readSettings(c) : null;
+    let mileageRates: MileageRateRow[] | null = null;
+    if (this.link && books) {
+      const today = localDay(this.now());
+      const rows = standingMileageRates((await this.link.store.setup()).mileageRates(books.entityId)).filter((r) => r.unit === "mi" && r.currency === "USD");
+      const current = rows.filter((r) => r.from <= today).at(-1);
+      mileageRates = rows.map((r) => ({ from: r.from, perMile: r.rate!, inForce: r === current }));
+    }
     return {
+      mileageRates,
       timeZone: deskTimeZone(), today: localDay(this.now()),
       costRateCents: rate ? Number(rate.loaded_cost_minor_per_hour) : DEFAULT_RATE_CENTS, currency: rate ? String(rate.currency).trim() : "USD",
       holidays: holidays.map((h) => ({ day: String(h.day), name: String(h.name), byName: (h.by_name as string | null) ?? null })),
@@ -98,5 +119,27 @@ export class DeskSettings {
       await c.query("delete from desk_holiday where day = $1", [d]);
       return this.read(c, by);
     });
+  }
+
+  /**
+   * Adds a mileage rate per mile from a date, in the ledger, as the person. A
+   * rate in force never changes: the new one must start after it (the ledger
+   * says so if not). The request id makes a retry a no-op.
+   */
+  async addMileageRate(by: DeskUser, input: { id?: unknown; perMile?: unknown; from?: unknown }): Promise<Settings> {
+    this.change(by);
+    if (!this.link) fail("NOT_CONFIGURED", "Desk isn't linked to the books yet.");
+    if (typeof input.id !== "string" || !/^[0-9a-f-]{36}$/.test(input.id)) fail("BAD_INPUT", "That request id isn't valid.");
+    const perMile = typeof input.perMile === "number" ? String(input.perMile) : typeof input.perMile === "string" ? input.perMile.trim() : "";
+    if (!/^\d{1,3}(\.\d{1,4})?$/.test(perMile) || Number(perMile) <= 0 || Number(perMile) > 10) fail("BAD_INPUT", "The rate is dollars a mile, above zero and at most $10, such as 0.70.");
+    const from = dayIn(input.from);
+    const books = await this.tx((c) => readSettings(c), true) ?? fail("NOT_CONFIGURED", "The books aren't set up yet.");
+    await ensurePerson(this.link!, by);
+    const r = await this.link!.commands.execute({
+      key: `desk-mileage-rate-${input.id as string}`, principalId: by.id,
+      command: { type: "mileageRate.add", rate: { entityId: books!.entityId, unit: "mi", currency: "USD", rate: perMile, from } },
+    });
+    if (r.status !== "done") fail("BAD_INPUT", r.status === "refused" ? r.errors.map((e) => e.message).join(" ") : "The ledger refused this rate.");
+    return this.get(by);
   }
 }

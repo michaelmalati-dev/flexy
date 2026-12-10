@@ -370,14 +370,14 @@ export const bills = {
 export type ExpenseStatus = "draft" | "sent_back" | "needs_approval" | "on_card" | "card_paid" | "to_pay_back" | "paid_back" | "voided";
 export interface Expense {
   id: string; number: string | null; spenderId: string; spenderName: string | null; date: string; description: string;
-  accountId: string | null; accountName: string | null; amountCents: number; owedCents: number; paidWith: "card" | "own"; receipt: string | null;
+  accountId: string | null; accountName: string | null; amountCents: number; miles: string | null; owedCents: number; paidWith: "card" | "own"; receipt: string | null;
   status: ExpenseStatus; version: number; enteredByName: string | null; approvedByName: string | null; sentBackNote: string | null; cannotApprove: string | null;
 }
 export interface ExpenseList {
   today: string; expenses: Expense[]; waitingCount: number; waitingCents: number; toPayBackCents: number; toPayBackPeople: number;
   cardWithoutReceiptCount: number; cardWithoutReceiptCents: number; cardOwedCount: number; cardOwedCents: number; team: { id: string; name: string }[];
 }
-export interface ExpenseFields { spenderId?: string | null; date: string; accountId: string; description: string; amountCents: number; receipt?: string | null }
+export interface ExpenseFields { spenderId?: string | null; date: string; accountId: string; description: string; amountCents?: number; miles?: string; receipt?: string | null }
 export const expenses = {
   list: (view?: string) => request<ExpenseList>("GET", `/api/expenses${view ? `?view=${view}` : ""}`),
   add: (id: string, paidWith: "card" | "own", f: ExpenseFields) => request<{ expense: Expense }>("POST", "/api/expenses", { id, paidWith, ...f }).then((r) => r.expense),
@@ -480,6 +480,7 @@ export const overview = { get: () => request<Overview>("GET", "/api/overview") }
 
 export interface Settings {
   timeZone: string; today: string; costRateCents: number; currency: string; canChange: boolean;
+  mileageRates: { from: string; perMile: string; inForce: boolean }[] | null;
   holidays: { day: string; name: string; byName: string | null }[];
 }
 export const settings = {
@@ -487,4 +488,5 @@ export const settings = {
   setCostRate: (cents: number) => request<Settings>("POST", "/api/settings/cost-rate", { cents }),
   addHoliday: (day: string, name: string) => request<Settings>("POST", "/api/settings/holidays", { day, name }),
   removeHoliday: (day: string) => request<Settings>("POST", "/api/settings/holidays/remove", { day }),
+  addMileageRate: (id: string, perMile: string, from: string) => request<Settings>("POST", "/api/settings/mileage-rates", { id, perMile, from }),
 };

@@ -11,7 +11,7 @@ import { randomUUID } from "node:crypto";
 import pg from "pg";
 import { CommandEngine } from "@flexy/ledger";
 import { createOrganization, type SqlPool } from "@flexy/db";
-import { DeskAuth, DeskBills, DeskBooks, DeskCollections, DeskExpenses, ensureBooks, ensureDeskApp, DeskTickets, DeskProjects, DeskSchedule, DeskTime, DeskCrm, DeskIdeas, DeskUpdates, DeskWork, DeskWorkload, type DeskRole, type DeskUser, type Priority } from "@flexy/desk";
+import { DeskAuth, DeskBills, DeskBooks, DeskCollections, DeskExpenses, DeskSettings, ensureBooks, ensureDeskApp, DeskTickets, DeskProjects, DeskSchedule, DeskTime, DeskCrm, DeskIdeas, DeskUpdates, DeskWork, DeskWorkload, type DeskRole, type DeskUser, type Priority } from "@flexy/desk";
 
 const EXAMPLE_PASSWORD = "example-password-123";
 
@@ -239,7 +239,9 @@ await expensesDesk.approve(priya, hotel.id, { expectedVersion: hotel.version });
 await spend(mike, mike, "card", 5, "Travel and meals", "Lunch with Acme", 6200);
 const license = await spend(sam, sam, "own", 4, "Software and other", "Software license, one year", 8900, "license.pdf");
 await expensesDesk.approve(priya, license.id, { expectedVersion: license.version });
-await spend(priya, sam, "own", 3, "Travel and meals", "Mileage, 64 miles to Initech", 4480, "trip-log.txt");
+// A mileage rate for the year, then a trip priced by the ledger at it: 64 miles at $0.70 is $44.80.
+await new DeskSettings(pool, created.orgId, undefined, link).addMileageRate(mike, { id: randomUUID(), perMile: "0.70", from: `${on(0).slice(0, 4)}-01-01` });
+await expensesDesk.add(priya, { id: randomUUID(), spenderId: sam.id, paidWith: "own", date: on(-3), description: "Initech site visit, 64 miles there and back", miles: "64", receipt: "trip-log.txt" });
 const domain = await spend(mike, mike, "card", 2, "Software and other", "Domain renewal", 3800, "domain.pdf");
 await expensesDesk.approve(priya, domain.id, { expectedVersion: domain.version });
 

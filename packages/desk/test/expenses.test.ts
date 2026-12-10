@@ -7,7 +7,7 @@ import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { checkInvariants, verifyChains } from "@flexy/ledger";
 import { DATABASE_URL, newOrg, scratchDatabase, type Org, type ScratchDatabase } from "../../db/test/support";
-import { DeskAuth, DeskAuthError, DeskBills, DeskBooks, DeskExpenses, createApi, ensureBooks, ensureDeskApp, type BooksSettings, type DeskUser } from "../src";
+import { DeskAuth, DeskAuthError, DeskBills, DeskBooks, DeskExpenses, DeskSettings, createApi, ensureBooks, ensureDeskApp, type BooksSettings, type DeskUser } from "../src";
 
 const PW = "correct horse battery";
 async function code(p: Promise<unknown>): Promise<string> {
@@ -168,6 +168,32 @@ describe.skipIf(!DATABASE_URL)("Taper Desk books: expenses", () => {
     const setup = await org.store.setup();
     expect(checkInvariants(Object.assign(reader, { account: (id: string) => setup.account(id) }))).toEqual([]);
     expect(verifyChains(reader.allJournals(), reader.chainHeads()).ok).toBe(true);
+  });
+
+  it("adds a mileage trip priced by the ledger at the rate on the trip date, paid back like own money", async () => {
+    const trip = (extra: Record<string, unknown> = {}) => ({ id: randomUUID(), date: "2026-12-07", description: "Acme site visit", miles: "64", paidWith: "own", ...extra });
+    // No rate yet: the ledger says so.
+    expect(await expenses.add(sam, trip()).catch((e: Error) => e.message)).toMatch(/mileage rate/);
+    const settingsSvc = new DeskSettings(db.pool, org.orgId, () => new Date("2026-12-09T15:00:00Z"), { store: org.store, commands: org.commands });
+    expect(await code(settingsSvc.addMileageRate(sam, { id: randomUUID(), perMile: "0.70", from: "2026-01-01" }))).toBe("ROLE_NOT_ALLOWED");
+    expect(await code(settingsSvc.addMileageRate(priya, { id: randomUUID(), perMile: "70", from: "2026-01-01" }))).toBe("BAD_INPUT");
+    const rate = { id: randomUUID(), perMile: "0.70", from: "2026-01-01" };
+    const set = await settingsSvc.addMileageRate(priya, rate);
+    expect(set.mileageRates).toEqual([{ from: "2026-01-01", perMile: "0.7", inForce: true }]);
+    expect((await settingsSvc.addMileageRate(priya, rate)).mileageRates).toHaveLength(1); // a retry adds nothing
+    expect(await code(settingsSvc.addMileageRate(owner, { id: randomUUID(), perMile: "0.72", from: "2025-06-01" }))).toBe("BAD_INPUT"); // before the one in force
+
+    expect(await code(expenses.add(sam, trip({ paidWith: "card" })))).toBe("BAD_INPUT");
+    expect(await code(expenses.add(sam, trip({ miles: "-3" })))).toBe("BAD_INPUT");
+    expect(await code(expenses.add(sam, trip({ miles: "1.234" })))).toBe("BAD_INPUT");
+    const e = await expenses.add(sam, trip());
+    expect(e).toMatchObject({ miles: "64", amountCents: 4480, accountName: "Mileage", paidWith: "own", status: "needs_approval" });
+    const approved = await expenses.approve(priya, e.id, { expectedVersion: e.version });
+    expect(approved).toMatchObject({ status: "to_pay_back", owedCents: 4480 });
+    const { rows } = await db.owner.query(
+      `select a.code, l.functional_amount::text as amt, l.quantity::text as q from journal_line l join account a on a.id = l.account_id
+        where l.org_id = $1 and l.journal_id = (select journal_ids[1] from document where id = $2) order by l.line_no`, [org.orgId, e.id]);
+    expect(rows.find((r) => r.code === "6060")).toMatchObject({ amt: "4480" });
   });
 
   it("keeps who spent it and how fixed; only the receipt changes", async () => {

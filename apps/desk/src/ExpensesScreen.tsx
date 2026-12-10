@@ -14,16 +14,25 @@ function ExpenseForm({ me, existing, accounts, team, onCancel, onSaved }: {
   const [id] = useState(() => crypto.randomUUID());
   const [f, setF] = useState({
     spenderId: existing?.spenderId ?? me.user.id, date: existing?.date ?? todayIso(), description: existing?.description ?? "", accountId: existing?.accountId ?? "",
-    amount: existing ? (existing.amountCents / 100).toFixed(2) : "", paidWith: existing?.paidWith ?? "card" as "card" | "own", receipt: existing?.receipt ?? "",
+    amount: existing ? (existing.amountCents / 100).toFixed(2) : "", receipt: existing?.receipt ?? "",
+    kind: (existing?.miles ? "mileage" : existing?.paidWith ?? "card") as "card" | "own" | "mileage", miles: existing?.miles ?? "",
   });
+  const mileage = f.kind === "mileage";
   const [error, setError] = useState("");
   async function submit(e: FormEvent) {
     e.preventDefault();
     setError("");
-    const cents = toCents(f.amount);
-    if (cents === null || cents <= 0) { setError("Enter the amount, such as 62.00. An expense can't be negative; use a credit instead."); return; }
-    const fields = { spenderId: f.spenderId, date: f.date, accountId: f.accountId, description: f.description, amountCents: cents, receipt: f.receipt.trim() || null };
-    try { onSaved(existing ? await expenses.update(existing.id, existing.version, fields) : await expenses.add(id, f.paidWith, fields)); } catch (err) { setError(message(err)); }
+    const base = { spenderId: f.spenderId, date: f.date, accountId: f.accountId, description: f.description, receipt: f.receipt.trim() || null };
+    let fields;
+    if (mileage) {
+      if (!/^\d+(\.\d{1,2})?$/.test(f.miles.trim()) || Number(f.miles) <= 0) { setError("Enter the miles driven, such as 64 or 64.5."); return; }
+      fields = { ...base, miles: f.miles.trim() };
+    } else {
+      const cents = toCents(f.amount);
+      if (cents === null || cents <= 0) { setError("Enter the amount, such as 62.00. An expense can't be negative; use a credit instead."); return; }
+      fields = { ...base, amountCents: cents };
+    }
+    try { onSaved(existing ? await expenses.update(existing.id, existing.version, fields) : await expenses.add(id, f.kind === "card" ? "card" : "own", fields)); } catch (err) { setError(message(err)); }
   }
   return (
     <form className="panel" onSubmit={submit} style={{ display: "grid", gap: ".7rem" }}>
@@ -31,18 +40,22 @@ function ExpenseForm({ me, existing, accounts, team, onCancel, onSaved }: {
       <div className="grid4">
         {team.length > 1 && !existing && <label>Whose<select value={f.spenderId} onChange={(e) => setF({ ...f, spenderId: e.target.value })}>{team.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}</select></label>}
         <label>Date<input type="date" required max={todayIso()} value={f.date} onChange={(e) => setF({ ...f, date: e.target.value })} /></label>
-        <label>Amount ($)<input required inputMode="decimal" value={f.amount} onChange={(e) => setF({ ...f, amount: e.target.value })} /></label>
-        <label>Account<select required value={f.accountId} onChange={(e) => setF({ ...f, accountId: e.target.value })}><option value="">Pick</option>{accounts.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}</select></label>
+        {mileage
+          ? <label>Miles<input required inputMode="decimal" value={f.miles} onChange={(e) => setF({ ...f, miles: e.target.value })} /></label>
+          : <label>Amount ($)<input required inputMode="decimal" value={f.amount} onChange={(e) => setF({ ...f, amount: e.target.value })} /></label>}
+        <label>Account<select required={!mileage} value={f.accountId} onChange={(e) => setF({ ...f, accountId: e.target.value })}><option value="">{mileage ? "Mileage" : "Pick"}</option>{accounts.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}</select></label>
       </div>
-      <label>What was it for<input required maxLength={500} value={f.description} onChange={(e) => setF({ ...f, description: e.target.value })} /></label>
+      <label>{mileage ? "Where to, and why" : "What was it for"}<input required maxLength={500} value={f.description} placeholder={mileage ? "Acme site visit, Tulsa to Broken Arrow and back" : undefined} onChange={(e) => setF({ ...f, description: e.target.value })} /></label>
+      {mileage && <p className="muted small" style={{ margin: 0 }}>Paid back at the mileage rate in force on the trip date (Settings). The amount is worked out when you send it.</p>}
       {!existing && (
         <fieldset className="row" style={{ border: 0, padding: 0, margin: 0, gap: "1.2rem" }}>
-          <label className="row"><input type="radio" checked={f.paidWith === "card"} onChange={() => setF({ ...f, paidWith: "card" })} />Company card</label>
-          <label className="row"><input type="radio" checked={f.paidWith === "own"} onChange={() => setF({ ...f, paidWith: "own" })} />Own money (Taper pays it back)</label>
+          <label className="row"><input type="radio" checked={f.kind === "card"} onChange={() => setF({ ...f, kind: "card" })} />Company card</label>
+          <label className="row"><input type="radio" checked={f.kind === "own"} onChange={() => setF({ ...f, kind: "own" })} />Own money (Taper pays it back)</label>
+          <label className="row"><input type="radio" checked={f.kind === "mileage"} onChange={() => setF({ ...f, kind: "mileage" })} />Mileage (miles driven, paid back)</label>
         </fieldset>
       )}
       <label>Receipt<input maxLength={300} value={f.receipt} placeholder="Where it is, such as hotel-dec-4.pdf" onChange={(e) => setF({ ...f, receipt: e.target.value })} /></label>
-      <p className="muted small" style={{ margin: 0 }}>Someone else approves it{toCents(f.amount) !== null && toCents(f.amount)! > 50000 ? ": over $500, a partner or owner" : ""}. Nothing posts until then.</p>
+      <p className="muted small" style={{ margin: 0 }}>Someone else approves it{!mileage && toCents(f.amount) !== null && toCents(f.amount)! > 50000 ? ": over $500, a partner or owner" : ""}. Nothing posts until then.</p>
       {error && <p role="alert" className="error">{error}</p>}
       <div className="row"><button className="primary">Send for approval</button><button type="button" className="link" onClick={onCancel}>Cancel</button></div>
     </form>
@@ -60,7 +73,7 @@ function ExpensePanel({ e, me, onChanged, onEdit }: { e: Expense; me: Me; onChan
     <div className="panel" style={{ display: "grid", gap: ".5rem", margin: "1rem 0" }}>
       <div className="row" style={{ flexWrap: "wrap" }}><h2 style={{ margin: 0 }}>{e.description}</h2><span className={`status ${CLASS[e.status]}`}>{LABEL[e.status]}</span><span className="grow" /><strong>{dollars(e.amountCents)}</strong></div>
       <p className="muted small" style={{ margin: 0 }}>
-        {e.spenderName} · {day(e.date)} · {e.accountName} · {e.paidWith === "card" ? "company card" : "own money"}{e.number ? ` · ${e.number}` : ""}{" · entered by "}{e.enteredByName}{e.approvedByName ? ` · approved by ${e.approvedByName}` : ""}
+        {e.spenderName} · {day(e.date)} · {e.accountName} · {e.miles ? `${e.miles} miles` : e.paidWith === "card" ? "company card" : "own money"}{e.number ? ` · ${e.number}` : ""}{" · entered by "}{e.enteredByName}{e.approvedByName ? ` · approved by ${e.approvedByName}` : ""}
       </p>
       <p style={{ margin: 0 }}>{e.receipt ? `Receipt: ${e.receipt}` : <span style={{ color: "#9a3412" }}>No receipt yet.{e.paidWith === "card" ? " Card charges without one are hard to defend later." : ""}</span>}</p>
       {e.sentBackNote && <p className="error" style={{ background: "#fff7ed", color: "#9a3412" }}>{e.sentBackNote}</p>}
