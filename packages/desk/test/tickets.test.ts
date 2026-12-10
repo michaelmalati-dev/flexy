@@ -195,17 +195,18 @@ describe.skipIf(!DATABASE_URL)("Taper Desk tickets", () => {
     expect(await code(tickets.create(sam, { id: "not-an-id", partyId: acme, subject: "x", body: "x" }))).toBe("BAD_INPUT");
   });
 
-  it("assigns only active team logins and records who changed what", async () => {
+  it("assigns only active team logins who can reply, and records who changed what", async () => {
     const t = await open(jo, "Assign me");
     await tickets.update(owner, t.id, { assigneeId: sam.id });
     expect(await code(tickets.update(owner, t.id, { assigneeId: jo.id }))).toBe("BAD_INPUT");
     expect(await code(tickets.update(owner, t.id, { assigneeId: gone.id }))).toBe("BAD_INPUT");
+    expect(await code(tickets.update(owner, t.id, { assigneeId: val.id }))).toBe("BAD_INPUT"); // viewers only read tickets
     expect((await tickets.list(sam, { mine: true })).map((x) => x.id)).toEqual([t.id]);
     await tickets.update(owner, t.id, { assigneeId: null });
     const d = staffDetail(await tickets.get(t.id, owner));
     expect(d.ticket.assigneeId).toBeNull();
     expect(d.events.map((e) => [e.kind, e.from, e.to])).toEqual([["assignee", null, "Sam"], ["assignee", "Sam", null]]);
-    expect(d.team.map((m) => m.name)).toEqual(["Mike", "Sam", "Val"]);
+    expect(d.team.map((m) => m.name)).toEqual(["Mike", "Sam"]);
   });
 
   it("works out overdue replies and fixes against the targets, and moves them with the priority", async () => {

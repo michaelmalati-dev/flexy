@@ -1,9 +1,13 @@
 // Email (decision 35 in the status doc). Desk never sends an email from inside
 // a request: the event's own transaction writes the email to desk_outbox, and a
 // sender sends what is queued through Resend. So an email goes out only for
-// something that happened, and isn't lost if sending fails; it is tried again,
-// up to MAX_ATTEMPTS times. Until the site has a Resend key, emails wait in the
-// outbox and the Outbox screen shows them.
+// something that happened, and isn't lost if sending fails. A failure that may
+// pass (Resend busy or down, a timeout) is tried again after 1, 2, 4 ... 60
+// minutes, up to MAX_ATTEMPTS tries (about two hours); one Resend refuses for
+// good (a bad address) fails at once. The sender takes only emails that are
+// due, fresh ones before retries, so failing email never holds up new mail.
+// Until the site has a Resend key, emails wait in the outbox and the Outbox
+// screen shows them.
 //
 // Site settings:
 //   DESK_RESEND_API_KEY  the Resend API key; without it nothing is sent.
@@ -20,7 +24,13 @@ import { can } from "./permissions";
 
 export type MailKind = "ticket_reply" | "ticket_new" | "ticket_client_reply" | "update_published" | "collection_reminder" | "new_login" | "security_notice";
 export interface Mail { kind: MailKind; to: { email: string; name?: string | null }; subject: string; body: string; refId?: string | null }
-export const MAX_ATTEMPTS = 5;
+export const MAX_ATTEMPTS = 8;
+/** Minutes to wait after the nth failed try: 1, 2, 4 ... capped at 60. */
+export const retryDelayMinutes = (attempts: number) => Math.min(60, 2 ** Math.max(0, attempts - 1));
+/** Why a send failed, and whether trying again could help. */
+export class SendError extends Error {
+  constructor(message: string, readonly retryable: boolean) { super(message); this.name = "SendError"; }
+}
 const EMAIL = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
 
 const env = (k: string) => (typeof process !== "undefined" ? process.env[k]?.trim() || undefined : undefined);
@@ -115,21 +125,35 @@ export const mailText = {
 export interface OutboxRow {
   id: string; kind: MailKind; toEmail: string; toName: string | null; subject: string; body: string;
   status: "queued" | "sent" | "failed"; attempts: number; lastError: string | null; createdAt: string; sentAt: string | null;
+  /** When a queued email is next tried. */
+  nextAttemptAt: string | null;
 }
 export interface Outbox { configured: boolean; from: string | null; queued: number; failed: number; rows: OutboxRow[] }
 export interface SendResult { sent: number; failed: number; retrying: number; configured: boolean }
 
-/** Sends one email through Resend. Returns the provider's id, or throws with its message. */
+/**
+ * Sends one email through Resend. Returns the provider's id, or throws a
+ * SendError: retryable for a timeout, no connection, 429 or a 5xx; not for any
+ * other refusal (a bad address, a bad key), which trying again won't fix.
+ */
 export type Sender = (m: { from: string; to: string; subject: string; text: string }) => Promise<string>;
-export function resendSender(apiKey: string, fetchFn: typeof fetch = fetch): Sender {
+export function resendSender(apiKey: string, fetchFn: typeof fetch = fetch, timeoutMs = 10_000): Sender {
   return async (m) => {
-    const res = await fetchFn("https://api.resend.com/emails", {
-      method: "POST",
-      headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ from: m.from, to: [m.to], subject: m.subject, text: m.text }),
-    });
+    let res: Response;
+    try {
+      res = await fetchFn("https://api.resend.com/emails", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ from: m.from, to: [m.to], subject: m.subject, text: m.text }),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (e) {
+      throw new SendError(`Couldn't reach Resend: ${e instanceof Error ? e.message : String(e)}`, true);
+    }
     const data = (await res.json().catch(() => ({}))) as { id?: string; message?: string; name?: string };
-    if (!res.ok || !data.id) throw new Error(`Resend answered ${res.status}: ${data.message ?? data.name ?? "no reason given"}`);
+    if (!res.ok || !data.id) {
+      throw new SendError(`Resend answered ${res.status}: ${data.message ?? data.name ?? "no reason given"}`, res.ok || res.status === 429 || res.status >= 500);
+    }
     return data.id;
   };
 }
@@ -171,6 +195,7 @@ export class DeskOutbox {
           subject: String(r.subject), body: String(r.body), status: r.status as OutboxRow["status"], attempts: Number(r.attempts),
           lastError: (r.last_error as string | null) ?? null, createdAt: new Date(r.created_at as string).toISOString(),
           sentAt: r.sent_at ? new Date(r.sent_at as string).toISOString() : null,
+          nextAttemptAt: r.status === "queued" && r.next_attempt_at ? new Date(r.next_attempt_at as string).toISOString() : null,
         })),
       };
     }, true);
@@ -186,14 +211,17 @@ export class DeskOutbox {
   async retry(by: DeskUser, id: unknown): Promise<void> {
     this.manage(by);
     if (typeof id !== "string" || !/^[0-9a-f-]{36}$/.test(id)) fail("BAD_INPUT", "That email id isn't valid.");
-    await this.tx((c) => c.query("update desk_outbox set status = 'queued', attempts = 0, last_error = null where id = $1 and status = 'failed'", [id]));
+    await this.tx((c) => c.query("update desk_outbox set status = 'queued', attempts = 0, last_error = null, next_attempt_at = $2 where id = $1 and status = 'failed'", [id, this.now()]));
   }
 
   /**
-   * Sends what is queued, oldest first, up to `limit`. Each email is taken
-   * with its row locked (skip locked), so two senders never send one twice; a
-   * failure is recorded and tried again later, and after MAX_ATTEMPTS it is
-   * marked failed. Without a sender, nothing is sent.
+   * Sends what is due, up to `limit`: fresh emails before retries, oldest
+   * first. Each email is taken with its row locked (skip locked), so two
+   * senders never send one twice. A retryable failure waits
+   * retryDelayMinutes(attempts) before its next try, and fails after
+   * MAX_ATTEMPTS; any other failure fails at once. A failure never ends the
+   * round, so it can't hold up the email behind it. Without a sender, nothing
+   * is sent.
    */
   async send(limit = 50): Promise<SendResult> {
     const { sender, from } = this.mail;
@@ -201,22 +229,29 @@ export class DeskOutbox {
     let sent = 0, failed = 0, retrying = 0;
     for (let i = 0; i < limit; i++) {
       const done = await this.tx(async (c) => {
+        const now = this.now();
         const r = (await c.query(
-          "select id, to_email, subject, body, attempts from desk_outbox where status = 'queued' order by created_at for update skip locked limit 1")).rows[0];
+          `select id, to_email, subject, body, attempts from desk_outbox
+            where status = 'queued' and (attempts = 0 or next_attempt_at <= $1)
+            order by attempts, next_attempt_at, created_at for update skip locked limit 1`, [now])).rows[0];
         if (!r) return null;
         try {
           const providerId = await sender({ from, to: String(r.to_email), subject: String(r.subject), text: String(r.body) });
-          await c.query("update desk_outbox set status = 'sent', sent_at = $2, attempts = attempts + 1, provider_id = $3, last_error = null where id = $1", [r.id, this.now(), providerId.slice(0, 200)]);
+          await c.query("update desk_outbox set status = 'sent', sent_at = $2, attempts = attempts + 1, provider_id = $3, last_error = null where id = $1", [r.id, now, providerId.slice(0, 200)]);
           return "sent" as const;
         } catch (e) {
           const attempts = Number(r.attempts) + 1;
           const message = (e instanceof Error ? e.message : String(e)).slice(0, 1000);
-          await c.query("update desk_outbox set status = $2, attempts = $3, last_error = $4 where id = $1", [r.id, attempts >= MAX_ATTEMPTS ? "failed" : "queued", attempts, message]);
-          return attempts >= MAX_ATTEMPTS ? "failed" as const : "retrying" as const;
+          const retryable = !(e instanceof SendError) || e.retryable;
+          const gaveUp = !retryable || attempts >= MAX_ATTEMPTS;
+          const next = new Date(now.getTime() + retryDelayMinutes(attempts) * 60_000);
+          await c.query("update desk_outbox set status = $2, attempts = $3, last_error = $4, next_attempt_at = $5 where id = $1",
+            [r.id, gaveUp ? "failed" : "queued", attempts, message, next]);
+          return gaveUp ? "failed" as const : "retrying" as const;
         }
       });
       if (done === null) break;
-      if (done === "sent") sent++; else if (done === "failed") failed++; else { retrying++; break; } // a failure: stop this round, try later
+      if (done === "sent") sent++; else if (done === "failed") failed++; else retrying++;
     }
     return { sent, failed, retrying, configured: true };
   }

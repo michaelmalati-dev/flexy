@@ -519,6 +519,7 @@ export const settings = {
 export interface OutboxRow {
   id: string; kind: string; toEmail: string; toName: string | null; subject: string; body: string;
   status: "queued" | "sent" | "failed"; attempts: number; lastError: string | null; createdAt: string; sentAt: string | null;
+  nextAttemptAt: string | null;
 }
 export interface Outbox { configured: boolean; from: string | null; queued: number; failed: number; rows: OutboxRow[] }
 export const outbox = {

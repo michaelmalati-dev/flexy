@@ -22,7 +22,7 @@ test.beforeAll(async ({ browser }) => {
   await signIn(jo, "jo@acme.example");
   await api(jo, "/api/tickets", { id: randomUUID(), subject: URL_SUBJECT, body: "qa_test_ the link in the subject is broken" });
   // Names are at most 100 characters (QA round 2, Medium 4): about 97, with no break.
-  await api(jo, "/api/access/users", { email: clientEmail, name: qa(LONG.slice(0, 80)), role: "client_admin", password: PASSWORD });
+  await api(jo, "/api/access/users", { email: clientEmail, name: qa(LONG.slice(0, 80)), role: "client_admin", password: PASSWORD }, [409]);
 });
 
 test("Backlog wraps a long unbroken title on screen instead of cutting it off", async ({ page }) => {

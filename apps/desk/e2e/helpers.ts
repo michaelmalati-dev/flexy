@@ -3,8 +3,14 @@ import { expect, type Page } from "@playwright/test";
 export const PASSWORD = process.env.E2E_PASSWORD ?? "example-password-123";
 export const PHONE = { viewport: { width: 375, height: 812 }, isMobile: true, hasTouch: true, deviceScaleFactor: 2 };
 export const LANDSCAPE = { viewport: { width: 812, height: 375 }, isMobile: true, hasTouch: true, deviceScaleFactor: 2 };
-/** A name no earlier run used, prefixed so test records are easy to find and remove. */
-export const qa = (what: string) => `qa_test_${what}_${Date.now().toString(36)}`;
+/**
+ * A name no earlier run used, prefixed so test records are easy to find and
+ * remove. The same for the whole run (run.sh sets E2E_RUN): Playwright reruns
+ * beforeAll in a new worker after a failure, and that must find, not repeat,
+ * what the first one made.
+ */
+const RUN = process.env.E2E_RUN ?? Date.now().toString(36);
+export const qa = (what: string) => `qa_test_${what}_${RUN}`;
 
 export async function signIn(page: Page, email: string, password = PASSWORD): Promise<void> {
   await page.goto("/");
@@ -21,11 +27,11 @@ export async function open(page: Page, label: string): Promise<void> {
   await page.locator("nav").getByRole("button", { name: label, exact: true }).click();
 }
 
-/** Calls the API as whoever is signed in on the page. */
-export async function api<T = unknown>(page: Page, path: string, body: unknown): Promise<T> {
+/** Calls the API as whoever is signed in on the page. `also` lists other answers that are fine (409: made by an earlier try). */
+export async function api<T = unknown>(page: Page, path: string, body: unknown, also: number[] = []): Promise<T> {
   const base = new URL(page.url()).origin;
   const res = await page.request.post(`${base}${path}`, { data: body, headers: { origin: base } });
-  expect(res.status(), `${path}: ${await res.text()}`).toBeLessThan(300);
+  if (!also.includes(res.status())) expect(res.status(), `${path}: ${await res.text()}`).toBeLessThan(300);
   return (await res.json()) as T;
 }
 
