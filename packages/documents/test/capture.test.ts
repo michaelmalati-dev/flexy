@@ -3,11 +3,11 @@
 // read; the four checks run on every save and before approval; and a captured
 // bill with changed bank details can't be paid.
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { CommandEngine, paymentHoldOf, type BankAccount } from "@flexy/ledger";
 import { BankDetailsService, CaptureService, CodingService, fieldLabel, isLookalike, type CaptureRequest, type CaptureResult, type MoneyResult } from "../src";
 import { A, BOT, MICHAEL, US } from "../../ledger/test/fixtures";
-import { PAPERCO, world } from "./world";
+import { BOTH, PAPERCO, world } from "./world";
 
 const ANNA = "p-anna", BEN = "p-ben";
 const JO = "4b1f3a7e-0000-4000-8000-0000000000bb";
@@ -142,6 +142,27 @@ describe("the four checks", () => {
     // A warning doesn't block approving it on its own, but it can't go in a batch (AI-2).
     expect(codes(await w.capture.approveBatch({ principalId: MICHAEL, documents: [{ documentId: near.documentId, version: near.version }] }))).toEqual(["FLAGGED_ONE_AT_A_TIME"]);
     expect((await w.service.approve(near.documentId, near.version, MICHAEL)).status).toBe("saved");
+  });
+
+  it("2: reads only the supplier's own bills, a bill corrected to it included (#131's timeout)", async () => {
+    const w = await inbox();
+    for (let i = 0; i < 40; i++) {
+      const b = await w.draft("invoice", "purchase", { lines: [{ accountId: A.supplies, unitPrice: "1.00" }] });
+      if (b.status !== "saved") throw new Error(JSON.stringify(b));
+      expect((await w.service.approve(b.documentId, 1, MICHAEL)).status).toBe("saved");
+    }
+    // A bill from PaperCo, corrected to Northwind: its version is saved by the correction's commit.
+    const header = { entityId: US, partyId: PAPERCO, documentDate: "2026-12-03", reference: "NW-7" };
+    const moved = await w.draft("invoice", "purchase", { header, lines: [{ accountId: A.supplies, unitPrice: "9.00" }] });
+    if (moved.status !== "saved") throw new Error(JSON.stringify(moved));
+    expect((await w.service.approve(moved.documentId, 1, MICHAEL)).status).toBe("saved");
+    expect((await w.service.correct({ documentId: moved.documentId, expectedVersion: 1, kind: "invoice", direction: "purchase", principalId: MICHAEL,
+      header: { ...header, partyId: BOTH }, lines: [{ accountId: A.supplies, unitPrice: "9.00" }] })).status).toBe("saved");
+    const reads = vi.spyOn(w.store, "documentStateOf");
+    const found = await w.docs.partyDocuments({ entityId: US, partyId: BOTH, kind: "invoice", direction: "purchase" });
+    expect(found.map((x) => [x.record.id, x.version.version, x.version.header.reference])).toEqual([[moved.documentId, 2, "NW-7"]]);
+    // PaperCo's 40 bills aren't read to find Northwind's one.
+    expect(reads.mock.calls.length).toBeLessThanOrEqual(2);
   });
 
   it("3: changed bank details hold the bill and the party and start the change; the bill can't be paid", async () => {

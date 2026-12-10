@@ -112,5 +112,25 @@ if (!DATABASE_URL) {
       });
       expect(paid.status).toBe("posted");
     });
+
+    it("the duplicate check's read finds the supplier's bills through the party index, not every bill (#131's timeout)", async () => {
+      const o = await newOrg(db.pool);
+      const w = await inbox(o);
+      const c = await db.owner.connect();
+      try {
+        await c.query("begin");
+        // With scans off, the plan uses an index only where one serves the party's filter.
+        await c.query("set local enable_seqscan = off");
+        const { rows } = await c.query(
+          `explain select d.id from document d
+             join document_version v on v.org_id = d.org_id and v.document_id = d.id and v.version = d.current_version
+            where d.org_id = $1 and d.entity_id = $2 and d.kind = 'invoice' and d.direction = 'purchase' and d.status <> 'deleted'
+              and v.header->>'partyId' = $3`, [o.orgId, o.ids.us!, w.party]);
+        expect(rows.map((r) => String(r["QUERY PLAN"])).join("\n")).toContain("document_version_party");
+        await c.query("rollback");
+      } finally {
+        c.release();
+      }
+    });
   });
 }

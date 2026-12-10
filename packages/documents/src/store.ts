@@ -288,9 +288,9 @@ export class InMemoryDocumentStore implements DocumentStore {
   }
 
   async partyDocuments(f: { entityId: Id; partyId: Id; kind: DocumentKind; direction: Direction }) {
+    // A captured bill's every save reads this: only the party's own documents (#131).
     const out: { record: DocumentRecord; version: DocumentVersion }[] = [];
-    for (const [id, r] of this.records) {
-      if (r.entityId !== f.entityId || r.kind !== f.kind || r.direction !== f.direction) continue;
+    for (const id of this.namingParty(f)) {
       const state = this.ledger.documentStateOf(id);
       if (!state || state.status === "deleted") continue;
       const v = this.versions.get(`${id}#${state.version}`) ?? (this.ledger.documentVersionOf(id, state.version) as DocumentVersion | undefined);
