@@ -1,0 +1,156 @@
+// Weekly updates: drafting from live data, saving, publishing, and that only
+// the right people can do each, in the code and in the database.
+
+import { randomUUID } from "node:crypto";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { appTransaction } from "@flexy/db";
+import { DATABASE_URL, newOrg, scratchDatabase, type Org, type ScratchDatabase } from "../../db/test/support";
+import { DeskAuth, DeskAuthError, DeskProjects, DeskTickets, DeskTime, DeskUpdates, DeskWork, createApi, mondayOf, type DeskUser } from "../src";
+
+const PW = "correct horse battery";
+async function code(p: Promise<unknown>): Promise<string> {
+  try { await p; return "resolved"; } catch (e) { return e instanceof DeskAuthError ? e.code : String((e as Error).message ?? e); }
+}
+
+describe("mondayOf", () => {
+  it("finds the Monday on or before a date", () => {
+    expect(mondayOf("2026-12-09")).toBe("2026-12-07");
+    expect(mondayOf("2026-12-07")).toBe("2026-12-07");
+    expect(mondayOf("2026-12-13")).toBe("2026-12-07");
+    expect(mondayOf("2026-12-14")).toBe("2026-12-14");
+  });
+});
+
+describe.skipIf(!DATABASE_URL)("Taper Desk updates", () => {
+  let db: ScratchDatabase;
+  let org: Org;
+  let auth: DeskAuth;
+  let updates: DeskUpdates;
+  let owner: DeskUser, priya: DeskUser, sam: DeskUser, val: DeskUser, jo: DeskUser;
+  const now = new Date("2026-12-09T15:00:00Z"); // Wednesday
+  const W = "2026-12-07";
+
+  beforeAll(async () => {
+    db = await scratchDatabase();
+    org = await newOrg(db.pool);
+    auth = new DeskAuth(db.pool, org.orgId);
+    updates = new DeskUpdates(db.pool, org.orgId, () => now);
+    const work = new DeskWork(db.pool, org.orgId, () => now);
+    const projects = new DeskProjects(db.pool, org.orgId, () => now);
+    const time = new DeskTime(db.pool, org.orgId, () => now);
+    const tickets = new DeskTickets(db.pool, org.orgId, () => now);
+    const acme = randomUUID();
+    const r = await org.commands.execute({
+      key: "u-1", principalId: org.ids.michael!,
+      command: { type: "party.create", party: { id: acme, name: "Acme Corp", roles: [{ role: "customer", controlAccountId: org.ids.receivables!, termsDays: 30 }] } },
+    });
+    if (r.status !== "done") throw new Error(JSON.stringify(r));
+    owner = await auth.createUser({ email: "mike@taper.example", name: "Mike", role: "owner", password: PW }, null);
+    priya = await auth.createUser({ email: "priya@taper.example", name: "Priya", role: "partner", password: PW }, owner);
+    sam = await auth.createUser({ email: "sam@taper.example", name: "Sam", role: "member", password: PW }, owner);
+    val = await auth.createUser({ email: "val@taper.example", name: "Val", role: "viewer", password: PW }, owner);
+    jo = await auth.createUser({ email: "jo@acme.example", name: "Jo", role: "client_admin", partyId: acme, password: PW }, owner);
+
+    // This week: one item finished, one in the active sprint, one ticket, some time, one late project, one on track.
+    const sp = randomUUID();
+    await work.createSprint(sam, { id: sp, name: "S1", startsOn: "2026-12-07", endsOn: "2026-12-18" });
+    await work.startSprint(sam, sp);
+    const done = await work.create(sam, { id: randomUUID(), title: "Ship bills", sprintId: sp });
+    await work.update(sam, done.id, { status: "done" });
+    await work.create(sam, { id: randomUUID(), title: "Pay in batches", sprintId: sp, priority: "high" });
+    await tickets.create(jo, { id: randomUUID(), subject: "Help", body: "Hello" });
+    await time.addEntry(sam, { id: randomUUID(), workDate: "2026-12-08", minutes: 150, workItemId: done.id });
+    await projects.create(priya, { id: randomUUID(), name: "Banking", status: "active", targetOn: "2026-12-01" });
+    await projects.create(priya, { id: randomUUID(), name: "Documents", status: "active", targetOn: "2027-03-01" });
+  });
+  afterAll(async () => { await db.drop(); });
+
+  it("drafts the week from live data and saves nothing", async () => {
+    const d = await updates.draft(sam);
+    expect(d.weekStart).toBe(W);
+    expect(d.stats).toEqual({ tasksFinished: 1, newTickets: 1, hoursLogged: 2.5, projectsActive: 2, onTrack: 1, atRisk: 0, late: 1 });
+    expect(d.content).toMatchObject({ health: "late", done: ["TD-1 Ship bills"], next: ["TD-2 Pay in batches"], decisions: [] });
+    expect(d.content.summary).toBe("1 of 2 active projects are on track and 1 late.");
+    expect(d.content.risks).toEqual(["Banking is past its target date (2026-12-01)."]);
+    expect(d.existingId).toBeNull();
+    expect(await updates.list(sam)).toEqual([]);
+    expect((await updates.draft(sam, { weekStart: "2026-12-16" })).weekStart).toBe("2026-12-14");
+    expect(await code(updates.draft(sam, { weekStart: "soon" }))).toBe("BAD_INPUT");
+  });
+
+  it("saves a draft, edits it with a version check, and a retry changes nothing", async () => {
+    const d = await updates.draft(sam);
+    const uid = randomUUID();
+    const first = await updates.save(sam, { id: uid, weekStart: W, ...d.content, decisions: ["Approve bills from a phone?"] });
+    expect(first).toMatchObject({ status: "draft", weekStart: W, version: 1, createdByName: "Sam", decisions: ["Approve bills from a phone?"] });
+    expect((await updates.draft(sam)).existingId).toBe(uid);
+    const edited = await updates.save(sam, { id: uid, weekStart: W, ...d.content, summary: "Edited summary.", done: ["TD-1 Ship bills", "  ", "Tax rules live"], expectedVersion: 1 });
+    expect(edited).toMatchObject({ summary: "Edited summary.", version: 2, done: ["TD-1 Ship bills", "Tax rules live"] });
+    expect(await code(updates.save(sam, { id: uid, weekStart: W, ...d.content, expectedVersion: 1 }))).toBe("VERSION_STALE");
+    expect(await code(updates.save(sam, { id: randomUUID(), weekStart: W, ...d.content }))).toBe("ID_TAKEN");
+  });
+
+  it("checks the input", async () => {
+    const ok = { id: randomUUID(), weekStart: "2026-12-14", health: "on_track", summary: "Fine." };
+    expect(await code(updates.save(sam, { ...ok, weekStart: "2026-12-15" }))).toBe("BAD_INPUT"); // not a Monday
+    expect(await code(updates.save(sam, { ...ok, health: "great" }))).toBe("BAD_INPUT");
+    expect(await code(updates.save(sam, { ...ok, summary: " " }))).toBe("BAD_INPUT");
+    expect(await code(updates.save(sam, { ...ok, done: "x" }))).toBe("BAD_INPUT");
+    expect(await code(updates.save(sam, { ...ok, risks: Array.from({ length: 21 }, (_, i) => `r${i}`) }))).toBe("BAD_INPUT");
+    expect(await code(updates.save(sam, { ...ok, next: ["x".repeat(301)] }))).toBe("BAD_INPUT");
+    expect(await code(updates.save(sam, { ...ok, id: "nope" }))).toBe("BAD_INPUT");
+  });
+
+  it("publishes (partners and owners only), once, and then it is final", async () => {
+    const uid = (await updates.list(sam))[0]!.id;
+    expect(await code(updates.publish(sam, uid))).toBe("ROLE_NOT_ALLOWED");
+    expect(await code(updates.publish(val, uid))).toBe("ROLE_NOT_ALLOWED");
+    const p = await updates.publish(priya, uid);
+    expect(p).toMatchObject({ status: "published", publishedByName: "Priya" });
+    expect((await updates.publish(owner, uid)).publishedByName).toBe("Priya"); // a second publish changes nothing
+    expect(await code(updates.save(sam, { id: uid, weekStart: W, health: "on_track", summary: "Late edit" }))).toBe("UPDATE_PUBLISHED");
+    expect(await code(updates.publish(priya, randomUUID()))).toBe("NOT_FOUND");
+    expect((await updates.get(uid, val)).status).toBe("published");
+  });
+
+  it("holds the published rule in the database too", async () => {
+    const uid = (await updates.list(sam))[0]!.id;
+    const err = await appTransaction(db.pool, org.orgId, async (c) => {
+      await c.query("select set_config('app.desk_scope', 'staff', true)");
+      await c.query("update desk_update set summary = 'changed' where id = $1", [uid]);
+    }).then(() => "ok", (e: Error) => e.message);
+    expect(err).toContain("UPDATE_PUBLISHED");
+    const count = (scope: string | null) => appTransaction(db.pool, org.orgId, async (c) => {
+      if (scope) await c.query("select set_config('app.desk_scope', $1, true)", [scope]);
+      return Number((await c.query("select count(*) as n from desk_update")).rows[0]!.n);
+    }, { readOnly: true });
+    expect(await count("staff")).toBe(1);
+    expect(await count(null)).toBe(0);
+    expect(await count(jo.partyId ?? "x")).toBe(0);
+  });
+
+  it("lets viewers read but not write, and keeps clients out", async () => {
+    expect((await updates.list(val)).length).toBe(1);
+    expect(await code(updates.draft(val))).toBe("ROLE_NOT_ALLOWED");
+    expect(await code(updates.save(val, { id: randomUUID(), weekStart: "2026-12-14", health: "on_track", summary: "x" }))).toBe("ROLE_NOT_ALLOWED");
+    expect(await code(updates.list(jo))).toBe("ROLE_NOT_ALLOWED");
+    expect(await code(updates.publish(jo, randomUUID()))).toBe("ROLE_NOT_ALLOWED");
+  });
+
+  it("serves the routes", async () => {
+    const api = createApi(auth, { secureCookies: false }, { updates });
+    const h = { host: "x", "content-type": "application/json" };
+    const si = await api({ method: "POST", path: "/api/sign-in", headers: h, body: { email: "priya@taper.example", password: PW } });
+    const hc = { ...h, cookie: String(si.headers["set-cookie"]).split(";")[0]! };
+    const d = await api({ method: "GET", path: "/api/updates/draft", headers: hc, query: { week: "2026-12-14" }, body: undefined });
+    expect(d.status).toBe(200);
+    const uid = randomUUID();
+    const body = { id: uid, weekStart: "2026-12-14", health: "on_track", summary: "Quiet week.", done: [], next: ["Plan"], risks: [], decisions: [] };
+    expect((await api({ method: "POST", path: "/api/updates", headers: hc, body })).status).toBe(200);
+    expect(((await api({ method: "GET", path: "/api/updates", headers: hc, body: undefined })).body as { updates: unknown[] }).updates).toHaveLength(2);
+    expect((await api({ method: "POST", path: `/api/updates/${uid}/publish`, headers: hc, body: {} })).status).toBe(200);
+    expect((await api({ method: "POST", path: "/api/updates", headers: hc, body })).status).toBe(409);
+    expect((await api({ method: "POST", path: "/api/updates", headers: hc, body: { ...body, id: randomUUID(), weekStart: "2026-12-21", summary: "" } })).status).toBe(400);
+    expect((await api({ method: "GET", path: "/api/updates", headers: h, body: undefined })).status).toBe(401);
+  });
+});

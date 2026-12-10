@@ -1,0 +1,243 @@
+// Customers for the team's Customers screens: the companies behind the client
+// logins, with their contacts and addresses. A customer is a party in the
+// ledger's party tables. Reading is a query here; creating, changing or
+// archiving one is a ledger command (party.create, party.update) run as the
+// person who asked, never an insert from this module (see ledger-link.ts).
+
+import { randomUUID } from "node:crypto";
+import { appTransaction, type SqlPool } from "@flexy/db";
+import { CONTACT_ROLES, type CommandError, type Party, type PartyAddress, type PartyContact, type PartyRole } from "@flexy/ledger";
+import { DeskAuthError, type AuthErrorCode } from "./auth";
+import { ensurePerson, type LedgerLink } from "./ledger-link";
+import { can, type Actor } from "./permissions";
+
+export interface CustomerSummary {
+  id: string;
+  name: string;
+  email: string | null;
+  termsDays: number;
+  contacts: number;
+  logins: number;
+  activeLogins: number;
+}
+
+export interface CustomerDetail extends CustomerSummary {
+  /** The party's version: an edit says which one it started from, so two people can't overwrite each other. */
+  version: number;
+  taxId: string | null;
+  contactList: { id: string; name: string; email: string | null; phone: string | null; roles: string[] }[];
+  addresses: { id: string; kind: "billing" | "shipping"; label: string | null; lines: string[]; city: string | null; region: string | null; postalCode: string | null; country: string; isDefault: boolean }[];
+}
+
+type Row = Record<string, unknown>;
+
+const summary = (r: Row): CustomerSummary => ({
+  id: r.id as string, name: r.name as string, email: (r.email as string | null) ?? null, termsDays: r.terms_days as number,
+  contacts: Number(r.contacts), logins: Number(r.logins), activeLogins: Number(r.active_logins),
+});
+
+type Raw = Record<string, unknown>;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const bad = (message: string): never => { throw new DeskAuthError("BAD_INPUT", message); };
+
+function text(v: unknown, what: string, max: number): string | undefined {
+  if (v === undefined || v === null) return undefined;
+  if (typeof v !== "string") return bad(`The ${what} must be text.`);
+  const t = v.trim();
+  if (t.length > max) return bad(`The ${what} can be at most ${max} characters.`);
+  return t === "" ? undefined : t;
+}
+function uuid(v: unknown, what: string): string {
+  if (typeof v !== "string" || !UUID.test(v)) return bad(`That ${what} id isn't valid.`);
+  return v;
+}
+function terms(v: unknown): number | undefined {
+  if (v === undefined || v === null || v === "") return undefined;
+  if (typeof v !== "number" || !Number.isInteger(v) || v < 0 || v > 3650) return bad("Payment terms are a whole number of days, 0 to 3,650.");
+  return v;
+}
+function contacts(v: unknown): PartyContact[] | undefined {
+  if (v === undefined) return undefined;
+  if (!Array.isArray(v) || v.length > 50) return bad("Contacts are a list of up to 50.");
+  return v.map((raw: Raw) => {
+    const roles = raw?.roles === undefined ? [] : raw.roles;
+    if (!Array.isArray(roles) || roles.some((r) => !(CONTACT_ROLES as readonly string[]).includes(r as string))) return bad("A contact has an unknown role.");
+    const name = text(raw?.name, "contact name", 200);
+    if (!name) return bad("Every contact needs a name.");
+    return {
+      id: raw.id === undefined || raw.id === "" ? randomUUID() : uuid(raw.id, "contact"), name,
+      email: text(raw.email, "contact email", 320), phone: text(raw.phone, "contact phone", 40), roles: roles as PartyContact["roles"],
+    } as PartyContact;
+  });
+}
+/** The billing address as the form sends it; null clears it, undefined leaves it. */
+function billing(v: unknown): Raw | null | undefined {
+  if (v === undefined) return undefined;
+  if (v === null) return null;
+  if (typeof v !== "object" || Array.isArray(v)) return bad("The billing address isn't valid.");
+  const a = v as Raw;
+  const lines = a.lines === undefined ? [] : a.lines;
+  if (!Array.isArray(lines) || lines.length > 4 || lines.some((l) => typeof l !== "string" || l.length > 200)) return bad("An address has up to four lines of text.");
+  const kept = (lines as string[]).map((l) => l.trim()).filter((l) => l !== "");
+  if (kept.length === 0 && !a.city && !a.postalCode) return null; // an empty form means no address
+  if (kept.length === 0) return bad("A billing address needs at least one street line.");
+  return {
+    lines: kept, city: text(a.city, "city", 100), region: text(a.region, "region", 100), postalCode: text(a.postalCode, "postal code", 20),
+    country: (text(a.country, "country", 2) ?? "US").toUpperCase(),
+  };
+}
+
+/** A ledger refusal as the desk's own error, with the ledger's words. */
+function refusal(errors: readonly CommandError[]): DeskAuthError {
+  const e = errors[0] ?? { code: "REFUSED", message: "The ledger refused this change." };
+  const code: AuthErrorCode =
+    e.code === "NOT_AUTHORIZED" ? "ROLE_NOT_ALLOWED"
+    : e.code === "VERSION_STALE" ? "VERSION_STALE"
+    : e.code === "IDEMPOTENCY_CONFLICT" || e.code === "PARTY_EXISTS" ? "ID_TAKEN"
+    : e.code === "PARTY_UNKNOWN" ? "NOT_FOUND" : "BAD_INPUT";
+  return new DeskAuthError(code, e.message);
+}
+
+export class DeskCustomers {
+  constructor(private readonly pool: SqlPool, private readonly orgId: string, private readonly ledger?: LedgerLink) {}
+
+  private requireEdit(by: Actor): void {
+    if (by.kind !== "staff" || !can(by, "customers:edit")) throw new DeskAuthError("ROLE_NOT_ALLOWED", "You can't change customers.");
+  }
+
+  private requireTeam(by: Actor): void {
+    // The team's CRM screens. A client login never sees the customer list.
+    if (by.kind !== "staff" || !can(by, "plan:view")) throw new DeskAuthError("ROLE_NOT_ALLOWED", "You can't see customers.");
+  }
+
+  async list(by: Actor): Promise<CustomerSummary[]> {
+    this.requireTeam(by);
+    return appTransaction(this.pool, this.orgId, async (c) => {
+      const { rows } = await c.query(this.query("true"), [this.orgId]);
+      return rows.map(summary);
+    }, { readOnly: true });
+  }
+
+  async get(id: string, by: Actor): Promise<CustomerDetail> {
+    this.requireTeam(by);
+    return appTransaction(this.pool, this.orgId, async (c) => {
+      const { rows } = await c.query(this.query("p.id = $2"), [this.orgId, id]);
+      if (!rows[0]) throw new DeskAuthError("NOT_FOUND", "No such customer.");
+      const contacts = await c.query(
+        "select id, name, email, phone, roles from party_contact where party_id = $1 and org_id = $2 order by position", [id, this.orgId]);
+      const addresses = await c.query(
+        "select id, kind, label, lines, city, region, postal_code, country, is_default from party_address where party_id = $1 and org_id = $2 order by position", [id, this.orgId]);
+      return {
+        ...summary(rows[0]), version: rows[0].version as number, taxId: (rows[0].tax_id as string | null) ?? null,
+        contactList: contacts.rows.map((r) => ({ id: r.id as string, name: r.name as string, email: (r.email as string | null) ?? null, phone: (r.phone as string | null) ?? null, roles: r.roles as string[] })),
+        addresses: addresses.rows.map((r) => ({
+          id: r.id as string, kind: r.kind as "billing" | "shipping", label: (r.label as string | null) ?? null, lines: r.lines as string[],
+          city: (r.city as string | null) ?? null, region: (r.region as string | null) ?? null, postalCode: (r.postal_code as string | null) ?? null,
+          country: r.country as string, isDefault: r.is_default as boolean,
+        })),
+      };
+    }, { readOnly: true });
+  }
+
+
+  // ---- changes, through the ledger's party commands ---------------------------------------
+
+  private link(): LedgerLink {
+    if (!this.ledger) throw new DeskAuthError("NOT_CONFIGURED", "Desk isn't linked to the ledger on this server.");
+    return this.ledger;
+  }
+
+  /** Runs one party command as this person and returns the customer as it now stands. */
+  private async run(by: Actor & { id: string; name: string }, key: string, command: Parameters<LedgerLink["commands"]["execute"]>[0]["command"], id: string): Promise<CustomerDetail> {
+    const link = this.link();
+    await ensurePerson(link, by);
+    const r = await link.commands.execute({ key, principalId: by.id, command });
+    if (r.status !== "done") throw refusal(r.errors);
+    return this.get(id, by);
+  }
+
+  /** The receivables control account a customer's role posts to. */
+  private async receivables(): Promise<string> {
+    const a = (await this.link().store.setup()).allAccounts().find((x) => x.controlSubledger === "receivables" && x.activeTo === undefined);
+    if (!a) throw new DeskAuthError("NOT_CONFIGURED", "The ledger has no receivables control account yet.");
+    return a.id;
+  }
+
+  /** Adds a customer. The caller's id makes a retry a no-op. */
+  async create(by: Actor & { id: string; name: string }, input: { id: unknown; name: unknown; email?: unknown; taxId?: unknown; termsDays?: unknown; contacts?: unknown; billingAddress?: unknown }): Promise<CustomerDetail> {
+    this.requireEdit(by);
+    const id = uuid(input.id, "customer");
+    const name = text(input.name, "name", 200);
+    if (!name) return bad("A customer needs a name.");
+    const bill = billing(input.billingAddress);
+    const party: Omit<Party, "archived" | "version"> = {
+      id, name, roles: [{ role: "customer", controlAccountId: await this.receivables(), termsDays: terms(input.termsDays) ?? 30 }],
+      email: text(input.email, "email", 320), taxId: text(input.taxId, "tax id", 50),
+      contacts: contacts(input.contacts) ?? [], addresses: bill ? [{ id: randomUUID(), kind: "billing", ...bill, isDefault: true } as PartyAddress] : [], defaultRecipients: {},
+    };
+    return this.run(by, `desk-customer-create-${id}`, { type: "party.create", party }, id);
+  }
+
+  /**
+   * Changes a customer. `expectedVersion` is the version the form was opened on;
+   * `requestId` makes a retry a no-op. Contacts are sent whole (the form shows
+   * them all); shipping addresses are never touched here.
+   */
+  async update(by: Actor & { id: string; name: string }, customerId: string, input: { requestId: unknown; expectedVersion: unknown; name?: unknown; email?: unknown; taxId?: unknown; termsDays?: unknown; contacts?: unknown; billingAddress?: unknown }): Promise<CustomerDetail> {
+    this.requireEdit(by);
+    const id = uuid(customerId, "customer");
+    const requestId = uuid(input.requestId, "request");
+    if (typeof input.expectedVersion !== "number" || !Number.isInteger(input.expectedVersion)) return bad("Say which version of the customer this change started from.");
+    const old = (await this.link().store.setup()).party(id);
+    if (!old || old.archived || !old.roles.some((r) => r.role === "customer")) throw new DeskAuthError("NOT_FOUND", "No such customer.");
+    const changes: Record<string, unknown> = {};
+    if ("name" in input) { const n = text(input.name, "name", 200); if (!n) return bad("A customer needs a name."); changes.name = n; }
+    if ("email" in input) changes.email = text(input.email, "email", 320);
+    if ("taxId" in input) changes.taxId = text(input.taxId, "tax id", 50);
+    if ("termsDays" in input) {
+      const t = terms(input.termsDays);
+      if (t === undefined) return bad("Payment terms are a whole number of days, 0 to 3,650.");
+      changes.roles = old.roles.map((r: PartyRole) => (r.role === "customer" ? { ...r, termsDays: t } : r));
+    }
+    let nextContacts: PartyContact[] | undefined = "contacts" in input ? contacts(input.contacts) : undefined;
+    if ("contacts" in input && nextContacts === undefined) nextContacts = [];
+    if (nextContacts) {
+      changes.contacts = nextContacts;
+      // A contact who is gone can't stay a default recipient.
+      const keep = new Set(nextContacts.map((c) => c.id));
+      changes.defaultRecipients = Object.fromEntries(Object.entries(old.defaultRecipients ?? {}).map(([k, ids]) => [k, (ids as readonly string[]).filter((i) => keep.has(i))]).filter(([, ids]) => (ids as string[]).length > 0));
+    }
+    if ("billingAddress" in input) {
+      const b = billing(input.billingAddress);
+      const others = (old.addresses ?? []).filter((a) => a.kind !== "billing");
+      const current = (old.addresses ?? []).find((a) => a.kind === "billing");
+      changes.addresses = b ? [{ id: current?.id ?? randomUUID(), kind: "billing", ...b, isDefault: true } as PartyAddress, ...others] : others;
+    }
+    if (Object.keys(changes).length === 0) return this.get(id, by);
+    return this.run(by, `desk-customer-update-${requestId}`, { type: "party.update", partyId: id, expectedVersion: input.expectedVersion, changes: changes as never }, id);
+  }
+
+  /** Takes a customer off the lists. Refused while any of its logins is active: disable them first. */
+  async archive(by: Actor & { id: string; name: string }, customerId: string, input: { requestId: unknown; expectedVersion: unknown }): Promise<void> {
+    this.requireEdit(by);
+    const id = uuid(customerId, "customer");
+    const requestId = uuid(input.requestId, "request");
+    if (typeof input.expectedVersion !== "number" || !Number.isInteger(input.expectedVersion)) return bad("Say which version of the customer this change started from.");
+    const detail = await this.get(id, by);
+    if (detail.activeLogins > 0) return bad(`${detail.name} still has ${detail.activeLogins} active portal login${detail.activeLogins === 1 ? "" : "s"}. Disable them first.`);
+    const link = this.link();
+    await ensurePerson(link, by);
+    const r = await link.commands.execute({ key: `desk-customer-archive-${requestId}`, principalId: by.id, command: { type: "party.update", partyId: id, expectedVersion: input.expectedVersion, changes: { archived: true } } });
+    if (r.status !== "done") throw refusal(r.errors);
+  }
+
+  private query(where: string): string {
+    return `select p.id, p.name, p.email, p.tax_id, p.version, r.terms_days,
+              (select count(*) from party_contact x where x.party_id = p.id and x.org_id = p.org_id) as contacts,
+              (select count(*) from desk_user u where u.party_id = p.id and u.org_id = p.org_id) as logins,
+              (select count(*) from desk_user u where u.party_id = p.id and u.org_id = p.org_id and u.status = 'active') as active_logins
+         from party p join party_role r on r.party_id = p.id and r.org_id = p.org_id and r.role = 'customer'
+        where p.org_id = $1 and not p.archived and ${where}
+        order by lower(p.name)`;
+  }
+}
