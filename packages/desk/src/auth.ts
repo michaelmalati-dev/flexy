@@ -10,6 +10,7 @@
 
 import { createHash, randomBytes } from "node:crypto";
 import { appTransaction, type SqlPool } from "@flexy/db";
+import { whileBusy } from "./busy";
 import { mailText, queueMail } from "./mail";
 import { dummyHash, hashPassword, verifyPassword } from "./password";
 import { CLIENT_ROLES, STAFF_ROLES, can, grantableRoles, type Actor, type DeskRole } from "./permissions";
@@ -82,10 +83,26 @@ export function personName(v: unknown): string {
   // eslint-disable-next-line no-control-regex -- control characters are exactly what this refuses
   if (/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(name)) throw new DeskAuthError("BAD_INPUT", "A name is one line of text, with no line breaks.");
   if (name.length > 100) throw new DeskAuthError("BAD_INPUT", "A name can be at most 100 characters.");
-  if (/:\/\/|www\.|[a-z0-9-]\.[a-z]{2,}\/|\.(com|net|org|io|co|us|uk|info|biz|xyz|app|dev|me|ly|ru|cn|top|site|online|link|click|ai|example)\b/i.test(name)) {
-    throw new DeskAuthError("BAD_INPUT", "A name can't contain a web address.");
-  }
+  // Invisible characters that reorder or hide text (QA round 3, L-3): a name is shown in emails as written.
+  if (/[\u200b-\u200f\u202a-\u202e\u2060-\u2069\u061c\ufeff]/.test(name)) throw new DeskAuthError("BAD_INPUT", "A name can't contain hidden formatting characters.");
+  if (looksLikeWebAddress(name)) throw new DeskAuthError("BAD_INPUT", "A name can't contain a web address.");
   return name;
+}
+
+/**
+ * Whether a name carries a web address (QA round 2 and 3, L-3), since names go
+ * into emails: a scheme or "www.", any domain ending in a lowercase top-level
+ * label ("evil.shop", "evil-pay.store", with any of the dots people use in
+ * place of "."), or a bare IP address. Capitalized words joined by a dot,
+ * like "St.John", aren't domains.
+ */
+export function looksLikeWebAddress(name: string): boolean {
+  const n = name.normalize("NFKC").replace(/[\u3002\uff0e\uff61]/g, ".");
+  return /:\/\/|www\./i.test(n)
+    || /[a-z0-9-]\.[a-z0-9-]+\.[a-z]{2,}/i.test(n)
+    || /[A-Za-z0-9-]\.[a-z]{2,24}(?=$|[\s/:?#),;!'"])/.test(n)
+    || /\.(com|net|org|io|co|us|uk|info|biz|xyz|app|dev|me|ly|ru|cn|top|site|online|link|click|ai|example)\b/i.test(n)
+    || /\b\d{1,3}(\.\d{1,3}){3}\b/.test(n);
 }
 
 /** Mail providers anyone can sign up to: a client admin can't add people by these domains. */
@@ -419,6 +436,18 @@ export class DeskAuth {
 
   /** Disable or re-enable a login. Disabling ends its sessions at once. */
   async setStatus(userId: string, status: "active" | "disabled", by: Actor, byId: string): Promise<void> {
+    if (status === "active") {
+      // A client login is switched on under a lease on its company, as archiving the company is (QA round 3, L-2).
+      const partyId = await appTransaction(this.pool, this.orgId, async (c) => (await c.query("select party_id from desk_user where id = $1", [userId])).rows[0]?.party_id as string | null | undefined, { readOnly: true });
+      if (partyId) {
+        return whileBusy(this.pool, this.orgId, [partyId], () => this.setStatusNow(userId, status, by, byId),
+          () => { throw new DeskAuthError("VERSION_STALE", "Someone is changing this login's company at the same moment. Reload, then try again."); });
+      }
+    }
+    return this.setStatusNow(userId, status, by, byId);
+  }
+
+  private async setStatusNow(userId: string, status: "active" | "disabled", by: Actor, byId: string): Promise<void> {
     await this.manage(userId, by, byId, async (c, target) => {
       if (status === "disabled") {
         if (target.role === "owner" && target.status === "active") await this.requireOtherOwner(c, userId);

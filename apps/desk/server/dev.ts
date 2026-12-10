@@ -8,7 +8,8 @@
 //   DESK_ALLOWED_ORIGINS  development only: comma-separated origins besides this host (default the Vite dev server)
 
 import { createServer } from "node:http";
-import { TOO_LARGE, maxBodyBytes } from "./web";
+import { TOO_LARGE } from "./web";
+import { readNodeBody } from "./node-body";
 import pg from "pg";
 import { checkSiteUrl, createApi } from "@flexy/desk";
 import { createServices } from "./services";
@@ -35,15 +36,10 @@ const api = createApi(auth, { secureCookies: production, allowedOrigins }, servi
 
 createServer(async (req, res) => {
   try {
-    const chunks: Buffer[] = [];
-    let size = 0;
-    for await (const chunk of req) {
-      size += (chunk as Buffer).length;
-      if (size > maxBodyBytes(new URL(req.url ?? "/", "http://x").pathname)) { res.writeHead(413, { "content-type": "application/json" }).end(JSON.stringify(TOO_LARGE)); return; }
-      chunks.push(chunk as Buffer);
-    }
+    const read = await readNodeBody(req);
+    if ("tooLarge" in read) { res.writeHead(413, { "content-type": "application/json" }).end(JSON.stringify(TOO_LARGE)); return; }
     let body: unknown = undefined;
-    const text = Buffer.concat(chunks).toString("utf8");
+    const text = read.text;
     if (text) {
       try { body = JSON.parse(text); } catch { res.writeHead(400, { "content-type": "application/json" }).end('{"error":"BAD_REQUEST"}'); return; }
     }

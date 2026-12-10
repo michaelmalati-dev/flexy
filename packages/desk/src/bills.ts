@@ -249,11 +249,12 @@ export class DeskBills {
       .sort((a, b) => a.name.localeCompare(b.name));
   }
 
-  private usualAccount(setup: Awaited<ReturnType<LedgerLink["store"]["setup"]>>, v: unknown): string | undefined {
+  private usualAccount(setup: Awaited<ReturnType<LedgerLink["store"]["setup"]>>, v: unknown, system: ReadonlySet<string>): string | undefined {
     if (v === undefined || v === null || v === "") return undefined;
     const id = uuidOf(v, "account");
     const a = setup.account(id);
-    if (!a || a.type !== "expense" || a.controlSubledger) fail("BAD_INPUT", "The usual account must be an expense account.");
+    // Not the ledger's own accounts either (QA round 3, L-6): every bill pre-filled from the supplier would then be refused.
+    if (!a || a.type !== "expense" || a.controlSubledger || system.has(id)) fail("BAD_INPUT", "The usual account must be an expense account.");
     return id;
   }
 
@@ -277,7 +278,7 @@ export class DeskBills {
     if ("termsDays" in input || "defaultAccountId" in input) {
       const t = input.termsDays;
       if ("termsDays" in input && (typeof t !== "number" || !Number.isInteger(t) || t < 0 || t > 365)) fail("BAD_INPUT", "Payment terms are a whole number of days, 0 to 365.");
-      const acct = "defaultAccountId" in input ? this.usualAccount(setup, input.defaultAccountId) : undefined;
+      const acct = "defaultAccountId" in input ? this.usualAccount(setup, input.defaultAccountId, await this.core.systemAccounts()) : undefined;
       changes.roles = old!.roles.map((r) => {
         if (r.role !== "supplier") return r;
         const { defaultAccountId: _old, ...rest } = r;
@@ -331,7 +332,7 @@ export class DeskBills {
     if (typeof termsDays !== "number" || !Number.isInteger(termsDays) || termsDays < 0 || termsDays > 365) fail("BAD_INPUT", "Payment terms are a whole number of days, 0 to 365.");
     const s = await this.core.settings();
     const setup = await this.core.link.store.setup();
-    const defaultAccountId = this.usualAccount(setup, input.defaultAccountId);
+    const defaultAccountId = this.usualAccount(setup, input.defaultAccountId, await this.core.systemAccounts());
     const existing = setup.party(id);
     if (existing && !existing.roles.some((r) => r.role === "supplier")) fail("ID_TAKEN", "That id is already used.");
     if (!existing) {
