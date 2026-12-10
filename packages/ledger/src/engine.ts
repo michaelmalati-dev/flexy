@@ -78,20 +78,17 @@ export class PostingEngine {
     // A run's start reverses whatever earlier runs of its period left standing when it commits
     // (LED-9, #124). The engine works that out as it builds the posting, and the commit checks it
     // again under the locks. If another run changed it in between, the posting is built again from
-    // what stands then.
-    if (request.journals.length > 0) {
-      return refused({
-        code: "REVALUATION_INVALID", field: "journals",
-        message: "A run's start carries no journals: it reverses what earlier runs of its period left standing, which the engine works out",
-      });
-    }
+    // what stands then. A run still posting its parts changes it with each part, so a start that
+    // keeps losing to one is refused: nothing of it has posted, and the other run goes on.
+    // A start that brings journals of its own is refused after the replay check (submitOnce).
+    if (request.journals.length > 0) return this.submitOnce(request);
     for (let attempt = 1; ; attempt++) {
       const r = await this.submitOnce(await this.withStartReversals(request), request);
       if (r.status !== "refused" || !r.errors.every((e) => STANDING_CHANGED.includes(e.code))) return r;
       if (attempt >= START_ATTEMPTS) {
         return refused({
           code: "REVALUATION_BUSY", field: "revaluation",
-          message: `Another revaluation of this entity and period finished first, each of the ${START_ATTEMPTS} times this one tried to start; run it again`,
+          message: "Another revaluation of this entity and period changed what stands each time this one tried to start; it may still be posting. Run this one again when it has finished",
         });
       }
     }
@@ -118,6 +115,13 @@ export class PostingEngine {
     if (request.mode !== "validate") {
       const replay = await this.replay(keyScope, request.key, requestHash, outranked);
       if (replay) return replay;
+    }
+    // A run's start brings no journals of its own; the engine adds its reversals (submit, #124).
+    if (asked === request && request.revaluation?.start && request.journals.length > 0) {
+      return refused({
+        code: "REVALUATION_INVALID", field: "journals",
+        message: "A run's start carries no journals: it reverses what earlier runs of its period left standing, which the engine works out",
+      });
     }
 
     // ---- 2. Derive (manual journals: the drafts are the journals) ---------

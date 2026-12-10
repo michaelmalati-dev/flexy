@@ -663,18 +663,21 @@ describe("runs: numbers, keys, parts, retries and reruns (LED-9, LED-12)", () =>
     expect(checkInvariants(w.store, w.store.dimensions())).toEqual([]);
   });
 
-  it("two reruns at once: one that worked out what stands before the other finished reverses the other's journals when it commits; both succeed (#124)", async () => {
+  it("two reruns at once: one that read what stands before the other finished, and checks its start after, is built again and reverses the other's journals; both succeed (#124)", async () => {
     const w = world();
     const inv = await openItem(w, "inv", { amount: 100000n });
     const first = done(await w.run("one"));
     let second: RevaluationResult | undefined;
-    // The gate: run "three" has read what stands (run 1's journals) and is about to check its start. Run "two" starts and finishes first.
-    const submit = w.engine.submit.bind(w.engine);
-    let fired = false;
-    w.engine.submit = async (req: PostingRequest): Promise<PostingResult> => {
-      if (!fired && req.key === "three" && req.mode === "validate" && req.revaluation?.start) { fired = true; second = await w.run("two"); }
-      return submit(req);
+    // The gate: the engine has read what stands for run "three" (run 1's journals). Run "two" starts and finishes
+    // before run "three" checks its start against that read.
+    const load = w.store.loadStandingRevaluationJournals.bind(w.store);
+    let armed = false;
+    w.store.loadStandingRevaluationJournals = async (job, entityId, periodId) => {
+      const found = await load(job, entityId, periodId);
+      if (armed) { armed = false; second = await w.run("two"); }
+      return found;
     };
+    armed = true;
     const third = done(await w.run("three"));
     const two = done(second!);
     expect([two.runNumber, third.runNumber]).toEqual([2, 3]);
@@ -685,7 +688,7 @@ describe("runs: numbers, keys, parts, retries and reruns (LED-9, LED-12)", () =>
     expect(checkInvariants(w.store, w.store.dimensions())).toEqual([]);
   });
 
-  it("a rerun that finds, each time it commits, that another rerun finished first is refused with one clear reason, and keeps nothing (#124)", async () => {
+  it("a rerun that finds, each time it commits, that another rerun changed what stands is refused with one clear reason, and keeps nothing (#124)", async () => {
     const w = world();
     await openItem(w, "inv", { amount: 100000n });
     done(await w.run("one"));
@@ -698,10 +701,90 @@ describe("runs: numbers, keys, parts, retries and reruns (LED-9, LED-12)", () =>
     };
     const r = await w.run("late");
     expect(codes(r)).toEqual(["REVALUATION_BUSY"]);
-    expect(r.status === "refused" && r.errors[0]!.message).toMatch(/finished first.*run it again/);
+    expect(r.status === "refused" && r.errors[0]!.message).toMatch(/changed what stands each time .* may still be posting\. Run this one again when it has finished/);
     // Its start never committed: the runs are run 1 and the others, and the last of them stands.
     expect((await w.store.loadRevaluationRuns(JOB, UK, DEC)).map((x) => x.runNumber)).toEqual(Array.from({ length: others + 1 }, (_, i) => i + 1));
     expect(revaluations(w).filter((j) => !w.store.isReversed(j.id))).toHaveLength(2);
+    expect(checkInvariants(w.store, w.store.dimensions())).toEqual([]);
+  });
+
+  /**
+   * Run "two" is a rerun of five parts, one item each, that posts a part only when given a turn. Run "three"
+   * then reruns. Each time its start reaches its commit, run "two" posts one more part first, `turns` times
+   * in all. After that, run "two" posts the rest freely (review of #128, P1 and P3).
+   */
+  async function rerunWhileAnotherPosts(turns: number) {
+    const w = world({ partSize: 1 });
+    const items: Id[] = [];
+    for (let i = 0; i < 5; i++) items.push(await openItem(w, `inv${i}`, { amount: 10000n * BigInt(i + 1) }));
+    done(await w.run("one"));
+    const queue: { go: () => void; posted: Promise<unknown> }[] = [];
+    let queued: () => void = () => {};
+    let free = false;
+    const submit = w.engine.submit.bind(w.engine);
+    w.engine.submit = async (req: PostingRequest): Promise<PostingResult> => {
+      if (free || req.mode !== "post" || !req.key.startsWith(`${JOB}:${UK}:${DEC}:run:2:part:`)) return submit(req);
+      let go!: () => void;
+      let done!: (r: PostingResult) => void;
+      const turn = new Promise<void>((r) => { go = r; });
+      queue.push({ go, posted: new Promise<PostingResult>((r) => { done = r; }) });
+      queued();
+      await turn;
+      const r = await submit(req);
+      done(r);
+      return r;
+    };
+    const waitQueued = async () => { while (!queue.length) await new Promise<void>((r) => { queued = r; }); };
+    const two = w.run("two");
+    await waitQueued();
+    let given = 0;
+    const commit = w.store.commit.bind(w.store);
+    w.store.commit = async (plan, work) => {
+      if (given < turns && plan.keys.some((k) => k.key === "three")) {
+        given++;
+        await waitQueued();
+        const t = queue.shift()!;
+        t.go();
+        await t.posted;
+      }
+      return commit(plan, work);
+    };
+    const three = await w.run("three");
+    free = true;
+    while (queue.length) queue.shift()!.go();
+    return { w, items, two: await two, three, given };
+  }
+
+  it("a rerun that starts while another posts its parts, one part landing each time it reaches its commit, is told the other may still be posting; the other finishes and stands (review of #128, P1)", async () => {
+    const { w, items, two, three, given } = await rerunWhileAnotherPosts(3);
+    expect(given).toBe(3);
+    expect(codes(three)).toEqual(["REVALUATION_BUSY"]);
+    const message = three.status === "refused" ? three.errors[0]!.message : "";
+    expect(message).toContain("may still be posting");
+    expect(message).not.toContain("finished first");
+    // Run 3's start never committed; run 2 posted all five parts and stands alone.
+    const run2 = done(two);
+    expect([run2.runNumber, run2.parts, run2.journalIds.length]).toEqual([2, 5, 10]);
+    expect((await w.store.loadRevaluationRuns(JOB, UK, DEC)).map((x) => x.runNumber)).toEqual([1, 2]);
+    expect(revaluations(w).filter((j) => !w.store.isReversed(j.id)).map((j) => j.id)).toEqual(run2.journalIds);
+    // EUR 100.00 to 500.00 at 0.8420.
+    expect(items.map((id) => itemBalance(w, id, "2026-12-31").functional)).toEqual([8420n, 16840n, 25260n, 33680n, 42100n]);
+    expect(checkInvariants(w.store, w.store.dimensions())).toEqual([]);
+  });
+
+  it("a rerun whose commit finds that one more part of another run has landed checks again under the locks, reverses that part too and wins; the other's next part is refused (review of #128, P3)", async () => {
+    const { w, items, two, three, given } = await rerunWhileAnotherPosts(1);
+    expect(given).toBe(1);
+    const run3 = done(three);
+    expect(run3.runNumber).toBe(3);
+    // Run 2's part 1 landed before run 3's start committed: the start reverses it, in the same commit.
+    const part1 = w.store.findPosting("natural", revaluationPartKey(JOB, UK, DEC, 2, 1))!;
+    expect(run3.reversalJournalIds.map((id) => w.store.journal(id)!.reversesJournalId)).toEqual(part1.journalIds);
+    expect(codes(two)).toEqual(["REVALUATION_SUPERSEDED"]);
+    expect(two.status === "refused" && two.errors[0]!.message).toContain("Run 3");
+    expect(w.store.findPosting("natural", revaluationPartKey(JOB, UK, DEC, 2, 2))).toBeUndefined();
+    expect(revaluations(w).filter((j) => !w.store.isReversed(j.id)).map((j) => j.id)).toEqual(run3.journalIds);
+    expect(items.map((id) => itemBalance(w, id, "2026-12-31").functional)).toEqual([8420n, 16840n, 25260n, 33680n, 42100n]);
     expect(checkInvariants(w.store, w.store.dimensions())).toEqual([]);
   });
 
