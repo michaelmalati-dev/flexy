@@ -107,12 +107,12 @@ export function ScheduleScreen({ me }: { me: Me }) {
             <p className="muted small">A what-if is only a look. Nothing is saved.</p>
           </div>
           <h2>Estimates and what waits for what</h2>
-          <table>
+          <div className="table-scroll"><table>
             <thead><tr><th>Work</th><th>Estimate (hours)</th><th>Waits for</th><th>Starts</th><th>Finishes</th><th>Spare days</th></tr></thead>
             <tbody>
               {s.tasks.map((t) => <Row key={t.id} t={t} s={s} canEdit={canEdit} run={run} />)}
             </tbody>
-          </table>
+          </table></div>
           <p className="muted small">Dates count working days (Monday to Friday, 8 hours a day) and ignore who is busy; the Workload screen covers that. Work with no estimate counts as one day.</p>
         </>
       )}

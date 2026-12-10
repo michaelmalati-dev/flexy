@@ -139,7 +139,7 @@ export function ReportsScreen() {
           </div>
           <h2>Support targets met</h2>
           <p className="muted small">Tickets opened in the window. One still waiting counts as missed once its target passes, and isn't counted before that.</p>
-          <table>
+          <div className="table-scroll"><table>
             <thead><tr><th>Priority</th><th style={{ textAlign: "right" }}>Tickets</th><th>Reply target</th><th style={{ textAlign: "right" }}>Reply met</th><th>Fix target</th><th style={{ textAlign: "right" }}>Fix met</th></tr></thead>
             <tbody>{s.targets.map((x) => (
               <tr key={x.priority}>
@@ -148,7 +148,7 @@ export function ReportsScreen() {
                 <td>{hours(x.fixHours)}</td><td style={{ textAlign: "right" }} title={`${x.fixMet} of ${x.fixCounted}`}>{pct(x.fixMet, x.fixCounted)}</td>
               </tr>
             ))}</tbody>
-          </table>
+          </table></div>
         </>
       )}
 
@@ -160,7 +160,7 @@ export function ReportsScreen() {
             <Tile label="Revenue less time cost" value={dollars(m.marginCents)} note="Before bills and expenses" />
           </div>
           {m.rows.length === 0 ? <p className="muted">No revenue or time in this window.</p> : (
-            <table>
+            <div className="table-scroll"><table>
               <thead><tr><th>Customer</th><th style={{ textAlign: "right" }}>Revenue</th><th style={{ textAlign: "right" }}>Hours</th><th style={{ textAlign: "right" }}>Time cost</th><th style={{ textAlign: "right" }}>Revenue less time</th></tr></thead>
               <tbody>{m.rows.map((x) => (
                 <tr key={x.customerId ?? "none"}>
@@ -169,7 +169,7 @@ export function ReportsScreen() {
                   <td style={{ textAlign: "right", color: x.marginCents < 0 ? "#b91c1c" : undefined }}>{dollars(x.marginCents)}</td>
                 </tr>
               ))}</tbody>
-            </table>
+            </table></div>
           )}
           <p className="muted small">Only partners and owners see this tab, because it adds up everyone's time. Time is costed at the loaded rate, not billed.</p>
         </>

@@ -145,7 +145,7 @@ export function CustomersScreen({ me }: { me: Me }) {
           <label className="field"><span className="sr">Search customers</span>
             <input type="search" placeholder="Search customers" value={filter} onChange={(e) => setFilter(e.target.value)} />
           </label>
-          <table>
+          <div className="table-scroll"><table>
             <thead><tr><th>Company</th><th>Email</th><th>Terms</th><th>Contacts</th><th>Portal logins</th></tr></thead>
             <tbody>
               {shown.map((c) => (
@@ -159,7 +159,7 @@ export function CustomersScreen({ me }: { me: Me }) {
               ))}
               {shown.length === 0 && <tr><td colSpan={5} className="muted">No customers found.</td></tr>}
             </tbody>
-          </table>
+          </table></div>
         </div>
       )}
     </>
@@ -203,7 +203,7 @@ function CustomerPage({ me, id, onBack }: { me: Me; id: string; onBack: () => vo
           </p>
 
           <h2>Contacts</h2>
-          <table>
+          <div className="table-scroll"><table>
             <thead><tr><th>Name</th><th>Email</th><th>Phone</th><th>For</th></tr></thead>
             <tbody>
               {c.contactList.map((p) => (
@@ -211,10 +211,10 @@ function CustomerPage({ me, id, onBack }: { me: Me; id: string; onBack: () => vo
               ))}
               {c.contactList.length === 0 && <tr><td colSpan={4} className="muted">No contacts yet.</td></tr>}
             </tbody>
-          </table>
+          </table></div>
 
           <h2>Addresses</h2>
-          <table>
+          <div className="table-scroll"><table>
             <thead><tr><th>Kind</th><th>Address</th></tr></thead>
             <tbody>
               {c.addresses.map((a) => (
@@ -225,7 +225,7 @@ function CustomerPage({ me, id, onBack }: { me: Me; id: string; onBack: () => vo
               ))}
               {c.addresses.length === 0 && <tr><td colSpan={2} className="muted">No addresses yet.</td></tr>}
             </tbody>
-          </table>
+          </table></div>
 
           {me.can.includes("access:manage") && (
             <>

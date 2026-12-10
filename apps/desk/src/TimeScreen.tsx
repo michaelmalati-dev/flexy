@@ -163,7 +163,7 @@ export function TimeScreen({ me }: { me: Me }) {
       {week?.status === "rejected" && <p className="error">Sent back{week.decidedByName ? ` by ${week.decidedByName}` : ""}: {week.decisionNote}. Fix it and submit again.</p>}
 
       {week && (
-        <table className="weektable">
+        <div className="table-scroll"><table className="weektable">
           <thead><tr><th>Day</th><th>Time</th><th /></tr></thead>
           <tbody>
             {week7.map((d, i) => {
@@ -182,7 +182,7 @@ export function TimeScreen({ me }: { me: Me }) {
           </tbody>
           <tfoot><tr><td><strong>Week total</strong> · cost {money(week.costMinor, week.currency)}</td><td><strong>{hm(week.minutes)}</strong></td>
             <td>{!locked && <button className="primary" disabled={busy || week.minutes === 0} onClick={() => run(() => time.submit(weekStart))}>Submit week</button>}</td></tr></tfoot>
-        </table>
+        </table></div>
       )}
 
       {!locked && (
@@ -232,7 +232,7 @@ export function TimesheetsScreen({ me }: { me: Me }) {
       {error && <p className="error" role="alert">{error}</p>}
       {sheets && sheets.length === 0 && <p className="muted">Nothing is waiting for approval.</p>}
       {sheets && sheets.length > 0 && (
-        <table>
+        <div className="table-scroll"><table>
           <thead><tr><th>Person</th><th>Week of</th><th>Time</th><th>Cost</th><th /></tr></thead>
           <tbody>{sheets.map((s) => (
             <tr key={`${s.userId}${s.weekStart}`}>
@@ -240,7 +240,7 @@ export function TimesheetsScreen({ me }: { me: Me }) {
               <td><button className="link" onClick={() => look(s)}>Review</button></td>
             </tr>
           ))}</tbody>
-        </table>
+        </table></div>
       )}
       {open && (
         <div className="panel" style={{ marginTop: "1rem" }}>
@@ -294,14 +294,14 @@ export function TimeReportScreen() {
       {error && <p className="error" role="alert">{error}</p>}
       {report && !report.everyone && <p className="muted">Showing your own time.</p>}
       {report && (
-        <table style={{ marginTop: ".75rem" }}>
+        <div className="table-scroll"><table style={{ marginTop: ".75rem" }}>
           <thead><tr><th>{groupBy === "person" ? "Person" : groupBy === "work_item" ? "Work item" : "Customer"}</th><th>Time</th><th>Approved</th><th>Cost</th><th>Entries</th></tr></thead>
           <tbody>
             {report.rows.length === 0 && <tr><td colSpan={5} className="muted">No time in this range.</td></tr>}
             {report.rows.map((r) => <tr key={r.key || r.label}><td>{r.label}</td><td>{hm(r.minutes)}</td><td>{hm(r.approvedMinutes)}</td><td>{money(r.costMinor, report.currency)}</td><td>{r.entries}</td></tr>)}
           </tbody>
           <tfoot><tr><td><strong>Total</strong></td><td>{hm(report.minutes)}</td><td>{hm(report.approvedMinutes)}</td><td>{money(report.costMinor, report.currency)}</td><td /></tr></tfoot>
-        </table>
+        </table></div>
       )}
     </>
   );

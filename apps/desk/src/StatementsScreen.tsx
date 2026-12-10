@@ -37,7 +37,7 @@ function Lines({ accountId, from, to, onClose }: { accountId: string; from: stri
           <p className="muted small">{day(data.from)} to {day(data.to)}. {data.kind === "revenue" || data.kind === "expense" ? "Totals from the start of the range." : `Balance before: ${dollars(data.openingCents)}.`} Posted journals are never changed; a mistake is reversed.</p>
           {data.cut && <p className="muted small">Only the latest 500 lines are shown. Pick a shorter range to see the rest.</p>}
           {data.lines.length === 0 ? <p className="muted">Nothing posted to this account in the range.</p> : (
-            <table>
+            <div className="table-scroll"><table>
               <thead><tr><th>Date</th><th>Journal</th><th>What</th><th>Who</th><th style={{ textAlign: "right" }}>Debit</th><th style={{ textAlign: "right" }}>Credit</th><th style={{ textAlign: "right" }}>Balance</th></tr></thead>
               <tbody>{data.lines.map((l, i) => (
                 <tr key={i}>
@@ -50,7 +50,7 @@ function Lines({ accountId, from, to, onClose }: { accountId: string; from: stri
                 </tr>
               ))}</tbody>
               <tfoot><tr><td colSpan={6}><strong>Closing balance</strong></td><td style={{ textAlign: "right" }}><strong>{dollars(data.closingCents)}</strong></td></tr></tfoot>
-            </table>
+            </table></div>
           )}
         </>
       )}
@@ -131,7 +131,7 @@ export function StatementsScreen() {
       {tab === "pl" && pl && (
         <>
           <p>{pl.profitCents >= 0 ? `Profit of ${dollars(pl.profitCents)}` : `A loss of ${dollars(-pl.profitCents)}`}, against {dollars(pl.priorProfitCents)} for {day(pl.priorFrom)} to {day(pl.priorTo)}.</p>
-          <table>
+          <div className="table-scroll"><table>
             <thead><tr><th>Account</th><th style={{ textAlign: "right" }}>This period</th><th style={{ textAlign: "right" }}>Period before</th><th style={{ textAlign: "right" }}>Change</th></tr></thead>
             <tbody>
               {pl.revenue.map((l) => <tr key={l.accountId}><td>{link(l.accountId, l.name)}</td><td style={{ textAlign: "right" }}>{dollars(l.cents)}</td><td style={{ textAlign: "right" }}>{dollars(l.priorCents)}</td><td style={{ textAlign: "right" }}>{change(l.cents, l.priorCents)}</td></tr>)}
@@ -140,14 +140,14 @@ export function StatementsScreen() {
               <tr><td><strong>Spending</strong></td><td style={{ textAlign: "right" }}><strong>{dollars(pl.expenseCents)}</strong></td><td style={{ textAlign: "right" }}>{dollars(pl.priorExpenseCents)}</td><td style={{ textAlign: "right" }}>{change(pl.expenseCents, pl.priorExpenseCents)}</td></tr>
               <tr><td><strong>Profit</strong></td><td style={{ textAlign: "right" }}><strong>{dollars(pl.profitCents)}</strong></td><td style={{ textAlign: "right" }}>{dollars(pl.priorProfitCents)}</td><td style={{ textAlign: "right" }}>{change(pl.profitCents, pl.priorProfitCents)}</td></tr>
             </tbody>
-          </table>
+          </table></div>
         </>
       )}
 
       {tab === "bs" && bs && (
         <>
           <p>As of {day(bs.asOf)}. <span className={bs.balanced ? "" : "error"}>{bs.balanced ? "Balanced: assets equal liabilities and equity." : `Out of balance by ${dollars(bs.totalAssetsCents - bs.totalLiabilitiesCents - bs.totalEquityCents)}.`}</span></p>
-          <table>
+          <div className="table-scroll"><table>
             <tbody>
               {bs.assets.map((l) => <tr key={l.accountId}><td>{link(l.accountId, l.name)}</td><td style={{ textAlign: "right" }}>{dollars(l.cents)}</td></tr>)}
               <tr><td><strong>Total assets</strong></td><td style={{ textAlign: "right" }}><strong>{dollars(bs.totalAssetsCents)}</strong></td></tr>
@@ -159,14 +159,14 @@ export function StatementsScreen() {
               <tr><td><strong>Total equity</strong></td><td style={{ textAlign: "right" }}><strong>{dollars(bs.totalEquityCents)}</strong></td></tr>
               <tr><td><strong>Liabilities and equity</strong></td><td style={{ textAlign: "right" }}><strong>{dollars(bs.totalLiabilitiesCents + bs.totalEquityCents)}</strong></td></tr>
             </tbody>
-          </table>
+          </table></div>
         </>
       )}
 
       {tab === "cf" && cf && (
         <>
           <p>Cash went from {dollars(cf.openingCents)} to {dollars(cf.closingCents)}. <span className={cf.ties ? "muted small" : "error"}>{cf.ties ? "It ties to the operating account." : "It doesn't tie to the operating account; tell the team."}</span></p>
-          <table>
+          <div className="table-scroll"><table>
             <thead><tr><th></th><th style={{ textAlign: "right" }}>In</th><th style={{ textAlign: "right" }}>Out</th></tr></thead>
             <tbody>
               <tr><td>Cash at the start</td><td style={{ textAlign: "right" }}>{dollars(cf.openingCents)}</td><td /></tr>
@@ -174,7 +174,7 @@ export function StatementsScreen() {
               {cf.groups.map((g) => <tr key={g.id}><td>{g.label}</td><td style={{ textAlign: "right" }}>{g.inCents ? dollars(g.inCents) : ""}</td><td style={{ textAlign: "right" }}>{g.outCents ? dollars(g.outCents) : ""}</td></tr>)}
               <tr><td><strong>Cash at the end</strong></td><td style={{ textAlign: "right" }}><strong>{dollars(cf.closingCents)}</strong></td><td /></tr>
             </tbody>
-          </table>
+          </table></div>
           <p className="small">{link(cf.accountId, "See every line on the operating account")}</p>
         </>
       )}

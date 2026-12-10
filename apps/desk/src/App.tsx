@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { readLink } from "./link";
 import { setCompanyTimeZone } from "./today";
 import { ApiError, api, type Me } from "./api";
@@ -88,6 +88,22 @@ function Shell({ me, onSignedOut }: { me: Me; onSignedOut: () => void }) {
   useEffect(() => { if (window.location.search.includes("go=")) window.history.replaceState(null, "", window.location.pathname); }, []);
   const [account, setAccount] = useState(false);
   const [menu, setMenu] = useState(false);
+  // The phone menu is a modal drawer (QA round 3, L-11): focus moves into it, Escape closes it, the page behind
+  // can't be reached with Tab, and closing it puts focus back on Menu.
+  const menuButton = useRef<HTMLButtonElement>(null);
+  const drawerClose = useRef<HTMLButtonElement>(null);
+  const wasOpen = useRef(false);
+  useEffect(() => {
+    if (menu) {
+      drawerClose.current?.focus();
+      const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setMenu(false); };
+      window.addEventListener("keydown", onKey);
+      wasOpen.current = true;
+      return () => window.removeEventListener("keydown", onKey);
+    }
+    if (wasOpen.current) { wasOpen.current = false; menuButton.current?.focus(); }
+    return undefined;
+  }, [menu]);
   const current = groups.flatMap((g) => g.items).find((i) => i.id === page);
   const visible = new Set(groups.flatMap((g) => g.items.map((i) => i.id)));
 
@@ -97,8 +113,8 @@ function Shell({ me, onSignedOut }: { me: Me; onSignedOut: () => void }) {
 
   return (
     <div className="shell">
-      <nav className={menu ? "sidebar open" : "sidebar"} aria-label="Main">
-        {menu && <div className="menu-close"><button className="menu-btn" aria-label="Close menu" onClick={() => setMenu(false)}>Close</button></div>}
+      <nav className={menu ? "sidebar open" : "sidebar"} aria-label="Main" {...(menu ? { role: "dialog", "aria-modal": true } : {})}>
+        {menu && <div className="menu-close"><button ref={drawerClose} className="menu-btn" aria-label="Close menu" onClick={() => setMenu(false)}>Close</button></div>}
         <Logo />
         {groups.map((g) => (
           <div key={g.label} className="group">
@@ -109,9 +125,9 @@ function Shell({ me, onSignedOut }: { me: Me; onSignedOut: () => void }) {
           </div>
         ))}
       </nav>
-      <div className="main">
+      <div className="main" inert={menu || undefined}>
         <header className="topbar">
-          <button className="menu-btn" aria-expanded={menu} onClick={() => setMenu(!menu)}>{menu ? "Close" : "Menu"}</button>
+          <button ref={menuButton} className="menu-btn" aria-expanded={menu} onClick={() => setMenu(!menu)}>{menu ? "Close" : "Menu"}</button>
           <span>{me.user.kind === "client" ? "Support portal" : "Taper Desk"}</span>
           <span className="who">{me.user.name} · {me.user.role.replace("_", " ")}
             <button className="link" onClick={() => setAccount(true)}>Password</button>

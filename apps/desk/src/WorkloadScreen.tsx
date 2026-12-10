@@ -69,7 +69,7 @@ export function WorkloadScreen({ me }: { me: Me }) {
       {error && <p role="alert" className="error">{error}</p>}
       {adding && <TimeOffForm w={w} me={me} canManage={canManage} onDone={() => { setAdding(false); void load(); }} />}
       <div className="legend">{(["under", "ok", "full", "over"] as const).map((b) => <span key={b} className={`load ${b}`}>{BAND[b]}</span>)}</div>
-      <table className="loadtable">
+      <div className="table-scroll"><table className="loadtable">
         <thead><tr><th>Person</th>{w.weeks.map((d) => <th key={d}>Week of {dayLabel(d)}</th>)}</tr></thead>
         <tbody>
           {w.people.map((p: WorkloadPerson) => (
@@ -95,13 +95,13 @@ export function WorkloadScreen({ me }: { me: Me }) {
             </tr>
           ))}
         </tbody>
-      </table>
+      </table></div>
       {chosen && cell && pick && (
         <div className={`panel why ${cell.band === "over" ? "whatif" : ""}`}>
           <div className="row"><h2 style={{ margin: 0 }}>{chosen.name}, week of {dayLabel(cell.weekStart)}</h2><span className="grow" />
             <button className="link" onClick={() => setPick(null)}>Close</button></div>
           {cell.items.length === 0 ? <p className="muted">No dated work this week.</p> : (
-            <table>
+            <div className="table-scroll"><table>
               <thead><tr><th>Work</th><th>Hours this week</th>{canMove && <th>Give to</th>}</tr></thead>
               <tbody>
                 {cell.items.map((i) => (
@@ -118,7 +118,7 @@ export function WorkloadScreen({ me }: { me: Me }) {
                   </tr>
                 ))}
               </tbody>
-            </table>
+            </table></div>
           )}
           {chosen.timeOff.length > 0 && (
             <>

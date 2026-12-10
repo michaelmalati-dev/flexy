@@ -85,7 +85,7 @@ export function MilestonesPanel({ projectId, items, canEdit, onChanged }: { proj
       {list === null ? <p className="muted">Loading…</p> : list.length === 0 ? (
         !adding && <p className="muted">No milestones. A milestone is a dated goal inside the project, such as a beta or a handover, and shows on the Roadmap.</p>
       ) : (
-        <table>
+        <div className="table-scroll"><table>
           <thead><tr><th>Milestone</th><th>Date</th><th>State</th><th>Work</th>{canEdit && <th />}</tr></thead>
           <tbody>
             {list.map((m) => editing === m.id ? (
@@ -112,7 +112,7 @@ export function MilestonesPanel({ projectId, items, canEdit, onChanged }: { proj
               </tr>
             ))}
           </tbody>
-        </table>
+        </table></div>
       )}
     </>
   );

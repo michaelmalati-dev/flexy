@@ -201,20 +201,20 @@ export function BacklogScreen({ me }: { me: Me }) {
                   }}>Complete sprint</button>
                 )}
               </div>
-              <table><Head /><tbody>
+              <div className="table-scroll"><table><Head /><tbody>
                 {mine.map((i) => <Row key={i.id} i={i} sprintOptions />)}
                 {mine.length === 0 && <tr><td colSpan={7} className="muted">Nothing in this sprint yet.</td></tr>}
-              </tbody></table>
+              </tbody></table></div>
             </section>
           );
         })}
 
         <section className="stack">
           <h2 className="h2">Backlog <span className="muted">{backlog.length}</span></h2>
-          <table><Head /><tbody>
+          <div className="table-scroll"><table><Head /><tbody>
             {backlog.map((i) => <Row key={i.id} i={i} sprintOptions />)}
             {backlog.length === 0 && <tr><td colSpan={7} className="muted">The backlog is empty.</td></tr>}
-          </tbody></table>
+          </tbody></table></div>
         </section>
 
         {finished.length > 0 && (

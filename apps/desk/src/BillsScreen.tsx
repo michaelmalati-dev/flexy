@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { ApiError, bills, books, type BillDetail, type BillFields, type BillList, type BillRow, type BillStatus, type BookAccount, type Me, type Supplier } from "./api";
 import { day, dollars, todayIso } from "./InvoicesScreen";
-import { lineCents } from "./money";
+import { formLineCents, lineShown, linesProblem } from "./money";
 
 const message = (e: unknown) => (e instanceof ApiError ? e.message : "Can't reach the server. Try again.");
 const LABEL: Record<BillStatus, string> = {
@@ -46,7 +46,8 @@ function BillForm({ existing, accounts, suppliers, canAddSupplier, onSupplier, o
   const [lines, setLines] = useState(existing ? existing.lines.map((l) => ({ accountId: l.accountId ?? "", description: l.description, quantity: l.quantity, unitPrice: l.unitPrice })) : [{ accountId: "", description: "", quantity: "1", unitPrice: "" }]);
   const [adding, setAdding] = useState(false);
   const [error, setError] = useState("");
-  const total = lines.reduce((t, l) => t + lineCents(l.quantity, l.unitPrice), 0);
+  const total = lines.reduce((t, l) => t + formLineCents(l.quantity, l.unitPrice), 0);
+  const problem = linesProblem(lines);
   const setLine = (i: number, k: string, v: string) => setLines(lines.map((l, j) => (j === i ? { ...l, [k]: v } : l)));
   function pickSupplier(sid: string) {
     setSupplierId(sid);
@@ -71,24 +72,25 @@ function BillForm({ existing, accounts, suppliers, canAddSupplier, onSupplier, o
       </div>
       {canAddSupplier && !adding && <button type="button" className="link" style={{ justifySelf: "start" }} onClick={() => setAdding(true)}>New supplier</button>}
       {adding && <SupplierForm accounts={accounts} onCancel={() => setAdding(false)} onDone={(s) => { setAdding(false); onSupplier(s); pickSupplier(s.id); }} />}
-      <table>
+      <div className="table-scroll"><table>
         <thead><tr><th>Expense account</th><th>Description</th><th>Qty</th><th>Price</th><th style={{ textAlign: "right" }}>Amount</th><th /></tr></thead>
         <tbody>{lines.map((l, i) => (
           <tr key={i}>
             <td><select required value={l.accountId} onChange={(e) => setLine(i, "accountId", e.target.value)}><option value="">Pick</option>{accounts.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}</select></td>
             <td><input required maxLength={500} value={l.description} onChange={(e) => setLine(i, "description", e.target.value)} /></td>
-            <td><input required inputMode="decimal" value={l.quantity} onChange={(e) => setLine(i, "quantity", e.target.value)} style={{ width: "4.5rem" }} /></td>
-            <td><input required inputMode="decimal" value={l.unitPrice} onChange={(e) => setLine(i, "unitPrice", e.target.value)} style={{ width: "6.5rem" }} /></td>
-            <td style={{ textAlign: "right" }}>{dollars(lineCents(l.quantity, l.unitPrice))}</td>
+            <td><input required inputMode="decimal" aria-label={`Line ${i + 1} quantity`} value={l.quantity} onChange={(e) => setLine(i, "quantity", e.target.value)} style={{ width: "4.5rem" }} /></td>
+            <td><input required inputMode="decimal" aria-label={`Line ${i + 1} price`} value={l.unitPrice} onChange={(e) => setLine(i, "unitPrice", e.target.value)} style={{ width: "6.5rem" }} /></td>
+            <td style={{ textAlign: "right" }}>{lineShown(l.quantity, l.unitPrice, dollars)}</td>
             <td>{lines.length > 1 && <button type="button" className="link" onClick={() => setLines(lines.filter((_, j) => j !== i))}>Remove</button>}</td>
           </tr>
         ))}</tbody>
-      </table>
+      </table></div>
       <div className="row"><button type="button" className="secondary" onClick={() => setLines([...lines, { accountId: suppliers.find((s) => s.id === supplierId)?.defaultAccountId ?? "", description: "", quantity: "1", unitPrice: "" }])}>Add a line</button><span className="grow" /><strong>Total {dollars(total)}</strong></div>
       <label>Note<input maxLength={1000} value={memo} onChange={(e) => setMemo(e.target.value)} /></label>
       <p className="muted small" style={{ margin: 0 }}>{total > 50000 ? "Over $500, so a partner or owner approves it." : "$500 or less, so any member except you can approve it."} Nothing posts until it is approved.</p>
+      {problem && <p role="alert" className="error">{problem}</p>}
       {error && <p role="alert" className="error">{error}</p>}
-      <div className="row"><button className="primary">Send for approval</button><button type="button" className="link" onClick={onCancel}>Cancel</button></div>
+      <div className="row"><button className="primary" disabled={!!problem}>Send for approval</button><button type="button" className="link" onClick={onCancel}>Cancel</button></div>
     </form>
   );
 }
@@ -112,10 +114,10 @@ export function BillPanel({ id, me, onChanged, onEdit, compact = false }: { id: 
       </p>
       {b.sentBackNote && <p className="error" style={{ background: "#fff7ed", color: "#9a3412" }}>{b.sentBackNote}</p>}
       {!compact && (
-        <table>
+        <div className="table-scroll"><table>
           <thead><tr><th>Description</th><th>Account</th><th>Qty</th><th>Price</th><th style={{ textAlign: "right" }}>Amount</th></tr></thead>
           <tbody>{b.lines.map((l, i) => <tr key={i}><td>{l.description}</td><td>{l.accountName}</td><td>{l.quantity}</td><td>{l.unitPrice}</td><td style={{ textAlign: "right" }}>{dollars(l.amountCents)}</td></tr>)}</tbody>
-        </table>
+        </table></div>
       )}
       {compact && <p style={{ margin: 0 }}>Coding: {[...new Set(b.lines.map((l) => l.accountName))].join(", ")}</p>}
       {(waiting || b.duplicates.length > 0) && (
@@ -132,8 +134,8 @@ export function BillPanel({ id, me, onChanged, onEdit, compact = false }: { id: 
       {!compact && b.posting.length > 0 && (
         <>
           <h3 style={{ margin: ".4rem 0 0" }}>Posted to the ledger</h3>
-          <table><thead><tr><th>Account</th><th style={{ textAlign: "right" }}>Debit</th><th style={{ textAlign: "right" }}>Credit</th></tr></thead>
-            <tbody>{b.posting.map((p, i) => <tr key={i}><td>{p.accountCode} {p.accountName}</td><td style={{ textAlign: "right" }}>{p.debitCents ? dollars(p.debitCents) : ""}</td><td style={{ textAlign: "right" }}>{p.creditCents ? dollars(p.creditCents) : ""}</td></tr>)}</tbody></table>
+          <div className="table-scroll"><table><thead><tr><th>Account</th><th style={{ textAlign: "right" }}>Debit</th><th style={{ textAlign: "right" }}>Credit</th></tr></thead>
+            <tbody>{b.posting.map((p, i) => <tr key={i}><td>{p.accountCode} {p.accountName}</td><td style={{ textAlign: "right" }}>{p.debitCents ? dollars(p.debitCents) : ""}</td><td style={{ textAlign: "right" }}>{p.creditCents ? dollars(p.creditCents) : ""}</td></tr>)}</tbody></table></div>
         </>
       )}
       {error && <p role="alert" className="error">{error}</p>}
@@ -218,7 +220,7 @@ export function BillsScreen({ me }: { me: Me }) {
         </div>
       )}
       {!list ? <p className="muted">Loading…</p> : list.bills.length === 0 ? <p className="muted">No bills here.</p> : (
-        <table style={{ marginTop: "1rem" }}>
+        <div className="table-scroll"><table style={{ marginTop: "1rem" }}>
           <thead><tr>{tab === "to_pay" && me.can.includes("books:post") && <th />}<th>Supplier</th><th>Bill</th><th>Dated</th><th>Due</th><th style={{ textAlign: "right" }}>Amount</th><th>Status</th></tr></thead>
           <tbody>{list.bills.map((b) => (
             <tr key={b.id} style={{ cursor: "pointer" }} onClick={() => { setForm(null); setOpen(b.id); }}>
@@ -230,7 +232,7 @@ export function BillsScreen({ me }: { me: Me }) {
               <td><span className={`status ${CLASS[b.status]}`}>{LABEL[b.status]}</span>{b.duplicates.length > 0 && b.status === "needs_approval" ? <span className="status rejected" style={{ marginLeft: ".3rem" }}>Possible duplicate</span> : null}</td>
             </tr>
           ))}</tbody>
-        </table>
+        </table></div>
       )}
     </>
   );

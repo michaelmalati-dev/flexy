@@ -79,7 +79,7 @@ export function RoadmapScreen() {
       {r.upcoming.length > 0 && (
         <>
           <h2>Milestones ahead</h2>
-          <table>
+          <div className="table-scroll"><table>
             <thead><tr><th>Milestone</th><th>Project</th><th>Date</th><th>State</th><th>Work</th></tr></thead>
             <tbody>
               {r.upcoming.map((m) => (
@@ -90,7 +90,7 @@ export function RoadmapScreen() {
                 </tr>
               ))}
             </tbody>
-          </table>
+          </table></div>
         </>
       )}
     </>

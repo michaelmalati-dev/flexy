@@ -53,7 +53,7 @@ export function OutboxScreen() {
         {o.configured && <button className="secondary" style={{ marginBottom: "1rem" }} onClick={() => void sendNow()} disabled={o.queued === 0}>Send now</button>}
       </div>
       {o.rows.length === 0 ? <p className="muted">No emails here.</p> : (
-        <table>
+        <div className="table-scroll"><table>
           <thead><tr><th>Queued</th><th>What</th><th>To</th><th>Subject</th><th>Status</th></tr></thead>
           <tbody>
             {o.rows.map((r) => (
@@ -81,7 +81,7 @@ export function OutboxScreen() {
               </Fragment>
             ))}
           </tbody>
-        </table>
+        </table></div>
       )}
     </>
   );

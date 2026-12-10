@@ -188,7 +188,7 @@ export function PipelineScreen({ me }: { me: Me }) {
                   {col.length === 0 && <p className="muted small">Nothing here yet</p>}
                   {col.map((d) => (
                     <div key={d.id} style={{ marginBottom: ".6rem" }}>
-                      <button className="link left" onClick={() => setOpen(d.id)}><strong>{d.company}</strong></button>
+                      <button className="link left deal-title" onClick={() => setOpen(d.id)}><strong>{d.company}</strong></button>
                       <div className="small">{d.monthlyCents ? `${money(d.monthlyCents)}/mo` : "No price"}{d.odds !== null ? ` · ${d.odds}% likely` : ""}</div>
                       <div className="muted small">{[d.plan, d.users ? `${d.users} users` : null, d.source].filter(Boolean).join(" · ")}</div>
                       <div className="muted small">{d.lastContactOn ? `Last contact ${day(d.lastContactOn)}` : "No contact yet"}{d.quietDays !== null && <span className="badge note"> Quiet {d.quietDays} days</span>}</div>
@@ -215,7 +215,7 @@ function Closed({ deals: all, onOpen }: { deals: Deal[]; onOpen: (id: string) =>
     <div style={{ marginTop: "1rem" }}>
       <button className="link" onClick={() => setShow(!show)}>{show ? "Hide" : "Show"} closed deals ({closed.length - lost} won, {lost} lost)</button>
       {show && (
-        <table>
+        <div className="table-scroll"><table>
           <thead><tr><th>Company</th><th>Result</th><th>Closed</th><th style={{ textAlign: "right" }}>Monthly</th><th>Why or what</th></tr></thead>
           <tbody>{closed.map((d) => (
             <tr key={d.id} style={{ cursor: "pointer" }} onClick={() => onOpen(d.id)}>
@@ -224,7 +224,7 @@ function Closed({ deals: all, onOpen }: { deals: Deal[]; onOpen: (id: string) =>
               <td className="muted">{d.stage === "lost" ? d.lostReason : d.customerName ? `Customer: ${d.customerName}` : "No customer linked"}</td>
             </tr>
           ))}</tbody>
-        </table>
+        </table></div>
       )}
     </div>
   );
@@ -287,7 +287,7 @@ export function LeadsScreen({ me }: { me: Me }) {
         {FILTERS.map((x) => <button key={x.id} role="tab" aria-selected={filter === x.id} className={filter === x.id ? "tab on" : "tab"} onClick={() => setFilter(x.id)}>{x.label} {prospects.filter(test[x.id]).length}</button>)}
       </div>
       {shown.length === 0 ? <p className="muted">No leads here.</p> : (
-        <table>
+        <div className="table-scroll"><table>
           <thead><tr><th>Company</th><th>Contact</th><th>Source</th><th>Industry</th><th>Score</th><th>Last activity</th><th>Why this score</th></tr></thead>
           <tbody>{shown.map((d) => (
             <tr key={d.id}>
@@ -295,7 +295,7 @@ export function LeadsScreen({ me }: { me: Me }) {
               <td>{d.contactName ?? "–"}</td><td>{d.source ?? "–"}</td><td>{d.industry ?? "–"}</td>
               <td><strong>{d.score ?? "–"}</strong></td><td>{d.lastContactOn ? day(d.lastContactOn) : "None"}</td><td className="muted small">{d.scoreNote ?? ""}</td>
             </tr>))}</tbody>
-        </table>
+        </table></div>
       )}
     </Shell>
   );

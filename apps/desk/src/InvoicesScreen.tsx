@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 import { ApiError, books, customers as customersApi, invoices, type BookAccount, type Customer, type InvoiceDetail, type InvoiceFields, type InvoiceList, type InvoiceStatus, type Me } from "./api";
-import { lineCents } from "./money";
+import { formLineCents, lineShown, linesProblem } from "./money";
 
 const message = (e: unknown) => (e instanceof ApiError ? e.message : "Can't reach the server. Try again.");
 export const dollars = (cents: number) => `${cents < 0 ? "-" : ""}$${(Math.abs(cents) / 100).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
@@ -32,10 +32,11 @@ function InvoiceForm({ existing, accounts, companies, onCancel, onSaved }: {
   const [lines, setLines] = useState<LineDraft[]>(existing ? existing.lines.map((l) => ({ accountId: l.accountId ?? "", description: l.description, quantity: l.quantity, unitPrice: l.unitPrice })) : [blank()]);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  const total = lines.reduce((t, l) => t + lineCents(l.quantity, l.unitPrice), 0);
+  const total = lines.reduce((t, l) => t + formLineCents(l.quantity, l.unitPrice), 0);
+  const problem = linesProblem(lines);
   const byAccount = useMemo(() => {
     const m = new Map<string, number>();
-    for (const l of lines) m.set(l.accountId, (m.get(l.accountId) ?? 0) + lineCents(l.quantity, l.unitPrice));
+    for (const l of lines) m.set(l.accountId, (m.get(l.accountId) ?? 0) + formLineCents(l.quantity, l.unitPrice));
     return [...m.entries()].filter(([, v]) => v > 0);
   }, [lines]);
   const setLine = (i: number, k: keyof LineDraft, v: string) => setLines(lines.map((l, j) => (j === i ? { ...l, [k]: v } : l)));
@@ -60,21 +61,21 @@ function InvoiceForm({ existing, accounts, companies, onCancel, onSaved }: {
         <label>Reference<input maxLength={100} value={reference} placeholder="PO number" onChange={(e) => setReference(e.target.value)} /></label>
       </div>
       <p className="muted small" style={{ margin: 0 }}>Leave the due date empty to use the customer's payment terms.</p>
-      <table>
+      <div className="table-scroll"><table>
         <thead><tr><th>Revenue account</th><th>Description</th><th>Qty</th><th>Price</th><th style={{ textAlign: "right" }}>Amount</th><th /></tr></thead>
         <tbody>
           {lines.map((l, i) => (
             <tr key={i}>
               <td><select value={l.accountId} onChange={(e) => setLine(i, "accountId", e.target.value)}>{accounts.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}</select></td>
               <td><input required maxLength={500} value={l.description} onChange={(e) => setLine(i, "description", e.target.value)} /></td>
-              <td><input required inputMode="decimal" value={l.quantity} onChange={(e) => setLine(i, "quantity", e.target.value)} style={{ width: "4.5rem" }} /></td>
-              <td><input required inputMode="decimal" value={l.unitPrice} placeholder="150.00" onChange={(e) => setLine(i, "unitPrice", e.target.value)} style={{ width: "6.5rem" }} /></td>
-              <td style={{ textAlign: "right" }}>{dollars(lineCents(l.quantity, l.unitPrice))}</td>
+              <td><input required inputMode="decimal" aria-label={`Line ${i + 1} quantity`} value={l.quantity} onChange={(e) => setLine(i, "quantity", e.target.value)} style={{ width: "4.5rem" }} /></td>
+              <td><input required inputMode="decimal" aria-label={`Line ${i + 1} price`} value={l.unitPrice} placeholder="150.00" onChange={(e) => setLine(i, "unitPrice", e.target.value)} style={{ width: "6.5rem" }} /></td>
+              <td style={{ textAlign: "right" }}>{lineShown(l.quantity, l.unitPrice, dollars)}</td>
               <td>{lines.length > 1 && <button type="button" className="link" onClick={() => setLines(lines.filter((_, j) => j !== i))}>Remove</button>}</td>
             </tr>
           ))}
         </tbody>
-      </table>
+      </table></div>
       <div className="row"><button type="button" className="secondary" onClick={() => setLines([...lines, blank()])}>Add a line</button><span className="grow" /><strong>Total {dollars(total)}</strong></div>
       <label>Note on the invoice<input maxLength={1000} value={memo} onChange={(e) => setMemo(e.target.value)} /></label>
       <div className="why panel" style={{ background: "#f8fafc" }}>
@@ -83,8 +84,9 @@ function InvoiceForm({ existing, accounts, companies, onCancel, onSaved }: {
         {byAccount.map(([a, v]) => <div key={a} className="row-end"><span>{accounts.find((x) => x.id === a)?.name ?? "Revenue"}</span><span>{dollars(v)} credit</span></div>)}
         <span className="muted small">A new journal. It can be voided (reversed), never edited. Saving a draft posts nothing.</span>
       </div>
+      {problem && <p role="alert" className="error">{problem}</p>}
       {error && <p role="alert" className="error">{error}</p>}
-      <div className="row"><button className="primary" disabled={busy}>Save draft</button><button type="button" className="link" onClick={onCancel}>Cancel</button></div>
+      <div className="row"><button className="primary" disabled={busy || !!problem}>Save draft</button><button type="button" className="link" onClick={onCancel}>Cancel</button></div>
     </form>
   );
 }
@@ -117,17 +119,17 @@ function InvoicePanel({ id, me, onChanged, onEdit, onGone }: { id: string; me: M
         {inv.paidOn ? ` · paid ${day(inv.paidOn)}` : ""}{inv.reference ? ` · ref ${inv.reference}` : ""} · drafted by {inv.createdByName ?? "someone"}
       </p>
       {inv.memo && <p style={{ margin: 0 }}>{inv.memo}</p>}
-      <table>
+      <div className="table-scroll"><table>
         <thead><tr><th>Description</th><th>Account</th><th>Qty</th><th>Price</th><th style={{ textAlign: "right" }}>Amount</th></tr></thead>
         <tbody>{inv.lines.map((l, i) => <tr key={i}><td>{l.description}</td><td>{l.accountName}</td><td>{l.quantity}</td><td>{l.unitPrice}</td><td style={{ textAlign: "right" }}>{dollars(l.amountCents)}</td></tr>)}</tbody>
-      </table>
+      </table></div>
       {inv.posting.length > 0 && (
         <>
           <h3 style={{ margin: ".4rem 0 0" }}>Posted to the ledger</h3>
-          <table>
+          <div className="table-scroll"><table>
             <thead><tr><th>Account</th><th style={{ textAlign: "right" }}>Debit</th><th style={{ textAlign: "right" }}>Credit</th></tr></thead>
             <tbody>{inv.posting.map((p, i) => <tr key={i}><td>{p.accountCode} {p.accountName}</td><td style={{ textAlign: "right" }}>{p.debitCents ? dollars(p.debitCents) : ""}</td><td style={{ textAlign: "right" }}>{p.creditCents ? dollars(p.creditCents) : ""}</td></tr>)}</tbody>
-          </table>
+          </table></div>
           {inv.status === "voided" && <p className="muted small" style={{ margin: 0 }}>Voided: the journal above was reversed by a second journal. Its number stays used.</p>}
         </>
       )}
@@ -196,7 +198,7 @@ export function InvoicesScreen({ me }: { me: Me }) {
       <div className="tabs" role="tablist">{TABS.map((t) => <button key={t.id} role="tab" className={`tab${tab === t.id ? " on" : ""}`} onClick={() => { setTab(t.id); setOpen(null); }}>{t.label}</button>)}</div>
       {open && !form && <InvoicePanel key={open} id={open} me={me} onChanged={() => void load()} onEdit={(i) => setForm({ existing: i })} onGone={() => setOpen(null)} />}
       {!list ? <p className="muted">Loading…</p> : list.invoices.length === 0 ? <p className="muted">No invoices here yet.</p> : (
-        <table style={{ marginTop: "1rem" }}>
+        <div className="table-scroll"><table style={{ marginTop: "1rem" }}>
           <thead><tr><th>Invoice</th><th>Customer</th><th>Issued</th><th>Due</th><th style={{ textAlign: "right" }}>Amount</th><th style={{ textAlign: "right" }}>Owed</th><th>Status</th></tr></thead>
           <tbody>{list.invoices.map((i) => (
             <tr key={i.id} onClick={() => { setForm(null); setOpen(i.id); }} style={{ cursor: "pointer" }}>
@@ -207,7 +209,7 @@ export function InvoicesScreen({ me }: { me: Me }) {
               <td><span className={`status ${STATUS_CLASS[i.status]}`}>{STATUS_LABEL[i.status]}</span>{i.daysLate ? <span className="muted small"> {i.daysLate} days</span> : null}</td>
             </tr>
           ))}</tbody>
-        </table>
+        </table></div>
       )}
     </>
   );

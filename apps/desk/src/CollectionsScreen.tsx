@@ -94,7 +94,7 @@ export function CollectionsScreen({ me }: { me: Me }) {
           </div>
           {row && <Detail key={row.invoiceId + row.stepsDone.length + row.notes.length + String(!!row.hold)} row={row} me={me} onChange={setData} />}
           {data.rows.length === 0 ? <p className="muted">Nobody owes us anything right now.</p> : (
-            <table>
+            <div className="table-scroll"><table>
               <thead><tr><th>Customer</th><th>Invoice</th><th style={{ textAlign: "right" }}>Owed</th><th>Late by</th><th>Next step</th></tr></thead>
               <tbody>{data.rows.map((r) => (
                 <tr key={r.invoiceId} style={{ cursor: "pointer" }} onClick={() => setOpen(r.invoiceId)}>
@@ -105,7 +105,7 @@ export function CollectionsScreen({ me }: { me: Me }) {
                     : r.next.kind === "upcoming" ? <span className="muted">{r.next.label} on {day(r.next.on!)}</span> : <span className="muted">{r.next.label}</span>}</td>
                 </tr>
               ))}</tbody>
-            </table>
+            </table></div>
           )}
           {late.length === 0 && data.rows.length > 0 && <p className="muted small">Nothing is late.</p>}
         </>
