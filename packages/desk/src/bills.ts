@@ -79,7 +79,12 @@ export interface BillList {
   toPayCents: number;
   lateCents: number;
 }
-export interface Supplier { id: string; name: string; email: string | null; termsDays: number; defaultAccountId: string | null; defaultAccountName: string | null }
+export interface Supplier {
+  id: string; name: string; email: string | null; termsDays: number; defaultAccountId: string | null; defaultAccountName: string | null;
+  version: number;
+  /** What Taper owes the supplier on approved bills, and how many bills it has (not deleted or voided). */
+  owedCents: number; bills: number;
+}
 
 export interface BillInput { supplierId?: unknown; reference?: unknown; billDate?: unknown; dueOn?: unknown; memo?: unknown; lines?: unknown }
 
@@ -227,13 +232,91 @@ export class DeskBills {
     this.core.need(by, "books:view", "see the books");
     const s = await this.core.settings();
     const setup = await this.core.link.store.setup();
+    const rows = await this.core.tx((c) => this.billRows(c, s, by), true);
     return setup.parties()
       .filter((p) => !p.archived && p.roles.some((r) => r.role === "supplier" && r.controlAccountId === s.payablesAccountId))
       .map((p) => {
         const role = p.roles.find((r) => r.role === "supplier")!;
-        return { id: p.id, name: p.name, email: p.email ?? null, termsDays: role.termsDays, defaultAccountId: role.defaultAccountId ?? null, defaultAccountName: role.defaultAccountId ? setup.account(role.defaultAccountId)?.name ?? null : null };
+        const mine = rows.filter((b) => b.supplierId === p.id && b.status !== "voided");
+        return {
+          id: p.id, name: p.name, email: p.email ?? null, termsDays: role.termsDays, defaultAccountId: role.defaultAccountId ?? null,
+          defaultAccountName: role.defaultAccountId ? setup.account(role.defaultAccountId)?.name ?? null : null, version: p.version,
+          owedCents: mine.filter((b) => ["to_pay", "late", "part_paid"].includes(b.status)).reduce((t, b) => t + b.openCents, 0), bills: mine.length,
+        };
       })
       .sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  private usualAccount(setup: Awaited<ReturnType<LedgerLink["store"]["setup"]>>, v: unknown): string | undefined {
+    if (v === undefined || v === null || v === "") return undefined;
+    const id = uuidOf(v, "account");
+    const a = setup.account(id);
+    if (!a || a.type !== "expense" || a.controlSubledger) fail("BAD_INPUT", "The usual account must be an expense account.");
+    return id;
+  }
+
+  /**
+   * Changes a supplier: name, email, terms and usual account. `expectedVersion`
+   * is the version the form opened on; `requestId` makes a retry a no-op. A
+   * ledger `party.update` run as the person, like customers.
+   */
+  async updateSupplier(by: DeskUser, supplierId: string, input: { requestId?: unknown; expectedVersion?: unknown; name?: unknown; email?: unknown; termsDays?: unknown; defaultAccountId?: unknown }): Promise<Supplier> {
+    this.core.need(by, "books:post", "change suppliers");
+    const id = uuidOf(supplierId, "supplier");
+    const requestId = uuidOf(input.requestId, "request");
+    if (typeof input.expectedVersion !== "number" || !Number.isInteger(input.expectedVersion)) fail("BAD_INPUT", "Say which version of the supplier this change started from.");
+    const s = await this.core.settings();
+    const setup = await this.core.link.store.setup();
+    const old = setup.party(id);
+    if (!old || old.archived || !old.roles.some((r) => r.role === "supplier" && r.controlAccountId === s.payablesAccountId)) fail("NOT_FOUND", "No such supplier.");
+    const changes: Record<string, unknown> = {};
+    if ("name" in input) changes.name = textOf(input.name, "name", 200) ?? fail("BAD_INPUT", "A supplier needs a name.");
+    if ("email" in input) changes.email = textOf(input.email, "email", 320) ?? null;
+    if ("termsDays" in input || "defaultAccountId" in input) {
+      const t = input.termsDays;
+      if ("termsDays" in input && (typeof t !== "number" || !Number.isInteger(t) || t < 0 || t > 365)) fail("BAD_INPUT", "Payment terms are a whole number of days, 0 to 365.");
+      const acct = "defaultAccountId" in input ? this.usualAccount(setup, input.defaultAccountId) : undefined;
+      changes.roles = old!.roles.map((r) => {
+        if (r.role !== "supplier") return r;
+        const { defaultAccountId: _old, ...rest } = r;
+        const keep = "defaultAccountId" in input ? acct : r.defaultAccountId;
+        return { ...rest, ...("termsDays" in input ? { termsDays: t as number } : {}), ...(keep ? { defaultAccountId: keep } : {}) };
+      });
+    }
+    if (Object.keys(changes).length) {
+      const r = await this.core.link.commands.execute({
+        key: `desk-supplier-update-${requestId}`, principalId: await this.core.person(by),
+        command: { type: "party.update", partyId: id, expectedVersion: input.expectedVersion as number, changes: changes as never },
+      });
+      if (r.status !== "done") {
+        const e = r.status === "refused" ? r.errors[0] : undefined;
+        fail(e?.code === "VERSION_STALE" ? "VERSION_STALE" : "BAD_INPUT", e?.message ?? "The ledger refused this change.");
+      }
+    }
+    return (await this.suppliers(by)).find((x) => x.id === id) ?? fail("NOT_FOUND", "No such supplier.");
+  }
+
+  /** Takes a supplier off the lists. Refused while it has bills not yet paid or still waiting. */
+  async archiveSupplier(by: DeskUser, supplierId: string, input: { requestId?: unknown; expectedVersion?: unknown }): Promise<void> {
+    this.core.need(by, "books:post", "change suppliers");
+    const id = uuidOf(supplierId, "supplier");
+    const requestId = uuidOf(input.requestId, "request");
+    if (typeof input.expectedVersion !== "number" || !Number.isInteger(input.expectedVersion)) fail("BAD_INPUT", "Say which version of the supplier this change started from.");
+    const sup = (await this.suppliers(by)).find((x) => x.id === id);
+    if (!sup) {
+      // Archived by an earlier try of this request: nothing more to do.
+      const p = (await this.core.link.store.setup()).party(id);
+      if (p?.archived) return;
+      fail("NOT_FOUND", "No such supplier.");
+    }
+    const s = await this.core.settings();
+    const open = (await this.core.tx((c) => this.billRows(c, s, by), true)).filter((b) => b.supplierId === id && !["paid", "voided"].includes(b.status));
+    if (open.length) fail("DOCUMENT_STATE", `${sup!.name} has ${open.length} ${open.length === 1 ? "bill" : "bills"} not yet paid. Pay, void or delete ${open.length === 1 ? "it" : "them"} first.`);
+    const r = await this.core.link.commands.execute({
+      key: `desk-supplier-archive-${requestId}`, principalId: await this.core.person(by),
+      command: { type: "party.update", partyId: id, expectedVersion: input.expectedVersion as number, changes: { archived: true } },
+    });
+    if (r.status !== "done") fail("BAD_INPUT", r.status === "refused" ? r.errors.map((e) => e.message).join(" ") : "The ledger refused this change.");
   }
 
   /** Adds a supplier: a ledger party with a supplier role on accounts payable. The id makes a retry a no-op. */
@@ -246,12 +329,7 @@ export class DeskBills {
     if (typeof termsDays !== "number" || !Number.isInteger(termsDays) || termsDays < 0 || termsDays > 365) fail("BAD_INPUT", "Payment terms are a whole number of days, 0 to 365.");
     const s = await this.core.settings();
     const setup = await this.core.link.store.setup();
-    let defaultAccountId: string | undefined;
-    if (input.defaultAccountId !== undefined && input.defaultAccountId !== null && input.defaultAccountId !== "") {
-      defaultAccountId = uuidOf(input.defaultAccountId, "account");
-      const a = setup.account(defaultAccountId);
-      if (!a || a.type !== "expense" || a.controlSubledger) fail("BAD_INPUT", "The usual account must be an expense account.");
-    }
+    const defaultAccountId = this.usualAccount(setup, input.defaultAccountId);
     const existing = setup.party(id);
     if (existing && !existing.roles.some((r) => r.role === "supplier")) fail("ID_TAKEN", "That id is already used.");
     if (!existing) {

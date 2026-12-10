@@ -9,11 +9,15 @@ interface Draft {
   name: string; email: string; taxId: string; terms: string;
   contacts: { id?: string; name: string; email: string; phone: string; roles: string[] }[];
   lines: [string, string]; city: string; region: string; postalCode: string; country: string;
+  ship: { lines: [string, string]; city: string; region: string; postalCode: string; country: string };
 }
-const emptyDraft = (): Draft => ({ name: "", email: "", taxId: "", terms: "30", contacts: [], lines: ["", ""], city: "", region: "", postalCode: "", country: "US" });
+const emptyShip = (): Draft["ship"] => ({ lines: ["", ""], city: "", region: "", postalCode: "", country: "US" });
+const emptyDraft = (): Draft => ({ name: "", email: "", taxId: "", terms: "30", contacts: [], lines: ["", ""], city: "", region: "", postalCode: "", country: "US", ship: emptyShip() });
 function draftOf(c: CustomerDetail): Draft {
   const b = c.addresses.find((a) => a.kind === "billing");
+  const sh = c.addresses.find((a) => a.kind === "shipping" && a.isDefault) ?? c.addresses.find((a) => a.kind === "shipping");
   return {
+    ship: sh ? { lines: [sh.lines[0] ?? "", sh.lines[1] ?? ""], city: sh.city ?? "", region: sh.region ?? "", postalCode: sh.postalCode ?? "", country: sh.country } : emptyShip(),
     name: c.name, email: c.email ?? "", taxId: c.taxId ?? "", terms: String(c.termsDays),
     contacts: c.contactList.map((p) => ({ id: p.id, name: p.name, email: p.email ?? "", phone: p.phone ?? "", roles: p.roles })),
     lines: [b?.lines[0] ?? "", b?.lines[1] ?? ""], city: b?.city ?? "", region: b?.region ?? "", postalCode: b?.postalCode ?? "", country: b?.country ?? "US",
@@ -27,14 +31,18 @@ function fieldsOf(d: Draft): CustomerFields | string {
   const lines = d.lines.map((l) => l.trim()).filter(Boolean);
   const hasAddress = lines.length > 0 || d.city.trim() !== "" || d.postalCode.trim() !== "";
   if (hasAddress && lines.length === 0) return "A billing address needs at least one street line.";
+  const shipLines = d.ship.lines.map((l) => l.trim()).filter(Boolean);
+  const hasShip = shipLines.length > 0 || d.ship.city.trim() !== "" || d.ship.postalCode.trim() !== "";
+  if (hasShip && shipLines.length === 0) return "A shipping address needs at least one street line.";
   return {
+    shippingAddress: hasShip ? { lines: shipLines, city: d.ship.city.trim() || null, region: d.ship.region.trim() || null, postalCode: d.ship.postalCode.trim() || null, country: d.ship.country.trim() || "US" } : null,
     name: d.name.trim(), email: d.email.trim() || null, taxId: d.taxId.trim() || null, termsDays: terms,
     contacts: d.contacts.map((c) => ({ ...(c.id ? { id: c.id } : {}), name: c.name.trim(), email: c.email.trim() || null, phone: c.phone.trim() || null, roles: c.roles })),
     billingAddress: hasAddress ? { lines, city: d.city.trim() || null, region: d.region.trim() || null, postalCode: d.postalCode.trim() || null, country: d.country.trim() || "US" } : null,
   };
 }
 
-/** One form for adding and editing a customer: company, terms, contacts and the billing address. */
+/** One form for adding and editing a customer: company, terms, contacts, the billing address and a shipping address. */
 function CustomerForm({ initial, submitLabel, onSubmit, onCancel }: { initial: Draft; submitLabel: string; onSubmit: (f: CustomerFields) => Promise<void>; onCancel: () => void }) {
   const [d, setD] = useState(initial);
   const [error, setError] = useState("");
@@ -83,6 +91,15 @@ function CustomerForm({ initial, submitLabel, onSubmit, onCancel }: { initial: D
         <label>State or region<input value={d.region} onChange={(e) => set({ region: e.target.value })} /></label>
         <label>Postal code<input value={d.postalCode} onChange={(e) => set({ postalCode: e.target.value })} /></label>
         <label>Country (2 letters)<input value={d.country} maxLength={2} onChange={(e) => set({ country: e.target.value })} /></label>
+      </div>
+      <h2>Shipping address <span className="muted small">(if different)</span></h2>
+      <div className="inline-form" style={{ border: 0, padding: 0 }}>
+        <label>Street<input value={d.ship.lines[0]} onChange={(e) => set({ ship: { ...d.ship, lines: [e.target.value, d.ship.lines[1]] } })} /></label>
+        <label>Street line 2<input value={d.ship.lines[1]} onChange={(e) => set({ ship: { ...d.ship, lines: [d.ship.lines[0], e.target.value] } })} /></label>
+        <label>City<input value={d.ship.city} onChange={(e) => set({ ship: { ...d.ship, city: e.target.value } })} /></label>
+        <label>State or region<input value={d.ship.region} onChange={(e) => set({ ship: { ...d.ship, region: e.target.value } })} /></label>
+        <label>Postal code<input value={d.ship.postalCode} onChange={(e) => set({ ship: { ...d.ship, postalCode: e.target.value } })} /></label>
+        <label>Country (2 letters)<input value={d.ship.country} maxLength={2} onChange={(e) => set({ ship: { ...d.ship, country: e.target.value } })} /></label>
       </div>
       <div className="row">
         <button className="primary" disabled={busy}>{submitLabel}</button>

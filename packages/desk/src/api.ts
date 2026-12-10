@@ -302,6 +302,13 @@ export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServ
       if (bills && (req.path.startsWith("/api/bills") || req.path.startsWith("/api/suppliers"))) {
         const q = req.query ?? {};
         if (method === "GET" && req.path === "/api/suppliers") return json(200, { suppliers: await bills.suppliers(user) });
+        const su = /^\/api\/suppliers\/([0-9a-f-]{36})(\/archive)?$/.exec(req.path);
+        if (su && method === "POST" && su[2]) { await bills.archiveSupplier(user, su[1]!, { requestId: body.requestId, expectedVersion: body.expectedVersion }); return json(200, { ok: true }); }
+        if (su && method === "POST") {
+          const patch: Record<string, unknown> = { requestId: body.requestId, expectedVersion: body.expectedVersion };
+          for (const k of ["name", "email", "termsDays", "defaultAccountId"]) if (k in body) patch[k] = body[k];
+          return json(200, { supplier: await bills.updateSupplier(user, su[1]!, patch) });
+        }
         if (method === "POST" && req.path === "/api/suppliers") {
           return json(201, { supplier: await bills.addSupplier(user, { id: body.id, name: body.name, email: body.email, termsDays: body.termsDays, defaultAccountId: body.defaultAccountId }) });
         }
@@ -365,13 +372,13 @@ export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServ
         }
       }
       if (customers && method === "POST" && req.path === "/api/customers") {
-        return json(201, { customer: await customers.create(user, { id: body.id, name: body.name, email: body.email, taxId: body.taxId, termsDays: body.termsDays, contacts: body.contacts, billingAddress: body.billingAddress }) });
+        return json(201, { customer: await customers.create(user, { id: body.id, name: body.name, email: body.email, taxId: body.taxId, termsDays: body.termsDays, contacts: body.contacts, billingAddress: body.billingAddress, shippingAddress: body.shippingAddress }) });
       }
       const cw = /^\/api\/customers\/([0-9a-f-]{36})(\/archive)?$/.exec(req.path);
       if (customers && method === "POST" && cw) {
         if (cw[2]) { await customers.archive(user, cw[1]!, { requestId: body.requestId, expectedVersion: body.expectedVersion }); return json(200, { ok: true }); }
         const patch: Record<string, unknown> = { requestId: body.requestId, expectedVersion: body.expectedVersion };
-        for (const k of ["name", "email", "taxId", "termsDays", "contacts", "billingAddress"]) if (k in body) patch[k] = body[k];
+        for (const k of ["name", "email", "taxId", "termsDays", "contacts", "billingAddress", "shippingAddress"]) if (k in body) patch[k] = body[k];
         return json(200, { customer: await customers.update(user, cw[1]!, patch as Parameters<typeof customers.update>[2]) });
       }
       if (customers && method === "GET" && req.path === "/api/customers") return json(200, { customers: await customers.list(user) });
