@@ -5,7 +5,7 @@
 // and districts under it, unless the entity holds a registration of their own:
 // their tax is filed on the state's return.
 
-import type { Id, IsoDate, LedgerError, TaxEntry, TaxEntryDraft, TaxRegistration } from "./model";
+import type { Id, IsoDate, LedgerError, TaxEntry, TaxEntryDraft, TaxExemption, TaxRegistration } from "./model";
 import type { LedgerSetup } from "./store";
 
 /** How far up an authority's parents are followed. Commands refuse a loop; this only stops a bad row from hanging a read. */
@@ -143,4 +143,90 @@ export function registrationGap(s: Pick<LedgerSetup, "taxAuthority" | "taxRegist
   if (next !== undefined) return `the registration covering it starts on ${next}`;
   const last = held.flatMap((r) => (r.validTo !== undefined && r.validTo < date ? [r.validTo] : [])).sort().pop();
   return last === undefined ? undefined : `the registration covering it ended on ${last}`;
+}
+
+/**
+ * The party's exemption from an authority's tax in force on a date (DOC-22).
+ * A certificate covers its authority and those under it that file on the same
+ * registration, as a state's resale certificate covers the state-administered
+ * local taxes: walking up from the authority, the first certificate found
+ * covers it, unless the entity holds a registration of its own in force with
+ * an authority on the way (a home-rule city), whose tax takes its own
+ * certificate. Undefined when there is none: the party is taxed like anyone else.
+ */
+export function exemptionFor(
+  s: Pick<LedgerSetup, "taxAuthority" | "taxExemptions" | "taxRegistrations">, partyId: Id, entityId: Id, authority: string, date: IsoDate,
+): TaxExemption | undefined {
+  const held = s.taxExemptions(partyId).filter((x) => inForce(x, date));
+  if (!held.length) return undefined;
+  const own = s.taxRegistrations(entityId).filter((r) => inForce(r, date)).map((r) => r.authority);
+  for (const code of authorityLineage(s, authority)) {
+    const x = held.find((h) => h.authority === code);
+    if (x) return x;
+    if (own.includes(code)) return undefined;
+  }
+  return undefined;
+}
+
+/** Whether a certificate covers an authority's tax for an entity on a date, as exemptionFor finds it, ignoring its own dates. */
+function covers(s: Pick<LedgerSetup, "taxAuthority" | "taxRegistrations">, x: TaxExemption, entityId: Id, authority: string, date: IsoDate): boolean {
+  const own = s.taxRegistrations(entityId).filter((r) => inForce(r, date)).map((r) => r.authority);
+  for (const code of authorityLineage(s, authority)) {
+    if (code === x.authority) return true;
+    if (own.includes(code)) return false;
+  }
+  return false;
+}
+
+/**
+ * The certificates about to lapse (DOC-22): exemptions whose last day falls
+ * within `days` days of `asOf`, counting both, with no exemption of the same
+ * party from the same authority in force the day after, of parties not
+ * archived. Soonest first.
+ */
+export function expiringExemptions(s: Pick<LedgerSetup, "taxExemptions" | "party">, asOf: IsoDate, days: number): TaxExemption[] {
+  const until = addDays(asOf, days);
+  const all = s.taxExemptions();
+  return all
+    .filter((x) => x.validTo !== undefined && !withdrawn(x) && x.validTo >= asOf && x.validTo <= until && s.party(x.partyId)?.archived !== true
+      && !all.some((y) => y.partyId === x.partyId && y.authority === x.authority && inForce(y, addDays(x.validTo!, 1))))
+    .sort((a, b) => (a.validTo! < b.validTo! ? -1 : a.validTo! > b.validTo! ? 1 : a.partyId < b.partyId ? -1 : a.partyId > b.partyId ? 1 : 0));
+}
+
+function addDays(date: IsoDate, days: number): IsoDate {
+  const d = new Date(`${date}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
+}
+
+/**
+ * Exempt entries that don't hold (DOC-22): an entry exempt from an
+ * authority's tax names a certificate that covers that authority for its
+ * entity (exemptionFor), of the party on its journal (or, for an entry
+ * without one, on a journal of the posting for its entity), for a sale, and
+ * charges no tax. The certificate is in force on the tax date; a refund (a
+ * credit note takes the treatment of the sale it credits) needs only that it
+ * began by then. An entry that names an exemption is such an entry. One that
+ * undoes stored entries passes, as they did, whatever has become of the
+ * certificate since.
+ */
+export function exemptionMismatches(
+  s: Pick<LedgerSetup, "taxAuthority" | "taxExemption" | "taxRegistrations">, entries: readonly TaxEntryDraft[],
+  journals: readonly { entityId: Id; lines: readonly { partyId?: Id | undefined }[] }[],
+): LedgerError[] {
+  const errors: LedgerError[] = [];
+  entries.forEach((e, i) => {
+    if (e.reverses?.length || (e.exemptionId === undefined && (e.kind !== "exempt" || e.authority === undefined))) return;
+    const x = e.exemptionId === undefined ? undefined : s.taxExemption(e.exemptionId);
+    const own = e.journal === undefined ? journals.filter((j) => j.entityId === e.entityId) : journals.slice(e.journal, e.journal + 1);
+    const refund = e.base > 0n;
+    if (x && e.authority !== undefined && e.kind === "exempt" && e.direction === "sales" && e.tax === 0n
+      && own.some((j) => j.lines.some((l) => l.partyId === x.partyId)) && covers(s, x, e.entityId, e.authority, e.taxDate)
+      && (inForce(x, e.taxDate) || (refund && !withdrawn(x) && x.validFrom <= e.taxDate))) return;
+    errors.push({
+      code: "TAX_ENTRY_MISMATCH", field: `taxEntries.${i}`,
+      message: "An entry exempt from an authority's tax names a certificate of the sale's party covering that authority, in force on its tax date, and charges no tax",
+    });
+  });
+  return errors;
 }

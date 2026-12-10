@@ -3,7 +3,7 @@ import { normalizeTaxComponents } from "./commands";
 import { byDateUnitCurrency } from "./mileage";
 import { BALANCE_MAX, BALANCE_MIN, withinAmountCap } from "./money";
 import type {
-  Account, AuditEntry, Book, DocumentState, ItemBalance, ItemDueDate, OpenItem, Settlement, TaxAuthority, TaxCode, TaxEntry, TaxRegistration, TaxReturn, BookLayer, Currency, Dimension, DimensionValue, Entity, FiscalCalendar, FiscalPeriod, Id, IsoDate,
+  Account, AuditEntry, Book, DocumentState, ItemBalance, ItemDueDate, OpenItem, Settlement, TaxAuthority, TaxCode, TaxEntry, TaxExemption, TaxRegistration, TaxReturn, BookLayer, Currency, Dimension, DimensionValue, Entity, FiscalCalendar, FiscalPeriod, Id, IsoDate,
   Item, MileageRate, Organization, Party, PeriodStatus, PostedJournal, PostingRecord, Principal, Proposal, Rate, ReopenRequest, RevaluationJob, RevaluationRun, RevaluationScope, SetupChange,
 } from "./model";
 import { inTaxEntryScope, taxEntryScopeKey as scopeKey, type AuditChainHead, type BalanceRow, type ChainHead, type CommitPlan, type CommitTx, type EntityChainHead, type LedgerSetup, type LedgerStore, type RevaluationRead, type TaxEntryScope } from "./store";
@@ -35,6 +35,7 @@ export class InMemoryLedgerStore implements LedgerStore {
   private readonly taxCodes = new Map<string, TaxCode>();
   private readonly authorities = new Map<string, TaxAuthority>();
   private readonly registrations = new Map<Id, TaxRegistration>();
+  private readonly exemptions = new Map<Id, TaxExemption>();
   private readonly taxEntryList: TaxEntry[] = [];
   private readonly taxReturns = new Map<Id, TaxReturn>();
   private readonly filed = new Map<Id, Id>();
@@ -154,6 +155,8 @@ export class InMemoryLedgerStore implements LedgerStore {
   addTaxAuthority(a: TaxAuthority): this { this.authorities.set(a.code, stripUndefined(a)); return this; }
   /** Loads a tax registration, or replaces one with the same ID (LED-15). */
   addTaxRegistration(r: TaxRegistration): this { this.registrations.set(r.id, stripUndefined(r)); return this; }
+  /** Loads a party's tax exemption, or replaces one with the same ID (DOC-22). */
+  addTaxExemption(x: TaxExemption): this { this.exemptions.set(x.id, stripUndefined(x)); return this; }
 
   // ---- LedgerSetup ----
 
@@ -223,6 +226,11 @@ export class InMemoryLedgerStore implements LedgerStore {
   taxRegistration(id: Id): TaxRegistration | undefined { return this.registrations.get(id); }
   taxRegistrations(entityId?: Id): readonly TaxRegistration[] {
     return [...this.registrations.values()].filter((r) => entityId === undefined || r.entityId === entityId)
+      .sort((a, b) => compareText(a.authority, b.authority) || compareText(a.validFrom, b.validFrom) || compareText(a.id, b.id));
+  }
+  taxExemption(id: Id): TaxExemption | undefined { return this.exemptions.get(id); }
+  taxExemptions(partyId?: Id): readonly TaxExemption[] {
+    return [...this.exemptions.values()].filter((x) => partyId === undefined || x.partyId === partyId)
       .sort((a, b) => compareText(a.authority, b.authority) || compareText(a.validFrom, b.validFrom) || compareText(a.id, b.id));
   }
   allTaxEntries(): readonly TaxEntry[] { return this.taxEntryList; }
@@ -822,6 +830,7 @@ export class InMemoryLedgerStore implements LedgerStore {
       case "taxCode": this.taxCodes.set(c.code, c.taxCode ?? { code: c.code, name: c.name, kind: c.code === "EXEMPT" ? "exempt" : "out_of_scope", components: [], version: 1 }); break;
       case "taxAuthority": this.addTaxAuthority(c.authority); break;
       case "taxRegistration": this.addTaxRegistration(c.registration); break;
+      case "taxExemption": this.addTaxExemption(c.exemption); break;
       case "calendar": this.addCalendar(c.calendar); break;
       case "period": this.addPeriods([c.period]); break;
       case "entity": this.addEntity(c.entity); break;

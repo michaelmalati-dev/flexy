@@ -20,7 +20,7 @@
 
 import {
   InMemoryLedgerStore, inTaxEntryScope, isMonetary, normalizeDecimal, taxEntryScopeKey, withinAmountCap,
-  type AuditChainHead, type AuditEntry, type BalanceRow, type ChainHead, type CommitPlan, type CommitTx, type DocumentState, type EntityChainHead, type Id, type ItemBalance, type ItemDueDate, type LedgerReader, type OpenItem, type Settlement, type TaxAuthority, type TaxCode, type TaxEntry, type TaxRegistration, type TaxReturn,
+  type AuditChainHead, type AuditEntry, type BalanceRow, type ChainHead, type CommitPlan, type CommitTx, type DocumentState, type EntityChainHead, type Id, type ItemBalance, type ItemDueDate, type LedgerReader, type OpenItem, type Settlement, type TaxAuthority, type TaxCode, type TaxEntry, type TaxExemption, type TaxRegistration, type TaxReturn,
   type LedgerSetup, type LedgerStore, type PostedJournal, type PostedLine, type PostingRecord,
   type PartyRole, type Proposal, type Rate, type RevaluationJob, type RevaluationRead, type RevaluationRun, type RevaluationScope, type SetupChange, type TaxEntryScope,
 } from "@flexy/ledger";
@@ -555,12 +555,12 @@ export class PgLedgerStore implements LedgerStore {
       for (const e of writes.taxEntries) {
         await client.query(
           `insert into tax_entry (id, org_id, entity_id, document_id, posting_id, journal_id, line_no, tax_code, component_id, authority,
-                                  direction, kind, rate, currency, base, tax, non_recoverable, tax_date, boxes, not_yet_due, base_group, functional_base)
-           values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19::jsonb, $20, $21, $22)`,
+                                  direction, kind, rate, currency, base, tax, non_recoverable, tax_date, boxes, not_yet_due, base_group, functional_base, exemption_id)
+           values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19::jsonb, $20, $21, $22, $23)`,
           [e.id, this.orgId, e.entityId, e.documentId ?? null, e.postingId, e.journalId ?? null, e.journalId ? e.lineNo ?? null : null, e.taxCode,
            e.componentId ?? null, e.authority ?? null, e.direction, e.kind, e.rate ?? null, e.currency, String(e.base), String(e.tax),
            e.nonRecoverable === undefined ? null : String(e.nonRecoverable), e.taxDate, e.boxes ? toJson(e.boxes) : null, e.notYetDue === true, e.baseGroup ?? null,
-           e.functionalBase === undefined ? null : String(e.functionalBase)]);
+           e.functionalBase === undefined ? null : String(e.functionalBase), e.exemptionId ?? null]);
       }
       for (const r of writes.returns) {
         await client.query(
@@ -713,6 +713,7 @@ export async function loadSetup(c: SqlClient, orgId: Id): Promise<InMemoryLedger
   }
   for (const r of await q(`select a.id, a.code, a.name, a.account_type, a.parent_id, a.control_subledger, a.fixed_currency,
                                   a.statistical, a.monetary, a.monetary_chosen, a.detail_type, a.active_from::text, a.active_to::text, a.locked_from::text, a.version,
+                                  a.default_tax_code,
                                   (select json_agg(e.entity_id) from account_entity e where e.org_id = a.org_id and e.account_id = a.id) as entity_ids
                              from account a where a.org_id = $1`)) {
     s.addAccount({
@@ -722,6 +723,7 @@ export async function loadSetup(c: SqlClient, orgId: Id): Promise<InMemoryLedger
       lockedFrom: opt(r.locked_from), entityIds: (r.entity_ids as string[] | null) ?? undefined,
       // The flag as someone set it; unset, the account's kind decides (isMonetary).
       dimensionRules: rules.get(str(r.id)) ?? {}, monetary: r.monetary_chosen === true ? r.monetary === true : undefined, version: Number(r.version),
+      ...(r.default_tax_code === null ? {} : { defaultTaxCode: str(r.default_tax_code) }),
     });
   }
   for (const r of await q(`select id, code, name, balancing, balancing_from::text, due_from_account_id, due_to_account_id
@@ -786,6 +788,13 @@ export async function loadSetup(c: SqlClient, orgId: Id): Promise<InMemoryLedger
       filingFrequency: opt(r.filing_frequency) as TaxRegistration["filingFrequency"], dueOn: r.due_on as TaxRegistration["dueOn"],
       notYetDueAccountId: opt(r.not_yet_due_account_id), version: Number(r.version),
     });
+  }
+  for (const r of await q(`select id, party_id, authority, certificate_number, valid_from::text, valid_to::text, version
+                             from tax_exemption where org_id = $1`)) {
+    s.addTaxExemption({
+      id: str(r.id), partyId: str(r.party_id), authority: str(r.authority), certificateNumber: str(r.certificate_number),
+      validFrom: str(r.valid_from), validTo: opt(r.valid_to), version: Number(r.version),
+    } satisfies TaxExemption);
   }
   for (const r of await q("select code, account_id from account_code_history where org_id = $1")) {
     s.reserveCode(str(r.code), str(r.account_id));
@@ -1027,7 +1036,7 @@ export async function loadItemOpenings(c: SqlClient, orgId: Id, ids: readonly Id
 export async function loadTaxEntries(c: SqlClient, orgId: Id, where: string, params: unknown[]): Promise<TaxEntry[]> {
   const { rows } = await c.query(
     `select id, entity_id, document_id, posting_id, journal_id, line_no, tax_code, component_id, authority, direction, kind,
-            rate::text as rate, currency, base, tax, non_recoverable, tax_date::text, boxes::text as boxes, not_yet_due, base_group, functional_base
+            rate::text as rate, currency, base, tax, non_recoverable, tax_date::text, boxes::text as boxes, not_yet_due, base_group, functional_base, exemption_id
        from tax_entry where org_id = $1 ${where} order by tax_date, id`, [orgId, ...params]);
   return rows.map((r): TaxEntry => ({
     id: str(r.id), entityId: str(r.entity_id), documentId: opt(r.document_id), postingId: str(r.posting_id), journalId: opt(r.journal_id),
@@ -1036,6 +1045,7 @@ export async function loadTaxEntries(c: SqlClient, orgId: Id, where: string, par
     currency: str(r.currency).trim(), base: big(r.base), tax: big(r.tax), nonRecoverable: r.non_recoverable === null ? undefined : big(r.non_recoverable),
     taxDate: str(r.tax_date), boxes: r.boxes === null ? undefined : fromJson(str(r.boxes)), notYetDue: r.not_yet_due === true ? true : undefined,
     baseGroup: opt(r.base_group), functionalBase: r.functional_base === null ? undefined : big(r.functional_base),
+    ...(r.exemption_id === null ? {} : { exemptionId: str(r.exemption_id) }),
   }));
 }
 
@@ -1199,16 +1209,17 @@ async function applySetup(c: SqlClient, orgId: Id, change: SetupChange): Promise
     case "account": {
       const a = change.account;
       await own(c, "account", `insert into account (id, org_id, code, name, account_type, detail_type, parent_id, control_subledger,
-                              fixed_currency, statistical, active_from, active_to, locked_from, version, monetary, monetary_chosen)
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+                              fixed_currency, statistical, active_from, active_to, locked_from, version, monetary, monetary_chosen, default_tax_code)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
          on conflict (id) do update set code = excluded.code, name = excluded.name, account_type = excluded.account_type,
            detail_type = excluded.detail_type, parent_id = excluded.parent_id, control_subledger = excluded.control_subledger,
            fixed_currency = excluded.fixed_currency, statistical = excluded.statistical, active_from = excluded.active_from,
            active_to = excluded.active_to, locked_from = excluded.locked_from, version = excluded.version, monetary = excluded.monetary,
-           monetary_chosen = excluded.monetary_chosen
+           monetary_chosen = excluded.monetary_chosen, default_tax_code = excluded.default_tax_code
          where account.org_id = excluded.org_id`,
         [a.id, orgId, a.code, a.name, a.type, a.detailType ?? null, a.parentId ?? null, a.controlSubledger ?? null,
-         a.fixedCurrency ?? null, a.statistical, a.activeFrom, a.activeTo ?? null, a.lockedFrom ?? null, a.version, isMonetary(a), a.monetary !== undefined]);
+         a.fixedCurrency ?? null, a.statistical, a.activeFrom, a.activeTo ?? null, a.lockedFrom ?? null, a.version, isMonetary(a), a.monetary !== undefined,
+         a.defaultTaxCode ?? null]);
       await c.query("delete from account_entity where org_id = $1 and account_id = $2", [orgId, a.id]);
       for (const e of a.entityIds ?? []) {
         await c.query("insert into account_entity (org_id, account_id, entity_id) values ($1, $2, $3)", [orgId, a.id, e]);
@@ -1305,6 +1316,17 @@ async function applySetup(c: SqlClient, orgId: Id, change: SetupChange): Promise
          where tax_registration.org_id = excluded.org_id`,
         [r.id, orgId, r.entityId, r.authority, r.number ?? null, r.validFrom, r.validTo ?? null, r.filingFrequency ?? null, r.dueOn,
          r.notYetDueAccountId ?? null, r.version]);
+      return;
+    }
+    case "taxExemption": {
+      const x = change.exemption;
+      // Its party and authority never change, so an update sets only the rest.
+      await own(c, "tax exemption", `insert into tax_exemption (id, org_id, party_id, authority, certificate_number, valid_from, valid_to, version)
+         values ($1, $2, $3, $4, $5, $6, $7, $8)
+         on conflict (id) do update set certificate_number = excluded.certificate_number, valid_from = excluded.valid_from,
+           valid_to = excluded.valid_to, version = excluded.version
+         where tax_exemption.org_id = excluded.org_id`,
+        [x.id, orgId, x.partyId, x.authority, x.certificateNumber, x.validFrom, x.validTo ?? null, x.version]);
       return;
     }
     case "calendar":

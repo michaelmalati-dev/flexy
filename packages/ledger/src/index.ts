@@ -13,7 +13,8 @@ export { CommandEngine, auditHash, engineAccountProblem, normalizeTaxComponents 
 export { standingMileageRates } from "./mileage";
 export { isStorableText } from "./text";
 export {
-  authoritiesFiledBy, authorityLineage, heldRegistration, inForce, inForceDuring, movesWaitingTax, needsRegistration, registrationFor, registrationGap, unregisteredTaxEntries, withdrawn,
+  authoritiesFiledBy, authorityLineage, exemptionFor, exemptionMismatches, expiringExemptions, heldRegistration, inForce, inForceDuring, movesWaitingTax,
+  needsRegistration, registrationFor, registrationGap, unregisteredTaxEntries, withdrawn,
 } from "./tax-setup";
 export {
   BANK_DETAIL_TYPES, CLOSING_RATE_TYPES, MAX_PART_POSITIONS, MONETARY_DETAIL_TYPES, MONETARY_SUBLEDGERS, NON_MONETARY_DETAIL_TYPES, NON_MONETARY_SUBLEDGERS,

@@ -210,7 +210,7 @@ if (!DATABASE_URL) {
     });
   });
 
-  // Its own database: it takes the schema back to before 0060 and runs 0060 again.
+  // Its own database: it takes the schema back to before 0060 and runs 0060 and the migration after it again.
   describe("migration 0060 on a setup written before it", () => {
     it("registers each entity with each authority it posted tax for, on the basis its components said, reports a mixed basis, and nothing posted changes", async () => {
       const old = await scratchDatabase();
@@ -258,9 +258,14 @@ if (!DATABASE_URL) {
         const entriesBefore = (await old.owner.query("select count(*)::int as n from tax_entry where org_id = $1", [o.orgId])).rows[0];
 
         // The schema as it was before 0060, with the components as they were written then: each said whether its tax fell due on payment.
+        // 0061, which builds on 0060, goes first.
         const c = await old.owner.connect();
         try {
           await c.query("begin");
+          await c.query("alter table account drop column default_tax_code");
+          await c.query("alter table tax_entry drop column exemption_id");
+          await c.query("drop table tax_exemption");
+          await c.query("drop function tax_exemption_guard()");
           await c.query("alter table tax_return drop constraint tax_return_registration_fk");
           await c.query("drop trigger tax_return_registration_guard on tax_return");
           await c.query("drop function tax_return_registration_guard()");
@@ -277,11 +282,12 @@ if (!DATABASE_URL) {
           c.release();
         }
 
+        // 0060 runs again, and 0061 after it, as the migration runner would.
         const notices: string[] = [];
         const m = await old.owner.connect();
         try {
           (m as unknown as { on(event: "notice", f: (n: { message?: string }) => void): void }).on("notice", (n) => notices.push(n.message ?? ""));
-          await m.query(readFileSync(join(migrations, "0060_tax_registrations.sql"), "utf8"));
+          for (const file of ["0060_tax_registrations.sql", "0061_tax_exemptions.sql"]) await m.query(readFileSync(join(migrations, file), "utf8"));
         } finally {
           m.release();
         }

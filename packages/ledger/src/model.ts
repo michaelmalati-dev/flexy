@@ -99,6 +99,8 @@ export interface Account {
    * account its kind doesn't decide isn't, and runs report its balances.
    */
   monetary?: boolean | undefined;
+  /** New document lines on this account start from this tax code, when neither the item nor the party gives one (LED-16). */
+  defaultTaxCode?: string | undefined;
   version: number;
 }
 
@@ -458,8 +460,12 @@ export interface TaxComponent {
   recoverable?: string | undefined;
   /** Dated rates, oldest first, as fractions such as "0.0625". */
   rates: readonly { from: IsoDate; rate: string }[];
-  /** The return boxes its base and tax go to. */
-  boxes?: { base?: string | undefined; tax?: string | undefined } | undefined;
+  /**
+   * The return boxes its base and tax go to, and the box a base exempt from
+   * its tax by a party's certificate goes to (DOC-22): none unless named, as
+   * for exempt and zero-rated codes, since a taxable-sales box would be wrong.
+   */
+  boxes?: { base?: string | undefined; tax?: string | undefined; exempt?: string | undefined } | undefined;
   /**
    * Where this component's tax waits when its registration says tax falls
    * due on payment: approval posts it here and each settlement by money moves
@@ -535,6 +541,27 @@ export interface TaxRegistration {
 }
 
 /**
+ * A party's exemption from one authority's tax (DOC-22; documents design,
+ * "Tax codes"): its certificate number and the days it is in force. On a sale
+ * to the party on one of those days, that authority's components charge
+ * nothing, and the base is reported to it as exempt. Outside them the party
+ * is taxed like anyone else. One exemption of a party from an authority is
+ * in force on any day. A posted document keeps the treatment it used.
+ */
+export interface TaxExemption {
+  id: Id;
+  partyId: Id;
+  /** The authority's code. Only that authority's tax: one above or below it needs an exemption of its own. */
+  authority: string;
+  certificateNumber: string;
+  /** The first day it is in force. */
+  validFrom: IsoDate;
+  /** The day it lapses; none while it lasts. The day before `validFrom` withdraws it: it was never in force. */
+  validTo?: IsoDate | undefined;
+  version: number;
+}
+
+/**
  * One row of the tax sub-ledger per document, code and component, written in
  * the same commit as the journal. Returns are built from these (LED-16).
  */
@@ -586,6 +613,12 @@ export interface TaxEntryDraft {
   journal?: number | undefined;
   lineNo?: number | undefined;
   boxes?: { base?: string | undefined; tax?: string | undefined } | undefined;
+  /**
+   * The party's exemption that kept this component's tax off a sale (DOC-22):
+   * the entry is exempt, carries no tax, and reports its base to the
+   * component's authority as exempt.
+   */
+  exemptionId?: Id | undefined;
   /**
    * The entries that share one base (the components of one tax code on one
    * document posting, or one payment's share of tax due on payment) carry the
@@ -1002,7 +1035,7 @@ export type PostingResult =
 // ---------------------------------------------------------------------------
 
 export type AccountChanges = Partial<Pick<Account,
-  "name" | "parentId" | "lockedFrom" | "activeTo" | "fixedCurrency" | "entityIds" | "dimensionRules" | "detailType" | "monetary">>;
+  "name" | "parentId" | "lockedFrom" | "activeTo" | "fixedCurrency" | "entityIds" | "dimensionRules" | "detailType" | "monetary" | "defaultTaxCode">>;
 
 export type SetupCommand =
   | { type: "account.create"; account: Omit<Account, "version"> }
@@ -1047,6 +1080,14 @@ export type SetupCommand =
     type: "taxAuthority.update"; code: string;
     changes: { name?: string | undefined; level?: TaxAuthorityLevel | undefined; parent?: string | null | undefined; currency?: string | undefined };
   }
+  /** A party's exemption from an authority's tax, with its certificate (DOC-22). */
+  | { type: "taxExemption.create"; exemption: Omit<TaxExemption, "version"> }
+  /**
+   * Its certificate number or dates, as when a certificate is renewed or found
+   * not to hold. Its party and authority are fixed. A `validTo` left undefined
+   * or null means it lasts. Posted documents keep the treatment they used.
+   */
+  | { type: "taxExemption.update"; exemptionId: Id; changes: { certificateNumber?: string | undefined; validFrom?: IsoDate | undefined; validTo?: IsoDate | null | undefined } }
   /** An entity's registration with an authority (LED-15). Its filing frequency is required here. */
   | { type: "taxRegistration.create"; registration: Omit<TaxRegistration, "version"> }
   /**
@@ -1121,6 +1162,7 @@ export type SetupChange =
   | { kind: "taxCode"; code: string; name: string; taxCode?: TaxCode | undefined }
   | { kind: "taxAuthority"; authority: TaxAuthority }
   | { kind: "taxRegistration"; registration: TaxRegistration }
+  | { kind: "taxExemption"; exemption: TaxExemption }
   | { kind: "calendar"; calendar: FiscalCalendar }
   | { kind: "period"; period: FiscalPeriod }
   | { kind: "entity"; entity: Entity }
@@ -1162,6 +1204,7 @@ export type CommandErrorCode =
   | "TAX_CODE_EXISTS" | "CALENDAR_EXISTS" | "CALENDAR_UNKNOWN" | "PERIODS_EXIST" | "ENTITY_EXISTS"
   | "TAX_AUTHORITY_UNKNOWN" | "TAX_AUTHORITY_EXISTS" | "TAX_AUTHORITY_INVALID"
   | "TAX_REGISTRATION_UNKNOWN" | "TAX_REGISTRATION_EXISTS" | "TAX_REGISTRATION_INVALID" | "TAX_REGISTRATION_OVERLAP"
+  | "TAX_EXEMPTION_UNKNOWN" | "TAX_EXEMPTION_EXISTS" | "TAX_EXEMPTION_INVALID" | "TAX_EXEMPTION_OVERLAP"
   | "LAYER_EXISTS" | "LAYER_KIND_UNSUPPORTED" | "BOOK_EXISTS" | "PRINCIPAL_EXISTS" | "PRINCIPAL_UNKNOWN_OWNER" | "LAST_ADMIN"
   | "LOCK_HOLDER_APPROVAL_REQUIRED" | "NOT_LOCK_HOLDER" | "REOPEN_REQUEST_STALE" | "PERIOD_NOT_CLOSED" | "REOPEN_REQUEST_EXISTS"
   | "REOPEN_REQUEST_UNKNOWN" | "REOPEN_NOT_WAITING" | "SELF_APPROVAL" | "CALENDAR_INVALID"

@@ -19,7 +19,7 @@ import {
 import type { DocumentError, DocumentRecord, DocumentResult, DocumentVersion, SaveDraftRequest } from "./model";
 import { DOCUMENT_TYPES } from "./model";
 import { DEPOSIT_SUBLEDGERS, formatMinor, laterOf, pair, type Working } from "./payments";
-import { asDraft, build, correctionIntent, postingPlan, type Plan } from "./service";
+import { asDraft, build, correctionIntent, creditLink, postingPlan, type Plan } from "./service";
 import { derivedUuid } from "./ids";
 import { distanceOf, tripsAhead } from "./mileage";
 import { reversingEntries, untaxedReversals, withFunctionalBases } from "./tax";
@@ -124,7 +124,10 @@ export async function prepareCorrection(
     };
   }
 
-  const plan = postingPlan(s, record, next);
+  // A credit note that names the invoice it credits takes its treatment (DOC-22).
+  const link = await creditLink(store, record.kind, record.direction, next.header);
+  if (link.error) return refused(link.error);
+  const plan = postingPlan(s, record, next, link.exemptOn);
   // The approved version was on the right side, so a new total on the wrong side has crossed zero.
   if ("errors" in plan && plan.errors.length > 0 && plan.errors.every((e) => e.code === "TOTAL_WRONG_SIGN")) return changesSide();
   // Lines that come to nothing are refused as at approval, but told what the correction did (#97).

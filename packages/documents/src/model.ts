@@ -24,8 +24,11 @@ export const DOCUMENT_TYPES: Readonly<Record<DocumentKind, Partial<Record<Direct
   transfer: { purchase: { label: "Transfer", prefix: "TRF" } },
 };
 
-/** Where a filled-in field's value came from, shown beside the field. A mileage line's unit price is its mileage rate. */
-export type FieldSource = "entered" | "item" | "party" | "mileage_rate";
+/**
+ * Where a filled-in field's value came from, shown beside the field. A mileage line's unit price is its mileage rate;
+ * a line's tax code may come from its account (LED-16).
+ */
+export type FieldSource = "entered" | "item" | "party" | "account" | "mileage_rate";
 
 export interface DocumentHeader {
   entityId: Id;
@@ -36,6 +39,13 @@ export interface DocumentHeader {
   /** Prices exclude tax, include it, or carry none (LED-16). Tax itself is computed at approval. */
   taxMode: "exclusive" | "inclusive" | "none";
   reference?: string | undefined;
+  /**
+   * The sale or purchase a credit note credits: an approved invoice of the
+   * same entity, party and direction. The credit note then takes that
+   * invoice's tax treatment from the party's certificates, read on the
+   * invoice's date (DOC-22).
+   */
+  creditsDocumentId?: Id | undefined;
   memo?: string | undefined;
   /** Spend and receive money: the bank account the money moves through. A transfer: the account it leaves. */
   bankAccountId?: Id | undefined;
@@ -159,7 +169,8 @@ export type DocumentErrorCode =
   | "PARTY_REQUIRED" | "ACCOUNT_REQUIRED" | "ACCOUNT_NOT_ALLOWED" | "DOCUMENT_EMPTY" | "NOT_APPROVED" | "SETTLED" | "TAX_RATE_MISSING" | "TAX_CODE_INVALID"
   | "POSTING_REFUSED" | "TOTAL_CHANGES_SIDE" | "TOTAL_WRONG_SIGN" | "AMOUNT_TOO_LARGE"
   | "ADDRESS_INVALID" | "ADDRESS_UNKNOWN" | "ADDRESS_NOT_APPLICABLE" | "COUNTRY_UNKNOWN"
-  | "MILEAGE_INVALID" | "MILEAGE_RATE_MISSING" | "MILEAGE_RATE_CHANGED" | "MILEAGE_TRIP_AHEAD" | "RECEIPT_INVALID" | "CONTROL_ACCOUNT_INVALID";
+  | "MILEAGE_INVALID" | "MILEAGE_RATE_MISSING" | "MILEAGE_RATE_CHANGED" | "MILEAGE_TRIP_AHEAD" | "RECEIPT_INVALID" | "CONTROL_ACCOUNT_INVALID"
+  | "DOCUMENT_LINK_INVALID";
 
 export interface DocumentError {
   /** A document code, or the posting engine's own code where the engine refused. */

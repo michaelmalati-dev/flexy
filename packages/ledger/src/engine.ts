@@ -15,7 +15,7 @@ import { EMPLOYEE_CLAIMS_SUBLEDGER } from "./model";
 import { AMOUNT_MAX, QUANTITY_MAX_SCALE, RATE_MAX_SCALE, abs, convert, isFraction, normalizeDecimal, parseDecimal, pow10, rateProblem, ratio, roundDiv, sum, withinAmountCap } from "./money";
 import { checkRevaluation, mayRevalue, revaluationJournalProblems, revaluationRequestProblems, revaluationScope, REVALUATION_JOBS, REVALUATION_ROLES } from "./revaluation";
 import { dimensionSetId, isActiveOn, isIsoDate } from "./setup";
-import { authoritiesFiledBy, movesWaitingTax, needsRegistration, registrationFor, unregisteredTaxEntries } from "./tax-setup";
+import { authoritiesFiledBy, exemptionMismatches, movesWaitingTax, needsRegistration, registrationFor, unregisteredTaxEntries } from "./tax-setup";
 import { isStorableText } from "./text";
 import type { CommitPlan, CommitTx, LedgerSetup, LedgerStore, TaxEntryScope } from "./store";
 
@@ -760,6 +760,12 @@ function buildSnapshot(s: LedgerSetup, request: PostingRequest): { snapshot: Sna
     const r = registrationFor(s, e.entityId, e.authority, e.taxDate);
     setupVersions[registrationKey(e.entityId, e.authority, e.taxDate, r?.id)] = r?.version ?? 0;
   }
+  // So is each certificate an exempt entry names (DOC-22).
+  for (const e of (Array.isArray(request.taxEntries) ? request.taxEntries : []) as unknown[]) {
+    if (!isRecord(e) || typeof e.exemptionId !== "string" || (Array.isArray(e.reverses) && e.reverses.length)) continue;
+    const x = s.taxExemption(e.exemptionId);
+    if (x) setupVersions[`taxExemption:${x.id}`] = x.version;
+  }
 
   // A revaluation run's scope, read again under the commit's locks (LED-9).
   const scoped = request.revaluation ? revaluationScope(s, request.revaluation) : undefined;
@@ -1112,8 +1118,9 @@ function validate(s: LedgerSetup, snapshot: Snapshot, principal: Principal, reve
       errors.push({ code: "RATE_INVALID", message: `A tax entry's rate is a decimal fraction with at most ${RATE_MAX_SCALE} decimals, such as 0.0625`, field: `taxEntries.${i}` });
     }
   });
-  // A code charges only an authority the entity is registered with, unless it is self-assessed (LED-15).
-  errors.push(...unregisteredTaxEntries(s, request.taxEntries, request.moves));
+  // A code charges only an authority the entity is registered with, unless it is self-assessed (LED-15);
+  // and tax kept off a sale names the exemption that keeps it off (DOC-22).
+  errors.push(...unregisteredTaxEntries(s, request.taxEntries, request.moves), ...exemptionMismatches(s, request.taxEntries, snapshot.journals));
   if (request.taxReturn?.action === "file" && !withinAmountCap(request.taxReturn.taxReturn.amountDue)) {
     errors.push({ code: "AMOUNT_TOO_LARGE", message: `A return's amount due can't be more than ${AMOUNT_MAX} minor units`, field: "taxReturn.amountDue" });
   }
@@ -1335,8 +1342,8 @@ function recheckUnderLock(tx: CommitTx, snapshot: Snapshot, principalId: Id): Le
       }
       continue;
     }
-    const [kind, id] = key.split(":") as [string, string];
-    const now = kind === "account" ? tx.account(id)?.version : tx.dimensionValue(id)?.version;
+    const kind = key.slice(0, key.indexOf(":")), id = key.slice(key.indexOf(":") + 1);
+    const now = kind === "account" ? tx.account(id)?.version : kind === "taxExemption" ? tx.taxExemption(id)?.version : tx.dimensionValue(id)?.version;
     if (now !== version) {
       errors.push({ code: "SNAPSHOT_STALE", message: `Setup changed while posting (${kind} ${id}); validate again` });
     }
