@@ -21,3 +21,5 @@ export { DeskSchedule, HOURS_PER_DAY, computeSchedule, workdayDate, workdayIndex
 export type { ProjectSchedule, ScheduleInput, ScheduleResult, ScheduleTask, ScheduledTask } from "./schedule";
 export { DeskWorkload, DEFAULT_WEEKLY_HOURS, WEEKS_SHOWN, bandOf, personWeeks } from "./workload";
 export type { LoadBand, LoadCell, LoadOff, LoadPerson, LoadTask, Workload, WorkloadPerson } from "./workload";
+export { DeskUpdates, UPDATE_HEALTHS, mondayOf } from "./updates";
+export type { UpdateContent, UpdateDraft, UpdateHealth, UpdateStats, WeeklyUpdate } from "./updates";

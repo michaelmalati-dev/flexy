@@ -234,3 +234,18 @@ export const workload = {
   addTimeOff: (t: { id: string; userId?: string; startsOn: string; endsOn: string; note?: string }) => request<{ ok: true }>("POST", "/api/workload/time-off", t),
   removeTimeOff: (id: string) => request<{ ok: true }>("POST", `/api/workload/time-off/${id}/remove`, {}),
 };
+
+export type UpdateHealth = "on_track" | "at_risk" | "late";
+export interface UpdateContent { health: UpdateHealth; summary: string; done: string[]; next: string[]; risks: string[]; decisions: string[] }
+export interface WeeklyUpdate extends UpdateContent {
+  id: string; weekStart: string; status: "draft" | "published"; createdByName: string; publishedByName: string | null;
+  publishedAt: string | null; updatedAt: string; version: number;
+}
+export interface UpdateStats { tasksFinished: number; newTickets: number; hoursLogged: number; projectsActive: number; onTrack: number; atRisk: number; late: number }
+export interface UpdateDraft { weekStart: string; content: UpdateContent; stats: UpdateStats; existingId: string | null }
+export const updates = {
+  list: () => request<{ updates: WeeklyUpdate[] }>("GET", "/api/updates").then((r) => r.updates),
+  draft: (week?: string) => request<UpdateDraft>("GET", `/api/updates/draft${qs({ week })}`),
+  save: (u: UpdateContent & { id: string; weekStart: string; expectedVersion?: number }) => request<{ update: WeeklyUpdate }>("POST", "/api/updates", u).then((r) => r.update),
+  publish: (id: string) => request<{ update: WeeklyUpdate }>("POST", `/api/updates/${id}/publish`, {}).then((r) => r.update),
+};
