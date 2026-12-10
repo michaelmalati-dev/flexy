@@ -7,7 +7,7 @@ import { open, overflow, signIn, tappable } from "./helpers";
 
 test.use({ viewport: { width: 1440, height: 900 } });
 
-for (const screen of ["Schedule", "Overview", "Backlog", "Board"]) {
+for (const screen of ["Schedule", "Overview", "Backlog", "Board", "Settings"]) {
   test(`${screen} fits 1440 px`, async ({ page }) => {
     await signIn(page, "mike@taper.example");
     await open(page, screen);

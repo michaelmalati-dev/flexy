@@ -11,8 +11,8 @@ const PW = "correct horse battery";
 
 describe("ledger roles for a Desk role", () => {
   it("gives customers and suppliers to active partners and owners only", () => {
-    expect(ledgerRolesFor({ id: "x", name: "x", kind: "staff", role: "owner", status: "active" })).toEqual(["manage_parties", "manage_rates"]);
-    expect(ledgerRolesFor({ id: "x", name: "x", kind: "staff", role: "partner" })).toEqual(["manage_parties", "manage_rates"]);
+    expect(ledgerRolesFor({ id: "x", name: "x", kind: "staff", role: "owner", status: "active" })).toEqual(["manage_parties", "manage_rates", "close_periods"]);
+    expect(ledgerRolesFor({ id: "x", name: "x", kind: "staff", role: "partner" })).toEqual(["manage_parties", "manage_rates", "close_periods"]);
     expect(ledgerRolesFor({ id: "x", name: "x", kind: "staff", role: "member" })).toEqual([]);
     expect(ledgerRolesFor({ id: "x", name: "x", kind: "staff", role: "viewer" })).toEqual([]);
     expect(ledgerRolesFor({ id: "x", name: "x", kind: "staff", role: "partner", status: "disabled" })).toEqual([]);
@@ -43,7 +43,7 @@ describe.skipIf(!DATABASE_URL)("Taper Desk ledger roles", () => {
     await ensurePerson(link(), sam);
     await ensurePerson(link(), priya);
     expect(await roles(sam.id)).toEqual([]);
-    expect(await roles(priya.id)).toEqual(["manage_parties", "manage_rates"]);
+    expect(await roles(priya.id)).toEqual(["manage_parties", "manage_rates", "close_periods"]);
   });
 
   it("takes the role away when Access demotes or disables a partner, and gives it back", async () => {
@@ -55,11 +55,11 @@ describe.skipIf(!DATABASE_URL)("Taper Desk ledger roles", () => {
     expect((await post(`/api/access/users/${priya.id}/role`, { role: "member" })).status).toBe(200);
     expect(await roles(priya.id)).toEqual([]);
     expect((await post(`/api/access/users/${priya.id}/role`, { role: "partner" })).status).toBe(200);
-    expect(await roles(priya.id)).toEqual(["manage_parties", "manage_rates"]);
+    expect(await roles(priya.id)).toEqual(["manage_parties", "manage_rates", "close_periods"]);
     expect((await post(`/api/access/users/${priya.id}/status`, { status: "disabled" })).status).toBe(200);
     expect(await roles(priya.id)).toEqual([]);
     expect((await post(`/api/access/users/${priya.id}/status`, { status: "active" })).status).toBe(200);
-    expect(await roles(priya.id)).toEqual(["manage_parties", "manage_rates"]);
+    expect(await roles(priya.id)).toEqual(["manage_parties", "manage_rates", "close_periods"]);
   });
 
   it("means a demoted login's ledger person can't change customers even outside Desk", async () => {
@@ -76,6 +76,6 @@ describe.skipIf(!DATABASE_URL)("Taper Desk ledger roles", () => {
     const promoted = { ...priya, role: "partner" as const };
     const made = await new DeskCustomers(db.pool, org.orgId, link()).create(promoted, { id: randomUUID(), name: "Initech" });
     expect(made.name).toBe("Initech");
-    expect(await roles(priya.id)).toEqual(["manage_parties", "manage_rates"]);
+    expect(await roles(priya.id)).toEqual(["manage_parties", "manage_rates", "close_periods"]);
   });
 });

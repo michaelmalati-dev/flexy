@@ -11,6 +11,7 @@ export function SettingsScreen() {
   const [rate, setRate] = useState("");
   const [holiday, setHoliday] = useState({ day: "", name: "" });
   const [mileage, setMileage] = useState({ id: crypto.randomUUID(), perMile: "", from: "" });
+  const [closeTo, setCloseTo] = useState("");
   useEffect(() => { api.get().then((x) => { setS(x); setRate(String(x.costRateCents / 100)); }, (e) => setError(message(e))); }, []);
 
   async function run(f: () => Promise<Settings>, done: string) {
@@ -33,6 +34,13 @@ export function SettingsScreen() {
     if (await run(() => api.addMileageRate(mileage.id, mileage.perMile.trim(), mileage.from), `Mileage rate of $${mileage.perMile} a mile added from ${mileage.from}.`)) {
       setMileage({ id: crypto.randomUUID(), perMile: "", from: "" });
     }
+  }
+
+  const monthName = (end: string) => new Date(`${end}T12:00:00`).toLocaleDateString([], { month: "long", year: "numeric" });
+  function closeBooks(e: FormEvent) {
+    e.preventDefault();
+    if (!closeTo) return;
+    void run(() => api.closeBooks(closeTo), `The books are closed through ${day(closeTo)}. Nothing dated on or before it can change now.`);
   }
 
   if (!s) return error ? <p role="alert" className="error">{error}</p> : <p className="muted">Loading…</p>;
@@ -76,6 +84,31 @@ export function SettingsScreen() {
         )}
         {past.length > 0 && <p className="muted small">{past.length} past {past.length === 1 ? "holiday" : "holidays"} kept for earlier schedules.</p>}
       </section>
+
+      {s.mileageRates && (
+        <section className="panel" style={{ margin: "1rem 0" }}>
+          <h2 style={{ marginTop: 0 }}>Closed months</h2>
+          <p>{s.closedThrough ? <>The books are closed through <strong>{day(s.closedThrough)}</strong>.</> : "No month is closed yet."}</p>
+          <p className="muted small">Close a month once its figures are reported. Nothing dated in a closed month can be added, changed, paid, voided or undone, so its profit and loss stays as reported. Months close in order; whoever closed a month reopens it.</p>
+          {s.canChange && (
+            <form className="row" style={{ flexWrap: "wrap" }} onSubmit={closeBooks}>
+              <label>Close the books through
+                <select value={closeTo} onChange={(e) => setCloseTo(e.target.value)} required>
+                  <option value="">Choose a month…</option>
+                  {s.monthEnds.filter((m) => !s.closedThrough || m > s.closedThrough).map((m) => <option key={m} value={m}>{monthName(m)} (through {day(m)})</option>)}
+                </select>
+              </label>
+              <button className="primary" disabled={!closeTo}>Close</button>
+              {s.closedThrough && (
+                <button type="button" className="secondary" onClick={() => {
+                  const back = [...s.monthEnds].reverse().find((m) => m < s.closedThrough!) ?? null;
+                  if (window.confirm(`Reopen ${monthName(s.closedThrough!)}? Its figures can then change.`)) void run(() => api.reopenBooks(back), `${monthName(s.closedThrough!)} is open again.`);
+                }}>Reopen {monthName(s.closedThrough)}</button>
+              )}
+            </form>
+          )}
+        </section>
+      )}
 
       {s.mileageRates && (
         <section className="panel" style={{ margin: "1rem 0" }}>

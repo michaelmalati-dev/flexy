@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 import { ApiError, books, customers as customersApi, invoices, type BookAccount, type Customer, type InvoiceDetail, type InvoiceFields, type InvoiceList, type InvoiceStatus, type Me } from "./api";
+import { lineCents } from "./money";
 
 const message = (e: unknown) => (e instanceof ApiError ? e.message : "Can't reach the server. Try again.");
 export const dollars = (cents: number) => `${cents < 0 ? "-" : ""}$${(Math.abs(cents) / 100).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
@@ -12,12 +13,6 @@ export function toCents(text: string): number | null {
   const [whole, frac = ""] = t.split(".");
   return Number(whole) * 100 + Number(frac.padEnd(2, "0"));
 }
-/** quantity × price in cents, rounded half up, for the form's running total only; the ledger works out the real amount. */
-function lineCents(quantity: string, price: string): number {
-  const q = Number(quantity), p = Number(price);
-  return Number.isFinite(q) && Number.isFinite(p) ? Math.round(q * p * 100) : 0;
-}
-
 export const STATUS_LABEL: Record<InvoiceStatus, string> = { draft: "Draft", owed: "Owed", late: "Late", part_paid: "Part paid", paid: "Paid", voided: "Voided" };
 const STATUS_CLASS: Record<InvoiceStatus, string> = { draft: "", owed: "open", late: "rejected", part_paid: "submitted", paid: "approved", voided: "" };
 

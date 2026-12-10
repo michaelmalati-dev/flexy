@@ -504,8 +504,11 @@ export interface Settings {
   timeZone: string; today: string; costRateCents: number; currency: string; canChange: boolean;
   mileageRates: { from: string; perMile: string; inForce: boolean }[] | null;
   holidays: { day: string; name: string; byName: string | null }[];
+  closedThrough: string | null; monthEnds: string[];
 }
 export const settings = {
+  closeBooks: (through: string) => request<Settings>("POST", "/api/settings/close", { through }),
+  reopenBooks: (through: string | null) => request<Settings>("POST", "/api/settings/reopen", { through }),
   get: () => request<Settings>("GET", "/api/settings"),
   setCostRate: (cents: number) => request<Settings>("POST", "/api/settings/cost-rate", { cents }),
   addHoliday: (day: string, name: string) => request<Settings>("POST", "/api/settings/holidays", { day, name }),
