@@ -1,0 +1,79 @@
+import { useEffect, useState, type FormEvent } from "react";
+import { ApiError, settings as api, type Settings } from "./api";
+import { day, dollars } from "./InvoicesScreen";
+
+const message = (e: unknown) => (e instanceof ApiError ? e.message : "Can't reach the server. Try again.");
+
+export function SettingsScreen() {
+  const [s, setS] = useState<Settings | null>(null);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [rate, setRate] = useState("");
+  const [holiday, setHoliday] = useState({ day: "", name: "" });
+  useEffect(() => { api.get().then((x) => { setS(x); setRate(String(x.costRateCents / 100)); }, (e) => setError(message(e))); }, []);
+
+  async function run(f: () => Promise<Settings>, done: string) {
+    setError(""); setNotice("");
+    try { const x = await f(); setS(x); setRate(String(x.costRateCents / 100)); setNotice(done); return true; } catch (e) { setError(message(e)); return false; }
+  }
+  function saveRate(e: FormEvent) {
+    e.preventDefault();
+    const n = Number(rate);
+    if (!Number.isFinite(n) || n < 0) { setError("The rate must be a number of dollars."); return; }
+    void run(() => api.setCostRate(Math.round(n * 100)), "Cost rate saved. Time logged from now on uses it; earlier time keeps its cost.");
+  }
+  async function addHoliday(e: FormEvent) {
+    e.preventDefault();
+    if (await run(() => api.addHoliday(holiday.day, holiday.name), `${holiday.name} added.`)) setHoliday({ day: "", name: "" });
+  }
+
+  if (!s) return error ? <p role="alert" className="error">{error}</p> : <p className="muted">Loading…</p>;
+  const upcoming = s.holidays.filter((h) => h.day >= s.today), past = s.holidays.filter((h) => h.day < s.today);
+  return (
+    <>
+      <h1>Settings</h1>
+      <p className="muted">What Taper sets once for everyone. {s.canChange ? "Partners and owners change these." : "Only partners and owners change these."}</p>
+      {error && <p role="alert" className="error">{error}</p>}
+      {notice && <p role="status" className="notice">{notice}</p>}
+
+      <section className="panel" style={{ margin: "1rem 0" }}>
+        <h2 style={{ marginTop: 0 }}>Cost of an hour</h2>
+        <p className="muted small">The loaded cost of an hour of anyone's time, used for time cost in Time, Projects and Reports. It is saved on each entry when logged, so a change applies from now on and never rewrites earlier time.</p>
+        {s.canChange ? (
+          <form className="row" onSubmit={saveRate}>
+            <label>Dollars an hour<input type="number" min="0" max="1000" step="0.01" value={rate} onChange={(e) => setRate(e.target.value)} style={{ width: "8rem" }} /></label>
+            <button className="primary">Save</button>
+          </form>
+        ) : <p><strong>{dollars(s.costRateCents)}</strong> an hour</p>}
+      </section>
+
+      <section className="panel" style={{ margin: "1rem 0" }}>
+        <h2 style={{ marginTop: 0 }}>Company holidays</h2>
+        <p className="muted small">Days nobody works. Schedule skips them like a weekend, and Workload takes them out of everyone's hours.</p>
+        {s.canChange && (
+          <form className="row" style={{ flexWrap: "wrap" }} onSubmit={addHoliday}>
+            <label>Day<input type="date" required value={holiday.day} onChange={(e) => setHoliday({ ...holiday, day: e.target.value })} /></label>
+            <label>Name<input required maxLength={100} value={holiday.name} placeholder="Christmas Day" onChange={(e) => setHoliday({ ...holiday, name: e.target.value })} /></label>
+            <button className="primary">Add holiday</button>
+          </form>
+        )}
+        {upcoming.length === 0 ? <p className="muted">No holidays coming up.</p> : (
+          <table>
+            <thead><tr><th>Day</th><th>Holiday</th><th>Added by</th><th /></tr></thead>
+            <tbody>{upcoming.map((h) => (
+              <tr key={h.day}><td>{day(h.day)}</td><td>{h.name}</td><td className="muted">{h.byName ?? ""}</td>
+                <td>{s.canChange && <button className="link" onClick={() => void run(() => api.removeHoliday(h.day), `${h.name} removed.`)}>Remove</button>}</td></tr>
+            ))}</tbody>
+          </table>
+        )}
+        {past.length > 0 && <p className="muted small">{past.length} past {past.length === 1 ? "holiday" : "holidays"} kept for earlier schedules.</p>}
+      </section>
+
+      <section className="panel" style={{ margin: "1rem 0" }}>
+        <h2 style={{ marginTop: 0 }}>Time zone</h2>
+        <p>{s.timeZone} <span className="muted small">· today is {day(s.today)}</span></p>
+        <p className="muted small">Desk's "today" is the day here. It is the site's DESK_TIME_ZONE setting, changed where the site is hosted.</p>
+      </section>
+    </>
+  );
+}

@@ -44,3 +44,6 @@ export type { Delivery, Money, MoneyRow, Reports, Support, Window } from "./repo
 export { DeskOverview, sprintPace } from "./overview";
 export type { Overview, OverviewServices, TodayItem, TodayKind } from "./overview";
 export { DEFAULT_TIME_ZONE, deskTimeZone, isTimeZone, localDay } from "./clock";
+export { DeskSettings, DEFAULT_RATE_CENTS, MAX_RATE_CENTS } from "./settings";
+export type { Holiday, Settings } from "./settings";
+export { workCalendar, companyHolidays } from "./schedule";
