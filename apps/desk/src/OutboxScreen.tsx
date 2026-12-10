@@ -22,7 +22,7 @@ export function OutboxScreen() {
     setError(""); setNotice("");
     try {
       const r = await api.send();
-      setNotice(!r.configured ? "Nothing sent: email isn't set up on this site yet." : `Sent ${r.sent}.${r.retrying ? " One didn't go through and will be tried again." : ""}${r.failed ? ` ${r.failed} failed for good.` : ""}`);
+      setNotice(!r.configured ? "Nothing sent: email isn't set up on this site yet." : `Sent ${r.sent}.${r.retrying ? ` ${r.retrying === 1 ? "One didn't" : `${r.retrying} didn't`} go through and will be tried again after a wait.` : ""}${r.failed ? ` ${r.failed} failed for good.` : ""}`);
       await load();
     } catch (e) { setError(message(e)); }
   }
@@ -66,7 +66,7 @@ export function OutboxScreen() {
                   <td>
                     {r.status === "sent" ? <span>Sent {r.sentAt ? when(r.sentAt) : ""}</span>
                       : r.status === "failed" ? <span className="error">Failed</span>
-                      : <span className="muted">Waiting{r.attempts ? `, tried ${r.attempts}×` : ""}</span>}
+                      : <span className="muted">Waiting{r.attempts ? `, tried ${r.attempts}×${r.nextAttemptAt ? `, next try ${when(r.nextAttemptAt)}` : ""}` : ""}</span>}
                   </td>
                 </tr>
                 {open === r.id && (

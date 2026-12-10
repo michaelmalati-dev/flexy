@@ -181,8 +181,11 @@ export class DeskTickets {
       const m = mailText.teamReply({ clientNumber: t.client_number as number, subject: t.subject as string, company }, by.name, body);
       await queueMail(c, this.orgId, [{ kind: "ticket_reply", to: { email: String(opener.email), name: String(opener.name) }, ...m, refId: t.id as string }]);
     } else {
-      const assignee = team.find((x) => x.id === t.assignee_id);
-      const to = assignee ? [assignee] : ticketTeam(team);
+      // Only members and above hear about client replies: a ticket assigned to a
+      // viewer (allowed before QA round 2) goes to the team instead.
+      const people = ticketTeam(team);
+      const assignee = people.find((x) => x.id === t.assignee_id);
+      const to = assignee ? [assignee] : people;
       const m = mailText.clientReply({ number: t.number as number, subject: t.subject as string, company }, by.name, body);
       await queueMail(c, this.orgId, to.map((x) => ({ kind: "ticket_client_reply" as const, to: { email: x.email, name: x.name }, ...m, refId: t.id as string })));
     }
@@ -277,7 +280,7 @@ export class DeskTickets {
         `select e.kind, e.from_value, e.to_value, e.created_at, u.name as actor_name
            from desk_ticket_event e join desk_user u on u.id = e.actor_id and u.org_id = e.org_id
           where e.ticket_id = $1 order by e.id`, [tid]);
-      const team = await c.query("select id, name from desk_user where kind = 'staff' and status = 'active' order by lower(name)");
+      const team = await c.query("select id, name from desk_user where kind = 'staff' and status = 'active' and role <> 'viewer' order by lower(name)");
       return {
         kind: "staff", ticket: this.staffTicket(rows[0]!), messages,
         events: e.rows.map((r) => ({
@@ -462,8 +465,9 @@ export class DeskTickets {
       if (!t) fail("NOT_FOUND", "No such ticket.");
       const now = this.now();
       if (assignee) {
-        const a = await c.query("select 1 from desk_user where id = $1 and kind = 'staff' and status = 'active'", [assignee]);
-        if (!a.rows[0]) fail("BAD_INPUT", "Assign the ticket to an active team login.");
+        // Viewers only read tickets (they can't reply), so they can't hold one.
+        const a = await c.query("select 1 from desk_user where id = $1 and kind = 'staff' and status = 'active' and role <> 'viewer'", [assignee]);
+        if (!a.rows[0]) fail("BAD_INPUT", "Assign the ticket to an active team member who can reply.");
       }
       const next = {
         status: status ?? (t!.status as TicketStatus),

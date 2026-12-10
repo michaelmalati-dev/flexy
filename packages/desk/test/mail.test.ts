@@ -6,7 +6,7 @@ import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { appTransaction } from "@flexy/db";
 import { DATABASE_URL, newOrg, scratchDatabase, type Org, type ScratchDatabase } from "../../db/test/support";
-import { DeskAuth, DeskAuthError, DeskOutbox, DeskTickets, MAX_ATTEMPTS, createApi, resendSender, type DeskUser, type Sender } from "../src";
+import { DeskAuth, DeskAuthError, DeskOutbox, DeskTickets, MAX_ATTEMPTS, SendError, createApi, retryDelayMinutes, resendSender, type DeskUser, type Sender } from "../src";
 
 const PW = "correct horse battery";
 async function code(p: Promise<unknown>): Promise<string> {
@@ -131,7 +131,8 @@ describe.skipIf(!DATABASE_URL)("Taper Desk email", () => {
     const sent: string[] = [];
     let down = false;
     const sender: Sender = async (m) => { if (down) throw new Error("Resend answered 500: down"); sent.push(m.to); return `re_${sent.length}`; };
-    const outbox = new DeskOutbox(db.pool, org.orgId, { sender, from: "Taper Desk <desk@taper.example>" }, () => clock);
+    let now = clock;
+    const outbox = new DeskOutbox(db.pool, org.orgId, { sender, from: "Taper Desk <desk@taper.example>" }, () => now);
     // Two senders at once still send each email once.
     const [a, b] = await Promise.all([outbox.send(), outbox.send()]);
     expect(a.sent + b.sent).toBe(3);
@@ -139,10 +140,14 @@ describe.skipIf(!DATABASE_URL)("Taper Desk email", () => {
     expect(await mails("status = 'sent'")).toHaveLength(3);
     expect(await outbox.send()).toMatchObject({ sent: 0 });
 
-    // A failure stays queued and is tried again; after MAX_ATTEMPTS it has failed.
+    // A failure stays queued and is tried again once its wait is over (1, 2, 4 ... minutes); after MAX_ATTEMPTS it has failed.
     await tickets.addMessage(sam, t.id, { id: randomUUID(), body: "Reply", visibility: "client" });
     down = true;
-    for (let i = 1; i < MAX_ATTEMPTS; i++) expect(await outbox.send()).toMatchObject({ sent: 0, retrying: 1 });
+    for (let i = 1; i < MAX_ATTEMPTS; i++) {
+      expect(await outbox.send()).toMatchObject({ sent: 0, retrying: 1 });
+      expect(await outbox.send()).toMatchObject({ sent: 0, retrying: 0 }); // not due yet: no retry before its wait is over
+      now = new Date(now.getTime() + retryDelayMinutes(i) * 60_000);
+    }
     expect(await outbox.send()).toMatchObject({ failed: 1 });
     const list = await outbox.list(owner, { status: "failed" });
     expect(list.rows).toHaveLength(1);
@@ -183,5 +188,64 @@ describe.skipIf(!DATABASE_URL)("Taper Desk email", () => {
     expect(u.status).toBe(200);
     expect((await mails()).map((m) => [m.kind, m.to_email])).toEqual([["new_login", "new@taper.example"]]);
     expect((await mails())[0]!.body).not.toContain("a-long-password-1");
+  });
+
+  // QA round 2, Medium: 50 or more failing emails at the front of the queue
+  // held up newer email for about 25 minutes, and retries had no backoff.
+  it("never lets failing email hold up fresh email, and backs off between tries", async () => {
+    await clear();
+    const dead = "dead@acme.example";
+    const queue = (n: number, to: string) => db.owner.query(
+      `insert into desk_outbox (org_id, kind, to_email, subject, body) select $1, 'ticket_reply', $2, 'qa_test_ subject', 'body' from generate_series(1, $3)`, [org.orgId, to, n]);
+    await queue(89, dead);
+    const sent: string[] = [];
+    const sender: Sender = async (m) => { if (m.to === dead) throw new SendError("Resend answered 503: busy", true); sent.push(m.to); return "re_ok"; };
+    let now = new Date("2026-12-10T16:00:00Z");
+    const outbox = new DeskOutbox(db.pool, org.orgId, { sender, from: "Taper Desk <desk@taper.example>" }, () => now);
+    // The first round tries 50 of the dead ones; they wait a minute, then 2, 4 ...
+    expect(await outbox.send(50)).toMatchObject({ sent: 0, retrying: 50 });
+    await queue(1, "good@acme.example");
+    // Five minutes later (the next scheduled round): fresh email goes before retries, so the good one is sent now.
+    now = new Date(now.getTime() + 5 * 60_000);
+    const second = await outbox.send(50);
+    expect(sent).toEqual(["good@acme.example"]);
+    expect(second.sent).toBe(1);
+    // No retry comes before its wait: the next try of each is 1 minute after its last, then 2, then 4.
+    const waits = (await db.owner.query(
+      "select attempts, round(extract(epoch from next_attempt_at - $2::timestamptz) / 60) as mins from desk_outbox where org_id = $1 and to_email = $3 and status = 'queued' group by 1, 2 order by 1",
+      [org.orgId, now, dead])).rows.map((r) => [Number(r.attempts), Number(r.mins)]);
+    expect(waits.every(([a, m]) => m! <= retryDelayMinutes(a!))).toBe(true);
+    expect(retryDelayMinutes(1)).toBe(1);
+    expect(retryDelayMinutes(3)).toBe(4);
+    expect(retryDelayMinutes(12)).toBe(60);
+  });
+
+  it("fails at once on a refusal trying again won't fix, and retries one that may pass", async () => {
+    await clear();
+    await db.owner.query(`insert into desk_outbox (org_id, kind, to_email, subject, body) values ($1, 'ticket_reply', 'bad@acme.example', 's', 'b'), ($1, 'ticket_reply', 'busy@acme.example', 's', 'b')`, [org.orgId]);
+    const reply = (status: number) => (async () => new Response(JSON.stringify({ message: `status ${status}` }), { status })) as unknown as typeof fetch;
+    const answers: Record<string, number> = { "bad@acme.example": 422, "busy@acme.example": 429 };
+    const sender: Sender = (m) => resendSender("re_key", reply(answers[m.to]!))(m);
+    const r = await new DeskOutbox(db.pool, org.orgId, { sender, from: "Taper <desk@taper.example>" }, () => new Date("2026-12-10T16:00:00Z")).send();
+    expect(r).toMatchObject({ failed: 1, retrying: 1 });
+    expect((await mails("status = 'failed'")).map((m) => m.to_email)).toEqual(["bad@acme.example"]);
+    const down = (async () => { throw new Error("connect ETIMEDOUT"); }) as unknown as typeof fetch;
+    await expect(resendSender("re_key", down)({ from: "x", to: "y@z.co", subject: "s", text: "t" })).rejects.toMatchObject({ retryable: true });
+  });
+
+  // QA round 2, Medium: a viewer could be assigned a ticket and then got the
+  // client's replies while the rest of the team got nothing.
+  it("never assigns a ticket to a viewer, or sends a viewer a client's reply", async () => {
+    const t = await tickets.create(jo, { id: randomUUID(), subject: "Viewer routing", body: "x" });
+    expect(await code(tickets.update(owner, t.id, { assigneeId: val.id }))).toBe("BAD_INPUT");
+    const detail = await tickets.get(t.id, owner);
+    expect(detail.kind === "staff" && detail.team.map((m) => m.id)).not.toContain(val.id);
+    // A ticket assigned to a viewer before this fix: the client's reply goes to the team, not the viewer.
+    await db.owner.query("update desk_ticket set assignee_id = $2 where id = $1", [t.id, val.id]);
+    await clear();
+    await tickets.addMessage(ann, t.id, { id: randomUUID(), body: "Any news?" });
+    const to = (await mails()).map((m) => m.to_email);
+    expect(to).not.toContain("val@taper.example");
+    expect(to).toEqual(expect.arrayContaining(["mike@taper.example", "priya@taper.example", "sam@taper.example"]));
   });
 });
