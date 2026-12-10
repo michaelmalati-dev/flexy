@@ -27,6 +27,7 @@ import {
 } from "./books";
 import type { LedgerLink } from "./ledger-link";
 import { can } from "./permissions";
+import { changers, recordChange } from "./changes";
 
 /** Bills above this need a partner or owner to approve them ($500). */
 export const BILL_APPROVAL_LIMIT_CENTS = 50_000;
@@ -118,10 +119,11 @@ export class DeskBills {
     this.core = new BooksCore(pool, orgId, link, now);
   }
 
-  /** Why `by` can't approve a bill entered by `enteredBy` for this amount, or null if they can. */
-  static cannotApprove(by: DeskUser, bill: { enteredBy: string; totalCents: number }): string | null {
+  /** Why `by` can't approve a bill entered by `enteredBy` (and changed by `changedBy`) for this amount, or null if they can. */
+  static cannotApprove(by: DeskUser, bill: { enteredBy: string; totalCents: number; changedBy?: readonly string[] }): string | null {
     if (by.kind !== "staff" || !can(by, "books:draft")) return "You can't approve bills.";
     if (by.id === bill.enteredBy) return "You entered this bill, so someone else approves it.";
+    if (bill.changedBy?.includes(by.id)) return "You changed this bill, so someone else approves it.";
     if (bill.totalCents > BILL_APPROVAL_LIMIT_CENTS && !can(by, "books:approve_bill")) return "Bills over $500 need a partner or owner to approve them.";
     return null;
   }
@@ -142,6 +144,7 @@ export class DeskBills {
           order by e.document_id, e.seq desc`, [this.core.orgId, ids]);
       for (const r of rows) lastEvent.set(String(r.document_id), { kind: String(r.kind), note: (r.note as string | null) ?? null, actorName: (r.actor_name as string | null) ?? null });
     }
+    const changed = await changers(c, "bill", ids);
     const approver = new Map<string, string>();
     const firstJournals = all.filter((r) => r.docStatus === "approved" && r.journalIds[0]).map((r) => r.journalIds[0]!);
     if (firstJournals.length) {
@@ -176,7 +179,7 @@ export class DeskBills {
     return base.filter((b) => !onlyId || b.id === onlyId).map((b) => ({
       ...b,
       duplicates: b.status === "voided" ? [] : possibleDuplicates(b, base),
-      cannotApprove: b.status === "needs_approval" ? DeskBills.cannotApprove(by, b) : null,
+      cannotApprove: b.status === "needs_approval" ? DeskBills.cannotApprove(by, { ...b, changedBy: [...(changed.get(b.id) ?? [])] }) : null,
     }));
   }
 
@@ -407,6 +410,8 @@ export class DeskBills {
     const doc = await this.load(id, s);
     if (doc.status !== "draft") fail("DOCUMENT_STATE", "Only a bill that was sent back can be changed. Send it back first.");
     const req = await this.request(s, input);
+    // Recorded first: if the save then fails, the only effect is that this person can't approve it.
+    await this.core.tx((c) => recordChange(c, this.core.orgId, "bill", id, by.id, "edited"));
     const r = saved(await this.core.documents.saveDraft({ documentId: id, expectedVersion, kind: "invoice", direction: "purchase", principalId: await this.core.person(by), header: req.header, lines: req.lines }));
     saved(await this.core.documents.submit(id, r.version));
     return this.get(by, id);
@@ -437,7 +442,7 @@ export class DeskBills {
     let overrode = false;
     if (doc.status === "submitted") {
       const row = (await this.core.tx((c) => this.billRows(c, s, by, id), true))[0]!;
-      const no = DeskBills.cannotApprove(by, row);
+      const no = row.cannotApprove; // entered by, changed by (desk_change) and the amount limit
       if (no) fail("ROLE_NOT_ALLOWED", no);
       if (row.duplicates.length) {
         if (input.approveDuplicate !== true) fail("DUPLICATE_SUSPECTED", `This may be a duplicate of ${row.duplicates.map((d) => d.number ?? d.reference ?? "a draft bill").join(", ")}. ${row.duplicates[0]!.reason} Check it, then approve it anyway if it isn't.`);

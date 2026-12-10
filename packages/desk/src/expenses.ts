@@ -22,6 +22,7 @@ import { BILL_APPROVAL_LIMIT_CENTS } from "./bills";
 import { BooksCore, centsOf, centsToDecimal, dayOf, fail, posted, saved, textOf, uuidOf, versionOf, type BooksSettings, type DocRow } from "./books";
 import { appPrincipalId, ensurePerson, type LedgerLink } from "./ledger-link";
 import { can } from "./permissions";
+import { changers, recordChange } from "./changes";
 
 /** `on_card`: approved and still owed to the card; `card_paid`: the card was paid for it. */
 export type ExpenseStatus = "draft" | "sent_back" | "needs_approval" | "on_card" | "card_paid" | "to_pay_back" | "paid_back" | "voided";
@@ -83,10 +84,11 @@ export class DeskExpenses {
     this.core = new BooksCore(pool, orgId, link, now);
   }
 
-  static cannotApprove(by: DeskUser, e: { spenderId: string; enteredBy: string; amountCents: number }): string | null {
+  static cannotApprove(by: DeskUser, e: { spenderId: string; enteredBy: string; amountCents: number; changedBy?: readonly string[] }): string | null {
     if (by.kind !== "staff" || !can(by, "books:draft")) return "You can't approve expenses.";
     if (by.id === e.spenderId) return "It's your own expense, so someone else approves it.";
     if (by.id === e.enteredBy) return "You entered this expense, so someone else approves it.";
+    if (e.changedBy?.includes(by.id)) return "You changed this expense or its receipt, so someone else approves it.";
     if (e.amountCents > BILL_APPROVAL_LIMIT_CENTS && !can(by, "books:approve_bill")) return "Expenses over $500 need a partner or owner to approve them.";
     return null;
   }
@@ -152,6 +154,7 @@ export class DeskExpenses {
            left join desk_user u on u.org_id = j.org_id and u.id = p.principal_id where j.org_id = $1 and j.id = any($2::uuid[])`, [this.core.orgId, first]);
       for (const r of rows) approver.set(String(r.id), (r.name as string | null) ?? "someone");
     }
+    const changed = await changers(c, "expense", ids);
     const out: (Expense & { raw: DocRow })[] = [];
     for (const r of all) {
       const m = byDoc.get(r.id);
@@ -175,7 +178,7 @@ export class DeskExpenses {
         sentBackNote: status === "sent_back" && e ? (e.kind === "undone" ? `Approval undone by ${e.actor_name ?? "someone"}` : `Sent back by ${e.actor_name ?? "someone"}: ${e.note ?? ""}`) : null,
         raw: r,
       };
-      out.push({ ...base, cannotApprove: status === "needs_approval" ? DeskExpenses.cannotApprove(by, { spenderId: base.spenderId, enteredBy: r.createdBy, amountCents: r.totalCents }) : null });
+      out.push({ ...base, cannotApprove: status === "needs_approval" ? DeskExpenses.cannotApprove(by, { spenderId: base.spenderId, enteredBy: r.createdBy, amountCents: r.totalCents, changedBy: [...(changed.get(r.id) ?? [])] }) : null });
     }
     return out.sort((a, b) => b.date.localeCompare(a.date) || b.id.localeCompare(a.id));
   }
@@ -300,6 +303,8 @@ export class DeskExpenses {
     if (date > this.core.today()) fail("BAD_INPUT", "An expense can't be dated in the future.");
     const s = await this.core.settings();
     const prior = await this.core.docs.loadVersion(id, doc.currentVersion);
+    // Recorded first: if the save then fails, the only effect is that this person can't approve it.
+    await this.core.tx((c) => recordChange(c, this.core.orgId, "expense", id, by.id, "edited"));
     const r = saved(await this.core.documents.saveDraft({
       documentId: id, expectedVersion, kind: doc.kind, direction: "purchase", principalId: await this.core.person(by),
       header: { entityId: s.entityId, partyId: prior!.header.partyId, documentDate: date, dueDate: date, currency: "USD", taxMode: "none" }, lines: await this.lines(input, paidWith, date),
@@ -309,14 +314,28 @@ export class DeskExpenses {
     return this.get(by, id);
   }
 
-  /** Adds or replaces the receipt reference. The spender, or a partner or owner. */
+  /**
+   * Adds or replaces the receipt reference: the spender, or a partner or owner.
+   * Once the expense is approved a receipt can still be added where there was
+   * none (a card charge flagged for a missing receipt), but never replaced: the
+   * one there is what the approver checked (QA round 2). Each change is
+   * recorded with the old and new reference, and whoever changes the receipt
+   * of an expense waiting for approval can't approve it.
+   */
   async setReceipt(by: DeskUser, expenseId: string, input: { receipt?: unknown }): Promise<Expense> {
     this.core.need(by, "books:draft", "add receipts");
     const id = uuidOf(expenseId, "expense");
     const receipt = textOf(input.receipt, "receipt", 300) ?? fail("BAD_INPUT", "Say where the receipt is, such as its file name.");
-    const { spenderId } = await this.load(id);
+    const { doc, spenderId } = await this.load(id);
     if (spenderId !== by.id && !can(by, "books:post")) fail("ROLE_NOT_ALLOWED", "You can add receipts only to your own expenses.");
-    await this.core.tx((c) => c.query("update desk_expense set receipt = $3 where org_id = $1 and document_id = $2", [this.core.orgId, id, receipt]));
+    const approved = doc.status !== "draft" && doc.status !== "submitted";
+    await this.core.tx(async (c) => {
+      const old = (await c.query("select receipt from desk_expense where org_id = $1 and document_id = $2 for update", [this.core.orgId, id])).rows[0]?.receipt as string | null | undefined;
+      if (old === receipt) return; // the same receipt again: nothing changes
+      if (approved && old) fail("DOCUMENT_STATE", "The receipt can't be replaced once the expense is approved.");
+      await recordChange(c, this.core.orgId, "expense", id, by.id, "receipt", `${old ?? "(none)"} → ${receipt}`);
+      await c.query("update desk_expense set receipt = $3 where org_id = $1 and document_id = $2", [this.core.orgId, id, receipt]);
+    });
     return this.get(by, id);
   }
 
@@ -326,9 +345,10 @@ export class DeskExpenses {
     const id = uuidOf(expenseId, "expense");
     const version = versionOf(input.expectedVersion);
     const { doc, spenderId, enteredBy } = await this.load(id);
+    const changedBy = [...((await this.core.tx((c) => changers(c, "expense", [id]), true)).get(id) ?? [])];
     if (doc.status === "submitted") {
       const v = await this.core.docs.loadVersion(id, version) ?? fail("VERSION_STALE", "This expense changed since you opened it.");
-      const no = DeskExpenses.cannotApprove(by, { spenderId, enteredBy, amountCents: Number(v.subtotal) });
+      const no = DeskExpenses.cannotApprove(by, { spenderId, enteredBy, amountCents: Number(v.subtotal), changedBy });
       if (no) fail("ROLE_NOT_ALLOWED", no);
     } else if (doc.status !== "approved") {
       fail("DOCUMENT_STATE", "Only an expense waiting for approval can be approved.");
@@ -355,8 +375,13 @@ export class DeskExpenses {
     this.core.need(by, "books:draft", "send expenses for approval");
     const id = uuidOf(expenseId, "expense");
     const version = versionOf(input.expectedVersion);
-    const { doc } = await this.load(id);
-    if (!(doc.status === "submitted" && doc.currentVersion === version)) saved(await this.core.documents.submit(id, version));
+    const { doc, spenderId, enteredBy } = await this.load(id);
+    // A sent-back expense stays with its spender (and whoever entered it for them), as editing it does.
+    if (by.id !== spenderId && by.id !== enteredBy) fail("ROLE_NOT_ALLOWED", "Only the person who spent it, or who entered it, sends it for approval again.");
+    if (!(doc.status === "submitted" && doc.currentVersion === version)) {
+      saved(await this.core.documents.submit(id, version));
+      await this.core.tx((c) => recordChange(c, this.core.orgId, "expense", id, by.id, "resubmitted"));
+    }
     return this.get(by, id);
   }
 
