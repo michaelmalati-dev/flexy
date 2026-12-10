@@ -30,7 +30,7 @@ describe.skipIf(!DATABASE_URL)("Taper Desk overview", () => {
   let auth: DeskAuth;
   let overview: DeskOverview;
   let owner: DeskUser, priya: DeskUser, sam: DeskUser, val: DeskUser, jo: DeskUser;
-  const clock = new Date("2026-12-09T15:00:00Z");
+  const clock = new Date("2026-12-09T20:00:00Z"); // 2 pm on Wednesday in Tulsa
   const link = () => ({ store: org.store, commands: org.commands });
 
   beforeAll(async () => {
@@ -49,9 +49,11 @@ describe.skipIf(!DATABASE_URL)("Taper Desk overview", () => {
     if (r.status !== "done") throw new Error(JSON.stringify(r));
     jo = await auth.createUser({ email: "jo@acme.example", name: "Jo", role: "client_admin", partyId: acme, password: PW }, owner);
 
-    const tickets = new DeskTickets(p, o, () => new Date("2026-12-09T10:00:00Z"));
-    await tickets.create(jo, { id: randomUUID(), subject: "Invoices won't send", priority: "high", body: "Help" }); // reply due 14:00: past
-    await tickets.create(jo, { id: randomUUID(), subject: "Question about roles", priority: "low", body: "Hi" }); // reply due tomorrow 10:00
+    // Opened at 9 am Tulsa time. Business hours (8 to 5): the high one's reply was due at 1 pm, an hour ago;
+    // the medium one's is due at 5 pm, in three hours.
+    const tickets = new DeskTickets(p, o, () => new Date("2026-12-09T15:00:00Z"));
+    await tickets.create(jo, { id: randomUUID(), subject: "Invoices won't send", priority: "high", body: "Help" });
+    await tickets.create(jo, { id: randomUUID(), subject: "Question about roles", priority: "medium", body: "Hi" });
 
     const work = new DeskWork(p, o, now);
     const sprint = await work.createSprint(priya, { id: randomUUID(), name: "Sprint 4", startsOn: "2026-12-07", endsOn: "2026-12-18" });
