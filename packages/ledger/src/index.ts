@@ -3,13 +3,14 @@ export * from "./money";
 export * from "./setup";
 export * from "./store";
 export * from "./party-contacts";
+export * from "./bank-details";
 export { canonicalJson, hashOf, sha256Hex, uuidv7, ZERO_HASH } from "./canonical";
 export { PostingEngine, OUT_OF_SCOPE, APPROVAL_ROLES, DEPOSIT_SUBLEDGERS, approverProblems, BALANCE_LOAD_ROLES, BALANCE_LOAD_SOURCES, journalHash, journalHashContent, ownPartyProblems, ownRecordProblems, requestHashOf, reversalDraft, reversalMismatches } from "./engine";
 export type { EngineOptions, ItemOf, PartyMoved } from "./engine";
 export { InMemoryLedgerStore } from "./memory-store";
 export { checkInvariants, postingsWhileReopened, trialBalance, verifyAuditChains, verifyChains } from "./verify";
 export type { ReopenWindow } from "./verify";
-export { CommandEngine, auditHash, engineAccountProblem, normalizeTaxComponents } from "./commands";
+export { CommandEngine, auditHash, engineAccountProblem, normalizeTaxComponents, requestHashInput } from "./commands";
 export { standingMileageRates } from "./mileage";
 export { isStorableText } from "./text";
 export {
