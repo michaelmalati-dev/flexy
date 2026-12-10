@@ -14,6 +14,7 @@ import type { DeskProjects } from "./projects";
 import type { DeskSchedule } from "./schedule";
 import type { DeskUpdates } from "./updates";
 import type { DeskIdeas } from "./ideas";
+import type { DeskRoadmap } from "./roadmap";
 import type { DeskWorkload } from "./workload";
 import type { DeskWork } from "./work";
 import { actionsOf, can, grantableRoles, roleMatrix, type DeskRole } from "./permissions";
@@ -65,10 +66,11 @@ export interface ApiServices {
   workload?: DeskWorkload;
   updates?: DeskUpdates;
   ideas?: DeskIdeas;
+  roadmap?: DeskRoadmap;
 }
 
 export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServices = {}) {
-  const { customers, tickets, work, time, projects, schedule, workload, updates, ideas } = services;
+  const { customers, tickets, work, time, projects, schedule, workload, updates, ideas, roadmap } = services;
   const setCookie = (token: string, maxAgeSeconds: number) =>
     `${COOKIE}=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAgeSeconds}${options.secureCookies ? "; Secure" : ""}`;
 
@@ -203,6 +205,7 @@ export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServ
         const to = /^\/api\/workload\/time-off\/([^/]+)\/remove$/.exec(req.path);
         if (to && method === "POST") { await workload.removeTimeOff(user, to[1]!); return json(200, { ok: true }); }
       }
+      if (roadmap && method === "GET" && req.path === "/api/roadmap") return json(200, await roadmap.get(user));
       if (ideas && req.path.startsWith("/api/ideas")) {
         const q = req.query ?? {};
         if (method === "GET" && req.path === "/api/ideas") return json(200, { ideas: await ideas.list(user, q.status ? { status: q.status } : {}) });

@@ -265,3 +265,10 @@ export const ideas = {
   setTickets: (id: string, t: { add?: number[]; remove?: number[] }) => request<{ idea: Idea }>("POST", `/api/ideas/${id}/tickets`, t).then((r) => r.idea),
   decide: (id: string, decision: "approve" | "park" | "decline", note?: string) => request<{ idea: Idea }>("POST", `/api/ideas/${id}/decide`, { decision, note }).then((r) => r.idea),
 };
+
+export interface RoadmapProject {
+  id: string; name: string; status: "active" | "planned"; health: string; ownerName: string | null; companyName: string | null;
+  startsOn: string | null; targetOn: string | null; forecastOn: string | null; daysLate: number | null; because: string;
+}
+export interface Roadmap { today: string; from: string; to: string; projects: RoadmapProject[]; lateCount: number; latestTarget: string | null; latestForecast: string | null }
+export const roadmap = { get: () => request<Roadmap>("GET", "/api/roadmap") };
