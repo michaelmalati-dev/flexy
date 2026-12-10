@@ -77,6 +77,8 @@ export interface Ticket {
   id: string; number: number; subject: string; priority: Priority; status: TicketStatus;
   companyName: string; openedBy: string; createdAt: string; updatedAt: string; resolvedAt: string | null;
   // The team's view only.
+  /** The number the client sees (its company's own count); `number` is the team's. */
+  clientNumber?: number;
   partyId?: string; assigneeId?: string | null; assigneeName?: string | null;
   replyDueAt?: string; fixDueAt?: string; firstResponseAt?: string | null; replyOverdue?: boolean; fixOverdue?: boolean;
 }

@@ -86,8 +86,8 @@ describe.skipIf(!DATABASE_URL)("Taper Desk reports", () => {
     let tn = 0;
     const ticket = async (priority: string, created: string, replyH: number, fixH: number, replied: string | null, resolved: string | null) => {
       const c = t(created);
-      await q(`insert into desk_ticket (id, org_id, number, party_id, subject, priority, status, created_by, created_at, reply_due_at, fix_due_at, first_response_at, resolved_at)
-               values ($1, $2, $3, $4, 'Help', $5, $6, $7, $8, $9, $10, $11, $12)`,
+      await q(`insert into desk_ticket (id, org_id, number, client_number, party_id, subject, priority, status, created_by, created_at, reply_due_at, fix_due_at, first_response_at, resolved_at)
+               values ($1, $2, $3, $3, $4, 'Help', $5, $6, $7, $8, $9, $10, $11, $12)`,
         [randomUUID(), o, ++tn, acme, priority, resolved ? "resolved" : "open", jo.id, created, new Date(c + replyH * 3_600_000).toISOString(), new Date(c + fixH * 3_600_000).toISOString(), replied, resolved]);
     };
     await ticket("high", "2026-12-01T10:00:00Z", 4, 24, "2026-12-01T11:00:00Z", "2026-12-03T10:00:00Z"); // reply met, fix missed
