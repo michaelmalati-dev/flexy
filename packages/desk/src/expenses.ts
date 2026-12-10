@@ -23,7 +23,8 @@ import { BooksCore, centsOf, centsToDecimal, dayOf, fail, posted, saved, textOf,
 import { appPrincipalId, ensurePerson, type LedgerLink } from "./ledger-link";
 import { can } from "./permissions";
 
-export type ExpenseStatus = "draft" | "sent_back" | "needs_approval" | "on_card" | "to_pay_back" | "paid_back" | "voided";
+/** `on_card`: approved and still owed to the card; `card_paid`: the card was paid for it. */
+export type ExpenseStatus = "draft" | "sent_back" | "needs_approval" | "on_card" | "card_paid" | "to_pay_back" | "paid_back" | "voided";
 export type PaidWith = "card" | "own";
 
 export interface Expense {
@@ -56,6 +57,9 @@ export interface ExpenseList {
   toPayBackPeople: number;
   cardWithoutReceiptCount: number;
   cardWithoutReceiptCents: number;
+  /** Approved card charges not yet paid to the card, and their total. */
+  cardOwedCount: number;
+  cardOwedCents: number;
   /** Whom the person asking may add an expense for: everyone on the team for partners and owners, else themselves. */
   team: { id: string; name: string }[];
 }
@@ -154,13 +158,13 @@ export class DeskExpenses {
       if (r.docStatus === "voided") status = "voided";
       else if (r.docStatus === "submitted") status = "needs_approval";
       else if (r.docStatus === "draft") status = e ? "sent_back" : "draft";
-      else if (paidWith === "card") status = "on_card";
+      else if (paidWith === "card") status = r.openCents > 0 ? "on_card" : "card_paid";
       else status = r.openCents > 0 ? "to_pay_back" : "paid_back";
       const base = {
         id: r.id, number: r.number, spenderId: String(m.spender_id), spenderName: (m.spender_name as string | null) ?? null,
         date: String(r.header.documentDate), description: line.description ?? "", accountId: line.accountId ?? null,
         accountName: line.accountId ? setup.account(line.accountId)?.name ?? null : null, amountCents: r.totalCents,
-        owedCents: status === "to_pay_back" ? r.openCents : 0, paidWith, receipt: (m.receipt as string | null) ?? null, status, version: r.version,
+        owedCents: status === "to_pay_back" || status === "on_card" ? r.openCents : 0, paidWith, receipt: (m.receipt as string | null) ?? null, status, version: r.version,
         enteredByName: r.createdByName, approvedByName: r.journalIds[0] ? approver.get(r.journalIds[0]) ?? null : null,
         sentBackNote: status === "sent_back" && e ? (e.kind === "undone" ? `Approval undone by ${e.actor_name ?? "someone"}` : `Sent back by ${e.actor_name ?? "someone"}: ${e.note ?? ""}`) : null,
         raw: r,
@@ -178,16 +182,18 @@ export class DeskExpenses {
       const waiting = all.filter((e) => e.status === "needs_approval");
       const back = all.filter((e) => e.status === "to_pay_back");
       const noReceipt = all.filter((e) => e.paidWith === "card" && !e.receipt && e.status !== "voided");
+      const onCard = all.filter((e) => e.status === "on_card");
       const { rows: team } = await c.query(
         "select id, name from desk_user where org_id = $1 and kind = 'staff' and status = 'active' and ($2::boolean or id = $3) order by name", [this.core.orgId, can(by, "books:post"), by.id]);
       const view = filter.view;
       const shown = view === "waiting" ? all.filter((e) => ["draft", "sent_back", "needs_approval"].includes(e.status))
-        : view === "pay_back" ? back : view === "mine" ? all.filter((e) => e.spenderId === by.id) : all;
+        : view === "pay_back" ? back : view === "card" ? onCard : view === "mine" ? all.filter((e) => e.spenderId === by.id) : all;
       return {
         today: this.core.today(), expenses: shown,
         waitingCount: waiting.length, waitingCents: waiting.reduce((t, e) => t + e.amountCents, 0),
         toPayBackCents: back.reduce((t, e) => t + e.owedCents, 0), toPayBackPeople: new Set(back.map((e) => e.spenderId)).size,
         cardWithoutReceiptCount: noReceipt.length, cardWithoutReceiptCents: noReceipt.reduce((t, e) => t + e.amountCents, 0),
+        cardOwedCount: onCard.length, cardOwedCents: onCard.reduce((t, e) => t + e.owedCents, 0),
         team: team.map((t) => ({ id: String(t.id), name: String(t.name) })),
       };
     }, true);
@@ -364,5 +370,52 @@ export class DeskExpenses {
     }
     const after = await this.core.tx((c) => this.expenseRows(c, s, by), true);
     return { paid: after.filter((e) => ids.includes(e.id)).map(({ raw: _r, ...e }) => e) };
+  }
+
+  /**
+   * Pays the company card from the operating account: one ledger payment to
+   * the "Company card" party, applied to the approved card charges chosen (all
+   * of them dated on or before the pay date when none are named). Partners and
+   * owners only. The payment's id is its key, so a retry pays nothing twice.
+   */
+  async payCard(by: DeskUser, input: { id?: unknown; date?: unknown; expenseIds?: unknown }): Promise<{ paid: Expense[]; totalCents: number }> {
+    this.core.need(by, "books:post", "pay the company card");
+    const payId = uuidOf(input.id, "card payment");
+    const date = dayOf(input.date, "pay date");
+    if (date > this.core.today()) fail("BAD_INPUT", "The pay date can't be in the future. Pay on the day the money leaves.");
+    const named = input.expenseIds === undefined || input.expenseIds === null ? null
+      : Array.isArray(input.expenseIds) && input.expenseIds.length > 0 && input.expenseIds.length <= 500
+        ? [...new Set((input.expenseIds as unknown[]).map((x) => uuidOf(x, "expense")))]
+        : fail("BAD_INPUT", "Pick the card charges to pay, or none to pay all of them.");
+    const s = await this.core.settings();
+    const principalId = await this.core.person(by);
+    const key = `desk:card-payment:${payId}`;
+    const rows = await this.core.tx((c) => this.expenseRows(c, s, by), true);
+    if (!(await this.core.landed(principalId, key))) {
+      const chosen = named
+        ? named.map((id) => rows.find((r) => r.id === id) ?? fail("NOT_FOUND", "No such expense."))
+        : rows.filter((r) => r.status === "on_card" && r.date <= date);
+      if (!chosen.length) fail("BAD_INPUT", "Nothing approved on the card is waiting to be paid.");
+      for (const e of chosen) {
+        if (e.paidWith !== "card") fail("BAD_INPUT", "Only card charges are paid to the card; pay people back from Pay back.");
+        if (e.status !== "on_card" || e.raw.itemIds.length !== 1) fail("DOCUMENT_STATE", `${e.number ?? "A card charge"} isn't approved and owed to the card.`);
+        if (date < e.date) fail("BAD_INPUT", "The pay date can't be before a charge on it.");
+      }
+      posted(await this.core.payments.record({
+        key, principalId, entityId: s.entityId, partyId: chosen[0]!.raw.partyId!, role: "supplier", direction: "out", date, currency: "USD",
+        amount: centsToDecimal(chosen.reduce((t, e) => t + e.owedCents, 0)), via: { accountId: s.bankAccountId },
+        applications: chosen.map((e) => ({ itemId: e.raw.itemIds[0]!, amount: centsToDecimal(e.owedCents) })),
+      }));
+    }
+    // What the payment (this try's or an earlier one's) settled.
+    const after = await this.core.tx((c) => this.expenseRows(c, s, by), true);
+    const { rows: settled } = await this.core.tx((c) => c.query(
+      `select s.credit_item_id::text as item from settlement s join posting p on p.org_id = s.org_id and p.id = s.posting_id
+        where s.org_id = $1 and p.key_scope = $2 and p.request_key = $3
+       union select s.debit_item_id::text from settlement s join posting p on p.org_id = s.org_id and p.id = s.posting_id
+        where s.org_id = $1 and p.key_scope = $2 and p.request_key = $3`, [this.core.orgId, principalId, key]), true);
+    const items = new Set(settled.map((r) => String(r.item)));
+    const paid = after.filter((e) => e.raw.itemIds.some((i) => items.has(i)));
+    return { paid: paid.map(({ raw: _r, ...e }) => e), totalCents: paid.reduce((t, e) => t + e.amountCents, 0) };
   }
 }

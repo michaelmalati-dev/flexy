@@ -364,7 +364,7 @@ export const bills = {
     request<{ supplier: Supplier }>("POST", "/api/suppliers", s).then((r) => r.supplier),
 };
 
-export type ExpenseStatus = "draft" | "sent_back" | "needs_approval" | "on_card" | "to_pay_back" | "paid_back" | "voided";
+export type ExpenseStatus = "draft" | "sent_back" | "needs_approval" | "on_card" | "card_paid" | "to_pay_back" | "paid_back" | "voided";
 export interface Expense {
   id: string; number: string | null; spenderId: string; spenderName: string | null; date: string; description: string;
   accountId: string | null; accountName: string | null; amountCents: number; owedCents: number; paidWith: "card" | "own"; receipt: string | null;
@@ -372,7 +372,7 @@ export interface Expense {
 }
 export interface ExpenseList {
   today: string; expenses: Expense[]; waitingCount: number; waitingCents: number; toPayBackCents: number; toPayBackPeople: number;
-  cardWithoutReceiptCount: number; cardWithoutReceiptCents: number; team: { id: string; name: string }[];
+  cardWithoutReceiptCount: number; cardWithoutReceiptCents: number; cardOwedCount: number; cardOwedCents: number; team: { id: string; name: string }[];
 }
 export interface ExpenseFields { spenderId?: string | null; date: string; accountId: string; description: string; amountCents: number; receipt?: string | null }
 export const expenses = {
@@ -384,6 +384,7 @@ export const expenses = {
   resubmit: (id: string, expectedVersion: number) => request<{ expense: Expense }>("POST", `/api/expenses/${id}/resubmit`, { expectedVersion }).then((r) => r.expense),
   setReceipt: (id: string, receipt: string) => request<{ expense: Expense }>("POST", `/api/expenses/${id}/receipt`, { receipt }).then((r) => r.expense),
   payBack: (id: string, date: string, expenseIds: string[]) => request<{ paid: Expense[] }>("POST", "/api/expenses/pay-back", { id, date, expenseIds }),
+  payCard: (id: string, date: string, expenseIds?: string[]) => request<{ paid: Expense[]; totalCents: number }>("POST", "/api/expenses/pay-card", { id, date, expenseIds }),
 };
 
 export type ReminderStep = "before_due" | "day_1" | "day_14" | "day_30" | "day_60";

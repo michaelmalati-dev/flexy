@@ -330,6 +330,7 @@ export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServ
         const fields = { spenderId: body.spenderId, date: body.date, accountId: body.accountId, description: body.description, amountCents: body.amountCents, receipt: body.receipt };
         if (method === "POST" && req.path === "/api/expenses") return json(201, { expense: await expenses.add(user, { id: body.id, paidWith: body.paidWith, ...fields }) });
         if (method === "POST" && req.path === "/api/expenses/pay-back") return json(200, await expenses.payBack(user, { id: body.id, date: body.date, expenseIds: body.expenseIds }));
+        if (method === "POST" && req.path === "/api/expenses/pay-card") return json(200, await expenses.payCard(user, { id: body.id, date: body.date, expenseIds: body.expenseIds }));
         const em = /^\/api\/expenses\/([0-9a-f-]{36})(?:\/(approve|send-back|resubmit|receipt))?$/.exec(req.path);
         if (em && method === "GET" && !em[2]) return json(200, { expense: await expenses.get(user, em[1]!) });
         if (em && method === "POST") {
