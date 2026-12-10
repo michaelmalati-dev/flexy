@@ -12,6 +12,7 @@ import type { DeskTickets } from "./tickets";
 import type { DeskTime } from "./time";
 import type { DeskProjects } from "./projects";
 import type { DeskSchedule } from "./schedule";
+import type { DeskUpdates } from "./updates";
 import type { DeskWorkload } from "./workload";
 import type { DeskWork } from "./work";
 import { actionsOf, can, grantableRoles, roleMatrix, type DeskRole } from "./permissions";
@@ -61,10 +62,11 @@ export interface ApiServices {
   projects?: DeskProjects;
   schedule?: DeskSchedule;
   workload?: DeskWorkload;
+  updates?: DeskUpdates;
 }
 
 export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServices = {}) {
-  const { customers, tickets, work, time, projects, schedule, workload } = services;
+  const { customers, tickets, work, time, projects, schedule, workload, updates } = services;
   const setCookie = (token: string, maxAgeSeconds: number) =>
     `${COOKIE}=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAgeSeconds}${options.secureCookies ? "; Secure" : ""}`;
 
@@ -199,6 +201,17 @@ export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServ
         const to = /^\/api\/workload\/time-off\/([^/]+)\/remove$/.exec(req.path);
         if (to && method === "POST") { await workload.removeTimeOff(user, to[1]!); return json(200, { ok: true }); }
       }
+      if (updates && req.path.startsWith("/api/updates")) {
+        const q = req.query ?? {};
+        if (method === "GET" && req.path === "/api/updates") return json(200, { updates: await updates.list(user) });
+        if (method === "GET" && req.path === "/api/updates/draft") return json(200, await updates.draft(user, q.week ? { weekStart: q.week } : {}));
+        if (method === "POST" && req.path === "/api/updates") {
+          return json(200, { update: await updates.save(user, { id: body.id, weekStart: body.weekStart, expectedVersion: body.expectedVersion, health: body.health, summary: body.summary, done: body.done, next: body.next, risks: body.risks, decisions: body.decisions }) });
+        }
+        const um = /^\/api\/updates\/([^/]+)(\/publish)?$/.exec(req.path);
+        if (um && method === "GET" && !um[2]) return json(200, { update: await updates.get(um[1]!, user) });
+        if (um && method === "POST" && um[2]) return json(200, { update: await updates.publish(user, um[1]!) });
+      }
       if (time && req.path.startsWith("/api/time/")) {
         const q = req.query ?? {};
         if (method === "GET" && req.path === "/api/time/choices") return json(200, await time.choices(user));
@@ -280,7 +293,7 @@ export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServ
         if (e.code === "ACCOUNT_LOCKED") {
           return json(429, { error: e.code, message: e.message }, e.retryAfterSeconds ? { "retry-after": String(e.retryAfterSeconds) } : {});
         }
-        const status = { ROLE_NOT_ALLOWED: 403, NOT_FOUND: 404, EMAIL_TAKEN: 409, SELF_CHANGE: 409, LAST_OWNER: 409, ID_TAKEN: 409, TICKET_CLOSED: 409, SPRINT_ACTIVE: 409, SPRINT_COMPLETED: 409, TIMESHEET_LOCKED: 409, TIMER_RUNNING: 409, NO_TIMER: 409, VERSION_STALE: 409, NOT_CONFIGURED: 503 }[e.code as string] ?? 400;
+        const status = { ROLE_NOT_ALLOWED: 403, NOT_FOUND: 404, EMAIL_TAKEN: 409, SELF_CHANGE: 409, LAST_OWNER: 409, ID_TAKEN: 409, TICKET_CLOSED: 409, SPRINT_ACTIVE: 409, SPRINT_COMPLETED: 409, TIMESHEET_LOCKED: 409, TIMER_RUNNING: 409, NO_TIMER: 409, VERSION_STALE: 409, UPDATE_PUBLISHED: 409, NOT_CONFIGURED: 503 }[e.code as string] ?? 400;
         return json(status, { error: e.code, message: e.message });
       }
       return json(500, { error: "SERVER_ERROR", message: "Something went wrong. Try again." });
