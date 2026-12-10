@@ -38,3 +38,20 @@ describe("form line totals", () => {
     }
   });
 });
+
+describe("amounts the server would refuse (QA round 3, L-8)", () => {
+  it("previews no figure for them, and says what is wrong", async () => {
+    const m = await import("../src/money");
+    const dollars = (c: number) => `$${(c / 100).toFixed(2)}`;
+    expect(m.lineShown("-1", "5", dollars)).toBe("—"); // the form showed -$5.00
+    expect(m.formLineCents("-1", "5")).toBe(0);
+    expect(m.lineShown("1", "1,000", dollars)).toBe("—");
+    expect(m.lineShown("2", "3.50", dollars)).toBe("$7.00");
+    expect(m.linesProblem([{ quantity: "-1", unitPrice: "5" }])).toMatch(/^Line 1: .*above zero/);
+    expect(m.linesProblem([{ quantity: "1", unitPrice: "0.0000001" }])).toMatch(/6 decimal places/);
+    expect(m.linesProblem([{ quantity: "1e2", unitPrice: "5" }])).toMatch(/out in full/);
+    expect(m.linesProblem([{ quantity: "999999999999", unitPrice: "999999999999" }])).toMatch(/more than \$100,000,000\.00/);
+    expect(m.linesProblem([{ quantity: "1", unitPrice: "100000000.00" }])).toBeNull();
+    expect(m.linesProblem([{ quantity: "1", unitPrice: "" }])).toBeNull(); // not typed yet
+  });
+});

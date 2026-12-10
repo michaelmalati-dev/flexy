@@ -84,7 +84,7 @@ export function People({ me, mode, companyId }: { me: Me; mode: AccessMode; comp
           onCreated={(name, password) => { setAdding(false); setNotice(`Login for ${name} created. Password: ${password} — share it securely; they should change it after signing in.`); void reload(); }}
           onError={setError} />
       )}
-      <table>
+      <div className="table-scroll"><table>
         <thead><tr><th>Name</th><th>Email</th>{mode !== "staff" && !companyId && <th>Company</th>}<th>Role</th><th>Status</th><th>Last sign-in</th><th><span className="sr">Actions</span></th></tr></thead>
         <tbody>
           {shown.map((u) => {
@@ -116,7 +116,7 @@ export function People({ me, mode, companyId }: { me: Me; mode: AccessMode; comp
           })}
           {shown.length === 0 && <tr><td colSpan={7} className="muted">No logins yet.</td></tr>}
         </tbody>
-      </table>
+      </table></div>
     </div>
   );
 }
@@ -205,7 +205,7 @@ function Security() {
         <button type="submit" className="primary">Save rules</button>
       </form>
       <h2 className="h2">What each role may do</h2>
-      <table>
+      <div className="table-scroll"><table>
         <thead><tr><th>Role</th><th>Can</th></tr></thead>
         <tbody>
           {roles.map((r) => (
@@ -215,7 +215,7 @@ function Security() {
             </tr>
           ))}
         </tbody>
-      </table>
+      </table></div>
     </div>
   );
 }
@@ -231,6 +231,12 @@ export function AccountDialog({ onClose }: { onClose: () => void }) {
     setError("");
     try { await access.changeMyPassword(oldPassword, newPassword); setDone(true); } catch (err) { setError(message(err)); }
   }
+  // Escape closes it, as it does the work item dialog (QA round 3, L-12).
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
   return (
     <div className="overlay" role="dialog" aria-modal="true" aria-label="Change password">
       <form className="card" onSubmit={submit}>

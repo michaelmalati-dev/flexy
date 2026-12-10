@@ -69,7 +69,7 @@ function TicketList({ me, onOpen }: { me: Me; onOpen: (id: string) => void }) {
         </div>
         {adding && <NewTicket me={me} onCreated={(t) => { setAdding(false); onOpen(t.id); }} />}
         {list === null && !error ? <p className="muted">Loading…</p> : (
-          <table>
+          <div className="table-scroll"><table>
             <thead>
               <tr>
                 <th>#</th><th>Subject</th>{!client && <th>Company</th>}<th>Priority</th><th>Status</th>
@@ -94,7 +94,7 @@ function TicketList({ me, onOpen }: { me: Me; onOpen: (id: string) => void }) {
               })}
               {shown.length === 0 && <tr><td colSpan={8} className="muted">No tickets here.</td></tr>}
             </tbody>
-          </table>
+          </table></div>
         )}
       </div>
     </>
@@ -345,7 +345,7 @@ export function TargetsScreen() {
       {error && <p role="alert" className="error">{error}</p>}
       {!rows && !error && <p className="muted">Loading…</p>}
       {rows && (
-        <table>
+        <div className="table-scroll"><table>
           <thead><tr><th>Priority</th><th>First reply within</th><th>Fix within</th><th>Open</th><th>Awaiting first reply</th><th>Reply overdue</th><th>Fix overdue</th></tr></thead>
           <tbody>
             {rows.map((r) => (
@@ -358,7 +358,7 @@ export function TargetsScreen() {
               </tr>
             ))}
           </tbody>
-        </table>
+        </table></div>
       )}
     </>
   );

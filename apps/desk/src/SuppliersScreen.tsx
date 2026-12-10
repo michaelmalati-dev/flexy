@@ -62,7 +62,7 @@ export function SuppliersScreen({ me }: { me: Me }) {
       {notice && <p role="status" className="notice">{notice}</p>}
       {form && <SupplierForm key={form.existing?.id ?? "new"} existing={form.existing} accounts={accounts} onCancel={() => setForm(null)} onSaved={() => { setForm(null); load(); }} />}
       {!list ? <p className="muted">Loading…</p> : list.length === 0 ? <p className="muted">No suppliers yet.</p> : (
-        <table>
+        <div className="table-scroll"><table>
           <thead><tr><th>Supplier</th><th>Email</th><th>Terms</th><th>Usual account</th><th style={{ textAlign: "right" }}>Bills</th><th style={{ textAlign: "right" }}>We owe</th>{canEdit && <th />}</tr></thead>
           <tbody>{list.map((s) => (
             <tr key={s.id}>
@@ -71,7 +71,7 @@ export function SuppliersScreen({ me }: { me: Me }) {
               {canEdit && <td><button className="link" onClick={() => setForm({ existing: s })}>Edit</button>{" "}<button className="link" onClick={() => void archive(s)}>Archive</button></td>}
             </tr>
           ))}</tbody>
-        </table>
+        </table></div>
       )}
     </>
   );

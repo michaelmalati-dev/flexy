@@ -158,7 +158,7 @@ export function ExpensesScreen({ me }: { me: Me }) {
         </div>
       )}
       {!list ? <p className="muted">Loading…</p> : list.expenses.length === 0 ? <p className="muted">No expenses here.</p> : (
-        <table>
+        <div className="table-scroll"><table>
           <thead><tr>{canPay && <th />}<th>Who</th><th>What</th><th style={{ textAlign: "right" }}>Amount</th><th>Paid with</th><th>Status</th></tr></thead>
           <tbody>{list.expenses.map((e) => (
             <tr key={e.id} style={{ cursor: "pointer" }} onClick={() => { setForm(null); setOpen(e.id); }}>
@@ -170,7 +170,7 @@ export function ExpensesScreen({ me }: { me: Me }) {
               <td><span className={`status ${CLASS[e.status]}`}>{LABEL[e.status]}</span>{e.paidWith === "card" && !e.receipt && e.status !== "voided" ? <span className="status rejected" style={{ marginLeft: ".3rem" }}>Receipt missing</span> : null}</td>
             </tr>
           ))}</tbody>
-        </table>
+        </table></div>
       )}
       <div className="panel why" style={{ marginTop: "1rem" }}>
         <strong>Rules</strong>

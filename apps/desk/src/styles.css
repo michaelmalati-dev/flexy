@@ -46,7 +46,10 @@ button[type=submit]:disabled { opacity: .6; cursor: default; }
   .who { flex-wrap: wrap; gap: .5rem; font-size: .8rem; }
   .content { padding: 1rem .75rem; }
   .item { padding: .65rem .5rem; }
-  table { display: block; overflow-x: auto; }
+  /* QA round 3, L-10: form controls are at least 40 px to tap, like buttons. */
+  input:not([type="checkbox"]):not([type="radio"]), select, textarea { min-height: 2.5rem; }
+  input[type="checkbox"], input[type="radio"] { width: 1.4rem; height: 1.4rem; margin: 0; }
+  label:has(> input[type="checkbox"]), label:has(> input[type="radio"]) { min-height: 2.5rem; display: inline-flex; align-items: center; gap: .5rem; }
   button.primary, button.secondary { min-height: 2.5rem; }
   /* QA round 2, Low: every button is at least 40 px to tap (links in tables,
      Edit beside Delete, a dependency's ×, Cancel and Close in dialogs, tabs),
@@ -65,6 +68,9 @@ button[type=submit]:disabled { opacity: .6; cursor: default; }
 h1 + .muted { margin-top: -.5rem; }
 .stack { display: grid; gap: 1rem; }
 .h2 { font-size: 1rem; margin: .5rem 0 0; }
+/* QA round 3, L-13: a wide table scrolls inside this box, while the table itself
+   keeps its own layout, so its rows always span the full width. */
+.table-scroll { max-width: 100%; overflow-x: auto; }
 table { width: 100%; border-collapse: collapse; background: #fff; border: 1px solid var(--line); border-radius: 8px; font-size: .88rem; }
 th, td { text-align: left; padding: .55rem .7rem; border-bottom: 1px solid var(--line); vertical-align: middle; }
 /* QA round 2 and 3 (H-1, M-5): a long value (a URL subject, a long name) wraps
@@ -161,6 +167,8 @@ details summary { cursor: pointer; font-size: .85rem; color: var(--indigo); }
 .wstatus { font-size: .72rem; padding: .1rem .5rem; border-radius: 999px; background: #e5e7eb; white-space: nowrap; }
 .wstatus.in_progress { background: #dbeafe; color: #1e40af; } .wstatus.review { background: #fef3c7; color: #92400e; } .wstatus.done { background: #dcfce7; color: #166534; }
 .left { text-align: left; justify-self: start; }
+/* QA round 3, L-14: a long company name wraps inside its pipeline column instead of running over the next. */
+.link.deal-title { display: block; max-width: 100%; white-space: normal; overflow-wrap: anywhere; text-align: left; }
 .dialog { width: 100%; max-width: 640px; max-height: 90vh; overflow-y: auto; }
 @media (max-width: 960px) { .board { grid-template-columns: repeat(4, 240px); } }
 

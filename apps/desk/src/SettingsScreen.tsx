@@ -74,13 +74,13 @@ export function SettingsScreen() {
           </form>
         )}
         {upcoming.length === 0 ? <p className="muted">No holidays coming up.</p> : (
-          <table>
+          <div className="table-scroll"><table>
             <thead><tr><th>Day</th><th>Holiday</th><th>Added by</th><th /></tr></thead>
             <tbody>{upcoming.map((h) => (
               <tr key={h.day}><td>{day(h.day)}</td><td>{h.name}</td><td className="muted">{h.byName ?? ""}</td>
                 <td>{s.canChange && <button className="link" onClick={() => void run(() => api.removeHoliday(h.day), `${h.name} removed.`)}>Remove</button>}</td></tr>
             ))}</tbody>
-          </table>
+          </table></div>
         )}
         {past.length > 0 && <p className="muted small">{past.length} past {past.length === 1 ? "holiday" : "holidays"} kept for earlier schedules.</p>}
       </section>
@@ -115,13 +115,13 @@ export function SettingsScreen() {
           <h2 style={{ marginTop: 0 }}>Mileage rate</h2>
           <p className="muted small">What a mile driven for Taper is paid back at. A mileage expense uses the rate in force on its trip date. A rate in force never changes; a new one starts on a later date, so trips already paid keep their rate.</p>
           {s.mileageRates.length === 0 ? <p className="muted">No mileage rate yet, so mileage expenses can't be added.</p> : (
-            <table>
+            <div className="table-scroll"><table>
               <thead><tr><th>From</th><th style={{ textAlign: "right" }}>Per mile</th><th /></tr></thead>
               <tbody>{s.mileageRates.map((r) => (
                 <tr key={r.from}><td>{day(r.from)}</td><td style={{ textAlign: "right" }}>${Number(r.perMile).toFixed(r.perMile.split(".")[1]?.length && r.perMile.split(".")[1]!.length > 2 ? r.perMile.split(".")[1]!.length : 2)}</td>
                   <td className="muted small">{r.inForce ? "In force" : r.from > s.today ? "Starts later" : ""}</td></tr>
               ))}</tbody>
-            </table>
+            </table></div>
           )}
           {s.canChange && (
             <form className="row" style={{ flexWrap: "wrap" }} onSubmit={addMileage}>

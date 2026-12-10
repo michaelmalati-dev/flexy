@@ -133,14 +133,14 @@ export function IdeasScreen({ me }: { me: Me }) {
         {TABS.map((t) => <button key={t.id} role="tab" aria-selected={tab === t.id} className={tab === t.id ? "tab on" : "tab"} onClick={() => { setTab(t.id); setOpen(null); }}>{t.label} {rows && count(t.id)}</button>)}
       </div>
       {rows === null ? <p className="muted">Loading…</p> : shown.length === 0 ? <p className="muted">Nothing here.</p> : (
-        <table>
+        <div className="table-scroll"><table>
           <thead><tr><th>Idea</th><th>Demand from tickets</th><th>Reach</th><th>Impact</th><th>Sure</th><th>Weeks</th><th>Score</th></tr></thead>
           <tbody>{shown.map((i) => (
             <tr key={i.id} className={i.id === open ? "selected" : ""}>
               <td><button className="link left" onClick={() => { setOpen(i.id); setForm(null); }}>{i.title}</button><div className="muted small">{i.submittedByName}, {day(i.createdAt)}</div></td>
               <td>{demand(i)}</td><td>{i.reach}</td><td>{i.impact}</td><td>{i.sure}</td><td>{i.weeks}</td><td><strong>{i.score.toFixed(1)}</strong></td>
             </tr>))}</tbody>
-        </table>
+        </table></div>
       )}
       {current && form === null && <Detail key={`${current.id}-${current.version}`} idea={current} me={me} onEdit={() => setForm("edit")} onChanged={(i) => { setTab(i.status); setOpen(i.id); void load(); }} />}
     </>

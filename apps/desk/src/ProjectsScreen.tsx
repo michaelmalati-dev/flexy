@@ -142,7 +142,7 @@ function ProjectPage({ id, canEdit, onBack }: { id: string; canEdit: boolean; on
         </div>
       )}
       {d.items.length === 0 ? <p className="muted">No work in this project yet.</p> : (
-        <table>
+        <div className="table-scroll"><table>
           <thead><tr><th>Item</th><th>Status</th><th>Assignee</th><th>Points</th>{canEdit && <th />}</tr></thead>
           <tbody>
             {d.items.map((i) => (
@@ -154,7 +154,7 @@ function ProjectPage({ id, canEdit, onBack }: { id: string; canEdit: boolean; on
               </tr>
             ))}
           </tbody>
-        </table>
+        </table></div>
       )}
       <MilestonesPanel key={`${id}-${d.items.length}`} projectId={id} items={d.items} canEdit={canEdit} />
     </>
@@ -187,7 +187,7 @@ export function ProjectsScreen({ me }: { me: Me }) {
       </div>
       {error && <p role="alert" className="error">{error}</p>}
       {rows === null ? <p className="muted">Loading…</p> : rows.length === 0 ? <p className="muted">No {tab} projects.</p> : (
-        <table>
+        <div className="table-scroll"><table>
           <thead><tr><th>Project</th><th>Owner</th><th>Health</th><th>Progress</th><th>Target</th><th>Hours</th></tr></thead>
           <tbody>
             {rows.map((p) => (
@@ -199,7 +199,7 @@ export function ProjectsScreen({ me }: { me: Me }) {
               </tr>
             ))}
           </tbody>
-        </table>
+        </table></div>
       )}
     </>
   );
