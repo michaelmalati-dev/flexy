@@ -16,7 +16,7 @@ export interface IdeaInput { title: string; problem: string; build?: string | nu
 export interface IdeaDemand { tickets: number; clients: number }
 export interface IdeaTicket { number: number; subject: string; company: string }
 export interface Idea extends IdeaInput {
-  id: string; status: IdeaStatus; score: number; submittedByName: string; createdAt: string;
+  id: string; status: IdeaStatus; score: number; submittedBy: string; submittedByName: string; createdAt: string;
   decidedByName: string | null; decidedAt: string | null; decisionNote: string | null;
   workItemNumber: number | null; demand: IdeaDemand; version: number; tickets: IdeaTicket[];
 }
@@ -67,7 +67,7 @@ const idea = (r: Row, tickets: IdeaTicket[] = []): Idea => {
   return {
     id: r.id as string, title: r.title as string, problem: r.problem as string, build: (r.build as string | null) ?? null, doneWhen: (r.done_when as string | null) ?? null,
     reach, impact, sure, weeks, score: ideaScore(reach, impact, sure, weeks), status: r.status as IdeaStatus,
-    submittedByName: r.submitted_by_name as string, createdAt: iso(r.created_at),
+    submittedBy: String(r.submitted_by), submittedByName: r.submitted_by_name as string, createdAt: iso(r.created_at),
     decidedByName: (r.decided_by_name as string | null) ?? null, decidedAt: r.decided_at ? iso(r.decided_at) : null, decisionNote: (r.decision_note as string | null) ?? null,
     workItemNumber: (r.work_number as number | null) ?? null, demand: { tickets: Number(r.tickets), clients: Number(r.clients) }, version: r.version as number, tickets,
   };
