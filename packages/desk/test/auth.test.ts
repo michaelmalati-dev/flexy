@@ -152,8 +152,8 @@ describe.skipIf(!DATABASE_URL)("Taper Desk sign-in", () => {
   });
 
   it("logs sign-ins, failures, lockouts and sign-outs, and the log can't be changed", async () => {
-    const { rows } = await db.owner.query("select distinct event from desk_sign_in_log order by event");
-    expect(rows.map((r) => r.event)).toEqual(["locked", "password_change_failed", "password_changed", "sign_in", "sign_in_failed", "sign_out"]);
+    const { rows } = await db.owner.query("select distinct event from desk_sign_in_log");
+    expect(rows.map((r) => String(r.event)).sort()).toEqual(["locked", "password_change_failed", "password_changed", "sign_in", "sign_in_failed", "sign_out"]);
     const c = await db.pool.connect();
     try {
       await c.query("begin");
