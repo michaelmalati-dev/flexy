@@ -1,22 +1,22 @@
 -- What the database itself holds to for defaults and the accuracy count
--- (migration 0048; DIM-3, DIM-5, AI-1). As flexy_app, with the organization
+-- (migration 0058; DIM-3, DIM-5, AI-1). As flexy_app, with the organization
 -- set: a default belongs to an account or a person and its value to its
 -- dimension; an outcome is judged as it says, names what stands behind it, and
 -- is never changed or removed. Each attempt must fail with the error named.
 
-\set org   '''00000000-0000-0000-0000-0000000048a1'''
-\set org2  '''00000000-0000-0000-0000-0000000048a2'''
-\set cal   '''00000000-0000-0000-0000-0000000048c1'''
-\set ent   '''00000000-0000-0000-0000-0000000048e1'''
-\set ann   '''00000000-0000-0000-0000-0000000048b1'''
-\set acct  '''00000000-0000-0000-0000-0000000048f1'''
-\set acct2 '''00000000-0000-0000-0000-0000000048f2'''
-\set dept  '''00000000-0000-0000-0000-0000000048d1'''
-\set fund  '''00000000-0000-0000-0000-0000000048d2'''
-\set ops   '''00000000-0000-0000-0000-0000000048d3'''
-\set grant '''00000000-0000-0000-0000-0000000048d4'''
-\set party '''00000000-0000-0000-0000-0000000048a9'''
-\set doc   '''00000000-0000-0000-0000-0000000048aa'''
+\set org   '''00000000-0000-0000-0000-0000000058a1'''
+\set org2  '''00000000-0000-0000-0000-0000000058a2'''
+\set cal   '''00000000-0000-0000-0000-0000000058c1'''
+\set ent   '''00000000-0000-0000-0000-0000000058e1'''
+\set ann   '''00000000-0000-0000-0000-0000000058b1'''
+\set acct  '''00000000-0000-0000-0000-0000000058f1'''
+\set acct2 '''00000000-0000-0000-0000-0000000058f2'''
+\set dept  '''00000000-0000-0000-0000-0000000058d1'''
+\set fund  '''00000000-0000-0000-0000-0000000058d2'''
+\set ops   '''00000000-0000-0000-0000-0000000058d3'''
+\set grant '''00000000-0000-0000-0000-0000000058d4'''
+\set party '''00000000-0000-0000-0000-0000000058a9'''
+\set doc   '''00000000-0000-0000-0000-0000000058aa'''
 
 insert into organization (id, name, reporting_currency) values (:org, 'Sources Org', 'USD'), (:org2, 'Other Org', 'USD');
 insert into fiscal_calendar (id, org_id, name, kind) values (:cal, :org, 'Calendar', 'monthly');
@@ -30,28 +30,28 @@ insert into document (id, org_id, kind, direction, entity_id, status, current_ve
   values (:doc, :org, 'invoice', 'purchase', :ent, 'draft', 1, :ann, now());
 
 set role flexy_app;
-select set_config('app.org_id', '00000000-0000-0000-0000-0000000048a1', false);
+select set_config('app.org_id', '00000000-0000-0000-0000-0000000058a1', false);
 
 insert into dimension_default (org_id, account_id, entity_id, dimension_id, value_id) values (:org, :acct, :ent, :dept, :ops);
 insert into dimension_default (org_id, principal_id, dimension_id, value_id) values (:org, :ann, :dept, :ops);
 insert into suggestion_outcome (org_id, suggestion_id, document_id, entity_id, party_id, kind, direction, approval_key, approval_hash, event_count,
                                 version, line_no, field, source, model_version, suggested, approved, outcome, recorded_at)
-  values (:org, '00000000-0000-0000-0000-0000000048b9', :doc, :ent, :party, 'invoice', 'purchase', 'doc:x:0:approve', repeat('a', 64), 0,
+  values (:org, '00000000-0000-0000-0000-0000000058b9', :doc, :ent, :party, 'invoice', 'purchase', 'doc:x:0:approve', repeat('a', 64), 0,
           1, 1, 'accountId', 'ai', 'm1', 'x', 'y', 'changed', now());
 
 do $$
 declare
-  org uuid := '00000000-0000-0000-0000-0000000048a1';
-  org2 uuid := '00000000-0000-0000-0000-0000000048a2';
-  ent uuid := '00000000-0000-0000-0000-0000000048e1';
-  ann uuid := '00000000-0000-0000-0000-0000000048b1';
-  acct uuid := '00000000-0000-0000-0000-0000000048f1';
-  acct2 uuid := '00000000-0000-0000-0000-0000000048f2';
-  dept uuid := '00000000-0000-0000-0000-0000000048d1';
-  ops uuid := '00000000-0000-0000-0000-0000000048d3';
-  grant_ uuid := '00000000-0000-0000-0000-0000000048d4';
-  party uuid := '00000000-0000-0000-0000-0000000048a9';
-  doc uuid := '00000000-0000-0000-0000-0000000048aa';
+  org uuid := '00000000-0000-0000-0000-0000000058a1';
+  org2 uuid := '00000000-0000-0000-0000-0000000058a2';
+  ent uuid := '00000000-0000-0000-0000-0000000058e1';
+  ann uuid := '00000000-0000-0000-0000-0000000058b1';
+  acct uuid := '00000000-0000-0000-0000-0000000058f1';
+  acct2 uuid := '00000000-0000-0000-0000-0000000058f2';
+  dept uuid := '00000000-0000-0000-0000-0000000058d1';
+  ops uuid := '00000000-0000-0000-0000-0000000058d3';
+  grant_ uuid := '00000000-0000-0000-0000-0000000058d4';
+  party uuid := '00000000-0000-0000-0000-0000000058a9';
+  doc uuid := '00000000-0000-0000-0000-0000000058aa';
   d text := 'insert into dimension_default (org_id, account_id, entity_id, principal_id, dimension_id, value_id) values (%L, %L, %L, %L, %L, %L)';
   o text := 'insert into suggestion_outcome (org_id, suggestion_id, document_id, entity_id, party_id, kind, direction, approval_key, approval_hash, event_count, version, line_no, field, source, model_version, rule_id, suggested, approved, outcome, recorded_at) values (%L, gen_random_uuid(), %L, %L, %L, ''invoice'', ''purchase'', %L, repeat(''b'', 64), 0, 1, 1, %L, %L, %L, %L, ''x'', %L, %L, now())';
   attempt record;
@@ -95,7 +95,7 @@ end;
 $$;
 
 -- Another organization sees and changes nothing.
-select set_config('app.org_id', '00000000-0000-0000-0000-0000000048a2', false);
+select set_config('app.org_id', '00000000-0000-0000-0000-0000000058a2', false);
 do $$
 begin
   if (select count(*) from dimension_default) <> 0 or (select count(*) from suggestion_outcome) <> 0 then
