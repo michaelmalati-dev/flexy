@@ -17,6 +17,7 @@
 // voided. Nothing about being paid is typed in.
 
 import { deskTimeZone, localDay, realDay } from "./clock";
+import { whileBusy } from "./busy";
 import { createHash, randomUUID } from "node:crypto";
 import { appTransaction, PgDocumentStore, type SqlClient, type SqlPool } from "@flexy/db";
 import { PostingEngine, parseDecimal, pow10, roundDiv, type Account, type Id, type SetupCommand } from "@flexy/ledger";
@@ -319,8 +320,8 @@ export interface DocRow {
  * on Postgres, the settings, and reading documents with what is still open.
  * Desk's own screens (invoices, bills, expenses) are thin layers over it.
  */
-/** How long a lease from BooksCore.whileBusy lasts if its holder never lets go. */
-export const BUSY_SECONDS = 60;
+/** What someone hears when another change to the same thing is under way. */
+export const BUSY_MESSAGE = "Someone else is changing this at the same moment. Reload to see where it stands, then try again.";
 
 export class BooksCore {
   readonly docs: PgDocumentStore;
@@ -498,31 +499,9 @@ export class BooksCore {
     return scopes.includes(principalId);
   }
 
-  /**
-   * Runs work while holding a short lease on each of these bills or expenses
-   * (QA round 3, M-1, M-2). The leases are taken together, in id order, in
-   * one transaction that commits before the work starts, so no connection
-   * waits on another while the ledger posts. If any is already leased, nothing
-   * is taken and the call is refused: whoever holds it is changing it right
-   * now. A lease left by a crash expires after BUSY_SECONDS.
-   */
-  async whileBusy<T>(ids: readonly string[], work: () => Promise<T>): Promise<T> {
-    const token = randomUUID();
-    const sorted = [...new Set(ids)].sort();
-    await this.tx(async (c) => {
-      for (const id of sorted) {
-        const r = await c.query(
-          `insert into desk_busy (org_id, subject_id, token, until) values ($1, $2, $3, now() + make_interval(secs => $4))
-           on conflict (org_id, subject_id) do update set token = excluded.token, until = excluded.until where desk_busy.until <= now()
-           returning subject_id`, [this.orgId, id, token, BUSY_SECONDS]);
-        if (!r.rows.length) fail("VERSION_STALE", "Someone else is changing this at the same moment. Reload to see where it stands, then try again.");
-      }
-    });
-    try {
-      return await work();
-    } finally {
-      await this.tx((c) => c.query("delete from desk_busy where org_id = $1 and token = $2", [this.orgId, token]));
-    }
+  /** Runs work holding a short lease on each of these bills or expenses (QA round 3, M-1, M-2); see busy.ts. */
+  whileBusy<T>(ids: readonly string[], work: () => Promise<T>): Promise<T> {
+    return whileBusy(this.pool, this.orgId, ids, work, () => fail("VERSION_STALE", BUSY_MESSAGE));
   }
 
   /**
@@ -581,16 +560,37 @@ export class BooksCore {
       const a = setup.account(accountId);
       if (!a || a.type !== type || a.controlSubledger || a.activeTo !== undefined || system.has(accountId)) fail("BAD_INPUT", `Line ${i + 1}: pick ${type === "revenue" ? "a revenue" : "an expense"} account.`);
       const description = textOf(l.description, `line ${i + 1} description`, 500) ?? fail("BAD_INPUT", `Line ${i + 1} needs a description.`);
-      const quantity = typeof l.quantity === "string" ? l.quantity.trim() : typeof l.quantity === "number" ? String(l.quantity) : "";
-      const unitPrice = typeof l.unitPrice === "string" ? l.unitPrice.trim() : typeof l.unitPrice === "number" ? String(l.unitPrice) : "";
-      if (!DECIMAL.test(quantity) || Number(quantity) <= 0) fail("BAD_INPUT", `Line ${i + 1}: the quantity must be a number above zero.`);
-      if (!DECIMAL.test(unitPrice) || Number(unitPrice) <= 0) fail("BAD_INPUT", `Line ${i + 1}: the price must be a number above zero.`);
+      const quantity = amountText(l.quantity, "quantity", i + 1);
+      const unitPrice = amountText(l.unitPrice, "price", i + 1);
       return { accountId, description, quantity, unitPrice };
     });
+    // No document comes to more than one payment can be, so any of them can be paid in full (QA round 3, L-8).
+    const total = lines.reduce((t, l) => t + decimalLineCents(l.quantity, l.unitPrice), 0n);
+    if (total > BigInt(MAX_CENTS)) fail("BAD_INPUT", `This comes to more than $${(MAX_CENTS / 100).toLocaleString("en-US")}.00, the most one payment can be. Split it into smaller documents.`);
     // A document that comes to $0.00 (0.000001 × 0.000001) saved as a draft and then could never be created (QA round 2).
     if (lines.every((l) => decimalLineCents(l.quantity, l.unitPrice) === 0n)) fail("BAD_INPUT", "This comes to $0.00. Check the quantities and prices.");
     return lines;
   }
+}
+
+/**
+ * A line's quantity or price as the exact decimal the ledger takes, or a
+ * refusal that says what is wrong with it (QA round 3, L-8): a comma, an
+ * exponent, too many decimals, a minus sign or zero, rather than one message
+ * for all of them.
+ */
+export function amountText(v: unknown, what: "quantity" | "price", line: number): string {
+  const t = typeof v === "string" ? v.trim() : typeof v === "number" && Number.isFinite(v) ? String(v) : "";
+  const no = (why: string): never => fail("BAD_INPUT", `Line ${line}: the ${what} ${why}`);
+  if (t === "") return no("is missing.");
+  if (/^-/.test(t)) return no("must be above zero.");
+  if (t.includes(",")) return no("must be written without commas, such as 1000 rather than 1,000.");
+  if (/e/i.test(t)) return no("must be written out in full, such as 100 rather than 1e2.");
+  if (/^\d*\.\d{7,}$/.test(t)) return no("can have at most 6 decimal places.");
+  if (/^\d{13,}(\.\d*)?$/.test(t)) return no("is too large.");
+  if (!DECIMAL.test(t)) return no("must be a number, such as 12.50.");
+  if (Number(t) <= 0) return no("must be above zero.");
+  return t;
 }
 
 /** quantity × unit price in cents, as the ledger works it out (half away from zero). */
@@ -614,7 +614,10 @@ export class DeskBooks {
       .filter((a) => !a.statistical && !a.controlSubledger && a.activeTo === undefined)
       .sort((a, b) => a.code.localeCompare(b.code))
       .map((a) => ({ id: a.id, code: a.code, name: a.name, type: a.type }));
-    return { revenue: all.filter((a) => a.type === "revenue"), expense: all.filter((a) => a.type === "expense" && a.code !== "7990") };
+    // The ledger's own accounts (rounding, exchange gains and losses) are never offered (QA round 3, L-6).
+    const system = await this.core.systemAccounts();
+    const usable = all.filter((a) => !system.has(a.id));
+    return { revenue: usable.filter((a) => a.type === "revenue"), expense: usable.filter((a) => a.type === "expense") };
   }
 
   // -- reading ---------------------------------------------------------------

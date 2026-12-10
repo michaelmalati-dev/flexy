@@ -262,13 +262,17 @@ export class DeskOutbox {
     const { sender, from } = this.mail;
     if (!sender || !from) return { sent: 0, failed: 0, retrying: 0, configured: false };
     let sent = 0, failed = 0, retrying = 0;
+    // An address that failed in this run isn't tried again in it (QA round 3, L-5): fifty fresh emails to a
+    // dead mailbox then use one try between them, not the whole run, and newer mail to others goes out now.
+    // Its other emails wait, still due, for the next run.
+    const failedTo: string[] = [];
     for (let i = 0; i < limit; i++) {
       const done = await this.tx(async (c) => {
         const now = this.now();
         const r = (await c.query(
           `select id, to_email, subject, body, attempts from desk_outbox
-            where status = 'queued' and (attempts = 0 or next_attempt_at <= $1)
-            order by attempts, next_attempt_at, created_at for update skip locked limit 1`, [now])).rows[0];
+            where status = 'queued' and (attempts = 0 or next_attempt_at <= $1) and lower(to_email) <> all($2::text[])
+            order by attempts, next_attempt_at, created_at for update skip locked limit 1`, [now, failedTo])).rows[0];
         if (!r) return null;
         try {
           const providerId = await sender({ from, to: String(r.to_email), subject: String(r.subject), text: String(r.body) });
@@ -282,6 +286,7 @@ export class DeskOutbox {
           const next = new Date(now.getTime() + retryDelayMinutes(attempts) * 60_000);
           await c.query("update desk_outbox set status = $2, attempts = $3, last_error = $4, next_attempt_at = $5 where id = $1",
             [r.id, gaveUp ? "failed" : "queued", attempts, message, next]);
+          if (retryable) failedTo.push(String(r.to_email).toLowerCase());
           return gaveUp ? "failed" as const : "retrying" as const;
         }
       });

@@ -8,6 +8,7 @@ import { randomUUID } from "node:crypto";
 import { appTransaction, type SqlPool } from "@flexy/db";
 import { CONTACT_ROLES, type CommandError, type Party, type PartyAddress, type PartyContact, type PartyRole } from "@flexy/ledger";
 import { DeskAuthError, type AuthErrorCode } from "./auth";
+import { whileBusy } from "./busy";
 import { ensurePerson, type LedgerLink } from "./ledger-link";
 import { can, type Actor } from "./permissions";
 
@@ -239,6 +240,13 @@ export class DeskCustomers {
     const id = uuid(customerId, "customer");
     const requestId = uuid(input.requestId, "request");
     if (typeof input.expectedVersion !== "number" || !Number.isInteger(input.expectedVersion)) return bad("Say which version of the customer this change started from.");
+    // Under a lease on the customer, as switching one of its logins back on is (QA round 3, L-2): the two
+    // can't pass each other, so a customer is never archived with an active login.
+    await whileBusy(this.pool, this.orgId, [id], () => this.archiveLeased(by, id, requestId, input.expectedVersion as number),
+      () => { throw new DeskAuthError("VERSION_STALE", "Someone is changing this customer or one of its logins at the same moment. Reload, then try again."); });
+  }
+
+  private async archiveLeased(by: Actor & { id: string; name: string }, id: string, requestId: string, expectedVersion: number): Promise<void> {
     const detail = await this.get(id, by);
     if (detail.activeLogins > 0) return bad(`${detail.name} still has ${detail.activeLogins} active portal login${detail.activeLogins === 1 ? "" : "s"}. Disable them first.`);
     // Nothing owed either way and no invoice waiting, like suppliers (QA M7). Only receivable and payable lines
@@ -254,7 +262,7 @@ export class DeskCustomers {
     if (open.drafts > 0) return bad(`${detail.name} has ${open.drafts} draft invoice${open.drafts === 1 ? "" : "s"}. Delete or create ${open.drafts === 1 ? "it" : "them"} first.`);
     const link = this.link();
     await ensurePerson(link, by);
-    const r = await link.commands.execute({ key: `desk-customer-archive-${requestId}`, principalId: by.id, command: { type: "party.update", partyId: id, expectedVersion: input.expectedVersion, changes: { archived: true } } });
+    const r = await link.commands.execute({ key: `desk-customer-archive-${requestId}`, principalId: by.id, command: { type: "party.update", partyId: id, expectedVersion, changes: { archived: true } } });
     if (r.status !== "done") throw refusal(r.errors);
   }
 
