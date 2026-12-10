@@ -39,12 +39,17 @@ button[type=submit]:disabled { opacity: .6; cursor: default; }
   .content { padding: 1rem .75rem; }
   .item { padding: .65rem .5rem; }
   table { display: block; overflow-x: auto; }
+  /* QA round 2, Medium: a long value (a URL subject, a long name) wraps in its
+     cell instead of making the column hundreds of pixels wide and pushing
+     Status, Assignee and other key columns off-screen. */
+  td { overflow-wrap: anywhere; min-width: 5.5rem; }
+  td:first-child { min-width: 2.5rem; }
   button.primary, button.secondary { min-height: 2.5rem; }
   .row { flex-wrap: wrap; }
   input, select, textarea { max-width: 100%; }
 }
-.task { display: grid; grid-template-columns: 1fr auto; gap: .5rem; align-items: center; padding: .6rem 0; border-bottom: 1px solid var(--line); }
-.task:last-child { border-bottom: 0; }
+.my-task { display: grid; grid-template-columns: 1fr auto; gap: .5rem; align-items: center; padding: .6rem 0; border-bottom: 1px solid var(--line); }
+.my-task:last-child { border-bottom: 0; }
 h1 + .muted { margin-top: -.5rem; }
 .stack { display: grid; gap: 1rem; }
 .h2 { font-size: 1rem; margin: .5rem 0 0; }

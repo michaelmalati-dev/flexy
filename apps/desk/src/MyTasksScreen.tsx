@@ -32,7 +32,7 @@ export function MyTasksScreen({ me }: { me: Me }) {
         <div key={g.s} className="panel">
           <h2 className="h2" style={{ marginTop: 0 }}>{WHAT[g.s]}</h2>
           {g.rows.map((i) => (
-            <div key={i.id} className="task">
+            <div key={i.id} className="my-task">
               <div>
                 <strong>TD-{i.number}</strong> {i.title}
                 <div className="muted small">{[i.priority, i.points ? `${i.points} points` : null, i.sprintName, i.ticketNumber ? `ticket #${i.ticketNumber}` : null].filter(Boolean).join(" · ")}</div>

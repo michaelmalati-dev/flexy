@@ -52,3 +52,24 @@ for (const size of [{ width: 812, height: 375 }, { width: 568, height: 320 }]) {
     });
   });
 }
+
+// QA round 2, Medium: the My tasks rule `.task { display: grid }` also matched
+// the Board's task cards (`<li class="wcard task">`), squeezing their titles
+// to 21 to 46 px. Task cards must be as wide as bug and story cards.
+for (const size of [{ width: 375, height: 812 }, { width: 1280, height: 800 }]) {
+  test(`board task cards are as wide as the others at ${size.width} px`, async ({ browser }) => {
+    const page = await (await browser.newContext({ ...PHONE, viewport: size, isMobile: size.width < 720 })).newPage();
+    await signIn(page, "sam@taper.example");
+    await open(page, "Board");
+    const titles = page.locator(".board .wcard .title");
+    await expect(titles.first()).toBeVisible();
+    const cards = await page.locator(".board .wcard").evaluateAll((els) => els.map((el) => ({
+      task: el.classList.contains("task"), title: Math.round(el.querySelector(".title")!.getBoundingClientRect().width), display: getComputedStyle(el).gridTemplateColumns,
+    })));
+    const tasks = cards.filter((c) => c.task), others = cards.filter((c) => !c.task);
+    expect(tasks.length).toBeGreaterThan(0);
+    expect(others.length).toBeGreaterThan(0);
+    const narrowest = Math.min(...others.map((c) => c.title));
+    for (const t of tasks) expect(t.title, JSON.stringify(t)).toBeGreaterThanOrEqual(narrowest - 1);
+  });
+}

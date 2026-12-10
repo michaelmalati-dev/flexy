@@ -50,4 +50,4 @@ for _ in $(seq 1 60); do
 done
 [[ "${code:-}" == "401" ]] || { echo "The API or web app didn't start; see $LOGS" >&2; tail -20 "$LOGS/api.log" "$LOGS/web.log" >&2; exit 1; }
 
-pnpm --filter @flexy/desk-app exec playwright test -c e2e/playwright.config.ts "$@"
+E2E_RUN="$(date +%s)" pnpm --filter @flexy/desk-app exec playwright test -c e2e/playwright.config.ts "$@"
