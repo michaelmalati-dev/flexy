@@ -5,8 +5,8 @@
 
 import type { Id, LedgerSetup, PostedJournal, Settlement, TaxEntry, TaxReturn } from "@flexy/ledger";
 import type {
-  Direction, DocumentKind, DocumentRecord, DocumentStatus, DocumentStore, DocumentVersion, DueDateEntry, ExpectedState, OpenItemBalance, OpenItemFilter,
-  SuggestionOutcome,
+  Direction, DocumentKind, DocumentRecord, DocumentStatus, DocumentStore, DocumentVersion, DueDateEntry, ExpectedState, HistoryEntry, OpenItemBalance,
+  OpenItemFilter, SuggestionOutcome,
 } from "@flexy/documents";
 import { loadOutcomes, partyHistory, saveOutcomes } from "./field-sources";
 import { partyDocuments } from "./capture";
@@ -81,7 +81,7 @@ export class PgDocumentStore implements DocumentStore {
     });
   }
 
-  partyHistory(filter: { entityId: Id; partyId: Id; kind: DocumentKind; direction: Direction; limit: number }): Promise<DocumentVersion[]> {
+  partyHistory(filter: { entityId: Id; partyId: Id; kind: DocumentKind; direction: Direction; limit: number }): Promise<HistoryEntry[]> {
     return this.tx((c) => partyHistory(c, this.orgId, filter), true);
   }
 

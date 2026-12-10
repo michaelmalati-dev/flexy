@@ -4,7 +4,7 @@
 // posting and read back only where that posting exists (countedOutcomes).
 
 import type { DimensionDefaults, Id, InMemoryLedgerStore } from "@flexy/ledger";
-import type { Direction, DocumentKind, DocumentVersion, SuggestionOutcome } from "@flexy/documents";
+import { historyEntryOf, type Direction, type DocumentKind, type HistoryEntry, type SuggestionOutcome } from "@flexy/documents";
 import { fromJson } from "./json";
 import type { SqlClient } from "./pg-store";
 
@@ -44,13 +44,16 @@ export async function saveDimensionDefaults(c: SqlClient, orgId: Id, d: Dimensio
   }
 }
 
-/** A party's approved documents of one type in one entity, at their current versions, most recent first. */
+/**
+ * A party's approved documents of one type in one entity, at their current versions, most recent first: what
+ * history reads of each, its lines' accounts and dimensions. The versions are found by party
+ * (document_version_party, 0058), not by reading every document of the type.
+ */
 export async function partyHistory(
   c: SqlClient, orgId: Id, f: { entityId: Id; partyId: Id; kind: DocumentKind; direction: Direction; limit: number },
-): Promise<DocumentVersion[]> {
+): Promise<HistoryEntry[]> {
   const { rows } = await c.query(
-    `select v.document_id, v.version, v.header::text as header, v.lines::text as lines, v.subtotal, v.saved_by,
-            to_char(v.saved_at at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') as saved_at
+    `select v.document_id, v.version, v.lines::text as lines
        from document d
        join document_version v on v.org_id = d.org_id and v.document_id = d.id and v.version = d.current_version
       where d.org_id = $1 and d.entity_id = $2 and d.kind = $3 and d.direction = $4 and d.status = 'approved'
@@ -58,10 +61,7 @@ export async function partyHistory(
       order by v.header->>'documentDate' desc, d.created_at desc, d.id desc
       limit $6`,
     [orgId, f.entityId, f.kind, f.direction, f.partyId, f.limit]);
-  return rows.map((r) => ({
-    documentId: str(r.document_id), version: Number(r.version), header: fromJson(str(r.header)), lines: fromJson(str(r.lines)),
-    subtotal: BigInt(str(r.subtotal)), savedBy: str(r.saved_by), savedAt: str(r.saved_at),
-  }));
+  return rows.map((r) => historyEntryOf({ documentId: str(r.document_id), version: Number(r.version), lines: fromJson(str(r.lines)) }));
 }
 
 /** Keeps outcomes judged at an approval; the same one twice is kept once. */

@@ -3,8 +3,8 @@ export { DocumentService, formatNumber } from "./service";
 export type { CorrectionPreview } from "./service";
 export type { CorrectionKind } from "./corrections";
 export type { DocumentServiceOptions } from "./service";
-export { InMemoryDocumentStore, expectedStateOf, openItemBalances } from "./store";
-export type { DocumentStore, DueDateEntry, ExpectedState, OpenItemBalance, OpenItemFilter } from "./store";
+export { InMemoryDocumentStore, expectedStateOf, historyEntryOf, openItemBalances } from "./store";
+export type { DocumentStore, DueDateEntry, ExpectedState, HistoryEntry, OpenItemBalance, OpenItemFilter } from "./store";
 export { PaymentService } from "./payments";
 export { DEPOSIT_SUBLEDGERS, toMinor } from "./payments";
 export type {

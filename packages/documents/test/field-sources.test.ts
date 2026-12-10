@@ -4,7 +4,7 @@
 // source, model version, party and field, and "always for this supplier"
 // showing its reach before it spreads.
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { CommandEngine } from "@flexy/ledger";
 import { CodingService, fieldLabel, type DocumentResult, type DraftLineInput } from "../src";
 import { A, BOT, CONTROLLER, DEPT, MICHAEL, NOV, OPS_DEPT, SALES_DEPT, US } from "../../ledger/test/fixtures";
@@ -106,6 +106,34 @@ describe("where a value comes from, in order (DIM-5)", () => {
     const after = saved(await w.bill(BOTH, [{ unitPrice: "9.00" }])).current.lines[0]!;
     expect([after.accountId, after.suggestions!.accountId!.agreeing]).toEqual([A.supplies, 1]);
     expect(fieldLabel("invoice", "purchase", after, "accountId")).toBe("Same as the last bill");
+  });
+
+  it("reads only that party's documents: each save doesn't go through every earlier document (#131's timeout)", async () => {
+    const w = await coded();
+    for (let i = 0; i < 40; i++) {
+      const b = saved(await w.draft("invoice", "purchase", { lines: [{ accountId: A.supplies, unitPrice: "1.00" }] }));
+      saved(await w.service.approve(b.documentId, 1, MICHAEL));
+    }
+    const one = saved(await w.draft("invoice", "purchase", { header: { entityId: US, partyId: BOTH, documentDate: "2026-12-03" }, lines: [{ accountId: A.software, unitPrice: "9.00" }] }));
+    saved(await w.service.approve(one.documentId, 1, MICHAEL));
+    const reads = vi.spyOn(w.store, "documentStateOf");
+    const history = await w.docs.partyHistory({ entityId: US, partyId: BOTH, kind: "invoice", direction: "purchase", limit: 5 });
+    expect(history.map((v) => v.documentId)).toEqual([one.documentId]);
+    // PaperCo's 40 bills aren't read to find Northwind's one.
+    expect(reads.mock.calls.length).toBeLessThanOrEqual(1);
+  });
+
+  it("a bill corrected to another party is in that party's history, and no longer in the first's", async () => {
+    const w = await coded();
+    const header = { entityId: US, partyId: PAPERCO, documentDate: "2026-12-03" };
+    const b = saved(await w.draft("invoice", "purchase", { header, lines: [{ accountId: A.software, unitPrice: "9.00" }] }));
+    saved(await w.service.approve(b.documentId, 1, MICHAEL));
+    // The correction's version is saved by the posting's commit, in the ledger store.
+    saved(await w.service.correct({ documentId: b.documentId, expectedVersion: 1, kind: "invoice", direction: "purchase", principalId: MICHAEL,
+      header: { ...header, partyId: BOTH }, lines: [{ accountId: A.software, unitPrice: "9.00" }] }));
+    const of = (partyId: string) => w.docs.partyHistory({ entityId: US, partyId, kind: "invoice", direction: "purchase", limit: 5 });
+    expect((await of(BOTH)).map((v) => [v.documentId, v.version])).toEqual([[b.documentId, 2]]);
+    expect(await of(PAPERCO)).toEqual([]);
   });
 
   it("a bank rule's or template's values count as entered, with it named", async () => {
