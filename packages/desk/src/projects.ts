@@ -285,4 +285,25 @@ export class DeskProjects {
       return this.project((await c.query(`${PROJECT_SQL} where p.id = $1 ${GROUP}`, [pid])).rows[0]!);
     });
   }
+
+  /**
+   * Puts a work item in a project, moves it from one project to another, or
+   * takes it out (`projectId` null), in one step. Its "waits for" links are
+   * cleared when its project changes, since links join work in one project.
+   */
+  async moveItem(by: DeskUser, workItemId: string, projectId: unknown): Promise<{ projectId: string | null }> {
+    this.edit(by);
+    const wid = id(workItemId, "work item");
+    const pid = projectId === null || projectId === "" ? null : id(projectId, "project");
+    return this.tx(async (c) => {
+      if (pid && !(await c.query("select 1 from desk_project where id = $1", [pid])).rows[0]) fail("NOT_FOUND", "No such project.");
+      const w = await c.query("select project_id from desk_work_item where id = $1 for update", [wid]);
+      if (!w.rows[0]) fail("NOT_FOUND", "No such work item.");
+      const from = (w.rows[0]!.project_id as string | null) ?? null;
+      if (from === pid) return { projectId: pid };
+      await c.query("delete from desk_work_dependency where item_id = $1 or depends_on_id = $1", [wid]);
+      await c.query("update desk_work_item set project_id = $2, updated_at = $3, version = version + 1 where id = $1", [wid, pid, this.now()]);
+      return { projectId: pid };
+    });
+  }
 }

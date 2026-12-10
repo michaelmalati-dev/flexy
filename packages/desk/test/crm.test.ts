@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { appTransaction } from "@flexy/db";
 import { DATABASE_URL, newOrg, scratchDatabase, type Org, type ScratchDatabase } from "../../db/test/support";
-import { DeskAuth, DeskAuthError, DeskCrm, STAGE_ODDS, createApi, type DeskUser } from "../src";
+import { DeskAuth, DeskAuthError, DeskCrm, DeskCustomers, STAGE_ODDS, createApi, ensureDeskApp, type DeskUser } from "../src";
 
 const PW = "correct horse battery";
 async function code(p: Promise<unknown>): Promise<string> {
@@ -18,6 +18,8 @@ describe.skipIf(!DATABASE_URL)("Taper Desk CRM", () => {
   let auth: DeskAuth;
   let crm: DeskCrm;
   let owner: DeskUser, sam: DeskUser, val: DeskUser, jo: DeskUser;
+  let acmeId: string;
+  let linked: DeskCrm;
   let clock = new Date("2026-12-09T15:00:00Z");
 
   beforeAll(async () => {
@@ -35,6 +37,10 @@ describe.skipIf(!DATABASE_URL)("Taper Desk CRM", () => {
     sam = await auth.createUser({ email: "sam@taper.example", name: "Sam", role: "member", password: PW }, owner);
     val = await auth.createUser({ email: "val@taper.example", name: "Val", role: "viewer", password: PW }, owner);
     jo = await auth.createUser({ email: "jo@acme.example", name: "Jo", role: "client_admin", partyId: acme, password: PW }, owner);
+    acmeId = acme;
+    const link = { store: org.store, commands: org.commands };
+    await ensureDeskApp(link);
+    linked = new DeskCrm(db.pool, org.orgId, () => clock, new DeskCustomers(db.pool, org.orgId, link));
   });
   afterAll(async () => { await db.drop(); });
 
@@ -168,5 +174,42 @@ describe.skipIf(!DATABASE_URL)("Taper Desk CRM", () => {
     expect((await api({ method: "POST", path: `/api/deals/${did}`, headers: hc, body: deal() })).status).toBe(409);
     const body = (await api({ method: "GET", path: "/api/deals", headers: hc, body: undefined })).body as { forecast: { openDeals: number } };
     expect(typeof body.forecast.openDeals).toBe("number");
+  });
+
+  it("links a won deal to an existing customer, or adds it as a new one (partners and owners)", async () => {
+    // Only a won deal names a customer.
+    const a = await linked.create(sam, deal({ company: "Acme Corp" }));
+    expect(await code(linked.move(sam, a.id, { stage: "demo", customerId: acmeId }))).toBe("BAD_INPUT");
+    const wonA = await linked.move(sam, a.id, { stage: "won", customerId: acmeId });
+    expect(wonA).toMatchObject({ stage: "won", customerId: acmeId, customerName: "Acme Corp" });
+
+    // A member can't add a customer; an owner can, and a retry adds no second one.
+    const b = await linked.create(sam, deal({ company: "Harbor Dental", contactName: "Lee Park", contactEmail: "lee@harbor.example" }));
+    expect(await code(linked.move(sam, b.id, { stage: "won", newCustomer: true }))).toBe("ROLE_NOT_ALLOWED");
+    expect(await code(linked.move(owner, b.id, { stage: "won", newCustomer: true, customerId: acmeId }))).toBe("BAD_INPUT");
+    const wonB = await linked.move(owner, b.id, { stage: "won", newCustomer: true });
+    expect(wonB).toMatchObject({ stage: "won", customerId: b.id, customerName: "Harbor Dental" });
+    expect((await linked.move(owner, b.id, { stage: "won", newCustomer: true })).customerId).toBe(b.id);
+    const party = (await org.store.setup()).party(b.id)!;
+    expect(party).toMatchObject({ name: "Harbor Dental", email: "lee@harbor.example" });
+    expect(party.roles[0]!.role).toBe("customer");
+    expect((party.contacts ?? []).map((c) => c.name)).toEqual(["Lee Park"]);
+
+    // Won without a customer is still allowed; a lost deal never names one.
+    const c = await linked.create(sam, deal({ company: "Walk-in" }));
+    expect((await linked.move(sam, c.id, { stage: "won" })).customerId).toBeNull();
+    const l = await linked.create(sam, deal({ company: "Gone" }));
+    expect(await code(linked.move(sam, l.id, { stage: "lost", note: "Price", customerId: acmeId }))).toBe("BAD_INPUT");
+    // A customer id that isn't a customer is refused.
+    const d = await linked.create(sam, deal({ company: "Ghost" }));
+    expect(await code(linked.move(sam, d.id, { stage: "won", customerId: randomUUID() }))).toBe("BAD_INPUT");
+  });
+
+  it("lists the team for the owner picker and keeps the owner picked", async () => {
+    const p = await crm.pipeline(val);
+    expect(p.team.map((t) => t.name)).toEqual(["Mike", "Sam", "Val"]);
+    const d = await crm.create(sam, deal({ ownerId: owner.id }));
+    expect(d.ownerName).toBe("Mike");
+    expect((await crm.update(sam, d.id, { ...deal({ ownerId: sam.id }), expectedVersion: d.version })).ownerName).toBe("Sam");
   });
 });

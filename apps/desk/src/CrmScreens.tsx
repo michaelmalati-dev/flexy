@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
-import { ApiError, deals, type Deal, type DealEvent, type DealStage, type Me, type Pipeline } from "./api";
+import { ApiError, customers as customerApi, deals, type Customer, type Deal, type DealEvent, type DealStage, type Me, type Pipeline } from "./api";
 
 const message = (e: unknown) => (e instanceof ApiError ? e.message : "Can't reach the server. Try again.");
 const money = (cents: number) => `$${(cents / 100).toLocaleString(undefined, { maximumFractionDigits: 0 })}`;
@@ -9,12 +9,13 @@ const STAGES: { id: DealStage; label: string }[] = [
 ];
 const LABEL: Record<DealStage, string> = { lead: "Lead", demo: "Demo", trial: "Trial", proposal: "Proposal", won: "Won", lost: "Lost" };
 
-function DealForm({ existing, onCancel, onSaved }: { existing: Deal | null; onCancel: () => void; onSaved: (d: Deal) => void }) {
+function DealForm({ existing, team, onCancel, onSaved }: { existing: Deal | null; team: { id: string; name: string }[]; onCancel: () => void; onSaved: (d: Deal) => void }) {
   const [id] = useState(() => existing?.id ?? crypto.randomUUID());
   const [f, setF] = useState({
     company: existing?.company ?? "", contactName: existing?.contactName ?? "", contactEmail: existing?.contactEmail ?? "", source: existing?.source ?? "",
     industry: existing?.industry ?? "", users: existing?.users ? String(existing.users) : "", plan: existing?.plan ?? "",
     monthly: existing ? String(existing.monthlyCents / 100) : "", score: existing?.score != null ? String(existing.score) : "", scoreNote: existing?.scoreNote ?? "",
+    ownerId: existing?.ownerId ?? "",
   });
   const [error, setError] = useState("");
   const set = (k: keyof typeof f) => (e: { target: { value: string } }) => setF({ ...f, [k]: e.target.value });
@@ -27,7 +28,7 @@ function DealForm({ existing, onCancel, onSaved }: { existing: Deal | null; onCa
     const body = {
       company: f.company, contactName: f.contactName.trim() || null, contactEmail: f.contactEmail.trim() || null, source: f.source.trim() || null, industry: f.industry.trim() || null,
       users: f.users.trim() ? Number(f.users) : null, plan: f.plan.trim() || null, monthlyCents: Math.round(dollars * 100),
-      score: f.score.trim() ? Number(f.score) : null, scoreNote: f.scoreNote.trim() || null, ownerId: existing?.ownerId ?? null,
+      score: f.score.trim() ? Number(f.score) : null, scoreNote: f.scoreNote.trim() || null, ownerId: f.ownerId || null,
     };
     try { onSaved(existing ? await deals.update(id, { ...body, expectedVersion: existing.version }) : await deals.create({ id, ...body })); } catch (err) { setError(message(err)); }
   }
@@ -44,8 +45,52 @@ function DealForm({ existing, onCancel, onSaved }: { existing: Deal | null; onCa
       </div>
       <div className="row"><label>Score (0-100)<input type="number" min="0" max="100" value={f.score} onChange={set("score")} style={{ width: "5rem" }} /></label>
         <label className="grow">Why this score<input maxLength={300} value={f.scoreNote} onChange={set("scoreNote")} /></label></div>
+      <label>Owner<select value={f.ownerId} onChange={set("ownerId")}>
+        <option value="">Nobody yet</option>
+        {team.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
+        {f.ownerId && !team.some((t) => t.id === f.ownerId) && <option value={f.ownerId}>{existing?.ownerName ?? "Someone no longer on the team"}</option>}
+      </select></label>
       {error && <p role="alert" className="error">{error}</p>}
       <div className="row"><button className="primary">{existing ? "Save" : "Add lead"}</button><button type="button" className="link" onClick={onCancel}>Cancel</button></div>
+    </form>
+  );
+}
+
+const RADIO = { display: "flex", gap: ".5rem", alignItems: "center", justifyContent: "flex-start" } as const;
+
+/** Winning a deal: link the customer it became, add it as a new customer, or neither. */
+function WinPanel({ deal, me, note, onCancel, onWon }: { deal: Deal; me: Me; note: string; onCancel: () => void; onWon: () => void }) {
+  const canAdd = me.can.includes("customers:edit");
+  const [choice, setChoice] = useState<"new" | "existing" | "none">(canAdd ? "new" : "existing");
+  const [list, setList] = useState<Customer[] | null>(null);
+  const [pick, setPick] = useState("");
+  const [error, setError] = useState("");
+  useEffect(() => { customerApi.list().then((c) => { setList(c); const same = c.find((x) => x.name.toLowerCase() === deal.company.toLowerCase()); if (same) { setChoice("existing"); setPick(same.id); } }, (e) => setError(message(e))); }, [deal.company]);
+  async function submit(e: FormEvent) {
+    e.preventDefault();
+    setError("");
+    if (choice === "existing" && !pick) { setError("Pick the customer."); return; }
+    try {
+      await deals.move(deal.id, "won", note, choice === "new" ? { newCustomer: true } : choice === "existing" ? { customerId: pick } : {});
+      onWon();
+    } catch (err) { setError(message(err)); }
+  }
+  return (
+    <form className="why" onSubmit={submit} style={{ display: "grid", gap: ".5rem" }}>
+      <strong>Mark {deal.company} won</strong>
+      {canAdd && <label style={RADIO}><input type="radio" style={{ width: "auto", margin: 0 }} checked={choice === "new"} onChange={() => setChoice("new")} /> Add {deal.company} as a new customer{deal.contactName ? `, with ${deal.contactName} as the contact` : ""}</label>}
+      <label style={RADIO}><input type="radio" style={{ width: "auto", margin: 0 }} checked={choice === "existing"} onChange={() => setChoice("existing")} /> It's a customer we already have</label>
+      {choice === "existing" && (
+        <select value={pick} onChange={(e) => setPick(e.target.value)} aria-label="Customer">
+          <option value="">{list ? "Pick the customer" : "Loading…"}</option>
+          {(list ?? []).map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+        </select>
+      )}
+      <label style={RADIO}><input type="radio" style={{ width: "auto", margin: 0 }} checked={choice === "none"} onChange={() => setChoice("none")} /> Don't link a customer</label>
+      {!canAdd && <p className="muted small">Only partners and owners add new customers.</p>}
+      {error && <p role="alert" className="error">{error}</p>}
+      <div className="row"><button className="primary">Mark won</button><button type="button" className="link" onClick={onCancel}>Cancel</button></div>
+      <p className="muted small">A won deal is final.</p>
     </form>
   );
 }
@@ -54,6 +99,7 @@ function Detail({ id: dealId, me, onChanged, onEdit }: { id: string; me: Me; onC
   const [data, setData] = useState<{ deal: Deal; events: DealEvent[] } | null>(null);
   const [note, setNote] = useState("");
   const [error, setError] = useState("");
+  const [winning, setWinning] = useState(false);
   const load = useCallback(async () => { try { setData(await deals.get(dealId)); } catch (e) { setError(message(e)); } }, [dealId]);
   useEffect(() => { void load(); }, [load]);
   if (!data) return error ? <p role="alert" className="error">{error}</p> : <p className="muted">Loading…</p>;
@@ -69,13 +115,16 @@ function Detail({ id: dealId, me, onChanged, onEdit }: { id: string; me: Me; onC
       {d.score !== null && <p>Score <strong>{d.score}</strong>{d.scoreNote ? <span className="muted"> · {d.scoreNote}</span> : null}</p>}
       <p className="muted small">Last contact {d.lastContactOn ? day(d.lastContactOn) : "never"}{d.quietDays !== null ? ` · quiet for ${d.quietDays} days` : ""}{d.ownerName ? ` · owner ${d.ownerName}` : ""}</p>
       {d.lostReason && <p>Lost: {d.lostReason}</p>}
+      {d.stage === "won" && <p>{d.customerName ? <>Became the customer <strong>{d.customerName}</strong>.</> : <span className="muted">Won without a customer linked.</span>}</p>}
+      {winning && <WinPanel deal={d} me={me} note={note} onCancel={() => setWinning(false)} onWon={() => { setWinning(false); void run(async () => undefined); }} />}
       {error && <p role="alert" className="error">{error}</p>}
-      {canEdit && (
+      {canEdit && !winning && (
         <div className="why">
           <label>Note (needed to mark lost)<input value={note} onChange={(e) => setNote(e.target.value)} /></label>
           <div className="row">
             <button className="secondary" onClick={() => run(() => deals.contact(d.id, note))}>Log contact</button>
-            {STAGES.filter((s) => s.id !== d.stage).map((s) => <button key={s.id} className="secondary" onClick={() => run(() => deals.move(d.id, s.id, note))}>Move to {s.label.toLowerCase()}</button>)}
+            {STAGES.filter((s) => s.id !== d.stage && s.id !== "won").map((s) => <button key={s.id} className="secondary" onClick={() => run(() => deals.move(d.id, s.id, note))}>Move to {s.label.toLowerCase()}</button>)}
+            <button className="secondary" onClick={() => setWinning(true)}>Mark won</button>
             <button className="secondary" onClick={() => run(() => deals.move(d.id, "lost", note))}>Mark lost</button>
             <button className="link" onClick={() => onEdit(d)}>Edit</button>
           </div>
@@ -108,7 +157,7 @@ function Shell({ me, title, intro, children, p, error, load, open, setOpen }: {
         {me.can.includes("plan:edit") && <button className="primary" onClick={() => setForm({ existing: null })}>Add lead</button>}</div>
       <p className="muted">{intro}</p>
       {error && <p role="alert" className="error">{error}</p>}
-      {form && <DealForm existing={form.existing} onCancel={() => setForm(null)} onSaved={(d) => { setForm(null); setOpen(d.id); void load(); }} />}
+      {form && <DealForm existing={form.existing} team={p?.team ?? []} onCancel={() => setForm(null)} onSaved={(d) => { setForm(null); setOpen(d.id); void load(); }} />}
       {p === null ? <p className="muted">Loading…</p> : children}
       {open && !form && <Detail key={open} id={open} me={me} onChanged={() => void load()} onEdit={(d) => setForm({ existing: d })} />}
     </>
@@ -148,10 +197,35 @@ export function PipelineScreen({ me }: { me: Me }) {
               );
             })}
           </div>
-          {p.deals.some((d) => d.stage === "lost") && <p className="muted small">{p.deals.filter((d) => d.stage === "lost").length} lost deals are not shown.</p>}
+          <Closed deals={p.deals} onOpen={setOpen} />
         </>
       )}
     </Shell>
+  );
+}
+
+/** Won and lost deals, newest first, with what became of each. */
+function Closed({ deals: all, onOpen }: { deals: Deal[]; onOpen: (id: string) => void }) {
+  const [show, setShow] = useState(false);
+  const closed = all.filter((d) => d.stage === "won" || d.stage === "lost").sort((a, b) => (b.closedAt ?? "").localeCompare(a.closedAt ?? ""));
+  if (!closed.length) return null;
+  const lost = closed.filter((d) => d.stage === "lost").length;
+  return (
+    <div style={{ marginTop: "1rem" }}>
+      <button className="link" onClick={() => setShow(!show)}>{show ? "Hide" : "Show"} closed deals ({closed.length - lost} won, {lost} lost)</button>
+      {show && (
+        <table>
+          <thead><tr><th>Company</th><th>Result</th><th>Closed</th><th style={{ textAlign: "right" }}>Monthly</th><th>Why or what</th></tr></thead>
+          <tbody>{closed.map((d) => (
+            <tr key={d.id} style={{ cursor: "pointer" }} onClick={() => onOpen(d.id)}>
+              <td>{d.company}</td><td>{LABEL[d.stage]}</td><td>{d.closedAt ? day(d.closedAt) : ""}</td>
+              <td style={{ textAlign: "right" }}>{money(d.monthlyCents)}</td>
+              <td className="muted">{d.stage === "lost" ? d.lostReason : d.customerName ? `Customer: ${d.customerName}` : "No customer linked"}</td>
+            </tr>
+          ))}</tbody>
+        </table>
+      )}
+    </div>
   );
 }
 
