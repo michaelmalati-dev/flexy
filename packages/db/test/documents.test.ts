@@ -433,7 +433,7 @@ if (!DATABASE_URL) {
         if (r.status !== "done") throw new Error(JSON.stringify(r));
       };
       await run("acct-tax", { type: "account.create", account: { id: tax, code: "2200", name: "Sales tax payable", type: "liability", statistical: false, activeFrom: "2020-01-01", dimensionRules: {} } });
-      await taxSetup(o);
+      await taxSetup(o, {}, ["State", "City"]);
       await run("tc", { type: "taxCode.create", code: "SALES", name: "State and city", kind: "taxable", components: [
         { id: "state", name: "State", authority: "State", accountId: tax, rates: [{ from: "2026-01-01", rate: "0.0625" }] },
         { id: "city", name: "City", authority: "City", accountId: tax, rates: [{ from: "2026-01-01", rate: "0.02" }] }] });

@@ -16,6 +16,14 @@ import { PgDocumentStore } from "../src";
 import { DATABASE_URL, newOrg, scratchDatabase, taxSetup, type Org, type ScratchDatabase } from "./support";
 
 const migrations = join(dirname(fileURLToPath(import.meta.url)), "..", "migrations");
+/**
+ * The 0060 test builds a scratch database from the migrations, waiting its turn for the
+ * migration lock other test files hold, then takes it back to before 0060 and runs 0060
+ * again. That grows with each migration and with the runner's load, and passed CI near
+ * vitest's default 5 s. The timeout covers building the database; it isn't what the test
+ * checks (as in migrations-0042-0043 and link-tables).
+ */
+const BUILD_TIMEOUT = 120_000;
 const show = (x: unknown) => JSON.stringify(x, (_, v) => (typeof v === "bigint" ? String(v) : v));
 function saved(r: DocumentResult): Extract<DocumentResult, { status: "saved" }> { if (r.status !== "saved") throw new Error(show(r)); return r; }
 const codes = (r: CommandResult | PostingResult | DocumentResult) => (r.status === "refused" ? r.errors.map((e) => e.code) : [r.status]);
@@ -372,6 +380,6 @@ if (!DATABASE_URL) {
       } finally {
         await old.drop();
       }
-    });
+    }, BUILD_TIMEOUT);
   });
 }

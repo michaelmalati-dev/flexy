@@ -785,17 +785,28 @@ export async function loadSetup(c: SqlClient, orgId: Id): Promise<InMemoryLedger
       ...(r.rate === null ? {} : { rate: normalizeDecimal(str(r.rate)) }), ...(r.reason === null ? {} : { reason: str(r.reason) }),
     });
   }
-  for (const r of await q("select code, name, kind, components::text as components, version from tax_code where org_id = $1")) {
+  // Tax codes, authorities and registrations in one round trip: every posting reads setup more than once (LED-15).
+  const [tax] = await q(`select
+      (select coalesce(json_agg(json_build_object('code', code, 'name', name, 'kind', kind, 'components', components::text, 'version', version)), '[]')
+         from tax_code where org_id = $1) as codes,
+      (select coalesce(json_agg(json_build_object('code', code, 'name', name, 'level', level, 'parent_code', parent_code, 'currency', currency,
+              'version', version)), '[]')
+         from tax_authority where org_id = $1) as authorities,
+      (select coalesce(json_agg(json_build_object('id', id, 'entity_id', entity_id, 'authority', authority, 'number', number, 'valid_from', valid_from::text,
+              'valid_to', valid_to::text, 'filing_frequency', filing_frequency, 'due_on', due_on, 'not_yet_due_account_id', not_yet_due_account_id,
+              'version', version)), '[]')
+         from tax_registration where org_id = $1) as registrations`);
+  const rowsOf = (v: unknown) => v as Record<string, unknown>[];
+  for (const r of rowsOf(tax!.codes)) {
     s.addTaxCode(str(r.code), { name: str(r.name), kind: str(r.kind) as TaxCode["kind"], components: fromJson(str(r.components)), version: Number(r.version) });
   }
-  for (const r of await q("select code, name, level, parent_code, currency, version from tax_authority where org_id = $1")) {
+  for (const r of rowsOf(tax!.authorities)) {
     s.addTaxAuthority({
       code: str(r.code), name: str(r.name), level: opt(r.level) as TaxAuthority["level"], parent: opt(r.parent_code),
       currency: opt(r.currency)?.trim(), version: Number(r.version),
     });
   }
-  for (const r of await q(`select id, entity_id, authority, number, valid_from::text, valid_to::text, filing_frequency, due_on, not_yet_due_account_id, version
-                             from tax_registration where org_id = $1`)) {
+  for (const r of rowsOf(tax!.registrations)) {
     s.addTaxRegistration({
       id: str(r.id), entityId: str(r.entity_id), authority: str(r.authority), number: opt(r.number), validFrom: str(r.valid_from), validTo: opt(r.valid_to),
       filingFrequency: opt(r.filing_frequency) as TaxRegistration["filingFrequency"], dueOn: r.due_on as TaxRegistration["dueOn"],
