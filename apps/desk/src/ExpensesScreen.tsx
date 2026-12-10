@@ -4,9 +4,9 @@ import { day, dollars, toCents, todayIso } from "./InvoicesScreen";
 
 const message = (e: unknown) => (e instanceof ApiError ? e.message : "Can't reach the server. Try again.");
 const LABEL: Record<ExpenseStatus, string> = {
-  draft: "Not sent", sent_back: "Sent back", needs_approval: "Needs approval", on_card: "On the card", to_pay_back: "To pay back", paid_back: "Paid back", voided: "Voided",
+  draft: "Not sent", sent_back: "Sent back", needs_approval: "Needs approval", on_card: "On the card", card_paid: "Card paid", to_pay_back: "To pay back", paid_back: "Paid back", voided: "Voided",
 };
-const CLASS: Record<ExpenseStatus, string> = { draft: "", sent_back: "rejected", needs_approval: "submitted", on_card: "approved", to_pay_back: "open", paid_back: "approved", voided: "" };
+const CLASS: Record<ExpenseStatus, string> = { draft: "", sent_back: "rejected", needs_approval: "submitted", on_card: "open", card_paid: "approved", to_pay_back: "open", paid_back: "approved", voided: "" };
 
 function ExpenseForm({ me, existing, accounts, team, onCancel, onSaved }: {
   me: Me; existing: Expense | null; accounts: BookAccount[]; team: { id: string; name: string }[]; onCancel: () => void; onSaved: (e: Expense) => void;
@@ -91,7 +91,7 @@ function ExpensePanel({ e, me, onChanged, onEdit }: { e: Expense; me: Me; onChan
   );
 }
 
-const TABS = [{ id: "waiting", label: "Waiting" }, { id: "pay_back", label: "To pay back" }, { id: "mine", label: "Mine" }, { id: "", label: "All" }];
+const TABS = [{ id: "waiting", label: "Waiting" }, { id: "pay_back", label: "To pay back" }, { id: "card", label: "On the card" }, { id: "mine", label: "Mine" }, { id: "", label: "All" }];
 
 export function ExpensesScreen({ me }: { me: Me }) {
   const [tab, setTab] = useState("");
@@ -107,10 +107,14 @@ export function ExpensesScreen({ me }: { me: Me }) {
   useEffect(() => { void load(); }, [load]);
   useEffect(() => { void books.accounts().then((a) => setAccounts(a.expense)).catch(() => {}); }, []);
   const opened = list?.expenses.find((e) => e.id === open) ?? null;
-  const canPay = me.can.includes("books:post") && tab === "pay_back";
+  const canPay = me.can.includes("books:post") && (tab === "pay_back" || tab === "card");
+  const payable = (e: Expense) => (tab === "card" ? e.status === "on_card" : e.status === "to_pay_back");
   async function payBack() {
     setError("");
-    try { await expenses.payBack(runId, payDate, [...picked]); setPicked(new Set()); setRunId(crypto.randomUUID()); await load(); } catch (e) { setError(message(e)); }
+    try {
+      if (tab === "card") await expenses.payCard(runId, payDate, [...picked]); else await expenses.payBack(runId, payDate, [...picked]);
+      setPicked(new Set()); setRunId(crypto.randomUUID()); await load();
+    } catch (e) { setError(message(e)); }
   }
   return (
     <>
@@ -123,6 +127,7 @@ export function ExpensesScreen({ me }: { me: Me }) {
         <div className="grid4" style={{ margin: "1rem 0" }}>
           <div className="panel"><div className="muted small">Waiting to approve</div><strong>{list.waitingCount}</strong><div className="muted small">{dollars(list.waitingCents)} in total</div></div>
           <div className="panel"><div className="muted small">To pay back to people</div><strong>{dollars(list.toPayBackCents)}</strong><div className="muted small">{list.toPayBackPeople} {list.toPayBackPeople === 1 ? "person" : "people"}</div></div>
+          <div className="panel"><div className="muted small">Owed on the company card</div><strong>{dollars(list.cardOwedCents)}</strong><div className="muted small">{list.cardOwedCount} approved {list.cardOwedCount === 1 ? "charge" : "charges"}</div></div>
           <div className="panel"><div className="muted small">Card charges without a receipt</div><strong>{list.cardWithoutReceiptCount}</strong><div className="muted small">{dollars(list.cardWithoutReceiptCents)}</div></div>
         </div>
       )}
@@ -130,9 +135,9 @@ export function ExpensesScreen({ me }: { me: Me }) {
       {opened && !form && <ExpensePanel key={`${opened.id}-${opened.version}-${opened.receipt}`} e={opened} me={me} onChanged={() => void load()} onEdit={(x) => setForm({ existing: x })} />}
       {canPay && picked.size > 0 && (
         <div className="panel row" style={{ margin: "1rem 0", flexWrap: "wrap" }}>
-          <strong>Pay back {picked.size}, {dollars((list?.expenses ?? []).filter((e) => picked.has(e.id)).reduce((t, e) => t + e.owedCents, 0))}</strong>
+          <strong>{tab === "card" ? "Pay the card for" : "Pay back"} {picked.size}, {dollars((list?.expenses ?? []).filter((e) => picked.has(e.id)).reduce((t, e) => t + e.owedCents, 0))}</strong>
           <label className="row">on<input type="date" value={payDate} onChange={(e) => setPayDate(e.target.value)} /></label>
-          <span className="muted small">from the Operating account, one payment per person.</span><span className="grow" />
+          <span className="muted small">{tab === "card" ? "from the Operating account, one payment to the card." : "from the Operating account, one payment per person."}</span><span className="grow" />
           <button className="primary" onClick={() => void payBack()}>Record payment</button>
         </div>
       )}
@@ -141,7 +146,7 @@ export function ExpensesScreen({ me }: { me: Me }) {
           <thead><tr>{canPay && <th />}<th>Who</th><th>What</th><th style={{ textAlign: "right" }}>Amount</th><th>Paid with</th><th>Status</th></tr></thead>
           <tbody>{list.expenses.map((e) => (
             <tr key={e.id} style={{ cursor: "pointer" }} onClick={() => { setForm(null); setOpen(e.id); }}>
-              {canPay && <td onClick={(ev) => ev.stopPropagation()}>{e.status === "to_pay_back" && <input type="checkbox" aria-label={`Pay back ${e.description}`} checked={picked.has(e.id)} onChange={(ev) => { const n = new Set(picked); if (ev.target.checked) n.add(e.id); else n.delete(e.id); setPicked(n); }} />}</td>}
+              {canPay && <td onClick={(ev) => ev.stopPropagation()}>{payable(e) && <input type="checkbox" aria-label={`Pay ${e.description}`} checked={picked.has(e.id)} onChange={(ev) => { const n = new Set(picked); if (ev.target.checked) n.add(e.id); else n.delete(e.id); setPicked(n); }} />}</td>}
               <td>{e.spenderName}</td>
               <td>{e.description}<div className="muted small">{e.accountName} · {day(e.date)}{e.receipt ? " · receipt" : " · no receipt"}</div></td>
               <td style={{ textAlign: "right" }}>{dollars(e.amountCents)}</td>
@@ -155,7 +160,7 @@ export function ExpensesScreen({ me }: { me: Me }) {
         <strong>Rules</strong>
         <span>Nobody approves their own expense, or one they entered.</span>
         <span>Over $500 needs an owner or partner.</span>
-        <span>A company card purchase is never paid back to a person.</span>
+        <span>A company card purchase is never paid back to a person; it is paid to the card from On the card.</span>
         <span>An expense can't be a negative amount; use a credit instead.</span>
       </div>
     </>

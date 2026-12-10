@@ -83,7 +83,7 @@ describe.skipIf(!DATABASE_URL)("Taper Desk books: expenses", () => {
     const big = await expenses.add(sam, exp({ description: "Conference ticket", amountCents: 60000 }));
     expect(await code(expenses.approve(ann, big.id, { expectedVersion: big.version }))).toBe("ROLE_NOT_ALLOWED");
     const approved = await expenses.approve(priya, big.id, { expectedVersion: big.version });
-    expect(approved).toMatchObject({ status: "on_card", approvedByName: "Priya", owedCents: 0 });
+    expect(approved).toMatchObject({ status: "on_card", approvedByName: "Priya", owedCents: 60000 }); // owed to the card, not to a person
   });
 
   it("puts card charges on the card account and own money on what is owed to people", async () => {
@@ -132,6 +132,38 @@ describe.skipIf(!DATABASE_URL)("Taper Desk books: expenses", () => {
     await expenses.approve(owner, hers.id, { expectedVersion: hers.version });
     expect(await code(expenses.payBack(priya, { id: randomUUID(), date: "2026-12-09", expenseIds: [hers.id] }))).toBe("ROLE_NOT_ALLOWED");
     expect((await expenses.payBack(owner, { id: randomUUID(), date: "2026-12-09", expenseIds: [hers.id] })).paid[0]!.status).toBe("paid_back");
+    const reader = await org.store.reader();
+    const setup = await org.store.setup();
+    expect(checkInvariants(Object.assign(reader, { account: (id: string) => setup.account(id) }))).toEqual([]);
+    expect(verifyChains(reader.allJournals(), reader.chainHeads()).ok).toBe(true);
+  });
+
+  it("pays the company card: all approved charges up to the date, once; the card account goes to what's left", async () => {
+    const before = await expenses.list(val);
+    const onCard = before.expenses.filter((e) => e.status === "on_card");
+    expect(onCard.length).toBeGreaterThan(0);
+    expect(before.cardOwedCents).toBe(onCard.reduce((t, e) => t + e.amountCents, 0));
+    expect(-(await balance(settings.cardAccountId))).toBe(before.cardOwedCents);
+    // A later charge, approved, dated after the pay date: left on the card.
+    const later = await expenses.add(sam, exp({ date: "2026-12-09", amountCents: 1500 }));
+    await expenses.approve(priya, later.id, { expectedVersion: later.version });
+
+    expect(await code(expenses.payCard(sam, { id: randomUUID(), date: "2026-12-08" }))).toBe("ROLE_NOT_ALLOWED");
+    expect(await code(expenses.payCard(priya, { id: randomUUID(), date: "2026-12-10" }))).toBe("BAD_INPUT"); // the future
+    const own = (await expenses.list(val)).expenses.find((e) => e.paidWith === "own")!;
+    expect(await code(expenses.payCard(priya, { id: randomUUID(), date: "2026-12-09", expenseIds: [own.id] }))).toBe("BAD_INPUT");
+
+    const pay = { id: randomUUID(), date: "2026-12-08" };
+    const r = await expenses.payCard(priya, pay);
+    expect(r.paid.map((e) => e.id).sort()).toEqual(onCard.filter((e) => e.date <= "2026-12-08").map((e) => e.id).sort());
+    expect(r.paid.every((e) => e.status === "card_paid" && e.owedCents === 0)).toBe(true);
+    const n = Number((await db.owner.query("select count(*) from journal where org_id = $1", [org.orgId])).rows[0]!.count);
+    expect((await expenses.payCard(priya, pay)).paid).toHaveLength(r.paid.length); // a retry pays nothing more
+    expect(Number((await db.owner.query("select count(*) from journal where org_id = $1", [org.orgId])).rows[0]!.count)).toBe(n);
+    const after = await expenses.list(val);
+    expect(after.cardOwedCents).toBe(-(await balance(settings.cardAccountId)));
+    expect(after.expenses.find((e) => e.id === later.id)!.status).toBe("on_card");
+    expect(await code(expenses.payCard(priya, { id: randomUUID(), date: "2026-12-08" }))).toBe("BAD_INPUT"); // nothing left by then
     const reader = await org.store.reader();
     const setup = await org.store.setup();
     expect(checkInvariants(Object.assign(reader, { account: (id: string) => setup.account(id) }))).toEqual([]);
