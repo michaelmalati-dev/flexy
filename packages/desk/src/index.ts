@@ -25,3 +25,5 @@ export { DeskUpdates, UPDATE_HEALTHS, mondayOf } from "./updates";
 export type { UpdateContent, UpdateDraft, UpdateHealth, UpdateStats, WeeklyUpdate } from "./updates";
 export { DeskIdeas, ideaScore } from "./ideas";
 export type { Idea, IdeaInput, IdeaStatus, IdeaDemand } from "./ideas";
+export { DeskRoadmap } from "./roadmap";
+export type { Roadmap, RoadmapProject } from "./roadmap";
