@@ -23,3 +23,5 @@ export { DeskWorkload, DEFAULT_WEEKLY_HOURS, WEEKS_SHOWN, bandOf, personWeeks } 
 export type { LoadBand, LoadCell, LoadOff, LoadPerson, LoadTask, Workload, WorkloadPerson } from "./workload";
 export { DeskUpdates, UPDATE_HEALTHS, mondayOf } from "./updates";
 export type { UpdateContent, UpdateDraft, UpdateHealth, UpdateStats, WeeklyUpdate } from "./updates";
+export { DeskIdeas, ideaScore } from "./ideas";
+export type { Idea, IdeaInput, IdeaStatus, IdeaDemand } from "./ideas";

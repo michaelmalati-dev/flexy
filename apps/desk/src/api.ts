@@ -249,3 +249,19 @@ export const updates = {
   save: (u: UpdateContent & { id: string; weekStart: string; expectedVersion?: number }) => request<{ update: WeeklyUpdate }>("POST", "/api/updates", u).then((r) => r.update),
   publish: (id: string) => request<{ update: WeeklyUpdate }>("POST", `/api/updates/${id}/publish`, {}).then((r) => r.update),
 };
+
+export type IdeaStatus = "needs_decision" | "approved" | "parked" | "declined";
+export interface IdeaInput { title: string; problem: string; build: string | null; doneWhen: string | null; reach: number; impact: number; sure: number; weeks: number }
+export interface Idea extends IdeaInput {
+  id: string; status: IdeaStatus; score: number; submittedByName: string; createdAt: string; decidedByName: string | null; decidedAt: string | null;
+  decisionNote: string | null; workItemNumber: number | null; demand: { tickets: number; clients: number }; version: number;
+  tickets: { number: number; subject: string; company: string }[];
+}
+export const ideas = {
+  list: () => request<{ ideas: Idea[] }>("GET", "/api/ideas").then((r) => r.ideas),
+  get: (id: string) => request<{ idea: Idea }>("GET", `/api/ideas/${id}`).then((r) => r.idea),
+  create: (i: IdeaInput & { id: string; ticketNumbers: number[] }) => request<{ idea: Idea }>("POST", "/api/ideas", i).then((r) => r.idea),
+  update: (id: string, i: IdeaInput & { expectedVersion: number }) => request<{ idea: Idea }>("POST", `/api/ideas/${id}`, i).then((r) => r.idea),
+  setTickets: (id: string, t: { add?: number[]; remove?: number[] }) => request<{ idea: Idea }>("POST", `/api/ideas/${id}/tickets`, t).then((r) => r.idea),
+  decide: (id: string, decision: "approve" | "park" | "decline", note?: string) => request<{ idea: Idea }>("POST", `/api/ideas/${id}/decide`, { decision, note }).then((r) => r.idea),
+};

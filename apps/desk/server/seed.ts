@@ -11,7 +11,7 @@ import { randomUUID } from "node:crypto";
 import pg from "pg";
 import { CommandEngine } from "@flexy/ledger";
 import { createOrganization, type SqlPool } from "@flexy/db";
-import { DeskAuth, ensureDeskApp, DeskTickets, DeskProjects, DeskSchedule, DeskTime, DeskUpdates, DeskWork, DeskWorkload, type DeskRole, type DeskUser, type Priority } from "@flexy/desk";
+import { DeskAuth, ensureDeskApp, DeskTickets, DeskProjects, DeskSchedule, DeskTime, DeskIdeas, DeskUpdates, DeskWork, DeskWorkload, type DeskRole, type DeskUser, type Priority } from "@flexy/desk";
 
 const EXAMPLE_PASSWORD = "example-password-123";
 
@@ -160,6 +160,13 @@ const lastMon = new Date(lastWeek.getTime() - dow * 86_400_000).toISOString().sl
 const u1 = randomUUID();
 await updates.save(sam, { id: u1, weekStart: lastMon, health: "on_track", summary: "All active projects are on track. Support load was normal.", done: ["Bills can be captured from email", "Roles table migrated"], next: ["Start paying bills in a batch"], risks: [], decisions: ["Approve bills from a phone: 6 tickets from 3 clients."] });
 await updates.publish(priya, u1);
+
+// Example ideas: two waiting for a decision (backed by tickets), one parked.
+const ideas = new DeskIdeas(pool, created.orgId);
+await ideas.create(sam, { id: randomUUID(), title: "Approve bills from a phone", problem: "Owners are in the field, so bills wait until they are back at a desk and suppliers get paid late.", build: "See the bill image, approve or reject it with a reason, and have the decision show in the history.", doneWhen: "An owner can clear a day of bills from a phone without opening a laptop.", reach: 5, impact: 4, sure: 4, weeks: 2, ticketNumbers: [1, 2] });
+await ideas.create(sam, { id: randomUUID(), title: "Automatic customer statements", problem: "Clients ask for a statement every month and we make them by hand.", reach: 4, impact: 4, sure: 4, weeks: 2, ticketNumbers: [3] });
+const parked = await ideas.create(sam, { id: randomUUID(), title: "Multi-currency bills", problem: "A client pays one supplier in euros.", reach: 3, impact: 4, sure: 3, weeks: 2 });
+await ideas.decide(priya, parked.id, { decision: "park", note: "After banking." });
 
 console.log(`Seeded ${COMPANIES.length} companies, ${TEAM.length} team logins, ${CLIENTS.length} client logins, 4 tickets, 9 work items, 3 projects and two weeks of time.`);
 console.log(`DESK_ORG_ID=${created.orgId}`);
