@@ -12,7 +12,8 @@
 // Site settings:
 //   DESK_RESEND_API_KEY  the Resend API key; without it nothing is sent.
 //   DESK_MAIL_FROM       who emails come from, such as "Taper Desk <desk@taper.example>".
-//   DESK_SITE_URL        the site's address, for the link in each email (optional).
+//   DESK_SITE_URL        the site's address, for the link in each email (optional;
+//                        http:// or https:// only, checked when the server starts).
 //
 // No email ever carries a password.
 
@@ -34,9 +35,32 @@ export class SendError extends Error {
 const EMAIL = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
 
 const env = (k: string) => (typeof process !== "undefined" ? process.env[k]?.trim() || undefined : undefined);
-/** The site's address for links, without a trailing slash, or null. */
-export function siteUrl(): string | null { return env("DESK_SITE_URL")?.replace(/\/+$/, "") ?? null; }
-const footer = () => `\n\n—\nTaper Desk${siteUrl() ? `\n${siteUrl()}` : ""}`;
+/**
+ * Why a DESK_SITE_URL value can't be the site's address, or null when it can
+ * (QA round 2, Low): an http:// or https:// address with a host and nothing
+ * after the path, so "desk.taper.example" or "javascript:alert(1)" never ends
+ * up as a link in an email.
+ */
+export function siteUrlProblem(value: string): string | null {
+  let u: URL;
+  try { u = new URL(value); } catch { return "DESK_SITE_URL must be a full address starting with https:// (or http://)."; }
+  if (u.protocol !== "https:" && u.protocol !== "http:") return "DESK_SITE_URL must start with https:// (or http://).";
+  if (!u.hostname || u.username || u.password || u.search || u.hash) return "DESK_SITE_URL must be just the site's address, such as https://desk.taper.example.";
+  return null;
+}
+/** Refuses a bad DESK_SITE_URL when the server starts, rather than sending bad links later. */
+export function checkSiteUrl(): void {
+  const v = env("DESK_SITE_URL");
+  const problem = v ? siteUrlProblem(v) : null;
+  if (problem) throw new Error(problem);
+}
+/** The site's address for links, without a trailing slash, or null when unset or not a proper address. */
+export function siteUrl(): string | null {
+  const v = env("DESK_SITE_URL");
+  return v && !siteUrlProblem(v) ? v.replace(/\/+$/, "") : null;
+}
+/** Each email ends with the product's name; its one link is in the body. */
+const footer = () => "\n\n—\nTaper Desk";
 
 /** Writes emails to the outbox in the caller's transaction. Addresses that aren't addresses are left out. */
 export async function queueMail(c: SqlClient, orgId: string, mails: readonly Mail[]): Promise<number> {
@@ -85,27 +109,33 @@ export function oneLine(s: string, max = 200): string {
 }
 const quote = (s: string) => s.split("\n").map((l) => `> ${l}`).join("\n");
 const link = (path: string) => (siteUrl() ? `\n\nOpen it: ${siteUrl()}${path}` : "");
+/** Where an email's link opens: a screen of the app and, optionally, the thing on it. */
+export function deepLink(page: string, id?: string | null): string {
+  const q = new URLSearchParams({ go: page });
+  if (id) q.set("id", id);
+  return `/?${q.toString()}`;
+}
 
 export const mailText = {
-  teamReply: (t: { clientNumber: number; subject: string; company: string }, from: string, body: string) => ({
+  teamReply: (t: { id: string; clientNumber: number; subject: string; company: string }, from: string, body: string, opener = true) => ({
     subject: `Re: [Taper #${t.clientNumber}] ${oneLine(t.subject)}`,
-    body: `${oneLine(from, 100)} from Taper replied to your ticket #${t.clientNumber}, "${oneLine(t.subject)}":\n\n${quote(body)}\n\nReply in Taper Desk; replies to this email aren't read.${link("/")}`,
+    body: `${oneLine(from, 100)} from Taper replied to ${opener ? "your" : `${oneLine(t.company, 100)}'s`} ticket #${t.clientNumber}, "${oneLine(t.subject)}":\n\n${quote(body)}\n\nReply in Taper Desk; replies to this email aren't read.${link(deepLink("my-tickets", t.id))}`,
   }),
-  newTicket: (t: { number: number; subject: string; company: string; priority: string }, from: string, body: string) => ({
+  newTicket: (t: { id: string; number: number; subject: string; company: string; priority: string }, from: string, body: string) => ({
     subject: `New ticket #${t.number} from ${oneLine(t.company, 100)}: ${oneLine(t.subject)}`,
-    body: `${oneLine(from, 100)} at ${oneLine(t.company, 100)} opened ticket #${t.number} (${t.priority} priority):\n\n${quote(body)}${link("/")}`,
+    body: `${oneLine(from, 100)} at ${oneLine(t.company, 100)} opened ticket #${t.number} (${t.priority} priority):\n\n${quote(body)}${link(deepLink("tickets", t.id))}`,
   }),
-  clientReply: (t: { number: number; subject: string; company: string }, from: string, body: string) => ({
+  clientReply: (t: { id: string; number: number; subject: string; company: string }, from: string, body: string) => ({
     subject: `Re: #${t.number} ${oneLine(t.subject)} (${oneLine(t.company, 100)})`,
-    body: `${oneLine(from, 100)} at ${oneLine(t.company, 100)} replied on ticket #${t.number}, "${oneLine(t.subject)}":\n\n${quote(body)}${link("/")}`,
+    body: `${oneLine(from, 100)} at ${oneLine(t.company, 100)} replied on ticket #${t.number}, "${oneLine(t.subject)}":\n\n${quote(body)}${link(deepLink("tickets", t.id))}`,
   }),
-  updatePublished: (u: { weekStart: string; summary: string | null; by: string }) => ({
+  updatePublished: (u: { id: string; weekStart: string; summary: string | null; by: string }) => ({
     subject: `Taper weekly update, week of ${u.weekStart}`,
-    body: `${oneLine(u.by, 100)} published the weekly update for the week of ${u.weekStart}.${u.summary ? `\n\n${u.summary}` : ""}\n\nRead it under Updates in Taper Desk.${link("/")}`,
+    body: `${oneLine(u.by, 100)} published the weekly update for the week of ${u.weekStart}.${u.summary ? `\n\n${u.summary}` : ""}\n\nRead it under Updates in Taper Desk.${link(deepLink("updates", u.id))}`,
   }),
   reminder: (r: { company: string; invoice: string; owed: string; dueOn: string; late: boolean; step: string }) => ({
     subject: r.late ? `Reminder: invoice ${oneLine(r.invoice, 40)} from Taper is past due` : `Invoice ${oneLine(r.invoice, 40)} from Taper is due ${r.dueOn}`,
-    body: `Hello ${oneLine(r.company, 100)},\n\n${r.late ? `Invoice ${oneLine(r.invoice, 40)} for ${r.owed} was due on ${r.dueOn} and is still open.` : `A friendly note that invoice ${oneLine(r.invoice, 40)} for ${r.owed} is due on ${r.dueOn}.`} ${r.step}\n\nIf you've already paid, thank you, and please ignore this. If anything about the invoice is wrong, reply through your Taper support portal.\n\nThank you,\nTaper`,
+    body: `Hello ${oneLine(r.company, 100)},\n\n${r.late ? `Invoice ${oneLine(r.invoice, 40)} for ${r.owed} was due on ${r.dueOn} and is still open.` : `A friendly note that invoice ${oneLine(r.invoice, 40)} for ${r.owed} is due on ${r.dueOn}.`} ${r.step}\n\nIf you've already paid, thank you, and please ignore this. If anything about the invoice is wrong, tell us through your Taper support portal.${siteUrl() ? `\n\nSupport portal: ${siteUrl()}${deepLink("my-tickets")}` : ""}\n\nThank you,\nTaper`,
   }),
   newLogin: (u: { name: string; email: string; company: string | null; by: string }) => ({
     subject: "Your Taper Desk login",

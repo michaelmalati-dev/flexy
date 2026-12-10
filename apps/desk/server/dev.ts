@@ -9,7 +9,7 @@
 
 import { createServer } from "node:http";
 import pg from "pg";
-import { createApi } from "@flexy/desk";
+import { checkSiteUrl, createApi } from "@flexy/desk";
 import { createServices } from "./services";
 import type { SqlPool } from "@flexy/db";
 
@@ -17,6 +17,11 @@ const url = process.env.DATABASE_URL;
 const orgId = process.env.DESK_ORG_ID;
 if (!url || !orgId) {
   console.error("Set DATABASE_URL and DESK_ORG_ID.");
+  process.exit(1);
+}
+
+try { checkSiteUrl(); } catch (e) {
+  console.error((e as Error).message);
   process.exit(1);
 }
 

@@ -56,7 +56,7 @@ DATABASE_URL=<owner url> DESK_OWNER_EMAIL=you@taper.example DESK_OWNER_NAME="You
 #                        DESK_MAIL_FROM="Taper Desk <desk@your-domain>" (a domain verified in Resend).
 #                        Without them, emails wait in the Outbox screen. The scheduled function
 #                        desk-mail sends the outbox every five minutes.
-#    DESK_SITE_URL     = optional; the site's address, for the link at the foot of each email
+#    DESK_SITE_URL     = optional; the site's address (https://...), for the link in each email
 ```
 
 Migrations are still applied by hand (step 1), not on deploy. Add team and client logins from Access and Client access.

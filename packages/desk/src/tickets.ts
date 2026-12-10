@@ -20,6 +20,8 @@ import { can } from "./permissions";
 import { addBusinessHours } from "./business-hours";
 import { activeTeam, mailText, queueMail, ticketTeam } from "./mail";
 
+/** Tickets a client company's logins may open in an hour. */
+export const CLIENT_TICKETS_PER_HOUR = 10;
 export const PRIORITIES = ["highest", "high", "medium", "low"] as const;
 export type Priority = (typeof PRIORITIES)[number];
 export const STATUSES = ["new", "open", "waiting_on_client", "resolved", "closed"] as const;
@@ -176,17 +178,21 @@ export class DeskTickets {
   private async mailFor(c: SqlClient, t: Row, by: DeskUser, body: string, team: readonly { id: string; name: string; email: string; role: string }[]): Promise<void> {
     const company = String((await c.query("select name from party where id = $1", [t.party_id])).rows[0]?.name ?? "A client");
     if (by.kind === "staff") {
+      // The client who opened it hears; on a ticket the team opened for the
+      // company (QA round 2, Low), the company's client admins do.
+      const ticket = { id: t.id as string, clientNumber: t.client_number as number, subject: t.subject as string, company };
       const opener = (await c.query("select name, email from desk_user where id = $1 and kind = 'client' and status = 'active'", [t.created_by])).rows[0];
-      if (!opener) return;
-      const m = mailText.teamReply({ clientNumber: t.client_number as number, subject: t.subject as string, company }, by.name, body);
-      await queueMail(c, this.orgId, [{ kind: "ticket_reply", to: { email: String(opener.email), name: String(opener.name) }, ...m, refId: t.id as string }]);
+      const to = opener ? [opener] : (await c.query(
+        "select name, email from desk_user where kind = 'client' and party_id = $1 and role = 'client_admin' and status = 'active' order by name", [t.party_id])).rows;
+      const m = mailText.teamReply(ticket, by.name, body, !!opener);
+      await queueMail(c, this.orgId, to.map((x) => ({ kind: "ticket_reply" as const, to: { email: String(x.email), name: String(x.name) }, ...m, refId: t.id as string })));
     } else {
       // Only members and above hear about client replies: a ticket assigned to a
       // viewer (allowed before QA round 2) goes to the team instead.
       const people = ticketTeam(team);
       const assignee = people.find((x) => x.id === t.assignee_id);
       const to = assignee ? [assignee] : people;
-      const m = mailText.clientReply({ number: t.number as number, subject: t.subject as string, company }, by.name, body);
+      const m = mailText.clientReply({ id: t.id as string, number: t.number as number, subject: t.subject as string, company }, by.name, body);
       await queueMail(c, this.orgId, to.map((x) => ({ kind: "ticket_client_reply" as const, to: { email: x.email, name: x.name }, ...m, refId: t.id as string })));
     }
   }
@@ -339,6 +345,7 @@ export class DeskTickets {
         `select 1 from party p join party_role r on r.party_id = p.id and r.org_id = p.org_id and r.role = 'customer'
           where p.id = $1 and not p.archived`, [partyId]);
       if (!company.rows[0]) fail("UNKNOWN_COMPANY", "No such customer.");
+      if (!staff) await this.clientFlood(c, partyId);
       const n = await c.query(
         `insert into desk_ticket_counter (org_id, last_number) values ($1, 1)
            on conflict (org_id) do update set last_number = desk_ticket_counter.last_number + 1
@@ -365,11 +372,30 @@ export class DeskTickets {
       if (!staff) {
         // A client opened it: the team hears about it by email (decision 35).
         const company = String((await c.query("select name from party where id = $1", [partyId])).rows[0]?.name ?? "A client");
-        const m = mailText.newTicket({ number: n.rows[0]!.last_number as number, subject, company, priority: prio }, by.name, body);
+        const m = mailText.newTicket({ id: tid, number: n.rows[0]!.last_number as number, subject, company, priority: prio }, by.name, body);
         await queueMail(c, this.orgId, ticketTeam(team).map((t) => ({ kind: "ticket_new" as const, to: { email: t.email, name: t.name }, ...m, refId: tid })));
       }
       return this.load(c, by, tid);
     });
+  }
+
+  /**
+   * A client company opens at most CLIENT_TICKETS_PER_HOUR tickets an hour, so
+   * a stuck script or a bad actor can't bury the team. Only tickets a client
+   * login opened count (QA round 2, Low): tickets the team opens for the
+   * company don't use up its allowance. Serialized per company, so parallel
+   * requests can't all slip under the count.
+   */
+  private async clientFlood(c: SqlClient, partyId: string): Promise<void> {
+    await c.query("select pg_advisory_xact_lock(hashtext($1))", [`desk-ticket-flood:${partyId}`]);
+    const since = new Date(this.now().getTime() - 3600_000);
+    const { rows } = await c.query(
+      `select count(*)::int as n, min(t.created_at) as oldest from desk_ticket t join desk_user u on u.id = t.created_by and u.org_id = t.org_id
+        where t.party_id = $1 and u.kind = 'client' and t.created_at > $2`, [partyId, since]);
+    if (Number(rows[0]!.n) >= CLIENT_TICKETS_PER_HOUR) {
+      const wait = Math.max(60, Math.ceil((new Date(rows[0]!.oldest as string).getTime() + 3600_000 - this.now().getTime()) / 1000));
+      throw new DeskAuthError("TOO_MANY", `Your company has opened ${CLIENT_TICKETS_PER_HOUR} tickets in the last hour. Add to an open ticket, or try again later.`, wait);
+    }
   }
 
   /** The same create sent again: the ticket it made, if this login made it. */

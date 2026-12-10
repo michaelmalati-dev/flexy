@@ -28,11 +28,16 @@ button[type=submit]:disabled { opacity: .6; cursor: default; }
 .link { font: inherit; background: none; border: 0; color: var(--indigo); cursor: pointer; padding: 0; }
 .content { padding: 1.5rem 1.25rem; overflow-wrap: break-word; }
 .menu-btn { display: none; }
+.menu-close { display: none; }
 @media (max-width: 720px) {
   .shell { grid-template-columns: minmax(0, 1fr); }
   .main { min-width: 0; }
   .sidebar { display: none; position: static; height: auto; border-right: 0; border-bottom: 1px solid var(--line); padding: .5rem .75rem; }
-  .sidebar.open { display: grid; }
+  /* QA round 2, Low: the open menu is a drawer over the page, with its own
+     Close at the top, instead of a block above the top bar that pushed Close
+     about 1,400 px down the page. */
+  .sidebar.open { display: grid; position: fixed; inset: 0; z-index: 40; height: auto; overflow-y: auto; overscroll-behavior: contain; padding-top: 0; }
+  .menu-close { display: flex; position: sticky; top: 0; z-index: 1; justify-content: flex-end; background: #fff; padding: .6rem 0; border-bottom: 1px solid var(--line); }
   .menu-btn { display: inline-block; font: inherit; font-weight: 600; background: #eef2ff; color: var(--indigo); border: 0; border-radius: 8px; padding: .5rem .9rem; min-height: 2.5rem; cursor: pointer; }
   .topbar { flex-wrap: wrap; gap: .5rem; padding: .6rem .75rem; position: sticky; top: 0; z-index: 5; }
   .who { flex-wrap: wrap; gap: .5rem; font-size: .8rem; }
@@ -45,6 +50,12 @@ button[type=submit]:disabled { opacity: .6; cursor: default; }
   td { overflow-wrap: anywhere; min-width: 5.5rem; }
   td:first-child { min-width: 2.5rem; }
   button.primary, button.secondary { min-height: 2.5rem; }
+  /* QA round 2, Low: every button is at least 40 px to tap (links in tables,
+     Edit beside Delete, a dependency's ×, Cancel and Close in dialogs, tabs),
+     with room between neighbouring actions. */
+  button, .tab { min-height: 2.5rem; }
+  .link { min-width: 2.5rem; padding: 0 .4rem; display: inline-flex; align-items: center; justify-content: center; }
+  td .link + .link, .who .link + .link { margin-left: .5rem; }
   .row { flex-wrap: wrap; }
   input, select, textarea { max-width: 100%; }
 }

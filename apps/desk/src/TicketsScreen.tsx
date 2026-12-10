@@ -25,8 +25,8 @@ function due(iso: string, met: boolean): { text: string; late: boolean } {
 
 // ---- list -----------------------------------------------------------------------
 
-export function TicketsScreen({ me }: { me: Me }) {
-  const [openId, setOpenId] = useState<string | null>(null);
+export function TicketsScreen({ me, openFirst = null }: { me: Me; openFirst?: string | null }) {
+  const [openId, setOpenId] = useState<string | null>(openFirst);
   if (openId) return <TicketPage me={me} id={openId} onBack={() => setOpenId(null)} />;
   return <TicketList me={me} onOpen={setOpenId} />;
 }

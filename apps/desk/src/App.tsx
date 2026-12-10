@@ -1,4 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
+import { readLink } from "./link";
 import { setCompanyTimeZone } from "./today";
 import { ApiError, api, type Me } from "./api";
 import { AccessScreen, AccountDialog, type AccessMode } from "./AccessScreen";
@@ -80,7 +81,11 @@ function Shell({ me, onSignedOut }: { me: Me; onSignedOut: () => void }) {
   setCompanyTimeZone(me.timeZone); // before any screen works out "today"
   const groups = menuFor(me.user.kind, me.can);
   const first = groups[0]?.items[0];
-  const [page, setPage] = useState(first?.id ?? "");
+  // An email's link opens a screen, and maybe a ticket or update on it: /?go=tickets&id=...
+  const [link] = useState(() => readLink(new Set(groups.flatMap((g) => g.items.map((i) => i.id)))));
+  const [page, setPage] = useState(link?.page ?? first?.id ?? "");
+  // Once opened, the link leaves the address bar, so a reload starts fresh.
+  useEffect(() => { if (window.location.search.includes("go=")) window.history.replaceState(null, "", window.location.pathname); }, []);
   const [account, setAccount] = useState(false);
   const [menu, setMenu] = useState(false);
   const current = groups.flatMap((g) => g.items).find((i) => i.id === page);
@@ -93,6 +98,7 @@ function Shell({ me, onSignedOut }: { me: Me; onSignedOut: () => void }) {
   return (
     <div className="shell">
       <nav className={menu ? "sidebar open" : "sidebar"} aria-label="Main">
+        {menu && <div className="menu-close"><button className="menu-btn" aria-label="Close menu" onClick={() => setMenu(false)}>Close</button></div>}
         <Logo />
         {groups.map((g) => (
           <div key={g.label} className="group">
@@ -114,7 +120,7 @@ function Shell({ me, onSignedOut }: { me: Me; onSignedOut: () => void }) {
         </header>
         <section className="content">
           {accessMode[page] ? <AccessScreen key={page} me={me} mode={accessMode[page]!} /> : page === "customers" ? <CustomersScreen key={page} me={me} />
-            : page === "tickets" || page === "my-tickets" ? <TicketsScreen key={page} me={me} />
+            : page === "tickets" || page === "my-tickets" ? <TicketsScreen key={page} me={me} openFirst={link?.page === page ? link.id : null} />
             : page === "my-tasks" ? <MyTasksScreen key={page} me={me} />
             : page === "board" ? <BoardScreen key={page} me={me} />
             : page === "backlog" ? <BacklogScreen key={page} me={me} />
@@ -137,7 +143,7 @@ function Shell({ me, onSignedOut }: { me: Me; onSignedOut: () => void }) {
             : page === "pipeline" ? <PipelineScreen key={page} me={me} />
             : page === "leads" ? <LeadsScreen key={page} me={me} />
             : page === "ideas" ? <IdeasScreen key={page} me={me} />
-            : page === "updates" ? <UpdatesScreen key={page} me={me} />
+            : page === "updates" ? <UpdatesScreen key={page} me={me} openFirst={link?.page === page ? link.id : null} />
             : page === "time" ? <TimeScreen key={page} me={me} />
             : page === "timesheets" ? <TimesheetsScreen key={page} me={me} />
             : page === "time-report" ? <TimeReportScreen key={page} />
