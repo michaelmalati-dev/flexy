@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type DragEvent, type FormEvent } from "react";
-import { ApiError, work, type Me, type Priority, type Sprint, type WorkDetail, type WorkItem, type WorkKind, type WorkPatch, type WorkStatus } from "./api";
+import { ApiError, projects, work, type Me, type Priority, type Project, type Sprint, type WorkDetail, type WorkItem, type WorkKind, type WorkPatch, type WorkStatus } from "./api";
 
 const message = (e: unknown) => (e instanceof ApiError ? e.message : "Can't reach the server. Try again.");
 const COLUMNS: { status: WorkStatus; label: string }[] = [
@@ -103,12 +103,13 @@ export function BoardScreen({ me }: { me: Me }) {
 export function BacklogScreen({ me }: { me: Me }) {
   const canEdit = me.can.includes("work:edit");
   const [sprints, setSprints] = useState<Sprint[] | null>(null);
-  const [items, setItems] = useState<WorkItem[] | null>(null);
+  const [allItems, setItems] = useState<WorkItem[] | null>(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [openId, setOpenId] = useState<string | null>(null);
   const [adding, setAdding] = useState<"item" | "sprint" | null>(null);
   const [showDone, setShowDone] = useState(false);
+  const [projectFilter, setProjectFilter] = useState("");
 
   const reload = useCallback(() => {
     Promise.all([work.sprints(), work.list("all")]).then(([s, i]) => { setSprints(s); setItems(i); setError(""); }).catch((e) => setError(message(e)));
@@ -121,7 +122,10 @@ export function BacklogScreen({ me }: { me: Me }) {
     reload();
   }
 
-  if (!sprints || !items) return error ? <p role="alert" className="error">{error}</p> : <p className="muted">Loading…</p>;
+  if (!sprints || !allItems) return error ? <p role="alert" className="error">{error}</p> : <p className="muted">Loading…</p>;
+  // The project filter narrows every list below; "none" is work in no project.
+  const projectsSeen = [...new Map(allItems.filter((i) => i.projectId).map((i) => [i.projectId!, i.projectName ?? ""])).entries()].sort((a, b) => a[1].localeCompare(b[1]));
+  const items = projectFilter === "" ? allItems : allItems.filter((i) => (projectFilter === "none" ? i.projectId === null : i.projectId === projectFilter));
   const live = sprints.filter((s) => s.status !== "completed");
   const finished = sprints.filter((s) => s.status === "completed");
   const planned = live.filter((s) => s.status === "planned");
@@ -130,7 +134,7 @@ export function BacklogScreen({ me }: { me: Me }) {
   const Row = ({ i, sprintOptions }: { i: WorkItem; sprintOptions: boolean }) => (
     <tr>
       <td className="muted">TD-{i.number}</td>
-      <td><button className="link" onClick={() => setOpenId(i.id)}>{i.title}</button>{i.kind !== "task" && <span className={`kind ${i.kind}`}>{i.kind}</span>}{i.ticketNumber != null && <span className="chip">Ticket #{i.ticketNumber}</span>}</td>
+      <td><button className="link" onClick={() => setOpenId(i.id)}>{i.title}</button>{i.kind !== "task" && <span className={`kind ${i.kind}`}>{i.kind}</span>}{i.ticketNumber != null && <span className="chip">Ticket #{i.ticketNumber}</span>}{i.projectName && !projectFilter && <span className="chip">{i.projectName}</span>}</td>
       <td><span className={`prio ${i.priority}`}>{cap(i.priority)}</span></td>
       <td>{i.points ?? <span className="muted">–</span>}</td>
       <td>{i.assigneeName ?? <span className="muted">Unassigned</span>}</td>
@@ -161,6 +165,16 @@ export function BacklogScreen({ me }: { me: Me }) {
             <button className="primary" onClick={() => setAdding(adding === "item" ? null : "item")}>{adding === "item" ? "Cancel" : "New work item"}</button>
             <button className="secondary" onClick={() => setAdding(adding === "sprint" ? null : "sprint")}>{adding === "sprint" ? "Cancel" : "New sprint"}</button>
           </div>
+        )}
+        {projectsSeen.length > 0 && (
+          <label className="small">Project{" "}
+            <select value={projectFilter} onChange={(e) => setProjectFilter(e.target.value)}>
+              <option value="">All work</option>
+              {projectsSeen.map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+              <option value="none">Not in a project</option>
+            </select>
+            {projectFilter && <span className="muted"> · sprint totals still count all work</span>}
+          </label>
         )}
         {adding === "item" && <NewItem sprints={live} onCreated={(i) => { setAdding(null); setNotice(`Created TD-${i.number}.`); reload(); }} />}
         {adding === "sprint" && <NewSprint onCreated={(s) => { setAdding(null); setNotice(`Created ${s.name}.`); reload(); }} />}
@@ -288,6 +302,8 @@ function ItemDialog({ me, id, onClose, onChanged }: { me: Me; id: string; onClos
   const [error, setError] = useState("");
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
+  const [projectList, setProjectList] = useState<Project[]>([]);
+  useEffect(() => { projects.list().then(setProjectList, () => setProjectList([])); }, []);
 
   const load = useCallback(() => {
     work.get(id).then((x) => { setD(x); setTitle(x.item.title); setDescription(x.item.description ?? ""); setError(""); }).catch((e) => setError(message(e)));
@@ -326,6 +342,15 @@ function ItemDialog({ me, id, onClose, onChanged }: { me: Me; id: string; onClos
               <label>Sprint<select value={i.sprintId ?? ""} disabled={!canEdit} onChange={(e) => void save({ sprintId: e.target.value || null })}>
                 <option value="">Backlog</option>
                 {d.sprints.filter((s) => s.status !== "completed" || s.id === i.sprintId).map((s) => <option key={s.id} value={s.id} disabled={s.status === "completed"}>{s.name}</option>)}</select></label>
+              <label>Project<select value={i.projectId ?? ""} disabled={!canEdit} onChange={(e) => {
+                const to = e.target.value || null;
+                if (i.projectId && to !== i.projectId && !window.confirm(`Move TD-${i.number} out of ${i.projectName}? Its "waits for" links there are removed.`)) return;
+                setError("");
+                projects.moveItem(i.id, to).then(() => { onChanged(); load(); }, (err) => setError(message(err)));
+              }}>
+                <option value="">No project</option>
+                {projectList.filter((p) => p.status !== "done" || p.id === i.projectId).map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+              </select></label>
             </div>
             <label>Description<textarea rows={4} value={description} disabled={!canEdit} onChange={(e) => setDescription(e.target.value)}
               onBlur={() => { if (description !== (i.description ?? "")) void save({ description }); }} /></label>

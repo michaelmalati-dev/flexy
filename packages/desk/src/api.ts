@@ -185,6 +185,8 @@ export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServ
             : json(200, await work.completeSprint(user, sp[1]!, { moveTo: body.moveTo }));
         }
       }
+      const mv = /^\/api\/work\/items\/([^/]+)\/project$/.exec(req.path);
+      if (projects && mv && method === "POST") return json(200, await projects.moveItem(user, mv[1]!, body.projectId ?? null));
       if (projects && req.path.startsWith("/api/projects")) {
         const q = req.query ?? {};
         if (method === "GET" && req.path === "/api/projects") return json(200, { projects: await projects.list(user, q.status ? { status: q.status } : {}) });
@@ -227,7 +229,7 @@ export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServ
         const dm = /^\/api\/deals\/([^/]+)(?:\/(move|contact))?$/.exec(req.path);
         if (dm && method === "GET" && !dm[2]) return json(200, await crm.get(user, dm[1]!));
         if (dm && method === "POST" && !dm[2]) return json(200, { deal: await crm.update(user, dm[1]!, body) });
-        if (dm && method === "POST" && dm[2] === "move") return json(200, { deal: await crm.move(user, dm[1]!, { stage: body.stage, note: body.note }) });
+        if (dm && method === "POST" && dm[2] === "move") return json(200, { deal: await crm.move(user, dm[1]!, { stage: body.stage, note: body.note, customerId: body.customerId, newCustomer: body.newCustomer }) });
         if (dm && method === "POST" && dm[2] === "contact") return json(200, { deal: await crm.contact(user, dm[1]!, { on: body.on, note: body.note }) });
       }
       if (roadmap && method === "GET" && req.path === "/api/roadmap") return json(200, await roadmap.get(user));

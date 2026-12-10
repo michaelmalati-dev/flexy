@@ -11,6 +11,7 @@ import { deskTimeZone, localDay } from "./clock";
 import { appTransaction, type SqlClient, type SqlPool } from "@flexy/db";
 import { DeskAuthError, type DeskUser } from "./auth";
 import { can } from "./permissions";
+import type { DeskCustomers } from "./customers";
 
 export const DEAL_STAGES = ["lead", "demo", "trial", "proposal", "won", "lost"] as const;
 export type DealStage = (typeof DEAL_STAGES)[number];
@@ -28,13 +29,15 @@ export interface Deal {
   users: number | null; plan: string | null; monthlyCents: number; currency: string; stage: DealStage; odds: number | null;
   score: number | null; scoreNote: string | null; ownerId: string | null; ownerName: string | null;
   lastContactOn: string | null; quietDays: number | null; lostReason: string | null; createdAt: string; closedAt: string | null; version: number;
+  /** The customer a won deal became, if one was linked or added. */
+  customerId: string | null; customerName: string | null;
 }
 export interface DealEvent { kind: "created" | "stage" | "contact"; fromStage: DealStage | null; toStage: DealStage | null; note: string | null; actorName: string; createdAt: string }
 export interface PipelineForecast {
   openDeals: number; monthlyCents: number; weightedCents: number;
   winRatePct: number | null; closedLast90: number; avgDaysToClose: number | null;
 }
-export interface Pipeline { today: string; deals: Deal[]; forecast: PipelineForecast }
+export interface Pipeline { today: string; deals: Deal[]; forecast: PipelineForecast; team: { id: string; name: string }[] }
 
 type Row = Record<string, unknown>;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -72,10 +75,13 @@ function parse(i: Partial<Record<keyof DealInput, unknown>>) {
   };
 }
 
-const SQL = `select d.*, o.name as owner_name from desk_deal d left join desk_user o on o.id = d.owner_id and o.org_id = d.org_id`;
+const SQL = `select d.*, o.name as owner_name, c.name as customer_name from desk_deal d
+  left join desk_user o on o.id = d.owner_id and o.org_id = d.org_id
+  left join party c on c.id = d.party_id and c.org_id = d.org_id`;
 
 export class DeskCrm {
-  constructor(private readonly pool: SqlPool, private readonly orgId: string, private readonly now: () => Date = () => new Date()) {}
+  constructor(private readonly pool: SqlPool, private readonly orgId: string, private readonly now: () => Date = () => new Date(),
+    private readonly customers?: DeskCustomers) {}
 
   private tx<T>(work: (c: SqlClient) => Promise<T>, readOnly = false): Promise<T> {
     return appTransaction(this.pool, this.orgId, async (c) => {
@@ -98,6 +104,7 @@ export class DeskCrm {
       score: (r.score as number | null) ?? null, scoreNote: (r.score_note as string | null) ?? null, ownerId: (r.owner_id as string | null) ?? null, ownerName: (r.owner_name as string | null) ?? null,
       lastContactOn: last, quietDays: quiet !== null && quiet >= QUIET_AFTER_DAYS ? quiet : null, lostReason: (r.lost_reason as string | null) ?? null,
       createdAt: iso(r.created_at), closedAt: r.closed_at ? iso(r.closed_at) : null, version: r.version as number,
+      customerId: (r.party_id as string | null) ?? null, customerName: (r.customer_name as string | null) ?? null,
     };
   }
 
@@ -111,8 +118,9 @@ export class DeskCrm {
       const cutoff = new Date(this.now().getTime() - 90 * 86_400_000).toISOString();
       const closed = deals.filter((d) => d.closedAt && d.closedAt >= cutoff);
       const won = closed.filter((d) => d.stage === "won");
+      const team = (await c.query("select id, name from desk_user where kind = 'staff' and status = 'active' order by name")).rows.map((r) => ({ id: String(r.id), name: String(r.name) }));
       return {
-        today, deals,
+        today, deals, team,
         forecast: {
           openDeals: open.length,
           monthlyCents: open.reduce((s, d) => s + d.monthlyCents, 0),
@@ -197,23 +205,54 @@ export class DeskCrm {
     });
   }
 
-  /** Move a deal to another stage. Losing needs a reason. Moving to the stage it is already in changes nothing. */
-  async move(by: DeskUser, dealId: string, input: { stage: unknown; note?: unknown }): Promise<Deal> {
+  /**
+   * Move a deal to another stage. Losing needs a reason. Moving to the stage it
+   * is already in changes nothing. Winning may link the customer it became: an
+   * existing customer (`customerId`), or a new one made from the deal
+   * (`newCustomer: true`, partners and owners only, since only they add
+   * customers). The new customer's id is the deal's, so a retry adds no second
+   * customer, and it is added in the ledger before the deal is marked won.
+   */
+  async move(by: DeskUser, dealId: string, input: { stage: unknown; note?: unknown; customerId?: unknown; newCustomer?: unknown }): Promise<Deal> {
     this.edit(by);
     const did = id(dealId, "deal");
     if (!DEAL_STAGES.includes(input.stage as DealStage)) fail("BAD_INPUT", "Pick lead, demo, trial, proposal, won or lost.");
     const to = input.stage as DealStage;
     const note = text(input.note, "note", 2000, to === "lost");
+    const existing = input.customerId == null || input.customerId === "" ? null : id(input.customerId, "customer");
+    const makeNew = input.newCustomer === true;
+    if ((existing || makeNew) && to !== "won") fail("BAD_INPUT", "Only a won deal becomes a customer.");
+    if (existing && makeNew) fail("BAD_INPUT", "Pick an existing customer or add a new one, not both.");
+    if (makeNew) {
+      if (!can(by, "customers:edit")) fail("ROLE_NOT_ALLOWED", "Only partners and owners add customers. Pick an existing customer, or ask one of them.");
+      if (!this.customers) fail("NOT_CONFIGURED", "Desk isn't linked to the ledger, so it can't add customers.");
+      const cur = (await this.tx(async (c) => (await c.query("select stage, company, contact_name, contact_email from desk_deal where id = $1", [did])).rows[0], true));
+      if (!cur) fail("NOT_FOUND", "No such deal.");
+      if (cur!.stage === "lost") fail("DEAL_CLOSED", "That deal is closed and can't change.");
+      if (cur!.stage !== "won") {
+        await this.customers!.create(by, {
+          id: did, name: cur!.company, email: cur!.contact_email ?? undefined,
+          contacts: cur!.contact_name ? [{ name: cur!.contact_name, email: cur!.contact_email ?? undefined, roles: [] }] : [],
+        });
+      }
+    }
     return this.tx(async (c) => {
       const cur = (await c.query("select stage from desk_deal where id = $1 for update", [did])).rows[0];
       if (!cur) fail("NOT_FOUND", "No such deal.");
       const from = cur!.stage as DealStage;
       if (from === to) return (await this.load(c, did)).deal;
       if (from === "won" || from === "lost") fail("DEAL_CLOSED", "That deal is closed and can't change.");
+      let partyId: string | null = makeNew ? did : null;
+      if (existing) {
+        const p = (await c.query(
+          `select 1 from party p join party_role r on r.party_id = p.id and r.org_id = p.org_id and r.role = 'customer' where p.id = $1 and not p.archived`, [existing])).rows[0];
+        if (!p) fail("BAD_INPUT", "That isn't an active customer.");
+        partyId = existing;
+      }
       const now = this.now(), closing = to === "won" || to === "lost";
       await c.query(
-        `update desk_deal set stage = $2, closed_at = $3, lost_reason = $4, updated_at = $5, version = version + 1 where id = $1`,
-        [did, to, closing ? now : null, to === "lost" ? note : null, now]);
+        `update desk_deal set stage = $2, closed_at = $3, lost_reason = $4, party_id = $5, updated_at = $6, version = version + 1 where id = $1`,
+        [did, to, closing ? now : null, to === "lost" ? note : null, partyId, now]);
       await this.log(c, did, by, "stage", from, to, note, now);
       return (await this.load(c, did)).deal;
     });
