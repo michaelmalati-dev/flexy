@@ -15,6 +15,7 @@ import type { DeskSchedule } from "./schedule";
 import type { DeskUpdates } from "./updates";
 import type { DeskIdeas } from "./ideas";
 import type { DeskRoadmap } from "./roadmap";
+import type { DeskCrm } from "./crm";
 import type { DeskWorkload } from "./workload";
 import type { DeskWork } from "./work";
 import { actionsOf, can, grantableRoles, roleMatrix, type DeskRole } from "./permissions";
@@ -67,10 +68,11 @@ export interface ApiServices {
   updates?: DeskUpdates;
   ideas?: DeskIdeas;
   roadmap?: DeskRoadmap;
+  crm?: DeskCrm;
 }
 
 export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServices = {}) {
-  const { customers, tickets, work, time, projects, schedule, workload, updates, ideas, roadmap } = services;
+  const { customers, tickets, work, time, projects, schedule, workload, updates, ideas, roadmap, crm } = services;
   const setCookie = (token: string, maxAgeSeconds: number) =>
     `${COOKIE}=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAgeSeconds}${options.secureCookies ? "; Secure" : ""}`;
 
@@ -205,6 +207,15 @@ export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServ
         const to = /^\/api\/workload\/time-off\/([^/]+)\/remove$/.exec(req.path);
         if (to && method === "POST") { await workload.removeTimeOff(user, to[1]!); return json(200, { ok: true }); }
       }
+      if (crm && req.path.startsWith("/api/deals")) {
+        if (method === "GET" && req.path === "/api/deals") return json(200, await crm.pipeline(user));
+        if (method === "POST" && req.path === "/api/deals") return json(200, { deal: await crm.create(user, { ...body, id: body.id }) });
+        const dm = /^\/api\/deals\/([^/]+)(?:\/(move|contact))?$/.exec(req.path);
+        if (dm && method === "GET" && !dm[2]) return json(200, await crm.get(user, dm[1]!));
+        if (dm && method === "POST" && !dm[2]) return json(200, { deal: await crm.update(user, dm[1]!, body) });
+        if (dm && method === "POST" && dm[2] === "move") return json(200, { deal: await crm.move(user, dm[1]!, { stage: body.stage, note: body.note }) });
+        if (dm && method === "POST" && dm[2] === "contact") return json(200, { deal: await crm.contact(user, dm[1]!, { on: body.on, note: body.note }) });
+      }
       if (roadmap && method === "GET" && req.path === "/api/roadmap") return json(200, await roadmap.get(user));
       if (ideas && req.path.startsWith("/api/ideas")) {
         const q = req.query ?? {};
@@ -308,7 +319,7 @@ export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServ
         if (e.code === "ACCOUNT_LOCKED") {
           return json(429, { error: e.code, message: e.message }, e.retryAfterSeconds ? { "retry-after": String(e.retryAfterSeconds) } : {});
         }
-        const status = { ROLE_NOT_ALLOWED: 403, NOT_FOUND: 404, EMAIL_TAKEN: 409, SELF_CHANGE: 409, LAST_OWNER: 409, ID_TAKEN: 409, TICKET_CLOSED: 409, SPRINT_ACTIVE: 409, SPRINT_COMPLETED: 409, TIMESHEET_LOCKED: 409, TIMER_RUNNING: 409, NO_TIMER: 409, VERSION_STALE: 409, UPDATE_PUBLISHED: 409, IDEA_DECIDED: 409, NOT_CONFIGURED: 503 }[e.code as string] ?? 400;
+        const status = { ROLE_NOT_ALLOWED: 403, NOT_FOUND: 404, EMAIL_TAKEN: 409, SELF_CHANGE: 409, LAST_OWNER: 409, ID_TAKEN: 409, TICKET_CLOSED: 409, SPRINT_ACTIVE: 409, SPRINT_COMPLETED: 409, TIMESHEET_LOCKED: 409, TIMER_RUNNING: 409, NO_TIMER: 409, VERSION_STALE: 409, UPDATE_PUBLISHED: 409, IDEA_DECIDED: 409, DEAL_CLOSED: 409, NOT_CONFIGURED: 503 }[e.code as string] ?? 400;
         return json(status, { error: e.code, message: e.message });
       }
       return json(500, { error: "SERVER_ERROR", message: "Something went wrong. Try again." });

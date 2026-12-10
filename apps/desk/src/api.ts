@@ -272,3 +272,20 @@ export interface RoadmapProject {
 }
 export interface Roadmap { today: string; from: string; to: string; projects: RoadmapProject[]; lateCount: number; latestTarget: string | null; latestForecast: string | null }
 export const roadmap = { get: () => request<Roadmap>("GET", "/api/roadmap") };
+
+export type DealStage = "lead" | "demo" | "trial" | "proposal" | "won" | "lost";
+export interface DealInput { company: string; contactName: string | null; contactEmail: string | null; source: string | null; industry: string | null; users: number | null; plan: string | null; monthlyCents: number; score: number | null; scoreNote: string | null; ownerId: string | null }
+export interface Deal extends DealInput {
+  id: string; currency: string; stage: DealStage; odds: number | null; ownerName: string | null; lastContactOn: string | null; quietDays: number | null;
+  lostReason: string | null; createdAt: string; closedAt: string | null; version: number;
+}
+export interface DealEvent { kind: "created" | "stage" | "contact"; fromStage: DealStage | null; toStage: DealStage | null; note: string | null; actorName: string; createdAt: string }
+export interface Pipeline { today: string; deals: Deal[]; forecast: { openDeals: number; monthlyCents: number; weightedCents: number; winRatePct: number | null; closedLast90: number; avgDaysToClose: number | null } }
+export const deals = {
+  pipeline: () => request<Pipeline>("GET", "/api/deals"),
+  get: (id: string) => request<{ deal: Deal; events: DealEvent[] }>("GET", `/api/deals/${id}`),
+  create: (d: DealInput & { id: string; lastContactOn?: string | null }) => request<{ deal: Deal }>("POST", "/api/deals", d).then((r) => r.deal),
+  update: (id: string, d: DealInput & { expectedVersion: number }) => request<{ deal: Deal }>("POST", `/api/deals/${id}`, d).then((r) => r.deal),
+  move: (id: string, stage: DealStage, note?: string) => request<{ deal: Deal }>("POST", `/api/deals/${id}/move`, { stage, note }).then((r) => r.deal),
+  contact: (id: string, note?: string) => request<{ deal: Deal }>("POST", `/api/deals/${id}/contact`, { note }).then((r) => r.deal),
+};

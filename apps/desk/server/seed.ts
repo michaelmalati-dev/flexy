@@ -11,7 +11,7 @@ import { randomUUID } from "node:crypto";
 import pg from "pg";
 import { CommandEngine } from "@flexy/ledger";
 import { createOrganization, type SqlPool } from "@flexy/db";
-import { DeskAuth, ensureDeskApp, DeskTickets, DeskProjects, DeskSchedule, DeskTime, DeskIdeas, DeskUpdates, DeskWork, DeskWorkload, type DeskRole, type DeskUser, type Priority } from "@flexy/desk";
+import { DeskAuth, ensureDeskApp, DeskTickets, DeskProjects, DeskSchedule, DeskTime, DeskCrm, DeskIdeas, DeskUpdates, DeskWork, DeskWorkload, type DeskRole, type DeskUser, type Priority } from "@flexy/desk";
 
 const EXAMPLE_PASSWORD = "example-password-123";
 
@@ -101,6 +101,7 @@ await tickets.update(u("priya@taper.example"), t2, { assigneeId: u("priya@taper.
 
 // Example work: a running sprint, a planned one and a backlog.
 const work = new DeskWork(pool, created.orgId);
+type DealStageName = "lead" | "demo" | "trial" | "proposal";
 const sam = u("sam@taper.example"), priya = u("priya@taper.example"), mike = u("mike@taper.example");
 const day = (n: number) => new Date(Date.now() + n * 86_400_000).toISOString().slice(0, 10);
 const s1 = randomUUID(), s2 = randomUUID();
@@ -167,6 +168,22 @@ await ideas.create(sam, { id: randomUUID(), title: "Approve bills from a phone",
 await ideas.create(sam, { id: randomUUID(), title: "Automatic customer statements", problem: "Clients ask for a statement every month and we make them by hand.", reach: 4, impact: 4, sure: 4, weeks: 2, ticketNumbers: [3] });
 const parked = await ideas.create(sam, { id: randomUUID(), title: "Multi-currency bills", problem: "A client pays one supplier in euros.", reach: 3, impact: 4, sure: 3, weeks: 2 });
 await ideas.decide(priya, parked.id, { decision: "park", note: "After banking." });
+
+// Example pipeline: six open deals across the stages.
+const crm = new DeskCrm(pool, created.orgId);
+const ago = (n: number) => new Date(Date.now() - n * 86_400_000).toISOString().slice(0, 10);
+const deals: [string, string, string, string, string, number, string, number, number, string, number, DealStageName][] = [
+  ["Prairie Bakery", "Dana Whitt", "Web form", "Bakery", "Starter", 3, "", 30000, 72, "Asked about invoices and payroll together", 1, "lead"],
+  ["Cimarron Plumbing", "Joe Ramos", "Referral", "Plumbing", "Growth", 6, "", 75000, 68, "Referred by Acme Supply", 1, "lead"],
+  ["Tulsa Tile", "Mei Park", "Referral", "Tile and stone", "Starter", 2, "", 30000, 55, "Used the demo twice", 5, "demo"],
+  ["Redline Auto Wraps", "Cody Hale", "Website demo", "Vehicle wraps", "Growth", 3, "", 75000, 84, "Tried the vehicle wrap demo for 22 minutes", 2, "demo"],
+  ["Cedar Law", "Ana Cedar", "Referral", "Legal", "Starter", 5, "", 30000, 50, "Referred by a client", 4, "trial"],
+  ["Pioneer Oilfield Services", "Ray Pioneer", "Friend referral", "Oil and gas services", "Growth", 4, "", 75000, 60, "Waiting on the proposal", 11, "proposal"],
+];
+for (const [company, contactName, source, industry, plan, users, , monthly, score, scoreNote, quiet, stage] of deals) {
+  const d = await crm.create(sam, { id: randomUUID(), company, contactName, source, industry, plan, users, monthlyCents: monthly, score, scoreNote, lastContactOn: ago(quiet) });
+  if (stage !== "lead") await crm.move(sam, d.id, { stage });
+}
 
 console.log(`Seeded ${COMPANIES.length} companies, ${TEAM.length} team logins, ${CLIENTS.length} client logins, 4 tickets, 9 work items, 3 projects and two weeks of time.`);
 console.log(`DESK_ORG_ID=${created.orgId}`);
