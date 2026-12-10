@@ -7,7 +7,7 @@ export { createApi } from "./api";
 export type { ApiOptions, ApiRequest, ApiResponse, ApiServices } from "./api";
 export { DeskCustomers } from "./customers";
 export type { CustomerDetail, CustomerSummary } from "./customers";
-export { DeskTickets, PRIORITIES, STATUSES, TARGETS } from "./tickets";
+export { CLIENT_MESSAGES_PER_WINDOW, CLIENT_TICKETS_PER_HOUR, CLIENT_WINDOW_MS, DeskTickets, PRIORITIES, STATUSES, TARGETS } from "./tickets";
 export type { ClientTicket, Priority, StaffTicket, TargetRow, TicketDetail, TicketEvent, TicketFilter, TicketMessage, TicketStatus, Visibility } from "./tickets";
 export { DeskWork, WORK_KINDS, WORK_PRIORITIES, WORK_STATUSES } from "./work";
 export type { Sprint, WorkDetail, WorkEvent, WorkFilter, WorkItem, WorkKind, WorkPriority, WorkStatus } from "./work";

@@ -23,7 +23,7 @@ import { DeskAuthError } from "./auth";
 import { deskTimeZone } from "./clock";
 import { can } from "./permissions";
 
-export type MailKind = "ticket_reply" | "ticket_new" | "ticket_client_reply" | "update_published" | "collection_reminder" | "new_login" | "security_notice";
+export type MailKind = "ticket_reply" | "ticket_new" | "ticket_client_reply" | "update_published" | "collection_reminder" | "new_login" | "security_notice" | "password_reset";
 export interface Mail { kind: MailKind; to: { email: string; name?: string | null }; subject: string; body: string; refId?: string | null }
 export const MAX_ATTEMPTS = 8;
 /** Minutes to wait after the nth failed try: 1, 2, 4 ... capped at 60. */
@@ -140,6 +140,11 @@ export const mailText = {
   newLogin: (u: { name: string; email: string; company: string | null; by: string }) => ({
     subject: "Your Taper Desk login",
     body: `Hello ${oneLine(u.name, 100)},\n\n${oneLine(u.by, 100)} gave you a Taper Desk login${u.company ? ` for ${oneLine(u.company, 100)}` : ""}. Sign in with this email address (${oneLine(u.email, 254)}). ${oneLine(u.by, 100)} will give you your starting password separately; once you've signed in, change it under Password.${link("/")}`,
+  }),
+  /** Tells a person that someone else set a new password on their login. Never the password itself. */
+  passwordReset: (u: { name: string; by: string }) => ({
+    subject: "Your Taper Desk password was reset",
+    body: `Hello ${oneLine(u.name, 100)},\n\n${oneLine(u.by, 100)} set a new password for your Taper Desk login, and you were signed out everywhere. ${oneLine(u.by, 100)} will give you the new password separately; once you've signed in, change it under Password.\n\nIf you didn't expect this, tell Taper right away.${link("/")}`,
   }),
   /** Tells a person about their own login: a password change, or a lockout after wrong passwords. */
   securityNotice: (u: { name: string; what: "password_changed" | "locked"; minutes?: number }) => ({

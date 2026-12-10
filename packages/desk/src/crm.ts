@@ -8,7 +8,7 @@
 // last 90 days. A deal is quiet when nobody has been in touch for a week.
 
 import { createHash } from "node:crypto";
-import { deskTimeZone, localDay } from "./clock";
+import { deskTimeZone, localDay, realDay } from "./clock";
 import { appTransaction, type SqlClient, type SqlPool } from "@flexy/db";
 import { DeskAuthError, type DeskUser } from "./auth";
 import { can } from "./permissions";
@@ -162,7 +162,7 @@ export class DeskCrm {
     const did = id(input.id, "deal");
     const v = parse(input);
     const last = input.lastContactOn == null || input.lastContactOn === "" ? null : input.lastContactOn;
-    if (last !== null && (typeof last !== "string" || !DAY.test(last) || Number.isNaN(Date.parse(last)))) fail("BAD_INPUT", "The last contact must be a date.");
+    if (last !== null && (typeof last !== "string" || !DAY.test(last) || !realDay(last))) fail("BAD_INPUT", "The last contact must be a date.");
     return this.tx(async (c) => {
       const again = (await c.query("select created_by from desk_deal where id = $1", [did])).rows[0];
       if (again) {
@@ -264,7 +264,7 @@ export class DeskCrm {
     this.edit(by);
     const did = id(dealId, "deal");
     const on = input.on == null || input.on === "" ? this.today() : input.on;
-    if (typeof on !== "string" || !DAY.test(on) || Number.isNaN(Date.parse(on))) fail("BAD_INPUT", "The date must look like 2026-12-09.");
+    if (typeof on !== "string" || !DAY.test(on) || !realDay(on)) fail("BAD_INPUT", "The date must look like 2026-12-09.");
     if ((on as string) > this.today()) fail("BAD_INPUT", "Contact can't be in the future.");
     const note = text(input.note, "note", 2000);
     return this.tx(async (c) => {
@@ -299,7 +299,7 @@ export class DeskCrm {
         const row = r as Record<string, unknown>;
         const v = parse({ ...row, ownerId: undefined });
         const last = row.lastContactOn == null || row.lastContactOn === "" ? null : row.lastContactOn;
-        if (last !== null && (typeof last !== "string" || !DAY.test(last) || Number.isNaN(Date.parse(last)) || last > this.today())) fail("BAD_INPUT", "The last contact must be a date, not in the future.");
+        if (last !== null && (typeof last !== "string" || !DAY.test(last) || !realDay(last) || last > this.today())) fail("BAD_INPUT", "The last contact must be a date, not in the future.");
         return { v, last: last as string | null };
       } catch (e) {
         problems.push(`Row ${i + 1}: ${e instanceof DeskAuthError ? e.message : "isn't valid."}`);

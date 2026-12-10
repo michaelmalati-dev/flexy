@@ -108,6 +108,19 @@ describe.skipIf(!DATABASE_URL)("Taper Desk time", () => {
     expect((await time.week(priya, W, sam.id)).userName).toBe("Sam");
   });
 
+  it("keeps an entry's rate when it is edited after the rate changes (QA M5)", async () => {
+    const e = await log(sam, "2026-12-08", 61, { description: "Before" });
+    expect(e.costMinor).toBe(9150);
+    await db.owner.query("insert into desk_time_setting (org_id, loaded_cost_minor_per_hour) values ($1, 9999) on conflict (org_id) do update set loaded_cost_minor_per_hour = 9999", [org.orgId]);
+    try {
+      expect((await time.updateEntry(sam, e.id, { description: "After" })).costMinor).toBe(9150);
+      expect((await time.updateEntry(sam, e.id, { minutes: 122 })).costMinor).toBe(18300);
+      expect((await log(sam, "2026-12-08", 1)).costMinor).toBe(167); // new time takes the new rate
+    } finally {
+      await db.owner.query("update desk_time_setting set loaded_cost_minor_per_hour = 9000 where org_id = $1", [org.orgId]);
+    }
+  });
+
   it("edits and deletes only your own entries", async () => {
     const e = await log(sam, "2026-12-09", 30, { description: "Draft" });
     expect(await code(time.updateEntry(priya, e.id, { minutes: 5 }))).toBe("NOT_FOUND");

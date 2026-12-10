@@ -6,7 +6,7 @@ import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { appTransaction } from "@flexy/db";
 import { DATABASE_URL, newOrg, scratchDatabase, type Org, type ScratchDatabase } from "../../db/test/support";
-import { DeskAuth, DeskAuthError, DeskOutbox, DeskTickets, MAX_ATTEMPTS, SendError, createApi, retryDelayMinutes, resendSender, type DeskUser, type Sender } from "../src";
+import { CLIENT_MESSAGES_PER_WINDOW, CLIENT_TICKETS_PER_HOUR, CLIENT_WINDOW_MS, DeskAuth, DeskAuthError, DeskOutbox, DeskTickets, MAX_ATTEMPTS, SendError, createApi, retryDelayMinutes, resendSender, type DeskUser, type Sender } from "../src";
 
 const PW = "correct horse battery";
 async function code(p: Promise<unknown>): Promise<string> {
@@ -18,7 +18,7 @@ describe.skipIf(!DATABASE_URL)("Taper Desk email", () => {
   let org: Org;
   let auth: DeskAuth;
   let tickets: DeskTickets;
-  const clock = new Date("2026-12-09T15:00:00Z");
+  let clock = new Date("2026-12-09T15:00:00Z");
   let acme: string;
   let owner: DeskUser, priya: DeskUser, sam: DeskUser, val: DeskUser, jo: DeskUser, ann: DeskUser;
 
@@ -159,6 +159,57 @@ describe.skipIf(!DATABASE_URL)("Taper Desk email", () => {
     down = false;
     expect(await outbox.sendNow(owner)).toMatchObject({ sent: 1 });
     expect(sent).toContain("jo@acme.example");
+  });
+
+  it("keeps sending the rest when one email fails (QA M2)", async () => {
+    await clear();
+    await tickets.create(jo, { id: randomUUID(), subject: "Three emails", body: "x" });
+    const sent: string[] = [];
+    const sender: Sender = async (m) => { if (m.to === "mike@taper.example") throw new Error("bounced"); sent.push(m.to); return `re_${sent.length}`; };
+    const outbox = new DeskOutbox(db.pool, org.orgId, { sender, from: "Taper Desk <desk@taper.example>" }, () => clock);
+    expect(await outbox.send()).toMatchObject({ sent: 2, retrying: 1 });
+    expect(sent.sort()).toEqual(["priya@taper.example", "sam@taper.example"]);
+  });
+
+  it("caps how many tickets a client company opens, and how many messages a client login writes (QA M1)", async () => {
+    await clear();
+    // Earlier tests opened some of Acme's tickets in this same hour; the cap counts those too.
+    let refused = 0;
+    for (let i = 0; i <= CLIENT_TICKETS_PER_HOUR; i++) if (await code(tickets.create(jo, { id: randomUUID(), subject: `Flood ${i}`, body: "x" })) === "TOO_MANY") refused++;
+    expect(refused).toBeGreaterThan(0);
+    const byClients = Number((await db.owner.query(
+      "select count(*) from desk_ticket t join desk_user u on u.id = t.created_by where t.party_id = $1 and u.kind = 'client' and t.created_at > $2",
+      [jo.partyId, new Date(clock.getTime() - 3_600_000)])).rows[0]!.count);
+    expect(byClients).toBe(CLIENT_TICKETS_PER_HOUR);
+    // Sent all at once from a company with none yet, the cap still holds (QA retest: parallel requests slipped past it).
+    const fresh = randomUUID();
+    const made = await org.commands.execute({ key: `p-${fresh}`, principalId: org.ids.michael!, command: { type: "party.create", party: { id: fresh, name: "Burst Co", roles: [{ role: "customer", controlAccountId: org.ids.receivables!, termsDays: 30 }] } } });
+    if (made.status !== "done") throw new Error(JSON.stringify(made));
+    const burstUser = await auth.createUser({ email: "burst@burst.example", name: "Burst", role: "client_user", partyId: fresh, password: PW }, null);
+    const burst = await Promise.all(Array.from({ length: 15 }, (_, i) => code(tickets.create(burstUser, { id: randomUUID(), subject: `Burst ${i}`, body: "x" }))));
+    expect(burst.filter((r) => r === "TOO_MANY")).toHaveLength(15 - CLIENT_TICKETS_PER_HOUR);
+    expect(Number((await db.owner.query("select count(*) from desk_ticket where party_id = $1", [fresh])).rows[0]!.count)).toBe(CLIENT_TICKETS_PER_HOUR);
+    // The team isn't limited.
+    expect((await tickets.create(sam, { id: randomUUID(), partyId: jo.partyId, subject: "From the team", body: "x" })).id).toBeTruthy();
+
+    // Messages: one login writes at most CLIENT_MESSAGES_PER_WINDOW in any ten minutes, even all at once.
+    // (Each ticket burstUser opened carried its first message, so its window is already part used.)
+    const talker = await auth.createUser({ email: "talk@burst.example", name: "Talk", role: "client_user", partyId: fresh, password: PW }, null);
+    const [first] = (await tickets.list(talker, { view: "all" }));
+    const sent = await Promise.all(Array.from({ length: CLIENT_MESSAGES_PER_WINDOW + 5 }, () =>
+      code(tickets.addMessage(talker, first!.id, { id: randomUUID(), body: "Any news?" }))));
+    expect(sent.filter((r) => r === "resolved")).toHaveLength(CLIENT_MESSAGES_PER_WINDOW);
+    expect(sent.filter((r) => r === "TOO_MANY")).toHaveLength(5);
+    // The team still writes, and the login writes again once the window has passed.
+    expect(await code(tickets.addMessage(sam, first!.id, { id: randomUUID(), body: "Looking now." }))).toBe("resolved");
+    const was = clock;
+    clock = new Date(clock.getTime() + CLIENT_WINDOW_MS + 1000);
+    try {
+      expect(await code(tickets.addMessage(talker, first!.id, { id: randomUUID(), body: "Thanks" }))).toBe("resolved");
+    } finally {
+      // Later tests open more of Acme's tickets: start them after this hour's allowance.
+      clock = new Date(was.getTime() + 2 * 3_600_000);
+    }
   });
 
   it("posts to Resend with the key and reads its answer", async () => {

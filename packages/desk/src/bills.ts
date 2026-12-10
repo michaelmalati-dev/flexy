@@ -353,6 +353,7 @@ export class DeskBills {
     const party = (await this.core.link.store.setup()).party(supplierId);
     if (!party || party.archived || !party.roles.some((r) => r.role === "supplier" && r.controlAccountId === s.payablesAccountId)) fail("BAD_INPUT", "Pick a supplier.");
     const billDate = dayOf(input.billDate, "bill date");
+    if (billDate > this.core.today()) fail("BAD_INPUT", "A bill can't be dated in the future. Use the date on the supplier's bill.");
     await this.core.requirePeriod(s.entityId, billDate);
     const dueOn = input.dueOn === undefined || input.dueOn === null || input.dueOn === "" ? undefined : dayOf(input.dueOn, "due date");
     if (dueOn && dueOn < billDate) fail("BAD_INPUT", "The due date can't be before the bill date.");

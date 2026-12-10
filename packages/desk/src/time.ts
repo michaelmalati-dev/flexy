@@ -10,7 +10,7 @@
 // approved weeks are locked (migration 0047 enforces it as well). Ids come from
 // the caller, so a retried request adds nothing.
 
-import { deskTimeZone, localDay } from "./clock";
+import { deskTimeZone, localDay, realDay } from "./clock";
 import { appTransaction, type SqlClient, type SqlPool } from "@flexy/db";
 import { DeskAuthError, type DeskUser } from "./auth";
 import { can } from "./permissions";
@@ -120,7 +120,7 @@ function optionalId(v: unknown, what: string): string | null {
   return v === undefined || v === null || v === "" ? null : id(v, what);
 }
 function day(v: unknown, field: string): string {
-  if (typeof v !== "string" || !DATE.test(v) || Number.isNaN(Date.parse(`${v}T00:00:00Z`)) || new Date(`${v}T00:00:00Z`).toISOString().slice(0, 10) !== v) {
+  if (typeof v !== "string" || !DATE.test(v) || !realDay(v)) {
     fail("BAD_INPUT", `The ${field} must be a date like 2026-12-09.`);
   }
   return v as string;
