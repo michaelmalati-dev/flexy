@@ -7,8 +7,9 @@
 //   14 days after: a second reminder
 //   30 days after: a call, then a notice
 //   60 days after: a final notice
-// Desk sends nothing itself yet (no mail sender), so a step is logged by the
-// person who took it. An invoice can be put on hold with a reason (for example
+// A step is logged by the person who took it; for an emailed step they can
+// have Desk email the reminder to the customer's billing contact (or the
+// customer's own address) through the outbox (decision 35). An invoice can be put on hold with a reason (for example
 // while a support ticket about the work is open) and released later.
 // Members and above log steps and holds; everyone on the team reads.
 
@@ -17,6 +18,7 @@ import type { SqlClient, SqlPool } from "@flexy/db";
 import type { DeskUser } from "./auth";
 import { BooksCore, daysBetween, fail, textOf, uuidOf, type BooksSettings } from "./books";
 import type { LedgerLink } from "./ledger-link";
+import { dollars, mailText, queueMail } from "./mail";
 
 export const REMINDER_SCHEDULE = [
   { step: "before_due", offsetDays: -3, label: "Friendly note with the invoice", action: "Send" },
@@ -171,19 +173,41 @@ export class DeskCollections {
   }
 
   /** Logs a step from the schedule as done: the reminder was sent, or the call made. Each step is logged once. */
-  async logStep(by: DeskUser, invoiceId: string, input: { id?: unknown; step?: unknown; note?: unknown }): Promise<Collections> {
+  async logStep(by: DeskUser, invoiceId: string, input: { id?: unknown; step?: unknown; note?: unknown; send?: unknown }): Promise<Collections> {
     this.core.need(by, "books:draft", "work collections");
     const id = uuidOf(input.id, "request");
-    const step = REMINDER_SCHEDULE.find((x) => x.step === input.step)?.step ?? fail("BAD_INPUT", "Pick a step from the reminder schedule.");
+    const sched = REMINDER_SCHEDULE.find((x) => x.step === input.step) ?? fail("BAD_INPUT", "Pick a step from the reminder schedule.");
+    const step = sched.step;
     const note = textOf(input.note, "note", 1000) ?? null;
+    if (input.send !== undefined && typeof input.send !== "boolean") fail("BAD_INPUT", "Say whether to email the reminder.");
     await this.core.tx(async (c) => {
       const s = await this.core.settings(c);
       const row = await this.invoice(c, s, invoiceId);
-      // Logged already, by this request or someone else's: it stays logged once.
+      // Logged already, by this request or someone else's: it stays logged once, and emails once.
       if (row.stepsDone.some((d) => d.step === step)) return;
-      await this.insert(c, by, id, row.invoiceId, "step", { step, note });
+      let to: { email: string; name: string | null } | null = null;
+      if (input.send === true) {
+        to = await this.billingEmail(c, row.customerId);
+        if (!to) fail("BAD_INPUT", `${row.customerName ?? "This customer"} has no email address. Add a billing contact's email first.`);
+      }
+      await this.insert(c, by, id, row.invoiceId, "step", { step, note: to ? (note ? `${note} (emailed ${to.email})` : `Emailed ${to.email}`) : note });
+      if (to) {
+        const m = mailText.reminder({ company: row.customerName ?? "there", invoice: row.number ?? "", owed: dollars(row.owedCents), dueOn: row.dueOn, late: row.daysLate > 0, step: sched.step === "day_60" ? "This is our final notice before we take further steps." : "" });
+        await queueMail(c, this.core.orgId, [{ kind: "collection_reminder", to, ...m, refId: row.invoiceId }]);
+      }
     });
     return this.get(by);
+  }
+
+  /** Where reminders go: the first billing contact with an email, else the customer's own address. */
+  private async billingEmail(c: SqlClient, customerId: string | null): Promise<{ email: string; name: string | null } | null> {
+    if (!customerId) return null;
+    const { rows } = await c.query(
+      `select email, name from (
+         select ct.email, ct.name, 0 as rank, ct.position from party_contact ct where ct.party_id = $1 and ct.email is not null and 'billing' = any(ct.roles)
+         union all select p.email, p.name, 1, 0 from party p where p.id = $1 and p.email is not null) x
+       order by rank, position limit 1`, [customerId]);
+    return rows[0] ? { email: String(rows[0].email), name: (rows[0].name as string | null) ?? null } : null;
   }
 
   /** Notes something about an invoice's collection, such as "promised to pay Friday". */

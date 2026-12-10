@@ -140,4 +140,24 @@ describe.skipIf(!DATABASE_URL)("Taper Desk books: collections", () => {
     const r = await api({ method: "POST", path: `/api/collections/${invoices.late45}/note`, headers: samH, body: { id: randomUUID(), note: "Promised Friday" } });
     expect(r.status).toBe(200);
   });
+  it("emails a reminder to the billing contact when asked, once", async () => {
+    const outbox = async () => (await db.owner.query("select kind, to_email, subject, body from desk_outbox where org_id = $1 and kind = 'collection_reminder'", [org.orgId])).rows;
+    // Acme has no email yet: Desk says so, and logs nothing.
+    expect(await code(collections.logStep(sam, invoices.late68!, { id: randomUUID(), step: "day_60", send: true }))).toBe("BAD_INPUT");
+    expect(await code(collections.logStep(sam, invoices.late68!, { id: randomUUID(), step: "day_60", send: "yes" }))).toBe("BAD_INPUT");
+    expect(await outbox()).toEqual([]);
+    await db.owner.query("update party set email = 'ap@acme.example' where id = $1", [acme]);
+    await db.owner.query("insert into party_contact (party_id, id, org_id, position, name, email, roles) values ($1, $2, $3, 0, 'Sales Sue', 'sue@acme.example', '{sales}'), ($1, $4, $3, 1, 'Bill Payer', 'bills@acme.example', '{billing}')",
+      [acme, randomUUID(), org.orgId, randomUUID()]);
+    const req = { id: randomUUID(), step: "day_60", send: true };
+    const c = await collections.logStep(sam, invoices.late68!, req);
+    await collections.logStep(sam, invoices.late68!, req);
+    expect(c.rows.find((r) => r.invoiceId === invoices.late68)!.stepsDone).toEqual([{ step: "day_60", on: "2026-12-09", byName: "Sam", note: "Emailed bills@acme.example" }]);
+    const m = await outbox();
+    expect(m).toHaveLength(1);
+    expect(m[0]).toMatchObject({ to_email: "bills@acme.example" });
+    expect(m[0]!.subject).toMatch(/is past due$/);
+    expect(m[0]!.body).toContain("$1,500.00 was due on 2026-10-02");
+    expect(m[0]!.body).toContain("final notice");
+  });
 });

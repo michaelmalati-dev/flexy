@@ -4,6 +4,8 @@
 //                      Never the owner's URL, and not Netlify's own NETLIFY_DATABASE_URL, which is the owner.
 //   DESK_ORG_ID        the one organization this deployment serves (from configuration, never from a request)
 //   DESK_TIME_ZONE     optional: the company's time zone for "today" (default America/Chicago)
+//   DESK_RESEND_API_KEY, DESK_MAIL_FROM, DESK_SITE_URL  optional: email through Resend (packages/desk/src/mail.ts);
+//                      the scheduled function desk-mail.ts sends the outbox every five minutes
 //
 // Until both are set the function answers 503 and says so, and the sign-in page shows that error.
 

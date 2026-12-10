@@ -108,6 +108,10 @@ describe.skipIf(!DATABASE_URL)("Taper Desk updates", () => {
     const p = await updates.publish(priya, uid);
     expect(p).toMatchObject({ status: "published", publishedByName: "Priya" });
     expect((await updates.publish(owner, uid)).publishedByName).toBe("Priya"); // a second publish changes nothing
+    // The team hears about it once by email; clients and disabled logins don't.
+    const mail = (await db.owner.query("select to_email, subject from desk_outbox where org_id = $1 and kind = 'update_published' order by to_email", [org.orgId])).rows;
+    expect(mail.map((m) => m.to_email)).toEqual(["mike@taper.example", "priya@taper.example", "sam@taper.example", "val@taper.example"]);
+    expect(mail[0]!.subject).toBe(`Taper weekly update, week of ${W}`);
     expect(await code(updates.save(sam, { id: uid, weekStart: W, health: "on_track", summary: "Late edit" }))).toBe("UPDATE_PUBLISHED");
     expect(await code(updates.publish(priya, randomUUID()))).toBe("NOT_FOUND");
     expect((await updates.get(uid, val)).status).toBe("published");

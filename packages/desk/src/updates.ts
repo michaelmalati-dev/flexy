@@ -7,6 +7,7 @@
 // was finished, what is next in the sprint, projects that are late or at risk,
 // and the week's numbers. The person edits it before saving.
 
+import { mailText, queueMail } from "./mail";
 import { deskTimeZone, localDay } from "./clock";
 import { appTransaction, type SqlClient, type SqlPool } from "@flexy/db";
 import { DeskAuthError, type DeskUser } from "./auth";
@@ -193,6 +194,10 @@ export class DeskUpdates {
       if (!cur) fail("NOT_FOUND", "No such update.");
       if (cur!.status !== "published") {
         await c.query("update desk_update set status = 'published', published_at = $2, published_by = $3, updated_at = $2, version = version + 1 where id = $1", [uid, this.now(), by.id]);
+        // The team hears about it by email, once: a retried publish finds it published and sends nothing more.
+        const team = (await c.query("select name, email from desk_user where kind = 'staff' and status = 'active'")).rows;
+        const m = mailText.updatePublished({ weekStart: dateOut(cur!.week_start), summary: (cur!.summary as string | null) ?? null, by: by.name });
+        await queueMail(c, this.orgId, team.map((t) => ({ kind: "update_published" as const, to: { email: String(t.email), name: String(t.name) }, ...m, refId: uid })));
       }
       return update((await c.query(`${SQL} where u.id = $1`, [uid])).rows[0]!);
     });

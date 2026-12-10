@@ -10,6 +10,7 @@
 
 import { createHash, randomBytes } from "node:crypto";
 import { appTransaction, type SqlPool } from "@flexy/db";
+import { mailText, queueMail } from "./mail";
 import { dummyHash, hashPassword, verifyPassword } from "./password";
 import { CLIENT_ROLES, STAFF_ROLES, can, grantableRoles, type Actor, type DeskRole } from "./permissions";
 
@@ -55,6 +56,8 @@ export interface NewDeskUser {
   /** Required for a client role: the customer company the login belongs to. */
   partyId?: string;
   password: string;
+  /** Email the new person that they have a login (never the password), naming who added them. */
+  notify?: { byName: string };
 }
 
 export interface Session {
@@ -131,6 +134,13 @@ export class DeskAuth {
         `insert into desk_user (org_id, kind, email, name, role, party_id, status, password_hash)
          values ($1, $2, $3, $4, $5, $6, 'active', $7) returning *`,
         [this.orgId, isClient ? "client" : "staff", email, input.name.trim(), input.role, input.partyId ?? null, hash]);
+      if (input.notify) {
+        // The outbox is the team's: the email is queued in a team scope, in the same transaction (decision 35).
+        const company = input.partyId ? String((await c.query("select name from party where id = $1", [input.partyId])).rows[0]?.name ?? "") || null : null;
+        await c.query("select set_config('app.desk_scope', 'staff', true)");
+        const m = mailText.newLogin({ name: input.name.trim(), email, company, by: input.notify.byName });
+        await queueMail(c, this.orgId, [{ kind: "new_login", to: { email, name: input.name.trim() }, ...m, refId: String(rows[0]!.id) }]);
+      }
       return toUser(rows[0]!);
     });
   }

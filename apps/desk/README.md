@@ -52,6 +52,11 @@ DATABASE_URL=<owner url> DESK_OWNER_EMAIL=you@taper.example DESK_OWNER_NAME="You
 #    DESK_DATABASE_URL = the flexy_api login's URL (never the owner's, and not NETLIFY_DATABASE_URL)
 #    DESK_ORG_ID       = the id printed in step 2
 #    DESK_TIME_ZONE    = optional; the company's time zone for "today" (default America/Chicago)
+#    DESK_RESEND_API_KEY, DESK_MAIL_FROM = optional; email through Resend, such as
+#                        DESK_MAIL_FROM="Taper Desk <desk@your-domain>" (a domain verified in Resend).
+#                        Without them, emails wait in the Outbox screen. The scheduled function
+#                        desk-mail sends the outbox every five minutes.
+#    DESK_SITE_URL     = optional; the site's address, for the link at the foot of each email
 ```
 
 Migrations are still applied by hand (step 1), not on deploy. Add team and client logins from Access and Client access.
@@ -61,4 +66,5 @@ Migrations are still applied by hand (step 1), not on deploy. Add team and clien
 - The organization comes from `DESK_ORG_ID` in the server's configuration, never from a request.
 - The session token lives only in an HttpOnly cookie. Posts must be JSON from the same site; `DESK_ALLOWED_ORIGINS` lists extra origins for development only.
 - Books screens write only through the posting engine in `packages/ledger`.
+- Email goes through the outbox (`desk_outbox`): an event's own transaction queues the email, and the sender sends it later, so nothing is emailed for something that didn't happen. No email carries a password. Clients can add to the outbox but never read it.
 - "Today" is the day in `DESK_TIME_ZONE` (default America/Chicago), not UTC's, and every Desk transaction runs with Postgres's `TimeZone` set to it. A name Desk doesn't know stops the server at start.
