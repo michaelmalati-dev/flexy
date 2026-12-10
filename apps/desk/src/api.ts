@@ -406,7 +406,7 @@ export interface Collections {
 }
 export const collections = {
   get: () => request<Collections>("GET", "/api/collections"),
-  logStep: (invoiceId: string, step: ReminderStep, note?: string) => request<Collections>("POST", `/api/collections/${invoiceId}/step`, { id: crypto.randomUUID(), step, note }),
+  logStep: (invoiceId: string, step: ReminderStep, note?: string, send?: boolean) => request<Collections>("POST", `/api/collections/${invoiceId}/step`, { id: crypto.randomUUID(), step, note, send }),
   note: (invoiceId: string, note: string) => request<Collections>("POST", `/api/collections/${invoiceId}/note`, { id: crypto.randomUUID(), note }),
   hold: (invoiceId: string, reason: string, ticketNumber?: number) => request<Collections>("POST", `/api/collections/${invoiceId}/hold`, { id: crypto.randomUUID(), reason, ticketNumber }),
   release: (invoiceId: string) => request<Collections>("POST", `/api/collections/${invoiceId}/release`, { id: crypto.randomUUID() }),
@@ -491,4 +491,15 @@ export const settings = {
   addHoliday: (day: string, name: string) => request<Settings>("POST", "/api/settings/holidays", { day, name }),
   removeHoliday: (day: string) => request<Settings>("POST", "/api/settings/holidays/remove", { day }),
   addMileageRate: (id: string, perMile: string, from: string) => request<Settings>("POST", "/api/settings/mileage-rates", { id, perMile, from }),
+};
+
+export interface OutboxRow {
+  id: string; kind: string; toEmail: string; toName: string | null; subject: string; body: string;
+  status: "queued" | "sent" | "failed"; attempts: number; lastError: string | null; createdAt: string; sentAt: string | null;
+}
+export interface Outbox { configured: boolean; from: string | null; queued: number; failed: number; rows: OutboxRow[] }
+export const outbox = {
+  list: (status?: string) => request<Outbox>("GET", `/api/outbox${status ? `?status=${encodeURIComponent(status)}` : ""}`),
+  send: () => request<{ sent: number; failed: number; retrying: number; configured: boolean }>("POST", "/api/outbox/send"),
+  retry: (id: string) => request<Outbox>("POST", "/api/outbox/retry", { id }),
 };

@@ -24,6 +24,7 @@ import type { DeskStatements } from "./statements";
 import type { DeskReports } from "./reports";
 import type { DeskOverview } from "./overview";
 import type { DeskSettings } from "./settings";
+import type { DeskOutbox } from "./mail";
 import { syncPersonRoles, type LedgerLink } from "./ledger-link";
 import type { DeskWorkload } from "./workload";
 import type { DeskWork } from "./work";
@@ -86,12 +87,13 @@ export interface ApiServices {
   reports?: DeskReports;
   overview?: DeskOverview;
   settings?: DeskSettings;
+  outbox?: DeskOutbox;
   /** The ledger, to keep each login's ledger roles in line with its desk role. */
   ledger?: LedgerLink;
 }
 
 export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServices = {}) {
-  const { customers, tickets, work, time, projects, schedule, workload, updates, ideas, roadmap, crm, books, bills, expenses, collections, statements, reports, overview, settings, ledger } = services;
+  const { customers, tickets, work, time, projects, schedule, workload, updates, ideas, roadmap, crm, books, bills, expenses, collections, statements, reports, overview, settings, outbox, ledger } = services;
   const setCookie = (token: string, maxAgeSeconds: number) =>
     `${COOKIE}=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAgeSeconds}${options.secureCookies ? "; Secure" : ""}`;
 
@@ -346,6 +348,11 @@ export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServ
           return json(200, { expense: await expenses.resubmit(user, id, v) });
         }
       }
+      if (outbox && req.path.startsWith("/api/outbox")) {
+        if (method === "GET" && req.path === "/api/outbox") return json(200, await outbox.list(user, { status: req.query?.status }));
+        if (method === "POST" && req.path === "/api/outbox/send") return json(200, await outbox.sendNow(user));
+        if (method === "POST" && req.path === "/api/outbox/retry") { await outbox.retry(user, body.id); return json(200, await outbox.list(user)); }
+      }
       if (settings && req.path.startsWith("/api/settings")) {
         if (method === "GET" && req.path === "/api/settings") return json(200, await settings.get(user));
         if (method === "POST" && req.path === "/api/settings/cost-rate") return json(200, await settings.setCostRate(user, body.cents));
@@ -367,7 +374,7 @@ export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServ
         const cm2 = /^\/api\/collections\/([0-9a-f-]{36})\/(step|note|hold|release)$/.exec(req.path);
         if (cm2 && method === "POST") {
           const id = cm2[1]!;
-          if (cm2[2] === "step") return json(200, await collections.logStep(user, id, { id: body.id, step: body.step, note: body.note }));
+          if (cm2[2] === "step") return json(200, await collections.logStep(user, id, { id: body.id, step: body.step, note: body.note, send: body.send }));
           if (cm2[2] === "note") return json(200, await collections.note(user, id, { id: body.id, note: body.note }));
           if (cm2[2] === "hold") return json(200, await collections.hold(user, id, { id: body.id, reason: body.reason, ticketNumber: body.ticketNumber }));
           return json(200, await collections.release(user, id, { id: body.id }));
@@ -399,7 +406,7 @@ export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServ
         const partyId = str("partyId");
         // A client admin adds people to their own company without naming it.
         const created = await auth.createUser(
-          { email, name, role: role as DeskRole, password, ...(user.kind === "client" ? { partyId: user.partyId! } : partyId ? { partyId } : {}) }, user);
+          { email, name, role: role as DeskRole, password, notify: { byName: user.name }, ...(user.kind === "client" ? { partyId: user.partyId! } : partyId ? { partyId } : {}) }, user);
         return json(200, { user: created });
       }
       if (method === "POST" && req.path === "/api/access/policy") {

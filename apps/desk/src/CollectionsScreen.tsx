@@ -58,13 +58,14 @@ function Detail({ row, me, onChange }: { row: CollectionRow; me: Me; onChange: (
       )}
       {canWork && !hold && note === null && (
         <div className="row" style={{ flexWrap: "wrap" }}>
-          {row.next.kind === "due" && row.next.step && <button className="primary" onClick={() => run(() => collections.logStep(row.invoiceId, row.next.step!))}>{row.next.step === "day_30" ? "Log the call" : "Log as sent"}: {STEP_LABEL[row.next.step]}</button>}
+          {row.next.kind === "due" && row.next.step && row.next.step !== "day_30" && <button className="primary" onClick={() => run(() => collections.logStep(row.invoiceId, row.next.step!, undefined, true))}>Email it: {STEP_LABEL[row.next.step]}</button>}
+          {row.next.kind === "due" && row.next.step && <button className={row.next.step === "day_30" ? "primary" : "secondary"} onClick={() => run(() => collections.logStep(row.invoiceId, row.next.step!))}>{row.next.step === "day_30" ? "Log the call" : "I sent it myself"}{row.next.step === "day_30" ? `: ${STEP_LABEL[row.next.step]}` : ""}</button>}
           {row.hold ? <button className="secondary" onClick={() => run(() => collections.release(row.invoiceId))}>Release the hold</button>
             : <button className="secondary" onClick={() => setHold({ reason: "", ticket: "" })}>Put on hold</button>}
           <button className="link" onClick={() => setNote("")}>Add a note</button>
         </div>
       )}
-      <p className="muted small" style={{ margin: 0 }}>Desk doesn't send email yet: send the reminder or make the call, then log it here.</p>
+      <p className="muted small" style={{ margin: 0 }}>"Email it" sends the reminder to the customer's billing contact and logs the step. For the 30-day step, make the call, then log it.</p>
     </div>
   );
 }

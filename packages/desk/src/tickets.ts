@@ -17,6 +17,7 @@ import { deskTimeZone } from "./clock";
 import { appTransaction, type SqlClient, type SqlPool } from "@flexy/db";
 import { DeskAuthError, type DeskUser } from "./auth";
 import { can } from "./permissions";
+import { activeTeam, mailText, queueMail, ticketTeam } from "./mail";
 
 export const PRIORITIES = ["highest", "high", "medium", "low"] as const;
 export type Priority = (typeof PRIORITIES)[number];
@@ -147,6 +148,26 @@ export class DeskTickets {
       await c.query("select set_config('TimeZone', $1, true)", [deskTimeZone()]);
       return work(c);
     }, { readOnly });
+  }
+
+  /**
+   * The emails a message sends (decision 35): a team reply goes to the client
+   * who opened the ticket; a client's reply goes to whoever has the ticket, or
+   * the team when nobody does. Internal notes send nothing.
+   */
+  private async mailFor(c: SqlClient, t: Row, by: DeskUser, body: string, team: readonly { id: string; name: string; email: string; role: string }[]): Promise<void> {
+    const company = String((await c.query("select name from party where id = $1", [t.party_id])).rows[0]?.name ?? "A client");
+    if (by.kind === "staff") {
+      const opener = (await c.query("select name, email from desk_user where id = $1 and kind = 'client' and status = 'active'", [t.created_by])).rows[0];
+      if (!opener) return;
+      const m = mailText.teamReply({ clientNumber: t.client_number as number, subject: t.subject as string, company }, by.name, body);
+      await queueMail(c, this.orgId, [{ kind: "ticket_reply", to: { email: String(opener.email), name: String(opener.name) }, ...m, refId: t.id as string }]);
+    } else {
+      const assignee = team.find((x) => x.id === t.assignee_id);
+      const to = assignee ? [assignee] : ticketTeam(team);
+      const m = mailText.clientReply({ number: t.number as number, subject: t.subject as string, company }, by.name, body);
+      await queueMail(c, this.orgId, to.map((x) => ({ kind: "ticket_client_reply" as const, to: { email: x.email, name: x.name }, ...m, refId: t.id as string })));
+    }
   }
 
   /** A client's company, for the code's own filter; null for the team. */
@@ -287,6 +308,7 @@ export class DeskTickets {
     const subject = text(input.subject, "subject", 200);
     const prio = input.priority === undefined ? "medium" : priority(input.priority);
     const body = text(input.body, "message", 10000);
+    const team = staff ? [] : await activeTeam(this.pool, this.orgId);
 
     return this.tx(by, async (c) => {
       const again = await this.retried(c, by, tid);
@@ -318,6 +340,12 @@ export class DeskTickets {
         `insert into desk_ticket_message (id, org_id, ticket_id, party_id, author_id, visibility, body, created_at)
          values (gen_random_uuid(), $1, $2, $3, $4, 'client', $5, $6)`,
         [this.orgId, tid, partyId, by.id, body, now]);
+      if (!staff) {
+        // A client opened it: the team hears about it by email (decision 35).
+        const company = String((await c.query("select name from party where id = $1", [partyId])).rows[0]?.name ?? "A client");
+        const m = mailText.newTicket({ number: n.rows[0]!.last_number as number, subject, company, priority: prio }, by.name, body);
+        await queueMail(c, this.orgId, ticketTeam(team).map((t) => ({ kind: "ticket_new" as const, to: { email: t.email, name: t.name }, ...m, refId: tid })));
+      }
       return this.load(c, by, tid);
     });
   }
@@ -352,6 +380,7 @@ export class DeskTickets {
     const tid = id(ticketId, "ticket");
     const mid = id(input.id, "message");
     const body = text(input.body, "message", 10000);
+    const team = staff || visibility === "internal" ? [] : await activeTeam(this.pool, this.orgId);
 
     return this.tx(by, async (c) => {
       const { rows } = await c.query("select * from desk_ticket where id = $1 and ($2::uuid is null or party_id = $2) for update", [tid, this.own(by)]);
@@ -391,6 +420,7 @@ export class DeskTickets {
           where id = $1`,
         [tid, status, staff && visibility === "client", now, visibility === "client"]);
       if (status !== t!.status) await this.event(c, t!, by, "status", t!.status as string, status, now);
+      if (visibility === "client") await this.mailFor(c, t!, by, body, team);
       return { id: mid, authorName: by.name, fromTeam: staff, mine: true, body, createdAt: now.toISOString(), ...(staff ? { visibility } : {}) };
     });
   }
