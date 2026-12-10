@@ -21,6 +21,7 @@ import type { DeskBills } from "./bills";
 import type { DeskExpenses } from "./expenses";
 import type { DeskCollections } from "./collections";
 import type { DeskStatements } from "./statements";
+import type { DeskReports } from "./reports";
 import type { DeskWorkload } from "./workload";
 import type { DeskWork } from "./work";
 import { actionsOf, can, grantableRoles, roleMatrix, type DeskRole } from "./permissions";
@@ -79,10 +80,11 @@ export interface ApiServices {
   expenses?: DeskExpenses;
   collections?: DeskCollections;
   statements?: DeskStatements;
+  reports?: DeskReports;
 }
 
 export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServices = {}) {
-  const { customers, tickets, work, time, projects, schedule, workload, updates, ideas, roadmap, crm, books, bills, expenses, collections, statements } = services;
+  const { customers, tickets, work, time, projects, schedule, workload, updates, ideas, roadmap, crm, books, bills, expenses, collections, statements, reports } = services;
   const setCookie = (token: string, maxAgeSeconds: number) =>
     `${COOKIE}=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAgeSeconds}${options.secureCookies ? "; Secure" : ""}`;
 
@@ -326,6 +328,7 @@ export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServ
           return json(200, { expense: await expenses.resubmit(user, id, v) });
         }
       }
+      if (reports && method === "GET" && req.path === "/api/reports") return json(200, await reports.get(user, { days: (req.query ?? {}).days }));
       if (statements && method === "GET") {
         const q = req.query ?? {};
         if (req.path === "/api/books/overview") return json(200, await statements.overview(user));
