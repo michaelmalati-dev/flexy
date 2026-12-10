@@ -16,6 +16,7 @@
 // draft, owed, late (past due with something still open), part paid, paid,
 // voided. Nothing about being paid is typed in.
 
+import { deskTimeZone, localDay } from "./clock";
 import { randomUUID } from "node:crypto";
 import { appTransaction, PgDocumentStore, type SqlClient, type SqlPool } from "@flexy/db";
 import { PostingEngine, type Account, type Id, type SetupCommand } from "@flexy/ledger";
@@ -73,6 +74,7 @@ export async function readSettings(c: SqlClient): Promise<BooksSettings | null> 
 export function staffTx<T>(pool: SqlPool, orgId: string, work: (c: SqlClient) => Promise<T>, readOnly = false): Promise<T> {
   return appTransaction(pool, orgId, async (c) => {
     await c.query("select set_config('app.desk_scope', 'staff', true)");
+    await c.query("select set_config('TimeZone', $1, true)", [deskTimeZone()]);
     return work(c);
   }, { readOnly });
 }
@@ -84,7 +86,7 @@ export function staffTx<T>(pool: SqlPool, orgId: string, work: (c: SqlClient) =>
  * the organization's admin person. Safe to run again: it fills in only what is
  * missing, and returns the settings once they exist.
  */
-export async function ensureBooks(link: LedgerLink, pool: SqlPool, orgId: string, today = new Date().toISOString().slice(0, 10)): Promise<BooksSettings> {
+export async function ensureBooks(link: LedgerLink, pool: SqlPool, orgId: string, today = localDay(new Date())): Promise<BooksSettings> {
   const existing = await staffTx(pool, orgId, readSettings, true);
   if (existing) return existing;
   const admin = (await link.store.setup()).principals().find((p) => p.kind === "person" && p.roles.includes("admin"));
@@ -317,7 +319,7 @@ export class BooksCore {
     this.payments = new PaymentService(this.docs, engine);
   }
 
-  today(): string { return this.now().toISOString().slice(0, 10); }
+  today(): string { return localDay(this.now()); }
   tx<T>(work: (c: SqlClient) => Promise<T>, readOnly = false): Promise<T> { return staffTx(this.pool, this.orgId, work, readOnly); }
   need(by: DeskUser, action: Action, what: string): void {
     if (by.kind !== "staff" || !can(by, action)) fail("ROLE_NOT_ALLOWED", `You can't ${what}.`);

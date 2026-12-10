@@ -7,6 +7,7 @@
 // estimates, not promises. Win rate and time to close use deals closed in the
 // last 90 days. A deal is quiet when nobody has been in touch for a week.
 
+import { deskTimeZone, localDay } from "./clock";
 import { appTransaction, type SqlClient, type SqlPool } from "@flexy/db";
 import { DeskAuthError, type DeskUser } from "./auth";
 import { can } from "./permissions";
@@ -79,12 +80,13 @@ export class DeskCrm {
   private tx<T>(work: (c: SqlClient) => Promise<T>, readOnly = false): Promise<T> {
     return appTransaction(this.pool, this.orgId, async (c) => {
       await c.query("select set_config('app.desk_scope', 'staff', true)");
+      await c.query("select set_config('TimeZone', $1, true)", [deskTimeZone()]);
       return work(c);
     }, { readOnly });
   }
   private view(by: DeskUser): void { if (by.kind !== "staff" || !can(by, "plan:view")) fail("ROLE_NOT_ALLOWED", "You can't see the pipeline."); }
   private edit(by: DeskUser): void { if (by.kind !== "staff" || !can(by, "plan:edit")) fail("ROLE_NOT_ALLOWED", "You can't change the pipeline."); }
-  private today(): string { return this.now().toISOString().slice(0, 10); }
+  private today(): string { return localDay(this.now()); }
   private deal(r: Row, today: string): Deal {
     const stage = r.stage as DealStage, last = dateOut(r.last_contact_on);
     const open = OPEN_STAGES.includes(stage);

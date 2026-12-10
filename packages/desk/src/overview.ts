@@ -15,6 +15,7 @@
 // Each part is shown only to a login whose role may see it, so the page never
 // offers something the next screen would refuse.
 
+import { localDay } from "./clock";
 import type { DeskUser } from "./auth";
 import { DeskAuthError } from "./auth";
 import type { DeskBills } from "./bills";
@@ -82,7 +83,7 @@ export class DeskOverview {
   async get(by: DeskUser): Promise<Overview> {
     if (by.kind !== "staff" || !can(by, "work:view")) fail("ROLE_NOT_ALLOWED", "You can't see the overview.");
     const nowMs = this.now().getTime();
-    const today = new Date(nowMs).toISOString().slice(0, 10);
+    const today = localDay(nowMs);
     const { s } = this;
     const books = can(by, "books:view") && s.statements && s.bills && s.expenses && s.collections;
     const [sprints, tickets, roadmap, workload, report, books_] = await Promise.all([

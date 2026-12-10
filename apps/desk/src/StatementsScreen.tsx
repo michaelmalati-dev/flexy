@@ -6,11 +6,14 @@ const message = (e: unknown) => (e instanceof ApiError ? e.message : "Can't reac
 type Tab = "pl" | "bs" | "cf";
 type Period = "month" | "last_month" | "year" | "custom";
 
-const iso = (d: Date) => d.toISOString().slice(0, 10);
+/** The browser's own calendar day (the server's "today" replaces it once loaded). */
+const iso = (d: Date) => d.toLocaleDateString("en-CA");
+/** A date built with Date.UTC, as its own calendar day. */
+const utcDay = (ms: number) => new Date(ms).toISOString().slice(0, 10);
 function rangeOf(p: Period, today: string, custom: { from: string; to: string }): { from: string; to: string } {
   const y = Number(today.slice(0, 4)), m = Number(today.slice(5, 7)) - 1;
   if (p === "month") return { from: `${today.slice(0, 7)}-01`, to: today };
-  if (p === "last_month") return { from: iso(new Date(Date.UTC(y, m - 1, 1))), to: iso(new Date(Date.UTC(y, m, 0))) };
+  if (p === "last_month") return { from: utcDay(Date.UTC(y, m - 1, 1)), to: utcDay(Date.UTC(y, m, 0)) };
   if (p === "year") return { from: `${y}-01-01`, to: today };
   return custom;
 }

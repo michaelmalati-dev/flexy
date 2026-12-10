@@ -43,3 +43,4 @@ export { DeskReports, WINDOWS, daysIn, median, windowOf } from "./reports";
 export type { Delivery, Money, MoneyRow, Reports, Support, Window } from "./reports";
 export { DeskOverview, sprintPace } from "./overview";
 export type { Overview, OverviewServices, TodayItem, TodayKind } from "./overview";
+export { DEFAULT_TIME_ZONE, deskTimeZone, isTimeZone, localDay } from "./clock";

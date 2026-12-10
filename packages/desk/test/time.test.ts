@@ -119,6 +119,19 @@ describe.skipIf(!DATABASE_URL)("Taper Desk time", () => {
     expect((await time.week(sam, W)).entries.some((x) => x.id === e.id)).toBe(false);
   });
 
+  it("counts an evening in Tulsa as that day, not UTC's tomorrow", async () => {
+    const saved = now;
+    now = new Date("2026-12-10T02:30:00Z"); // 8:30 pm on Dec 9 in Tulsa
+    try {
+      expect(await code(time.addEntry(sam, { id: randomUUID(), workDate: "2026-12-10", minutes: 30 }))).toBe("BAD_INPUT");
+      await time.startTimer(sam);
+      now = new Date(now.getTime() + 30 * 60_000);
+      const e = await time.stopTimer(sam, { id: randomUUID() });
+      expect(e.workDate).toBe("2026-12-09");
+      await time.deleteEntry(sam, e.id);
+    } finally { now = saved; }
+  });
+
   it("runs a timer and logs it rounded up to the minute", async () => {
     expect(await time.timer(sam)).toBeNull();
     const started = await time.startTimer(sam, { partyId: acme, description: "Support" });

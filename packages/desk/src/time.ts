@@ -10,6 +10,7 @@
 // approved weeks are locked (migration 0047 enforces it as well). Ids come from
 // the caller, so a retried request adds nothing.
 
+import { deskTimeZone, localDay } from "./clock";
 import { appTransaction, type SqlClient, type SqlPool } from "@flexy/db";
 import { DeskAuthError, type DeskUser } from "./auth";
 import { can } from "./permissions";
@@ -166,6 +167,7 @@ export class DeskTime {
   private tx<T>(work: (c: SqlClient) => Promise<T>, readOnly = false): Promise<T> {
     return appTransaction(this.pool, this.orgId, async (c) => {
       await c.query("select set_config('app.desk_scope', 'staff', true)");
+      await c.query("select set_config('TimeZone', $1, true)", [deskTimeZone()]);
       return work(c);
     }, { readOnly });
   }
@@ -177,7 +179,7 @@ export class DeskTime {
     return by.kind === "staff" && can(by, "time:approve");
   }
   private today(): string {
-    return this.now().toISOString().slice(0, 10);
+    return localDay(this.now());
   }
 
   private async rate(c: SqlClient): Promise<{ perHour: number; currency: string }> {
@@ -461,8 +463,8 @@ export class DeskTime {
       const now = this.now();
       const minutes = Math.max(1, Math.ceil((now.getTime() - started.getTime()) / 60_000));
       if (minutes > 1440) fail("BAD_INPUT", "That timer has run for more than 24 hours. Discard it and enter the time by hand.");
-      const workDate = input.workDate === undefined ? started.toISOString().slice(0, 10) : day(input.workDate, "date");
-      if (workDate > addDays(this.today(), 1) || workDate < addDays(started.toISOString().slice(0, 10), -1)) fail("BAD_INPUT", "That date doesn't fit when the timer ran.");
+      const workDate = input.workDate === undefined ? localDay(started) : day(input.workDate, "date");
+      if (workDate > addDays(this.today(), 1) || workDate < addDays(localDay(started), -1)) fail("BAD_INPUT", "That date doesn't fit when the timer ran.");
       await this.requireOpenWeek(c, by.id, workDate);
       await this.checkDayRoom(c, by.id, workDate, minutes, null);
       const r = await this.rate(c);

@@ -13,6 +13,7 @@
 // Ticket and message ids come from the caller, so sending the same request
 // twice (a double click, a retry after a lost answer) adds nothing new.
 
+import { deskTimeZone } from "./clock";
 import { appTransaction, type SqlClient, type SqlPool } from "@flexy/db";
 import { DeskAuthError, type DeskUser } from "./auth";
 import { can } from "./permissions";
@@ -140,6 +141,7 @@ export class DeskTickets {
     if (!scope) fail("ROLE_NOT_ALLOWED", "This login has no company.");
     return appTransaction(this.pool, this.orgId, async (c) => {
       await c.query("select set_config('app.desk_scope', $1, true)", [scope]);
+      await c.query("select set_config('TimeZone', $1, true)", [deskTimeZone()]);
       return work(c);
     }, { readOnly });
   }

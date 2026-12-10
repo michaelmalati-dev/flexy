@@ -5,6 +5,7 @@
 // 40 hours a week of work. Approved and declined are final; a parked idea can be
 // decided again. Score = reach x impact x how sure, divided by weeks of work.
 
+import { deskTimeZone } from "./clock";
 import { appTransaction, type SqlClient, type SqlPool } from "@flexy/db";
 import { DeskAuthError, type DeskUser } from "./auth";
 import { can } from "./permissions";
@@ -79,6 +80,7 @@ export class DeskIdeas {
   private tx<T>(work: (c: SqlClient) => Promise<T>, readOnly = false): Promise<T> {
     return appTransaction(this.pool, this.orgId, async (c) => {
       await c.query("select set_config('app.desk_scope', 'staff', true)");
+      await c.query("select set_config('TimeZone', $1, true)", [deskTimeZone()]);
       return work(c);
     }, { readOnly });
   }

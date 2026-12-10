@@ -12,6 +12,7 @@
 // while a support ticket about the work is open) and released later.
 // Members and above log steps and holds; everyone on the team reads.
 
+import { localDay } from "./clock";
 import type { SqlClient, SqlPool } from "@flexy/db";
 import type { DeskUser } from "./auth";
 import { BooksCore, daysBetween, fail, textOf, uuidOf, type BooksSettings } from "./books";
@@ -110,15 +111,15 @@ export class DeskCollections {
       const dueOn = (r.header.dueDate as string | undefined) ?? String(r.header.documentDate);
       const mine = ev.filter((e) => String(e.document_id) === r.id);
       const stepsDone = mine.filter((e) => e.kind === "step").map((e) => ({
-        step: e.step as ReminderStep, on: new Date(e.created_at as string).toISOString().slice(0, 10), byName: (e.actor_name as string | null) ?? null, note: (e.note as string | null) ?? null,
+        step: e.step as ReminderStep, on: localDay(new Date(e.created_at as string)), byName: (e.actor_name as string | null) ?? null, note: (e.note as string | null) ?? null,
       }));
       const notes = mine.filter((e) => e.kind === "note").map((e) => ({
-        on: new Date(e.created_at as string).toISOString().slice(0, 10), byName: (e.actor_name as string | null) ?? null, text: String(e.note),
+        on: localDay(new Date(e.created_at as string)), byName: (e.actor_name as string | null) ?? null, text: String(e.note),
       }));
       const lastHold = mine.filter((e) => e.kind === "hold" || e.kind === "release").at(-1);
       const hold = lastHold?.kind === "hold" ? {
         reason: String(lastHold.note), ticketNumber: (lastHold.ticket_number as number | null) ?? null, byName: (lastHold.actor_name as string | null) ?? null,
-        since: new Date(lastHold.created_at as string).toISOString().slice(0, 10),
+        since: localDay(new Date(lastHold.created_at as string)),
       } : null;
       const daysLate = daysBetween(dueOn, today);
       return {

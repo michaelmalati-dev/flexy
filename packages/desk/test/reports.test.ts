@@ -65,10 +65,10 @@ describe.skipIf(!DATABASE_URL)("Taper Desk reports", () => {
     const item = async (points: number, sprint: string | null, created: string, done: string | null, moves: [string, string][]) => {
       const id = randomUUID();
       await q(`insert into desk_work_item (id, org_id, number, title, status, points, sprint_id, created_by, created_at, done_at)
-               values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`, [id, o, ++n, `Item ${n}`, done ? "done" : "todo", points, sprint, sam.id, created, done]);
+               values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`, [id, o, ++n, `Item ${n}`, done ? "done" : "todo", points, sprint, sam.id, `${created}T12:00:00Z`, done && `${done}T12:00:00Z`]);
       let from = "todo";
       for (const [to, when] of moves) {
-        await q("insert into desk_work_event (org_id, item_id, actor_id, kind, from_value, to_value, created_at) values ($1, $2, $3, 'status', $4, $5, $6)", [o, id, sam.id, from, to, when]);
+        await q("insert into desk_work_event (org_id, item_id, actor_id, kind, from_value, to_value, created_at) values ($1, $2, $3, 'status', $4, $5, $6)", [o, id, sam.id, from, to, `${when}T12:00:00Z`]); // midday, so the day is the same in Tulsa
         from = to;
       }
     };

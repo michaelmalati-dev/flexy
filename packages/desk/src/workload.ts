@@ -10,6 +10,7 @@
 // neither has no dates and is reported apart as "unscheduled". Available hours
 // are the weekly hours (40 unless set) less a day's share for each weekday off.
 
+import { deskTimeZone, localDay } from "./clock";
 import { appTransaction, type SqlClient, type SqlPool } from "@flexy/db";
 import { DeskAuthError, type DeskUser } from "./auth";
 import { can } from "./permissions";
@@ -104,6 +105,7 @@ export class DeskWorkload {
   private tx<T>(work: (c: SqlClient) => Promise<T>, readOnly = false): Promise<T> {
     return appTransaction(this.pool, this.orgId, async (c) => {
       await c.query("select set_config('app.desk_scope', 'staff', true)");
+      await c.query("select set_config('TimeZone', $1, true)", [deskTimeZone()]);
       return work(c);
     }, { readOnly });
   }
@@ -112,7 +114,7 @@ export class DeskWorkload {
 
   async get(by: DeskUser, opts: { from?: unknown } = {}): Promise<Workload> {
     this.view(by);
-    const today = this.now().toISOString().slice(0, 10);
+    const today = localDay(this.now());
     const from = opts.from === undefined || opts.from === "" ? today : dateIn(opts.from, "start date");
     const first = Math.floor(workdayIndex(from) / 5) * 5;
     const weekIdx = Array.from({ length: WEEKS_SHOWN }, (_, i) => first + i * 5);
@@ -140,7 +142,7 @@ export class DeskWorkload {
       for (const p of projects) {
         const inputs: ScheduleInput[] = items.filter((r) => r.project_id === p.id).map((r) => ({
           id: r.id as string, hours: (r.estimate_hours as number | null) ?? null,
-          doneOn: r.status === "done" ? (r.done_at ? dateOut(r.done_at) : today) : null,
+          doneOn: r.status === "done" ? (r.done_at ? localDay(r.done_at as Date) : today) : null,
           dependsOn: links.filter((l) => l.item_id === r.id).map((l) => l.depends_on_id as string),
         }));
         for (const t of computeSchedule(inputs, { today, startsOn: p.starts_on ? dateOut(p.starts_on) : null }).tasks) {

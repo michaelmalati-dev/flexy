@@ -8,6 +8,7 @@
 // task; people's workload is the Workload screen's business). A task with no
 // estimate counts as one day and is marked unestimated.
 
+import { deskTimeZone, localDay } from "./clock";
 import { appTransaction, type SqlClient, type SqlPool } from "@flexy/db";
 import { DeskAuthError, type DeskUser } from "./auth";
 import { can } from "./permissions";
@@ -140,6 +141,7 @@ export class DeskSchedule {
   private tx<T>(work: (c: SqlClient) => Promise<T>, readOnly = false): Promise<T> {
     return appTransaction(this.pool, this.orgId, async (c) => {
       await c.query("select set_config('app.desk_scope', 'staff', true)");
+      await c.query("select set_config('TimeZone', $1, true)", [deskTimeZone()]);
       return work(c);
     }, { readOnly });
   }
@@ -167,10 +169,10 @@ export class DeskSchedule {
       const links = (await c.query(
         `select d.item_id, d.depends_on_id from desk_work_dependency d join desk_work_item i on i.id = d.item_id and i.org_id = d.org_id
           where i.project_id = $1`, [pid])).rows;
-      const today = this.now().toISOString().slice(0, 10);
+      const today = localDay(this.now());
       const inputs: ScheduleInput[] = items.map((r) => ({
         id: r.id as string, hours: (r.estimate_hours as number | null) ?? null,
-        doneOn: r.status === "done" ? (dateOut(r.done_at) ?? today) : null,
+        doneOn: r.status === "done" ? (r.done_at ? localDay(r.done_at as Date) : today) : null,
         dependsOn: links.filter((l) => l.item_id === r.id).map((l) => l.depends_on_id as string),
       }));
       const startsOn = dateOut(p!.starts_on);
