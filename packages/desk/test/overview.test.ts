@@ -103,9 +103,10 @@ describe.skipIf(!DATABASE_URL)("Taper Desk overview", () => {
   it("shows the tiles from the same numbers, and nothing to do for a viewer", async () => {
     const o = await overview.get(val);
     expect(o.todayList).toEqual([]);
-    expect(o.cash).toEqual({ cents: 0, changeCents: 0 });
-    expect(o.tickets).toEqual({ open: 2, firstRepliesOnTimePct: 0 });
-    expect(o.sprint).toEqual({ name: "Sprint 4", donePoints: 4, points: 12, endsOn: "2026-12-18", aheadBy: 1 });
+    // Each tile carries the series its sparkline draws (B4 slice 6).
+    expect(o.cash).toEqual({ cents: 0, changeCents: 0, weekly: [0, 0, 0, 0, 0, 0, 0, 0] });
+    expect(o.tickets).toEqual({ open: 2, firstRepliesOnTimePct: 0, perDay: [0, 0, 0, 0, 0, 0, 2] });
+    expect(o.sprint).toEqual({ name: "Sprint 4", donePoints: 4, points: 12, endsOn: "2026-12-18", aheadBy: 1, doneByDay: [0, 0, 4] });
     expect(o.slipping).toEqual([]);
     expect(o.overloaded).toEqual([]);
   });

@@ -2,7 +2,7 @@
 // plain SVG and CSS, so every screen draws them the same way. Colours, sizes
 // and corners follow the canvas "Taper Desk: complete mockup".
 
-import { useState, type ReactNode } from "react";
+import { useId, useState, type ReactNode } from "react";
 import { ApiError, cardsApi } from "./api";
 import { Icon } from "./icons";
 import { avatarColour, barHeights, initials, ringDash, share, sparkline } from "./kit-math";
@@ -26,7 +26,7 @@ export function Avatar({ name, seed, size = 24, max = 2, soft = false }: { name:
 export function Sparkline({ values, label, colour = "#4F46E5", width = 96, height = 30 }: { values: readonly number[]; label: string; colour?: string; width?: number; height?: number }) {
   const g = sparkline(values, width, height);
   return (
-    <svg className="sparkline" width={width} height={height} viewBox={`0 0 ${width} ${height}`} role="img" aria-label={label}>
+    <svg className="sparkline" width={width} height={height} viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="none" role="img" aria-label={label}>
       <polygon points={g.area} fill={colour} opacity=".10" />
       <polyline points={g.line} fill="none" stroke={colour} strokeWidth="2" strokeLinejoin="round" strokeLinecap="round" />
       <circle cx={g.end.x} cy={g.end.y} r="3" fill={colour} />
@@ -35,19 +35,26 @@ export function Sparkline({ values, label, colour = "#4F46E5", width = 96, heigh
 }
 
 /** A number card: a label, a big figure, an optional sparkline and an optional note in a pill. */
-export function StatCard({ label, value, spark, note, noteTone = "gray" }: {
+export function StatCard({ label, value, spark, note, noteTone = "gray", plainNote = false, onClick }: {
   label: string; value: ReactNode; spark?: { values: readonly number[]; label: string; colour?: string }; note?: ReactNode; noteTone?: Tone;
+  /** The note as a plain line rather than a pill (Overview's "First replies on time: 94%"). */
+  plainNote?: boolean;
+  /** Makes the whole card a button that opens the screen behind the number. */
+  onClick?: () => void;
 }) {
-  return (
-    <div className="stat-card">
-      <div className="stat-label">{label}</div>
-      <div className="stat-row">
+  const body = (
+    <>
+      <span className="stat-label">{label}</span>
+      <span className="stat-row">
         <span className="stat-value">{value}</span>
         {spark && <Sparkline values={spark.values} label={spark.label} {...(spark.colour ? { colour: spark.colour } : {})} />}
-      </div>
-      {note !== undefined && note !== null && <div><Pill tone={noteTone}>{note}</Pill></div>}
-    </div>
+      </span>
+      {note !== undefined && note !== null && (plainNote ? <span className="stat-note">{note}</span> : <span><Pill tone={noteTone}>{note}</Pill></span>)}
+    </>
   );
+  return onClick
+    ? <button type="button" className="stat-card stat-link" onClick={onClick}>{body}</button>
+    : <div className="stat-card">{body}</div>;
 }
 
 /** A thin bar showing a share of a whole. */
@@ -61,7 +68,7 @@ export function ProgressBar({ value, whole = 1, tone = "indigo", label }: { valu
 }
 
 /** A ring with the share in the middle (a percent done, never a percent sure). */
-export function Ring({ value, whole = 1, label, tone = "green", size = 76, text }: { value: number; whole?: number; label: string; tone?: Tone; size?: number; text?: string }) {
+export function Ring({ value, whole = 1, label, tone = "green", size = 76, text, textSize }: { value: number; whole?: number; label: string; tone?: Tone; size?: number; text?: string; textSize?: number }) {
   const stroke = Math.round(size * 0.092);
   const r = size / 2 - stroke / 2;
   const { drawn, circumference } = ringDash(share(value, whole), r);
@@ -71,7 +78,7 @@ export function Ring({ value, whole = 1, label, tone = "green", size = 76, text 
       <circle cx={c} cy={c} r={r} fill="none" stroke="#E2E8F0" strokeWidth={stroke} />
       <circle className={`ring-${tone}`} cx={c} cy={c} r={r} fill="none" strokeWidth={stroke} strokeLinecap="round"
         strokeDasharray={`${drawn} ${circumference}`} transform={`rotate(-90 ${c} ${c})`} />
-      <text x="50%" y="50%" dy=".35em" textAnchor="middle" fontSize={Math.round(size * 0.28)} fontWeight="700" fill="#0F172A">{text ?? `${Math.round(share(value, whole) * 100)}%`}</text>
+      <text x="50%" y="50%" dy=".35em" textAnchor="middle" fontSize={textSize ?? Math.round(size * 0.28)} fontWeight="700" fill="#0F172A">{text ?? `${Math.round(share(value, whole) * 100)}%`}</text>
     </svg>
   );
 }
@@ -114,11 +121,13 @@ export function Stepper({ steps, current, label }: { steps: readonly string[]; c
 
 /** A white card with a heading, an optional line under it and optional actions on the right. */
 export function Card({ title, subtitle, actions, children, className }: { title?: ReactNode; subtitle?: ReactNode; actions?: ReactNode; children?: ReactNode; className?: string }) {
+  // A titled card is a region named by its heading, so a screen reader can jump to it (B4 slice 6).
+  const headId = useId();
   return (
-    <section className={className ? `kit-card ${className}` : "kit-card"}>
+    <section className={className ? `kit-card ${className}` : "kit-card"} aria-labelledby={title ? headId : undefined}>
       {(title || actions) && (
         <div className="kit-card-head">
-          <div>{title && <h3>{title}</h3>}{subtitle && <p className="kit-sub">{subtitle}</p>}</div>
+          <div>{title && <h3 id={headId}>{title}</h3>}{subtitle && <p className="kit-sub">{subtitle}</p>}</div>
           {actions && <div className="kit-actions">{actions}</div>}
         </div>
       )}

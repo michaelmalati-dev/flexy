@@ -43,11 +43,11 @@ const expense = (o: Partial<Expense> = {}): Expense => ({
   sentBackNote: null, cannotApprove: null, miles: null, ...o,
 } as Expense);
 const pl = (o: Partial<ProfitAndLoss> = {}): ProfitAndLoss => ({
-  from: "2026-12-01", to: "2026-12-09", priorFrom: "2026-11-01", priorTo: "2026-11-09", revenue: [],
+  from: "2026-12-01", to: "2026-12-09", priorFrom: "2026-11-01", priorTo: "2026-11-09", months: [], revenue: [],
   expenses: [
-    { accountId: "a-ai", code: "6100", name: "AI usage", cents: 115_000, priorCents: 70_000 },
-    { accountId: "a-host", code: "6200", name: "Hosting and database", cents: 64_000, priorCents: 60_000 },
-    { accountId: "a-soft", code: "6300", name: "Software and other", cents: 111_000, priorCents: 100_000 },
+    { accountId: "a-ai", code: "6100", name: "AI usage", cents: 115_000, priorCents: 70_000, months: [] },
+    { accountId: "a-host", code: "6200", name: "Hosting and database", cents: 64_000, priorCents: 60_000, months: [] },
+    { accountId: "a-soft", code: "6300", name: "Software and other", cents: 111_000, priorCents: 100_000, months: [] },
   ],
   revenueCents: 0, priorRevenueCents: 0, expenseCents: 290_000, priorExpenseCents: 230_000, profitCents: -290_000, priorProfitCents: -230_000, ...o,
 });

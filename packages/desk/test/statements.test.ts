@@ -164,6 +164,50 @@ describe.skipIf(!DATABASE_URL)("Taper Desk books: statements and overview", () =
     expect(await code(statements.overview(jo))).toBe("ROLE_NOT_ALLOWED");
   });
 
+  // B4 slice 6: the series behind the number cards' sparklines, what customers owe by age, and the Expenses ring.
+  it("gives Books eight weekly balances, six months of profit, what customers owe by age and the expenses this month", async () => {
+    const o = await statements.overview(val);
+    expect(o.history).toEqual([
+      { on: "2026-10-21", cashCents: 0, owedToUsCents: 0, weOweCents: 0 },
+      { on: "2026-10-28", cashCents: 0, owedToUsCents: 0, weOweCents: 0 },
+      { on: "2026-11-04", cashCents: 0, owedToUsCents: 0, weOweCents: 0 },
+      { on: "2026-11-11", cashCents: 0, owedToUsCents: 100000, weOweCents: 0 },
+      { on: "2026-11-18", cashCents: 0, owedToUsCents: 100000, weOweCents: 0 },
+      { on: "2026-11-25", cashCents: 100000, owedToUsCents: 0, weOweCents: 0 },
+      { on: "2026-12-02", cashCents: 100000, owedToUsCents: 250000, weOweCents: 80000 },
+      { on: "2026-12-09", cashCents: 120000, owedToUsCents: 200000, weOweCents: 42700 },
+    ]);
+    // Today's snapshot is the same as the cards' own numbers.
+    expect(o.history.at(-1)).toMatchObject({ cashCents: o.cashCents, owedToUsCents: o.owedToUsCents, weOweCents: o.weOweCents });
+    expect(o.profitByMonth).toEqual([0, 0, 0, 0, 100000, 177300]);
+    expect(o.profitByMonth.at(-1)).toBe(o.profitThisMonthCents);
+    expect(o.aging).toEqual([
+      { id: "not_due", label: "Not due", cents: 200000, invoices: 2 },
+      { id: "d1_30", label: "1 to 30", cents: 0, invoices: 0 },
+      { id: "d31_60", label: "31 to 60", cents: 0, invoices: 0 },
+      { id: "over_60", label: "Over 60", cents: 0, invoices: 0 },
+    ]);
+    expect(o.aging.reduce((t, a) => t + a.cents, 0)).toBe(o.owedToUsCents);
+    expect(o.owedInvoices).toBe(2);
+    expect(o.expensesThisMonth).toBe(2);
+  });
+
+  it("gives each profit and loss account its last six months, the voided invoice netting to nothing", async () => {
+    const { profitAndLoss: pl } = await statements.get(val);
+    expect(pl.months).toEqual(["2026-07-01", "2026-08-01", "2026-09-01", "2026-10-01", "2026-11-01", "2026-12-01"]);
+    const line = (name: string) => [...pl.revenue, ...pl.expenses].find((l) => l.name === name)!;
+    expect(line("Subscriptions").months).toEqual([0, 0, 0, 0, 100000, 0]);
+    expect(line("Setup fees").months).toEqual([0, 0, 0, 0, 0, 250000]);
+    expect(line("Support hours").months).toEqual([0, 0, 0, 0, 0, 50000]);
+    expect(line("Contract developers").months).toEqual([0, 0, 0, 0, 0, 80000]);
+    // The last month is the range's own month up to its end, so it equals the period's figure.
+    for (const l of [...pl.revenue, ...pl.expenses]) expect(l.months.at(-1)).toBe(l.cents);
+    // A November range ends its six months in November.
+    const nov = (await statements.get(val, { from: "2026-11-01", to: "2026-11-30" })).profitAndLoss;
+    expect(nov.months.at(-1)).toBe("2026-11-01");
+    expect(nov.revenue.find((l) => l.name === "Subscriptions")!.months).toEqual([0, 0, 0, 0, 0, 100000]);
+  });
+
   it("serves statements, lines and the overview over the API", async () => {
     const api = createApi(auth, { secureCookies: false }, { statements });
     const h = { host: "x", "content-type": "application/json" };

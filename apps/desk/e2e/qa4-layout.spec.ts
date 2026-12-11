@@ -101,13 +101,18 @@ test.describe("M-13 on a 375×812 phone", () => {
   test("Cash ahead shows whole week labels and amounts", async ({ page }) => {
     await signIn(page, "mike@taper.example");
     await open(page, "Books");
+    // Since B4 slice 6 the chart is the canvas's: an SVG that keeps at least 440 px and scrolls inside its card.
     const chart = page.getByRole("group", { name: "Cash at the end of each week" });
     await expect(chart).toBeVisible();
-    const labels = chart.locator(".cash-label");
-    expect(await labels.count()).toBe(26);
-    const cut = await labels.evaluateAll((els) => els.filter((e) => e.scrollWidth > e.clientWidth + 0.5).map((e) => e.textContent));
-    expect(cut, "labels cut short").toEqual([]);
-    await expect(labels.nth(1)).toHaveText(/^[A-Z][a-z]{2} \d{1,2}$/);
+    const svg = chart.locator("svg.cash-chart");
+    expect((await svg.boundingBox())!.width).toBeGreaterThanOrEqual(440);
+    expect(await chart.evaluate((e) => e.scrollWidth > e.clientWidth)).toBe(true);
+    const dates = chart.locator("svg text").filter({ hasText: /^[A-Z][a-z]{2} \d{1,2}$/ });
+    expect(await dates.count()).toBeGreaterThanOrEqual(3);
+    // Each label is drawn at least 9 px tall, so it reads as "Dec 14", not "Dec Dec Dec".
+    for (const t of await dates.all()) expect((await t.boundingBox())!.height).toBeGreaterThanOrEqual(9);
+    const amounts = chart.locator("svg text").filter({ hasText: /^-?\$[\d.]+k$/ });
+    expect(await amounts.count()).toBeGreaterThanOrEqual(3);
     expect(await overflow(page)).toBeLessThanOrEqual(0);
   });
 });

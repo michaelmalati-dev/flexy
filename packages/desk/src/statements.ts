@@ -30,9 +30,15 @@ import type { DeskExpenses } from "./expenses";
 import type { LedgerLink } from "./ledger-link";
 
 export type AccountKind = "asset" | "liability" | "equity" | "revenue" | "expense";
-export interface StatementLine { accountId: string; code: string; name: string; cents: number; priorCents: number }
+export interface StatementLine {
+  accountId: string; code: string; name: string; cents: number; priorCents: number;
+  /** The account in each of the six months to the end of the range, oldest first (the last one only up to `to`): "Last 6 months". */
+  months: number[];
+}
 export interface ProfitAndLoss {
   from: string; to: string; priorFrom: string; priorTo: string;
+  /** The first day of each of those six months. */
+  months: string[];
   revenue: StatementLine[]; expenses: StatementLine[];
   revenueCents: number; priorRevenueCents: number;
   expenseCents: number; priorExpenseCents: number;
@@ -85,6 +91,10 @@ export interface AccountLines {
 }
 
 export interface CashWeek { weekOf: string; inCents: number; outCents: number; endCents: number }
+/** Balances at the end of a past day, for the number cards' sparklines (B4 slice 6). */
+export interface BooksSnapshot { on: string; cashCents: number; owedToUsCents: number; weOweCents: number }
+/** What customers owe by how late it is, as Books draws it. */
+export interface BooksAging { id: "not_due" | "d1_30" | "d31_60" | "over_60"; label: string; cents: number; invoices: number }
 export interface BooksOverview {
   today: string;
   cashCents: number;
@@ -108,6 +118,15 @@ export interface BooksOverview {
   cashLow: { weekOf: string; cents: number };
   /** Invoices already late, left out of cash ahead because nobody knows when they will be paid. */
   lateNotCountedCents: number;
+  /** Cash, what customers owe and what we owe at the end of each of the last eight weeks, today last. */
+  history: BooksSnapshot[];
+  /** Profit in each of the last six months, this month so far last. */
+  profitByMonth: number[];
+  /** What customers owe, not due yet and by days late, and how many invoices that is. */
+  aging: BooksAging[];
+  owedInvoices: number;
+  /** Expenses dated this month (not voided), and any older ones still waiting: the "M" of "N of M" on the Expenses card. */
+  expensesThisMonth: number;
 }
 
 const LIMIT = 500;
@@ -207,18 +226,42 @@ export class DeskStatements {
     return new Map(rows.map((r) => [String(r.account_id), Number(r.net)]));
   }
 
+  /** Net debit less credit per account in each of the six months up to `to` (the last only up to `to`), closing journals left out. */
+  private async byMonth(c: SqlClient, s: BooksSettings, to: string): Promise<{ months: string[]; sums: Map<string, number[]> }> {
+    const months = Array.from({ length: 6 }, (_, i) => `${shiftMonths(`${to.slice(0, 7)}-01`, i - 5).slice(0, 7)}-01`);
+    const { rows } = await c.query(
+      `select l.account_id, to_char(l.effective_date, 'YYYY-MM') as month, sum(l.functional_amount)::text as net from journal_line l
+         join journal j on j.id = l.journal_id
+         join book_layer b on b.id = l.book_layer_id and b.kind = 'base'
+        where l.org_id = $1 and l.entity_id = $2 and l.effective_date between $3::date and $4::date and j.journal_type <> 'closing'
+        group by 1, 2`,
+      [this.core.orgId, s.entityId, months[0], to]);
+    const sums = new Map<string, number[]>();
+    for (const r of rows) {
+      const i = months.findIndex((m) => m.startsWith(String(r.month)));
+      if (i < 0) continue;
+      const arr = sums.get(String(r.account_id)) ?? [0, 0, 0, 0, 0, 0];
+      arr[i] = Number(r.net);
+      sums.set(String(r.account_id), arr);
+    }
+    return { months, sums };
+  }
+
   private async profitAndLoss(c: SqlClient, s: BooksSettings, accts: Map<string, Acct>, from: string, to: string): Promise<ProfitAndLoss> {
     const prior = priorRange(from, to);
-    const [now, before] = await Promise.all([
-      this.sums(c, s, from, to, { skipClosing: true }), this.sums(c, s, prior.from, prior.to, { skipClosing: true })]);
+    const [now, before, monthly] = await Promise.all([
+      this.sums(c, s, from, to, { skipClosing: true }), this.sums(c, s, prior.from, prior.to, { skipClosing: true }), this.byMonth(c, s, to)]);
     const lines = (kind: "revenue" | "expense") => [...accts.values()].filter((a) => a.kind === kind)
-      .map((a) => ({ accountId: a.id, code: a.code, name: a.name, cents: natural(kind, now.get(a.id) ?? 0), priorCents: natural(kind, before.get(a.id) ?? 0) }))
+      .map((a) => ({
+        accountId: a.id, code: a.code, name: a.name, cents: natural(kind, now.get(a.id) ?? 0), priorCents: natural(kind, before.get(a.id) ?? 0),
+        months: (monthly.sums.get(a.id) ?? [0, 0, 0, 0, 0, 0]).map((v) => natural(kind, v)),
+      }))
       .filter((l) => l.cents !== 0 || l.priorCents !== 0);
     const revenue = lines("revenue"), expenses = lines("expense");
     const sum = (ls: StatementLine[], k: "cents" | "priorCents") => ls.reduce((t, l) => t + l[k], 0);
     const r = sum(revenue, "cents"), pr = sum(revenue, "priorCents"), e = sum(expenses, "cents"), pe = sum(expenses, "priorCents");
     return {
-      from, to, priorFrom: prior.from, priorTo: prior.to, revenue, expenses,
+      from, to, priorFrom: prior.from, priorTo: prior.to, months: monthly.months, revenue, expenses,
       revenueCents: r, priorRevenueCents: pr, expenseCents: e, priorExpenseCents: pe, profitCents: r - e, priorProfitCents: pr - pe,
     };
   }
@@ -357,9 +400,18 @@ export class DeskStatements {
       const [now, weekAgo] = await Promise.all([this.sums(c, s, null, today), this.sums(c, s, null, addDays(today, -7))]);
       const pl = await this.profitAndLoss(c, s, accts, monthStart, today);
       const bal = (m: Map<string, number>, id: string) => m.get(id) ?? 0;
+      const owe = (m: Map<string, number>) => -(bal(m, s.payablesAccountId) + bal(m, s.cardAccountId) + bal(m, s.claimsAccountId)) || 0;
+      // Eight weekly snapshots, today last: the number cards' sparklines.
+      const days = Array.from({ length: 8 }, (_, i) => addDays(today, (i - 7) * 7));
+      const snaps = await Promise.all(days.map((d) => (d === today ? Promise.resolve(now) : d === addDays(today, -7) ? Promise.resolve(weekAgo) : this.sums(c, s, null, d))));
+      const history = days.map((on, i) => ({ on, cashCents: bal(snaps[i]!, s.bankAccountId), owedToUsCents: bal(snaps[i]!, s.receivablesAccountId), weOweCents: owe(snaps[i]!) }));
+      const monthly = await this.byMonth(c, s, today);
+      const profitByMonth = monthly.months.map((_, i) => [...accts.values()].filter((a) => a.kind === "revenue" || a.kind === "expense")
+        .reduce((t, a) => t - (monthly.sums.get(a.id)?.[i] ?? 0), 0) || 0);
       return {
+        history, profitByMonth,
         cashCents: bal(now, s.bankAccountId), cashChangeCents: bal(now, s.bankAccountId) - bal(weekAgo, s.bankAccountId),
-        weOweCents: -(bal(now, s.payablesAccountId) + bal(now, s.cardAccountId) + bal(now, s.claimsAccountId)),
+        weOweCents: owe(now),
         profitThisMonthCents: pl.profitCents, profitLastMonthCents: pl.priorProfitCents,
       };
     }, true);
@@ -386,6 +438,15 @@ export class DeskStatements {
     const low = weeks.reduce((m, w) => (w.endCents < m.endCents ? w : m), weeks[0]!);
 
     const waiting = b.bills.filter((x) => x.status === "needs_approval");
+    const aging: BooksAging[] = [
+      { id: "not_due", label: "Not due", cents: 0, invoices: 0 }, { id: "d1_30", label: "1 to 30", cents: 0, invoices: 0 },
+      { id: "d31_60", label: "31 to 60", cents: 0, invoices: 0 }, { id: "over_60", label: "Over 60", cents: 0, invoices: 0 },
+    ];
+    for (const r of coll.rows) {
+      if (r.owedCents <= 0) continue;
+      const a = aging[r.daysLate <= 0 ? 0 : r.daysLate <= 30 ? 1 : r.daysLate <= 60 ? 2 : 3]!;
+      a.cents += r.owedCents; a.invoices += 1;
+    }
     return {
       today, cashCents: ledger.cashCents, cashChangeCents: ledger.cashChangeCents,
       owedToUsCents: coll.receivablesCents, owedToUsLateCents: coll.lateCents, collectionStepsDue: coll.dueNow,
@@ -397,6 +458,8 @@ export class DeskStatements {
       expensesWaiting: e.waitingCount, expensesWaitingCents: e.waitingCents, cardWithoutReceipt: e.cardWithoutReceiptCount,
       profitThisMonthCents: ledger.profitThisMonthCents, profitLastMonthCents: ledger.profitLastMonthCents,
       cashAhead: weeks, cashLow: { weekOf: low.weekOf, cents: low.endCents }, lateNotCountedCents,
+      history: ledger.history, profitByMonth: ledger.profitByMonth, aging, owedInvoices: aging.reduce((t, a) => t + a.invoices, 0),
+      expensesThisMonth: e.expenses.filter((x) => x.status === "needs_approval" || (x.status !== "voided" && x.date.slice(0, 7) === today.slice(0, 7))).length,
     };
   }
 }

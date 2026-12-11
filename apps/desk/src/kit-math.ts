@@ -78,3 +78,20 @@ export function roleLabel(role: string): string {
   const words = role.replace("_", " ");
   return words.charAt(0).toUpperCase() + words.slice(1);
 }
+
+/**
+ * A money axis for a chart (B4 slice 6): from zero, or below it when a value
+ * is negative, up past the highest value, in four or five even steps of 1, 2,
+ * 2.5 or 5 times a power of ten. Values and ticks are in cents.
+ */
+export function cashAxis(values: readonly number[]): { lo: number; hi: number; ticks: number[] } {
+  const max = Math.max(0, ...values), min = Math.min(0, ...values);
+  const span = Math.max(100, max - min);
+  const rough = span / 4;
+  const mag = 10 ** Math.floor(Math.log10(rough));
+  const step = [1, 2, 2.5, 5, 10].map((m) => m * mag).find((s) => s >= rough)!;
+  const lo = Math.floor(min / step) * step, hi = Math.max(lo + step, Math.ceil(max / step) * step);
+  const ticks: number[] = [];
+  for (let t = lo; t <= hi + step / 2; t += step) ticks.push(Math.round(t));
+  return { lo, hi, ticks };
+}

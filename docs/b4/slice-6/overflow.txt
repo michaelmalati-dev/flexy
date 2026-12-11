@@ -1,0 +1,4 @@
+Extra page width beyond the screen, signed in as the owner with the seed data (0 = nothing widens the page)
+Overview  1280: 0 px  375: 0 px
+Books     1280: 0 px  375: 0 px
+Statements 1280: 0 px  375: 0 px
