@@ -3,7 +3,7 @@
 
 import { CommandEngine } from "@flexy/ledger";
 import { PgLedgerStore, type SqlPool } from "@flexy/db";
-import { DeskAuth, DeskCustomers, DeskProjects, DeskSchedule, DeskWorkload, DeskTickets, DeskIdeas, DeskMilestones, DeskRoadmap, DeskCrm, DeskBills, DeskBooks, DeskCollections, DeskExpenses, DeskOutbox, DeskOverview, DeskSettings, DeskStatements, DeskReports, DeskUpdates, DeskTime, DeskWork, deskTimeZone, type ApiServices } from "@flexy/desk";
+import { DeskAuth, DeskCards, DeskMenu, DeskCustomers, DeskProjects, DeskSchedule, DeskWorkload, DeskTickets, DeskIdeas, DeskMilestones, DeskRoadmap, DeskCrm, DeskBills, DeskBooks, DeskCollections, DeskExpenses, DeskOutbox, DeskOverview, DeskSettings, DeskStatements, DeskReports, DeskUpdates, DeskTime, DeskWork, deskTimeZone, type ApiServices } from "@flexy/desk";
 
 export function createServices(pool: SqlPool, orgId: string): { auth: DeskAuth; services: ApiServices } {
   deskTimeZone(); // a wrong DESK_TIME_ZONE stops the server here, not on the first request
@@ -19,6 +19,7 @@ export function createServices(pool: SqlPool, orgId: string): { auth: DeskAuth; 
   const expenses = new DeskExpenses(pool, orgId, link);
   const collections = new DeskCollections(pool, orgId, link);
   const reports = new DeskReports(pool, orgId);
+  const crm = new DeskCrm(pool, orgId, undefined, customers);
   const statements = new DeskStatements(pool, orgId, link, undefined, { bills, expenses, collections });
   return {
     auth: new DeskAuth(pool, orgId),
@@ -30,7 +31,9 @@ export function createServices(pool: SqlPool, orgId: string): { auth: DeskAuth; 
       projects: new DeskProjects(pool, orgId),
       schedule: new DeskSchedule(pool, orgId),
       updates: new DeskUpdates(pool, orgId),
-      crm: new DeskCrm(pool, orgId, undefined, customers),
+      crm,
+      cards: new DeskCards(pool, orgId),
+      menu: new DeskMenu(pool, orgId, { tickets, crm, ideas, bills, expenses }),
       books: new DeskBooks(pool, orgId, link),
       bills, expenses, collections, reports, statements,
       settings: new DeskSettings(pool, orgId, undefined, link),

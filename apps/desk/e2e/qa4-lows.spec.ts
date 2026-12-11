@@ -7,7 +7,7 @@
 
 import { randomUUID } from "node:crypto";
 import { expect, test, type Page } from "@playwright/test";
-import { LANDSCAPE, PASSWORD, PHONE, api, open, qa, signIn } from "./helpers";
+import { LANDSCAPE, PASSWORD, PHONE, api, open, qa, signIn, accountButton } from "./helpers";
 
 const PROJECT = qa("l12_project");
 const LONG_LOGIN = `${qa("l15").toLowerCase()}@taper.example`;
@@ -132,11 +132,19 @@ for (const [label, size, maxBar] of [
       await signIn(page, LONG_LOGIN);
       const bar = page.locator("header.topbar, .topbar").first();
       expect((await bar.boundingBox())!.height, "top bar height").toBeLessThanOrEqual(maxBar);
+      // Password and Sign out are in the account menu (B4 slice 0).
+      await accountButton(page).click();
       for (const name of ["Password", "Sign out"]) {
-        const lines = await page.getByRole("button", { name, exact: true }).evaluate((b) => {
-          const range = document.createRange();
-          range.selectNodeContents(b);
-          return new Set([...range.getClientRects()].map((r) => Math.round(r.top))).size;
+        const lines = await page.getByRole("menuitem", { name, exact: true }).evaluate((b) => {
+          // The words only: the icon beside them sits at its own height and is no second line.
+          const tops = new Set<number>();
+          for (const n of b.childNodes) {
+            if (n.nodeType !== Node.TEXT_NODE) continue;
+            const range = document.createRange();
+            range.selectNodeContents(n);
+            for (const r of range.getClientRects()) tops.add(Math.round(r.top));
+          }
+          return tops.size;
         });
         expect(lines, `${name} on one line`).toBe(1);
       }

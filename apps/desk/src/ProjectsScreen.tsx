@@ -161,13 +161,13 @@ function ProjectPage({ id, canEdit, onBack }: { id: string; canEdit: boolean; on
   );
 }
 
-export function ProjectsScreen({ me }: { me: Me }) {
+export function ProjectsScreen({ me, startNew = false }: { me: Me; startNew?: boolean }) {
   const canEdit = me.can.includes("plan:edit");
   const [tab, setTab] = useState<(typeof TABS)[number]["id"]>("active");
   const [rows, setRows] = useState<Project[] | null>(null);
   const [error, setError] = useState("");
   const [open, setOpen] = useState<string | null>(null);
-  const [creating, setCreating] = useState(false);
+  const [creating, setCreating] = useState(startNew && me.can.includes("plan:edit"));
 
   const load = useCallback(() => {
     setRows(null);

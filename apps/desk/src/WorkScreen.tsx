@@ -102,14 +102,14 @@ export function BoardScreen({ me }: { me: Me }) {
 
 // ---- Backlog ----------------------------------------------------------------------
 
-export function BacklogScreen({ me }: { me: Me }) {
+export function BacklogScreen({ me, startNew = false }: { me: Me; startNew?: boolean }) {
   const canEdit = me.can.includes("work:edit");
   const [sprints, setSprints] = useState<Sprint[] | null>(null);
   const [allItems, setItems] = useState<WorkItem[] | null>(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [openId, setOpenId] = useState<string | null>(null);
-  const [adding, setAdding] = useState<"item" | "sprint" | null>(null);
+  const [adding, setAdding] = useState<"item" | "sprint" | null>(startNew && me.can.includes("work:edit") ? "item" : null);
   const [showDone, setShowDone] = useState(false);
   const [projectFilter, setProjectFilter] = useState("");
 

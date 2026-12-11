@@ -148,10 +148,10 @@ function useDeals() {
   return { p, error, load };
 }
 
-function Shell({ me, title, intro, children, p, error, load, open, setOpen }: {
-  me: Me; title: string; intro: string; children: React.ReactNode; p: Pipeline | null; error: string; load: () => Promise<void>; open: string | null; setOpen: (id: string | null) => void;
+function Shell({ me, title, intro, children, p, error, load, open, setOpen, startNew = false }: {
+  me: Me; title: string; intro: string; children: React.ReactNode; p: Pipeline | null; error: string; load: () => Promise<void>; open: string | null; setOpen: (id: string | null) => void; startNew?: boolean;
 }) {
-  const [form, setForm] = useState<{ existing: Deal | null } | null>(null);
+  const [form, setForm] = useState<{ existing: Deal | null } | null>(startNew && me.can.includes("plan:edit") ? { existing: null } : null);
   return (
     <>
       <div className="row"><h1 style={{ margin: 0 }}>{title}</h1><span className="grow" />
@@ -266,7 +266,7 @@ function ImportLeads({ onDone, onCancel }: { onDone: (msg: string) => void; onCa
   );
 }
 
-export function LeadsScreen({ me }: { me: Me }) {
+export function LeadsScreen({ me, startNew = false }: { me: Me; startNew?: boolean }) {
   const { p, error, load } = useDeals();
   const [open, setOpen] = useState<string | null>(null);
   const [filter, setFilter] = useState<Filter>("all");
@@ -279,7 +279,7 @@ export function LeadsScreen({ me }: { me: Me }) {
   };
   const shown = prospects.filter(test[filter]).sort((a, b) => (b.score ?? -1) - (a.score ?? -1));
   return (
-    <Shell me={me} title="Leads" intro="Prospects not yet won or lost. Scores are typed in by the team; hot is 70 or more, unanswered is no contact for a week." p={p} error={error} load={load} open={open} setOpen={setOpen}>
+    <Shell me={me} title="Leads" intro="Prospects not yet won or lost. Scores are typed in by the team; hot is 70 or more, unanswered is no contact for a week." p={p} error={error} load={load} open={open} setOpen={setOpen} startNew={startNew}>
       {me.can.includes("plan:edit") && !importing && <p><button className="link" onClick={() => { setNotice(""); setImporting(true); }}>Import leads from a CSV</button></p>}
       {importing && <ImportLeads key="import" onCancel={() => setImporting(false)} onDone={(m) => { setImporting(false); setNotice(m); void load(); }} />}
       {notice && <p role="status" className="notice">{notice}</p>}

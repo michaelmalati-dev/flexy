@@ -167,12 +167,12 @@ function InvoicePanel({ id, me, onChanged, onEdit, onGone }: { id: string; me: M
 
 const TABS: { id: string; label: string }[] = [{ id: "", label: "All" }, { id: "draft", label: "Draft" }, { id: "owed", label: "Owed" }, { id: "paid", label: "Paid" }];
 
-export function InvoicesScreen({ me }: { me: Me }) {
+export function InvoicesScreen({ me, startNew = false }: { me: Me; startNew?: boolean }) {
   const [tab, setTab] = useState("");
   const [list, setList] = useState<InvoiceList | null>(null);
   const [error, setError] = useState("");
   const [open, setOpen] = useState<string | null>(null);
-  const [form, setForm] = useState<{ existing: InvoiceDetail | null } | null>(null);
+  const [form, setForm] = useState<{ existing: InvoiceDetail | null } | null>(startNew && me.can.includes("books:draft") ? { existing: null } : null);
   const [accounts, setAccounts] = useState<BookAccount[]>([]);
   const [companies, setCompanies] = useState<Customer[]>([]);
   const load = useCallback(async () => { try { setList(await invoices.list(tab || undefined)); } catch (e) { setError(message(e)); } }, [tab]);

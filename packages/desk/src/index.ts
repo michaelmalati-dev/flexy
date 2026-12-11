@@ -53,3 +53,7 @@ export type { Holiday, Settings } from "./settings";
 export { workCalendar, companyHolidays } from "./schedule";
 export { DeskOutbox, MAX_ATTEMPTS, SendError, checkSiteUrl, deepLink, resendSender, retryDelayMinutes, queueMail, mailText, dollars, oneLine, siteUrl, siteUrlProblem } from "./mail";
 export type { Mail, MailKind, Outbox, OutboxRow, SendResult, Sender } from "./mail";
+export { DeskCards, CARD_KEY, fingerprintOf } from "./cards";
+export type { CardBase } from "./cards";
+export { DeskMenu } from "./menu";
+export type { MenuCounts, MenuFacts, MenuServices } from "./menu";

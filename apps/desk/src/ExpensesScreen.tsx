@@ -106,12 +106,12 @@ function ExpensePanel({ e, me, onChanged, onEdit }: { e: Expense; me: Me; onChan
 
 const TABS = [{ id: "waiting", label: "Waiting" }, { id: "pay_back", label: "To pay back" }, { id: "card", label: "On the card" }, { id: "mine", label: "Mine" }, { id: "", label: "All" }];
 
-export function ExpensesScreen({ me }: { me: Me }) {
+export function ExpensesScreen({ me, startNew = false }: { me: Me; startNew?: boolean }) {
   const [tab, setTab] = useState("");
   const [list, setList] = useState<ExpenseList | null>(null);
   const [error, setError] = useState("");
   const [open, setOpen] = useState<string | null>(null);
-  const [form, setForm] = useState<{ existing: Expense | null } | null>(null);
+  const [form, setForm] = useState<{ existing: Expense | null } | null>(startNew && me.can.includes("books:draft") ? { existing: null } : null);
   const [accounts, setAccounts] = useState<BookAccount[]>([]);
   const [picked, setPicked] = useState<Set<string>>(new Set());
   const [runId, setRunId] = useState(() => crypto.randomUUID());
