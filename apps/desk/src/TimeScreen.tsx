@@ -16,6 +16,7 @@ import { Icon } from "./icons";
 import { Avatar, Card, PageHead, Pill, ProgressBar, StatCard, SuggestionCard, type Tone } from "./kit";
 import { gridRows, hoursFigure, pctOf, whereWent, type GridRow } from "./time-grid";
 import { roleLabel } from "./kit-math";
+import { Suggestions } from "./Suggestions";
 
 type Go = (page: string, id?: string, edit?: boolean) => void;
 
@@ -398,6 +399,7 @@ export function TimeScreen({ me, go }: { me: Me; go?: Go }) {
           <TimerCard phone timer={timer} rows={rows} choices={choices} busy={busy} run={run} onError={setError} todayIso={todayIso} todayEntries={todayEntries} />
         </div>
       )}
+      {weekStart === thisWeek && <Suggestions screen="time" />}
 
       {week && w && (
         <div className="stat-grid">
@@ -564,6 +566,7 @@ export function TimesheetsScreen({ me, go }: { me: Me; go?: Go }) {
         actions={<button className="primary" disabled={busy || clean.length === 0} onClick={() => void approveClean()}><Icon name="check" size={16} />Approve all clean ones</button>} />
       {error && <p className="error" role="alert">{error}</p>}
       {notice && <p className="notice" role="status">{notice}</p>}
+      {ws && <Suggestions screen="timesheets" q={{ week: ws }} onOpen={(id) => void look(id, ws)} />}
       {ws && (
         <div className="toolbar week-nav">
           <button className="icon-btn prev" aria-label="Previous week" onClick={() => { setWeekStart(addDays(ws, -7)); setOpen(null); }}><Icon name="chevronRight" size={16} /></button>

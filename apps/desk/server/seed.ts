@@ -96,6 +96,9 @@ later(90);
 const t3 = await ticket("bob@globex.example", "Can't sign in after password change", "highest", "I changed my password and now it says it's wrong.");
 later(240);
 await ticket("dan@initech.example", "Question about the December statement", "low", "Our December statement shows a credit we don't recognize.");
+// A third Acme ticket in a day: the Customers and Tickets "opened 3 tickets this week" card (B4 slice 2).
+later(45);
+await ticket("jo@acme.example", "Statement download times out", "medium", "The December statement download spins and then times out.");
 later(30); await say("mike@taper.example", t3, "Bob, I've reset your password and sent it to your admin, Cat.");
 await say("mike@taper.example", t3, "Bob's lockout came from three old browser tabs retrying the old password.", "internal");
 await tickets.update(u("mike@taper.example"), t3, { status: "resolved", assigneeId: u("mike@taper.example").id });
@@ -181,7 +184,7 @@ await updates.publish(priya, u1);
 
 // Example ideas: two waiting for a decision (backed by tickets), one parked.
 const ideas = new DeskIdeas(pool, created.orgId);
-await ideas.create(sam, { id: randomUUID(), title: "Approve bills from a phone", problem: "Owners are in the field, so bills wait until they are back at a desk and suppliers get paid late.", build: "See the bill image, approve or reject it with a reason, and have the decision show in the history.", doneWhen: "An owner can clear a day of bills from a phone without opening a laptop.", reach: 5, impact: 4, sure: 4, weeks: 2, ticketNumbers: [1, 2] });
+await ideas.create(sam, { id: randomUUID(), title: "Approve bills from a phone", problem: "Owners are in the field, so bills wait until they are back at a desk and suppliers get paid late.", build: "See the bill image, approve or reject it with a reason, and have the decision show in the history.", doneWhen: "An owner can clear a day of bills from a phone without opening a laptop.", reach: 5, impact: 4, sure: 4, weeks: 2, ticketNumbers: [1, 2, 3] });
 await ideas.create(sam, { id: randomUUID(), title: "Automatic customer statements", problem: "Clients ask for a statement every month and we make them by hand.", reach: 4, impact: 4, sure: 4, weeks: 2, ticketNumbers: [3] });
 const parked = await ideas.create(sam, { id: randomUUID(), title: "Multi-currency bills", problem: "A client pays one supplier in euros.", reach: 3, impact: 4, sure: 3, weeks: 2 });
 await ideas.decide(priya, parked.id, { decision: "park", note: "After banking." });
@@ -267,7 +270,16 @@ await coll.logStep(sam, lateInv.id, { id: randomUUID(), step: "day_1", note: "Em
 const heldInv = await invoice(0, -45, [["Setup fees", "Milestone: client chat", "1", "2775.00"]], 12);
 await books.create(priya, heldInv.id, { expectedVersion: 1 });
 await coll.hold(priya, heldInv.id, { id: randomUUID(), reason: "Acme asked us to wait until the blank PDF fix ships", ticketNumber: 1 });
+// Initech's setup invoice is 35 days late with no hold: its next step is the 30-day call (B3 card 1).
+const callInv = await invoice(2, -45, [["Setup fees", "Setup: second location", "1", "1800.00"]], 10);
+await books.create(priya, callInv.id, { expectedVersion: 1 });
+// Globex paid its last three invoices about 19 days late: "will likely pay late" on Books, Invoices and Overview (B4 slice 2).
+for (const [issued, lateBy] of [[-160, 18], [-130, 20], [-100, 19]] as const) {
+  const old = await invoice(1, issued, [["Subscriptions", "Monthly subscription", "1", "750.00"]]);
+  await books.create(priya, old.id, { expectedVersion: 1 });
+  await books.receivePayment(priya, old.id, { id: randomUUID(), date: on(issued + 14 + lateBy), amountCents: 75000 });
+}
 
-console.log(`Seeded ${COMPANIES.length} companies, ${TEAM.length} team logins, ${CLIENTS.length} client logins, 4 tickets, 9 work items, 3 projects, two weeks of time, six invoices, five bills and five expenses.`);
+console.log(`Seeded ${COMPANIES.length} companies, ${TEAM.length} team logins, ${CLIENTS.length} client logins, 5 tickets, 9 work items, 3 projects, two weeks of time, ten invoices, five bills and five expenses.`);
 console.log(`DESK_ORG_ID=${created.orgId}`);
 await pool.end();

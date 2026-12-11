@@ -100,10 +100,10 @@ function Detail({ idea, me, onChanged, onEdit }: { idea: Idea; me: Me; onChanged
   );
 }
 
-export function IdeasScreen({ me, startNew = false }: { me: Me; startNew?: boolean }) {
+export function IdeasScreen({ me, startNew = false, openFirst = null }: { me: Me; startNew?: boolean; openFirst?: string | null }) {
   const [rows, setRows] = useState<Idea[] | null>(null);
   const [tab, setTab] = useState<IdeaStatus>("needs_decision");
-  const [open, setOpen] = useState<string | null>(null);
+  const [open, setOpen] = useState<string | null>(openFirst);
   const [form, setForm] = useState<"new" | "edit" | null>(startNew && me.can.includes("plan:edit") ? "new" : null);
   const [error, setError] = useState("");
 

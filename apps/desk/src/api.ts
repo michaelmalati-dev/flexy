@@ -37,7 +37,25 @@ export const menuApi = { facts: () => request<MenuFacts>("GET", "/api/menu") };
 /** Hides a suggestion card for the person signed in until the data behind it changes (B3 rule 4). */
 export const cardsApi = {
   dismiss: (key: string, fingerprint: string) => request<{ ok: true }>("POST", "/api/cards/dismiss", { key, fingerprint }),
+  /** The cards one screen shows the person signed in (B4 slice 2). */
+  forScreen: (screen: string, q: Record<string, string | undefined> = {}) => {
+    const params = new URLSearchParams({ screen });
+    for (const [k, v] of Object.entries(q)) if (v) params.set(k, v);
+    return request<{ cards: ScreenCard[] }>("GET", `/api/cards?${params.toString()}`);
+  },
+  /** A card's own button that sends a request (Workload's "Move it"), as the person pressing it. */
+  act: (path: string, body: Record<string, unknown>) => request<unknown>("POST", path, body),
 };
+
+/** A button on a card: open a screen (maybe at one thing on it), or send one request. */
+export type CardAction = { label: string; go: string; id?: string } | { label: string; post: string; body: Record<string, unknown>; done: string };
+/** A suggestion card as the server words it (B3, B4 slice 2). */
+export interface ScreenCard {
+  key: string; fingerprint: string; kind: string;
+  title: string; body: string; because: string;
+  actions: CardAction[];
+  phoneOnly?: boolean;
+}
 
 export interface AccessUser extends DeskUser {
   status: "invited" | "active" | "disabled";

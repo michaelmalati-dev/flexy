@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { ApiError, reports, type Reports } from "./api";
 import { day, dollars } from "./InvoicesScreen";
 import { download } from "./csv";
+import { Suggestions } from "./Suggestions";
 
 const message = (e: unknown) => (e instanceof ApiError ? e.message : "Can't reach the server. Try again.");
 const short = (iso: string) => new Date(`${iso}T12:00:00`).toLocaleDateString([], { month: "short", day: "numeric" });
@@ -105,6 +106,7 @@ export function ReportsScreen() {
       <p className="muted">{r ? `${day(r.window.from)} to ${day(r.window.to)}, compared with the ${r.window.days} days before. Worked out when you open it.` : " "}</p>
       <div className="tabs" role="tablist">{tabs.map(([id, label]) => <button key={id} role="tab" className={`tab${tab === id ? " on" : ""}`} onClick={() => setTab(id)}>{label}</button>)}</div>
       {error && <p role="alert" className="error">{error}</p>}
+      <Suggestions screen="reports" q={{ days: String(days) }} />
 
       {tab === "delivery" && d && (
         <>

@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { ApiError, overview, type Overview } from "./api";
 import { day, dollars } from "./InvoicesScreen";
+import { Suggestions } from "./Suggestions";
 
 const message = (e: unknown) => (e instanceof ApiError ? e.message : "Can't reach the server. Try again.");
 const short = (iso: string) => new Date(`${iso}T12:00:00`).toLocaleDateString([], { month: "short", day: "numeric" });
@@ -34,7 +35,8 @@ export function OverviewScreen({ go }: { go: (page: string) => boolean }) {
             {o.forecast && <Tile label={`${o.forecast.projectName} forecast`} value={short(o.forecast.forecastOn)}
               note={o.forecast.targetOn === null ? "No target date" : o.forecast.daysLate === null || o.forecast.daysLate <= 0 ? `On time for ${short(o.forecast.targetOn)}` : `${o.forecast.daysLate} days after the ${short(o.forecast.targetOn)} target`} onClick={link("roadmap")} />}
           </div>
-
+          <div className="overview-split">
+          <div>
           <h2>Today, in order</h2>
           <p className="muted small" style={{ marginTop: 0 }}>What you can do now: anything past its target first, then what falls due soonest, then money waiting on you, then decisions, then your own work.</p>
           {o.todayList.length === 0 ? <p className="muted">Nothing is waiting on you.</p> : (
@@ -48,6 +50,9 @@ export function OverviewScreen({ go }: { go: (page: string) => boolean }) {
               ))}
             </ol>
           )}
+          </div>
+          <Suggestions screen="overview" />
+          </div>
 
           {(o.slipping.length > 0 || o.overloaded.length > 0) && <h2>Worth a look</h2>}
           {o.slipping.length > 0 && (

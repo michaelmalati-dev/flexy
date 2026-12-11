@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { ApiError, bills, books, type BillDetail, type BillFields, type BillList, type BillRow, type BillStatus, type BookAccount, type Me, type Supplier } from "./api";
 import { day, dollars, todayIso } from "./InvoicesScreen";
 import { formLineCents, lineShown, linesProblem } from "./money";
+import { Suggestions } from "./Suggestions";
 
 const message = (e: unknown) => (e instanceof ApiError ? e.message : "Can't reach the server. Try again.");
 const LABEL: Record<BillStatus, string> = {
@@ -168,11 +169,11 @@ export function BillPanel({ id, me, onChanged, onEdit, compact = false }: { id: 
 
 const TABS = [{ id: "inbox", label: "Inbox" }, { id: "to_pay", label: "To pay" }, { id: "paid", label: "Paid" }, { id: "", label: "All" }];
 
-export function BillsScreen({ me, startNew = false }: { me: Me; startNew?: boolean }) {
+export function BillsScreen({ me, startNew = false, openFirst = null }: { me: Me; startNew?: boolean; openFirst?: string | null }) {
   const [tab, setTab] = useState("inbox");
   const [list, setList] = useState<BillList | null>(null);
   const [error, setError] = useState("");
-  const [open, setOpen] = useState<string | null>(null);
+  const [open, setOpen] = useState<string | null>(openFirst);
   const [form, setForm] = useState<{ existing: BillDetail | null } | null>(startNew && me.can.includes("books:draft") ? { existing: null } : null);
   const [accounts, setAccounts] = useState<BookAccount[]>([]);
   const [suppliers, setSuppliers] = useState<Supplier[]>([]);
@@ -209,6 +210,7 @@ export function BillsScreen({ me, startNew = false }: { me: Me; startNew?: boole
           <div className="panel"><div className="muted small">Overdue</div><strong>{dollars(list.lateCents)}</strong></div>
         </div>
       )}
+      <Suggestions screen="bills" onOpen={(id) => { setForm(null); setOpen(id); }} />
       <div className="tabs" role="tablist">{TABS.map((t) => <button key={t.id} role="tab" className={`tab${tab === t.id ? " on" : ""}`} onClick={() => { setTab(t.id); setPicked(new Set()); setOpen(null); }}>{t.label}</button>)}</div>
       {open && !form && <BillPanel key={open} id={open} me={me} onChanged={() => void load()} onEdit={(b) => setForm({ existing: b })} />}
       {tab === "to_pay" && me.can.includes("books:post") && picked.size > 0 && (
@@ -251,6 +253,7 @@ export function ApproveBillsScreen({ me }: { me: Me }) {
       <h1 style={{ margin: 0 }}>Approve bills</h1>
       <p className="muted" style={{ margin: 0 }}>{list ? (mine.length ? `${mine.length} waiting on you, ${dollars(mine.reduce((t, b) => t + b.totalCents, 0))}.` : "Nothing is waiting on you.") : "Loading…"}</p>
       {error && <p role="alert" className="error">{error}</p>}
+      <Suggestions screen="approve-bills" />
       {mine.map((b) => <BillPanel key={`${b.id}-${b.version}`} id={b.id} me={me} compact onChanged={() => void load()} />)}
       {others.length > 0 && <p className="muted small">{others.length} more waiting on someone else (you entered them, or they need a partner).</p>}
     </div>

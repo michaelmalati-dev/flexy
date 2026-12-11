@@ -41,6 +41,7 @@ import { TargetsScreen, TicketsScreen } from "./TicketsScreen";
 import { TimeReportScreen, TimeScreen, TimesheetsScreen } from "./TimeScreen";
 import { BacklogScreen, BoardScreen } from "./WorkScreen";
 import { Icon, LogoMark } from "./icons";
+import { GoContext } from "./go";
 import { Avatar } from "./kit";
 import { roleLabel } from "./kit-math";
 import { menuFor, newItemsFor, type CountKey } from "./nav";
@@ -220,31 +221,31 @@ export function Shell({ me, onSignedOut }: { me: Me; onSignedOut: () => void }) 
             </span>
           </span>
         </header>
-        <section className="content">
+        <section className="content"><GoContext.Provider value={goTo}>
           {accessMode[page] ? <AccessScreen key={page} me={me} mode={accessMode[page]!} /> : page === "customers" ? <CustomersScreen key={screenKey} me={me} startNew={isNew} />
-            : page === "tickets" || page === "my-tickets" ? <TicketsScreen key={screenKey} me={me} startNew={isNew} openFirst={link?.page === page ? link.id : null} />
+            : page === "tickets" || page === "my-tickets" ? <TicketsScreen key={screenKey} me={me} startNew={isNew} openFirst={focused?.id ?? (link?.page === page ? link.id : null)} />
             : page === "my-tasks" ? <MyTasksScreen key={page} me={me} />
             : page === "board" ? <BoardScreen key={page} me={me} />
             : page === "backlog" ? <BacklogScreen key={screenKey} me={me} startNew={isNew} />
             : page === "projects" ? <ProjectsScreen key={screenKey} me={me} startNew={isNew} openFirst={focused?.id ?? null} editFirst={focused?.edit ?? false} />
-            : page === "schedule" ? <ScheduleScreen key={page} me={me} />
+            : page === "schedule" ? <ScheduleScreen key={screenKey} me={me} openFirst={focused?.id ?? null} />
             : page === "workload" ? <WorkloadScreen key={page} me={me} />
             : page === "roadmap" ? <RoadmapScreen key={page} />
             : page === "overview" ? <OverviewScreen key={page} go={(p) => { if (!visible.has(p)) return false; go(p); return true; }} />
             : page === "books" ? <BooksScreen key={page} me={me} go={(p) => { if (visible.has(p)) go(p); }} />
-            : page === "statements" ? <StatementsScreen key={page} />
+            : page === "statements" ? <StatementsScreen key={screenKey} openFirst={focused?.id ?? null} />
             : page === "reports" ? <ReportsScreen key={page} />
             : page === "settings" ? <SettingsScreen key={page} />
             : page === "outbox" ? <OutboxScreen key={page} />
             : page === "collections" ? <CollectionsScreen key={page} me={me} />
             : page === "suppliers" ? <SuppliersScreen key={page} me={me} />
-            : page === "expenses" ? <ExpensesScreen key={screenKey} me={me} startNew={isNew} />
-            : page === "bills" ? <BillsScreen key={screenKey} me={me} startNew={isNew} />
+            : page === "expenses" ? <ExpensesScreen key={screenKey} me={me} startNew={isNew} openFirst={focused?.id ?? null} />
+            : page === "bills" ? <BillsScreen key={screenKey} me={me} startNew={isNew} openFirst={focused?.id ?? null} />
             : page === "approve-bills" ? <ApproveBillsScreen key={page} me={me} />
-            : page === "invoices" ? <InvoicesScreen key={screenKey} me={me} startNew={isNew} />
-            : page === "pipeline" ? <PipelineScreen key={page} me={me} />
+            : page === "invoices" ? <InvoicesScreen key={screenKey} me={me} startNew={isNew} openFirst={focused?.id ?? null} />
+            : page === "pipeline" ? <PipelineScreen key={screenKey} me={me} openFirst={focused?.id ?? null} />
             : page === "leads" ? <LeadsScreen key={screenKey} me={me} startNew={isNew} />
-            : page === "ideas" ? <IdeasScreen key={screenKey} me={me} startNew={isNew} />
+            : page === "ideas" ? <IdeasScreen key={screenKey} me={me} startNew={isNew} openFirst={focused?.id ?? null} />
             : page === "updates" ? <UpdatesScreen key={page} me={me} openFirst={link?.page === page ? link.id : null} />
             : page === "time" ? <TimeScreen key={page} me={me} go={goTo} />
             : page === "timesheets" ? <TimesheetsScreen key={page} me={me} go={goTo} />
@@ -255,7 +256,7 @@ export function Shell({ me, onSignedOut }: { me: Me; onSignedOut: () => void }) 
               <p className="muted">This screen is not built yet. It arrives in a later slice of the plan.</p>
             </>
           )}
-        </section>
+        </GoContext.Provider></section>
         {account && <AccountDialog onClose={() => setAccount(false)} />}
       </div>
     </div>

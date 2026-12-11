@@ -6,6 +6,7 @@ const message = (e: unknown) => (e instanceof ApiError ? e.message : "Can't reac
 export const dollars = (cents: number) => `${cents < 0 ? "-" : ""}$${(Math.abs(cents) / 100).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 export const day = (iso: string) => new Date(`${iso}T12:00:00`).toLocaleDateString([], { month: "short", day: "numeric", year: "numeric" });
 import { todayIso } from "./today";
+import { Suggestions } from "./Suggestions";
 export { todayIso };
 /** "1,234.5" → 123450 cents, exactly; null if it isn't an amount. */
 export function toCents(text: string): number | null {
@@ -167,11 +168,11 @@ function InvoicePanel({ id, me, onChanged, onEdit, onGone }: { id: string; me: M
 
 const TABS: { id: string; label: string }[] = [{ id: "", label: "All" }, { id: "draft", label: "Draft" }, { id: "owed", label: "Owed" }, { id: "paid", label: "Paid" }];
 
-export function InvoicesScreen({ me, startNew = false }: { me: Me; startNew?: boolean }) {
+export function InvoicesScreen({ me, startNew = false, openFirst = null }: { me: Me; startNew?: boolean; openFirst?: string | null }) {
   const [tab, setTab] = useState("");
   const [list, setList] = useState<InvoiceList | null>(null);
   const [error, setError] = useState("");
-  const [open, setOpen] = useState<string | null>(null);
+  const [open, setOpen] = useState<string | null>(openFirst);
   const [form, setForm] = useState<{ existing: InvoiceDetail | null } | null>(startNew && me.can.includes("books:draft") ? { existing: null } : null);
   const [accounts, setAccounts] = useState<BookAccount[]>([]);
   const [companies, setCompanies] = useState<Customer[]>([]);
@@ -195,6 +196,7 @@ export function InvoicesScreen({ me, startNew = false }: { me: Me; startNew?: bo
           <div className="panel"><div className="muted small">Average days to get paid</div><strong>{list.avgDaysToPay ?? "–"}</strong></div>
         </div>
       )}
+      <Suggestions screen="invoices" onOpen={(id) => { setForm(null); setOpen(id); }} />
       <div className="tabs" role="tablist">{TABS.map((t) => <button key={t.id} role="tab" className={`tab${tab === t.id ? " on" : ""}`} onClick={() => { setTab(t.id); setOpen(null); }}>{t.label}</button>)}</div>
       {open && !form && <InvoicePanel key={open} id={open} me={me} onChanged={() => void load()} onEdit={(i) => setForm({ existing: i })} onGone={() => setOpen(null)} />}
       {!list ? <p className="muted">Loading…</p> : list.invoices.length === 0 ? <p className="muted">No invoices here yet.</p> : (

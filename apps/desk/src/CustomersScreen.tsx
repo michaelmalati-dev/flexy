@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { ApiError, customers, type Customer, type CustomerDetail, type CustomerFields, type Me } from "./api";
 import { People } from "./AccessScreen";
 import { parseRate, rateText } from "./clientRate";
+import { Suggestions } from "./Suggestions";
 
 const message = (e: unknown) => (e instanceof ApiError ? e.message : "Can't reach the server. Try again.");
 const CONTACT_ROLES = ["primary", "billing", "purchasing", "sales", "shipping", "accounting"];
@@ -141,6 +142,7 @@ export function CustomersScreen({ me, startNew = false }: { me: Me; startNew?: b
       <p className="muted">The companies Taper works for. Open one to see its contacts, addresses and portal logins.</p>
       {canEdit && <p><button className="primary" onClick={() => setAdding(true)}>New customer</button></p>}
       {error && <p role="alert" className="error">{error}</p>}
+      <Suggestions screen="customers" />
       {list === null && !error ? <p className="muted">Loading…</p> : (
         <div className="stack">
           <label className="field"><span className="sr">Search customers</span>

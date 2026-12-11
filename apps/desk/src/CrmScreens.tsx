@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { leadsFromCsv, type LeadRow } from "./csv";
 import { ApiError, customers as customerApi, deals, type Customer, type Deal, type DealEvent, type DealStage, type Me, type Pipeline } from "./api";
+import { Suggestions } from "./Suggestions";
 
 const message = (e: unknown) => (e instanceof ApiError ? e.message : "Can't reach the server. Try again.");
 const money = (cents: number) => `$${(cents / 100).toLocaleString(undefined, { maximumFractionDigits: 0 })}`;
@@ -165,9 +166,9 @@ function Shell({ me, title, intro, children, p, error, load, open, setOpen, star
   );
 }
 
-export function PipelineScreen({ me }: { me: Me }) {
+export function PipelineScreen({ me, openFirst = null }: { me: Me; openFirst?: string | null }) {
   const { p, error, load } = useDeals();
-  const [open, setOpen] = useState<string | null>(null);
+  const [open, setOpen] = useState<string | null>(openFirst);
   const f = p?.forecast;
   return (
     <Shell me={me} title="Pipeline" intro="New customers for Taper. Odds are fixed estimates for each stage, not promises." p={p} error={error} load={load} open={open} setOpen={setOpen}>
@@ -179,6 +180,7 @@ export function PipelineScreen({ me }: { me: Me }) {
             <div className="panel"><div className="muted small">Win rate</div><strong>{f.winRatePct === null ? "–" : `${f.winRatePct}%`}</strong><div className="muted small">{f.closedLast90} closed in the last 90 days</div></div>
             <div className="panel"><div className="muted small">Average time to close</div><strong>{f.avgDaysToClose === null ? "–" : `${f.avgDaysToClose} days`}</strong><div className="muted small">Won in the last 90 days</div></div>
           </div>
+          <Suggestions screen="pipeline" onOpen={setOpen} />
           <div style={{ display: "grid", gridTemplateColumns: "repeat(5, minmax(10rem, 1fr))", gap: ".75rem", overflowX: "auto" }}>
             {STAGES.map((s) => {
               const col = p.deals.filter((d) => d.stage === s.id);

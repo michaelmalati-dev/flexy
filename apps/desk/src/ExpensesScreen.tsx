@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { ApiError, books, expenses, type BookAccount, type Expense, type ExpenseList, type ExpenseStatus, type Me } from "./api";
 import { day, dollars, toCents, todayIso } from "./InvoicesScreen";
+import { Suggestions } from "./Suggestions";
 
 const message = (e: unknown) => (e instanceof ApiError ? e.message : "Can't reach the server. Try again.");
 const LABEL: Record<ExpenseStatus, string> = {
@@ -106,11 +107,11 @@ function ExpensePanel({ e, me, onChanged, onEdit }: { e: Expense; me: Me; onChan
 
 const TABS = [{ id: "waiting", label: "Waiting" }, { id: "pay_back", label: "To pay back" }, { id: "card", label: "On the card" }, { id: "mine", label: "Mine" }, { id: "", label: "All" }];
 
-export function ExpensesScreen({ me, startNew = false }: { me: Me; startNew?: boolean }) {
+export function ExpensesScreen({ me, startNew = false, openFirst = null }: { me: Me; startNew?: boolean; openFirst?: string | null }) {
   const [tab, setTab] = useState("");
   const [list, setList] = useState<ExpenseList | null>(null);
   const [error, setError] = useState("");
-  const [open, setOpen] = useState<string | null>(null);
+  const [open, setOpen] = useState<string | null>(openFirst);
   const [form, setForm] = useState<{ existing: Expense | null } | null>(startNew && me.can.includes("books:draft") ? { existing: null } : null);
   const [accounts, setAccounts] = useState<BookAccount[]>([]);
   const [picked, setPicked] = useState<Set<string>>(new Set());
@@ -147,6 +148,7 @@ export function ExpensesScreen({ me, startNew = false }: { me: Me; startNew?: bo
           <div className="panel"><div className="muted small">Card charges without a receipt</div><strong>{list.cardWithoutReceiptCount}</strong><div className="muted small">{dollars(list.cardWithoutReceiptCents)}</div></div>
         </div>
       )}
+      <Suggestions screen="expenses" onOpen={(id) => { setForm(null); setTab(""); setOpen(id); }} />
       <div className="tabs" role="tablist">{TABS.map((t) => <button key={t.id} role="tab" className={`tab${tab === t.id ? " on" : ""}`} onClick={() => { setTab(t.id); setOpen(null); setPicked(new Set()); }}>{t.label}</button>)}</div>
       {opened && !form && <ExpensePanel key={`${opened.id}-${opened.version}-${opened.receipt}`} e={opened} me={me} onChanged={() => void load()} onEdit={(x) => setForm({ existing: x })} />}
       {canPay && picked.size > 0 && (

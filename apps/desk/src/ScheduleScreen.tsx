@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { ApiError, projects, schedule, type Me, type Project, type ProjectSchedule, type ScheduleTask } from "./api";
+import { Suggestions } from "./Suggestions";
 
 const message = (e: unknown) => (e instanceof ApiError ? e.message : "Can't reach the server. Try again.");
 const dayLabel = (iso: string) => new Date(`${iso}T12:00:00`).toLocaleDateString([], { month: "short", day: "numeric" });
@@ -37,7 +38,7 @@ function Gantt({ s }: { s: ProjectSchedule }) {
   );
 }
 
-export function ScheduleScreen({ me }: { me: Me }) {
+export function ScheduleScreen({ me, openFirst = null }: { me: Me; openFirst?: string | null }) {
   const canEdit = me.can.includes("plan:edit");
   const [list, setList] = useState<Project[] | null>(null);
   const [pid, setPid] = useState("");
@@ -51,7 +52,8 @@ export function ScheduleScreen({ me }: { me: Me }) {
     projects.list().then((all) => {
       const live = all.filter((p) => p.status !== "done");
       setList(live);
-      if (live[0]) setPid(live[0].id);
+      const first = live.find((p) => p.id === openFirst) ?? live[0];
+      if (first) setPid(first.id);
     }, (e) => { setError(message(e)); setList([]); });
   }, []);
 
@@ -88,6 +90,7 @@ export function ScheduleScreen({ me }: { me: Me }) {
             {" "}Orange work decides the finish date.
           </p>
           <div className="panel"><Gantt s={s} /></div>
+          <Suggestions screen="schedule" q={{ project: s.projectId }} />
           <div className={`panel why ${slip ? "whatif" : ""}`}>
             {slip && s.baselineReleaseOn && s.releaseOn ? (
               <p><b>A {slip.days}-day slip on TD-{num(slip.itemId)} {s.shiftDays > 0 ? `moves the finish from ${dayLabel(s.baselineReleaseOn)} to ${dayLabel(s.releaseOn)}` : "doesn't move the finish"}.</b>{" "}

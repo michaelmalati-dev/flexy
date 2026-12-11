@@ -59,3 +59,10 @@ export { DeskMenu } from "./menu";
 export type { MenuCounts, MenuFacts, MenuServices } from "./menu";
 export { PROJECT_HOURS_SHARE, projectHoursCards } from "./time-cards";
 export type { ProjectHoursCard } from "./time-cards";
+export {
+  CARD_NEEDS, CARDS_PER_SCREEN, DeskSuggestions, LATE_PAYER_MIN_DAYS, LATE_PAYER_MIN_INVOICES, NEVER_SIGNED_IN_DAYS, QUIET_LOGIN_DAYS, SCREEN_CARDS, SURGE_MIN_TICKETS, USUAL_WEEKS,
+  billCodingCards, cardReceiptCards, clientQuietCards, clientsAskingCards, collectionsCallCards, dealQuietCards, duplicateBillCards, hourOf, hourSpan,
+  latePayerCards, latePayers, lateRepliesCards, listOf, money, noSlackCards, overHoursCards, overloadedCards, periodWord, reviewSlowCards, shortDate,
+  spendingUpCards, startWithCards, targetMissedCards, ticketSurgeCards, usualDayCards,
+} from "./suggestions";
+export type { LatePayer, ScreenQuery, Suggestion, SuggestionAction, SuggestionKind, SuggestionServices } from "./suggestions";
