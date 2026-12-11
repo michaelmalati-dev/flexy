@@ -72,3 +72,9 @@ export function barHeights(values: readonly number[], plotHeight: number): numbe
   const max = Math.max(0, ...vs);
   return vs.map((v) => (max === 0 ? 0 : r1((v / max) * plotHeight)));
 }
+
+/** A role as the shell and lists show it: the build's own role names (Michael, Dec 11, decision 2), capitalised. */
+export function roleLabel(role: string): string {
+  const words = role.replace("_", " ");
+  return words.charAt(0).toUpperCase() + words.slice(1);
+}

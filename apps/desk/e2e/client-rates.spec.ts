@@ -87,13 +87,17 @@ for (const [label, size, mine] of [["375 px phone", PHONE, CUSTOMER.phone], ["12
     test("Time entry asks which client for client work and values it at the client's rate", async ({ page }) => {
       await signIn(page, "sam@taper.example");
       await open(page, "Time");
-      const form = page.locator("form").filter({ has: page.getByRole("heading", { name: "Add time" }) });
+      // B4 slice 1: "Add a row" opens the canvas's Time entry layout; the rate sits beside "Which client".
+      await page.getByRole("button", { name: "Add a row" }).click();
+      await expect(page.getByRole("heading", { level: 1, name: "Add time" })).toBeVisible();
+      const form = page.locator("form.entry-form");
       const value = page.getByTestId("entry-value");
-      await form.getByLabel("Time", { exact: true }).fill("2.5");
+      await form.getByLabel("Length").fill("2.5");
       await expect(value).toHaveText("None, internal");
       await expect(form.getByLabel("Which client")).toHaveCount(0);
       await form.getByRole("radio", { name: "Client work" }).check();
-      await form.getByLabel("Which client").selectOption({ label: "Acme Corp · $140 an hour" });
+      await form.getByLabel("Which client").selectOption({ label: "Acme Corp" });
+      await expect(page.getByTestId("client-rate")).toHaveText("$140 an hour");
       await expect(value).toHaveText("$350.00 (2.5 h at $140)");
       await expect(page.getByRole("complementary", { name: "This entry" })).toContainText("$225.00 (2.5 h at $90 loaded)");
       expect(await overflow(page)).toBe(0);

@@ -31,6 +31,7 @@ import { syncPersonRoles, type LedgerLink } from "./ledger-link";
 import type { DeskWorkload } from "./workload";
 import type { DeskWork } from "./work";
 import type { DeskCards } from "./cards";
+import { projectHoursCards } from "./time-cards";
 import type { DeskMenu } from "./menu";
 import { actionsOf, can, grantableRoles, roleMatrix, type DeskRole } from "./permissions";
 
@@ -296,23 +297,31 @@ export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServ
         if (method === "GET" && req.path === "/api/time/choices") return json(200, await time.choices(user));
         if (method === "GET" && req.path === "/api/time/week") return json(200, { week: await time.week(user, q.week, q.user) });
         if (method === "POST" && req.path === "/api/time/entries") {
-          return json(201, { entry: await time.addEntry(user, { id: body.id, workDate: body.workDate, minutes: body.minutes, partyId: body.partyId, workItemId: body.workItemId, ticketId: body.ticketId, description: body.description }) });
+          return json(201, { entry: await time.addEntry(user, { id: body.id, workDate: body.workDate, minutes: body.minutes, partyId: body.partyId, workItemId: body.workItemId, ticketId: body.ticketId, description: body.description, internalKind: body.internalKind }) });
         }
         const te = /^\/api\/time\/entries\/([^/]+)(\/delete)?$/.exec(req.path);
         if (te && method === "POST" && te[2]) { await time.deleteEntry(user, te[1]!); return json(200, { ok: true }); }
         if (te && method === "POST") {
           const patch: Record<string, unknown> = {};
-          for (const k of ["workDate", "minutes", "partyId", "workItemId", "ticketId", "description"]) if (k in body) patch[k] = body[k];
+          for (const k of ["workDate", "minutes", "partyId", "workItemId", "ticketId", "description", "internalKind"]) if (k in body) patch[k] = body[k];
           return json(200, { entry: await time.updateEntry(user, te[1]!, patch) });
         }
         if (method === "POST" && req.path === "/api/time/submit") return json(200, { week: await time.submitWeek(user, body.week) });
         if (method === "GET" && req.path === "/api/time/pending") return json(200, { sheets: await time.pending(user) });
+        if (method === "GET" && req.path === "/api/time/approvals") return json(200, await time.approvals(user, q.week));
         if (method === "POST" && req.path === "/api/time/decide") return json(200, { week: await time.decide(user, body.userId, body.week, body.decision, body.note) });
         if (method === "GET" && req.path === "/api/time/timer") return json(200, { timer: await time.timer(user) });
-        if (method === "POST" && req.path === "/api/time/timer/start") return json(201, { timer: await time.startTimer(user, { partyId: body.partyId, workItemId: body.workItemId, ticketId: body.ticketId, description: body.description }) });
+        if (method === "POST" && req.path === "/api/time/timer/start") return json(201, { timer: await time.startTimer(user, { partyId: body.partyId, workItemId: body.workItemId, ticketId: body.ticketId, description: body.description, internalKind: body.internalKind }) });
         if (method === "POST" && req.path === "/api/time/timer/stop") return json(201, { entry: await time.stopTimer(user, { id: body.id, workDate: body.workDate }) });
         if (method === "POST" && req.path === "/api/time/timer/discard") { await time.discardTimer(user); return json(200, { ok: true }); }
-        if (method === "GET" && req.path === "/api/time/report") return json(200, { report: await time.report(user, { from: q.from, to: q.to, groupBy: q.groupBy }) });
+        if (method === "GET" && req.path === "/api/time/report") {
+          const report = await time.report(user, { from: q.from, to: q.to, groupBy: q.groupBy });
+          // B3 card 6, for those who can act on it (change a project's budget, B3 rule 5).
+          const suggestions = projects && cards && user.kind === "staff" && can(user, "plan:edit")
+            ? await cards.visible(user, projectHoursCards(await projects.list(user, { status: "active" })))
+            : [];
+          return json(200, { report, cards: suggestions });
+        }
       }
       if (books && (req.path === "/api/books/accounts" || req.path.startsWith("/api/invoices"))) {
         const q = req.query ?? {};
