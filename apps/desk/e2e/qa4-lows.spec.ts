@@ -70,7 +70,9 @@ for (const [label, size] of [["375×812", PHONE], ["812×375", LANDSCAPE]] as co
           expect(w, `${screen} width`).toBeGreaterThanOrEqual(40);
           expect(h, `${screen} height`).toBeGreaterThanOrEqual(40);
         }
-        // A tap on the target's edge ticks the box.
+        // A tap on the target's edge ticks the box. Suggestion cards load after the list and push it down,
+        // so wait until the page is still before aiming (B4 slice 2).
+        await page.waitForLoadState("networkidle");
         const first = boxes.first();
         const target = page.locator("label.tap").first();
         await target.scrollIntoViewIfNeeded();
