@@ -14,6 +14,7 @@ import { deskTimeZone, localDay, realDay } from "./clock";
 import { appTransaction, type SqlClient, type SqlPool } from "@flexy/db";
 import { DeskAuthError, type DeskUser } from "./auth";
 import { can } from "./permissions";
+import { CLIENT_RATE_DEFAULT_CENTS, ownRateSql, rateSql, valueOf } from "./rates";
 
 export interface TimeEntry {
   id: string;
@@ -31,6 +32,42 @@ export interface TimeEntry {
   description: string | null;
   costMinor: number;
   currency: string;
+  /** The loaded cost of an hour the entry was logged at, in cents. */
+  costRateCents: number;
+  /** When the entry was logged: it keeps the client rate in force then (B1). */
+  loggedAt: string;
+  /** The customer's hourly rate in force when the entry was logged, in cents; null for internal time (B1). */
+  clientRateCents: number | null;
+  /** The entry at that rate, worked out on read; null for internal time. */
+  valueMinor: number | null;
+}
+
+/** A rate from the moment it was set, for working out a value on the entry form before saving. */
+export interface RateFrom { at: string; cents: number }
+
+export interface TimeChoices {
+  /** Each customer with its own rates, oldest first (empty: it always used the default). */
+  customers: { id: string; name: string; rates: RateFrom[] }[];
+  workItems: { id: string; number: number; title: string }[];
+  tickets: { id: string; number: number; subject: string; companyName: string; partyId: string }[];
+  /** The company default's history, oldest first; before the first, $120. */
+  defaultRates: RateFrom[];
+  /** The default before anyone set one. */
+  baseRateCents: number;
+  costRateCents: number;
+  currency: string;
+}
+
+/** Client hours valued at each customer's rate (B1), for the time report. */
+export interface ClientHours {
+  rows: { key: string; label: string; minutes: number; rates: number[]; valueMinor: number; isDefault: boolean }[];
+  minutes: number;
+  valueMinor: number;
+  /** What those hours cost, as logged. */
+  costMinor: number;
+  /** The loaded cost of an hour today, for the sentence under the card. */
+  costRateCents: number;
+  aboveCostMinor: number;
 }
 
 export type SheetStatus = "open" | "submitted" | "approved" | "rejected";
@@ -93,6 +130,7 @@ export interface TimeReport {
   currency: string;
   /** False when the report covers only the caller's own time. */
   everyone: boolean;
+  clientHours: ClientHours;
 }
 
 export interface TimeTarget {
@@ -146,7 +184,7 @@ export function weekStartOf(d: string): string {
 const addDays = (d: string, n: number) => new Date(new Date(`${d}T00:00:00Z`).getTime() + n * DAY_MS).toISOString().slice(0, 10);
 
 const ENTRY_SQL = `
-  select e.*, u.name as user_name, p.name as company_name, w.number as work_item_number, w.title as work_item_title, t.number as ticket_number
+  select e.*, ${rateSql("e.party_id", "e.created_at")} as client_rate, u.name as user_name, p.name as company_name, w.number as work_item_number, w.title as work_item_title, t.number as ticket_number
     from desk_time_entry e
     join desk_user u on u.id = e.user_id and u.org_id = e.org_id
     left join party p on p.id = e.party_id and p.org_id = e.org_id
@@ -159,6 +197,10 @@ const entry = (r: Row): TimeEntry => ({
   workItemId: (r.work_item_id as string | null) ?? null, workItemNumber: (r.work_item_number as number | null) ?? null, workItemTitle: (r.work_item_title as string | null) ?? null,
   ticketId: (r.ticket_id as string | null) ?? null, ticketNumber: (r.ticket_number as number | null) ?? null,
   description: (r.description as string | null) ?? null, costMinor: Number(r.cost_minor), currency: (r.currency as string).trim(),
+  costRateCents: Number(r.rate_minor_per_hour ?? 9000),
+  loggedAt: new Date(r.created_at as string).toISOString(),
+  clientRateCents: r.client_rate == null ? null : Number(r.client_rate),
+  valueMinor: r.client_rate == null ? null : valueOf(r.minutes as number, Number(r.client_rate)),
 });
 
 export class DeskTime {
@@ -213,7 +255,7 @@ export class DeskTime {
 
   // ---- choices for the entry form ------------------------------------------------
 
-  async choices(by: DeskUser): Promise<{ customers: { id: string; name: string }[]; workItems: { id: string; number: number; title: string }[]; tickets: { id: string; number: number; subject: string; companyName: string }[] }> {
+  async choices(by: DeskUser): Promise<TimeChoices> {
     this.track(by);
     return this.tx(async (c) => {
       const cs = await c.query(
@@ -221,12 +263,21 @@ export class DeskTime {
           where not p.archived order by lower(p.name)`);
       const ws = await c.query("select id, number, title from desk_work_item where status <> 'done' order by number desc limit 200");
       const ts = await c.query(
-        `select t.id, t.number, t.subject, p.name as company from desk_ticket t join party p on p.id = t.party_id and p.org_id = t.org_id
+        `select t.id, t.number, t.subject, t.party_id, p.name as company from desk_ticket t join party p on p.id = t.party_id and p.org_id = t.org_id
           where t.status in ('new', 'open', 'waiting_on_client') order by t.number desc limit 200`);
+      const rs = await c.query("select party_id, created_at, rate_minor_per_hour as cents from desk_client_rate order by created_at, seq");
+      const rates = new Map<string, RateFrom[]>();
+      for (const r of rs.rows) {
+        const k = (r.party_id as string | null) ?? "";
+        rates.set(k, [...(rates.get(k) ?? []), { at: new Date(r.created_at as string).toISOString(), cents: Number(r.cents) }]);
+      }
+      const r = await this.rate(c);
       return {
-        customers: cs.rows.map((r) => ({ id: r.id as string, name: r.name as string })),
-        workItems: ws.rows.map((r) => ({ id: r.id as string, number: r.number as number, title: r.title as string })),
-        tickets: ts.rows.map((r) => ({ id: r.id as string, number: r.number as number, subject: r.subject as string, companyName: r.company as string })),
+        customers: cs.rows.map((x) => ({ id: x.id as string, name: x.name as string, rates: rates.get(x.id as string) ?? [] })),
+        workItems: ws.rows.map((x) => ({ id: x.id as string, number: x.number as number, title: x.title as string })),
+        tickets: ts.rows.map((x) => ({ id: x.id as string, number: x.number as number, subject: x.subject as string, companyName: x.company as string, partyId: x.party_id as string })),
+        defaultRates: rates.get("") ?? [], baseRateCents: CLIENT_RATE_DEFAULT_CENTS,
+        costRateCents: r.perHour, currency: r.currency,
       };
     }, true);
   }
@@ -520,10 +571,49 @@ export class DeskTime {
           group by 1, 2 order by sum(e.minutes) desc, 2`, [from, to, everyone, by.id]);
       const r = await this.rate(c);
       const out = rows.map((x) => ({ key: x.k as string, label: x.label as string, minutes: Number(x.minutes), approvedMinutes: Number(x.approved), costMinor: Number(x.cost), entries: Number(x.entries) }));
+      const clientHours = await this.clientHours(c, from, to, everyone, by.id, r.perHour);
       return {
-        from, to, groupBy, rows: out, everyone, currency: r.currency,
+        from, to, groupBy, rows: out, everyone, currency: r.currency, clientHours,
         minutes: out.reduce((a, x) => a + x.minutes, 0), approvedMinutes: out.reduce((a, x) => a + x.approvedMinutes, 0), costMinor: out.reduce((a, x) => a + x.costMinor, 0),
       };
     }, true);
+  }
+
+  /**
+   * Client hours in a range valued at each customer's rate (B1): every entry at
+   * the rate in force when it was logged, rounded to the cent, then added up.
+   * Customers on their own rate get a row each; those on the default share
+   * one, "Other customers". Nothing here is stored: it is read from the rates.
+   */
+  private async clientHours(c: SqlClient, from: string, to: string, everyone: boolean, userId: string, costRateCents: number): Promise<ClientHours> {
+    const { rows } = await c.query(
+      `select e.party_id, p.name, e.minutes, e.cost_minor, ${rateSql("e.party_id", "e.created_at")} as rate, ${ownRateSql("e.party_id", "e.created_at")} as own
+         from desk_time_entry e join party p on p.id = e.party_id and p.org_id = e.org_id
+        where e.party_id is not null and e.work_date between $1 and $2 and ($3 or e.user_id = $4)`, [from, to, everyone, userId]);
+    type Acc = { key: string; label: string; minutes: number; rates: Set<number>; valueMinor: number; isDefault: boolean };
+    const groups = new Map<string, Acc>();
+    let minutes = 0, valueMinor = 0, costMinor = 0;
+    for (const x of rows) {
+      const m = Number(x.minutes), rate = Number(x.rate), value = valueOf(m, rate);
+      const own = x.own as boolean;
+      // A customer that had its own rate for any of these hours keeps its own row.
+      const key = x.party_id as string;
+      const g = groups.get(key) ?? { key, label: x.name as string, minutes: 0, rates: new Set<number>(), valueMinor: 0, isDefault: true };
+      g.minutes += m; g.valueMinor += value; g.rates.add(rate); if (own) g.isDefault = false;
+      groups.set(key, g);
+      minutes += m; valueMinor += value; costMinor += Number(x.cost_minor);
+    }
+    const own = [...groups.values()].filter((g) => !g.isDefault);
+    const others = [...groups.values()].filter((g) => g.isDefault);
+    const out: ClientHours["rows"] = own.map((g) => ({ key: g.key, label: g.label, minutes: g.minutes, rates: [...g.rates].sort((a, b) => a - b), valueMinor: g.valueMinor, isDefault: false }));
+    if (others.length === 1) {
+      const g = others[0]!;
+      out.push({ key: g.key, label: g.label, minutes: g.minutes, rates: [...g.rates].sort((a, b) => a - b), valueMinor: g.valueMinor, isDefault: true });
+    } else if (others.length > 1) {
+      const rates = new Set<number>(others.flatMap((g) => [...g.rates]));
+      out.push({ key: "default", label: "Other customers", minutes: others.reduce((a, g) => a + g.minutes, 0), rates: [...rates].sort((a, b) => a - b), valueMinor: others.reduce((a, g) => a + g.valueMinor, 0), isDefault: true });
+    }
+    out.sort((a, b) => (a.isDefault === b.isDefault ? b.valueMinor - a.valueMinor || a.label.localeCompare(b.label) : a.isDefault ? 1 : -1));
+    return { rows: out, minutes, valueMinor, costMinor, costRateCents, aboveCostMinor: valueMinor - costMinor };
   }
 }

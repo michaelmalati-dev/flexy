@@ -239,3 +239,17 @@ li.panel.row > * { min-width: 0; }
 .wtitle { text-align: left; overflow-wrap: break-word; }
 .pick-project { flex: 1 1 14rem; max-width: 28rem; }
 .pick-project select { width: 100%; }
+
+/* B1: hourly rates */
+.rate-card { max-width: 32rem; }
+.rate-big { font-size: 1.5rem; margin: .5rem 0; }
+.rate-big .muted { font-size: .9rem; }
+.side-card { align-self: start; }
+.value-strong { font-weight: 600; }
+.entry-split { display: grid; grid-template-columns: minmax(0, 1fr) 17rem; gap: 1rem; align-items: start; }
+@media (max-width: 760px) { .entry-split { grid-template-columns: minmax(0, 1fr); } }
+.counts-as { border: 0; padding: 0; margin: 0; display: flex; flex-wrap: wrap; gap: .25rem 1rem; align-items: center; min-width: 0; }
+.counts-as legend { font-size: .85rem; padding: 0; margin-bottom: .25rem; }
+.grid4 label.check input { width: auto; }
+th.num, td.num { text-align: right; }
+.nowrap { white-space: nowrap; }

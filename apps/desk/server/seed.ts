@@ -11,7 +11,7 @@ import { randomUUID } from "node:crypto";
 import pg from "pg";
 import { CommandEngine } from "@flexy/ledger";
 import { createOrganization, type SqlPool } from "@flexy/db";
-import { DeskAuth, DeskBills, DeskBooks, DeskCollections, DeskExpenses, DeskSettings, ensureBooks, ensureDeskApp, DeskTickets, DeskMilestones, DeskProjects, DeskSchedule, DeskTime, DeskCrm, DeskIdeas, DeskUpdates, DeskWork, DeskWorkload, type DeskRole, type DeskUser, type Priority } from "@flexy/desk";
+import { localDay, DeskAuth, DeskBills, DeskCustomers, DeskBooks, DeskCollections, DeskExpenses, DeskSettings, ensureBooks, ensureDeskApp, DeskTickets, DeskMilestones, DeskProjects, DeskSchedule, DeskTime, DeskCrm, DeskIdeas, DeskUpdates, DeskWork, DeskWorkload, type DeskRole, type DeskUser, type Priority } from "@flexy/desk";
 
 const EXAMPLE_PASSWORD = "example-password-123";
 
@@ -105,7 +105,8 @@ await tickets.update(u("priya@taper.example"), t2, { assigneeId: u("priya@taper.
 const work = new DeskWork(pool, created.orgId);
 type DealStageName = "lead" | "demo" | "trial" | "proposal";
 const sam = u("sam@taper.example"), priya = u("priya@taper.example"), mike = u("mike@taper.example");
-const day = (n: number) => new Date(Date.now() + n * 86_400_000).toISOString().slice(0, 10);
+// Days in the company's time zone: in a Tulsa evening UTC is already tomorrow, and Desk refuses time for a day that hasn't happened.
+const day = (n: number) => localDay(Date.now() + n * 86_400_000);
 const s1 = randomUUID(), s2 = randomUUID();
 await work.createSprint(sam, { id: s1, name: "Sprint 12", goal: "Tickets and the client chat", startsOn: day(-6), endsOn: day(7) });
 await work.createSprint(sam, { id: s2, name: "Sprint 13", goal: "Time tracking", startsOn: day(8), endsOn: day(21) });
@@ -144,14 +145,21 @@ await milestones.create(priya, pDocs, { id: randomUUID(), name: "Invoices beta",
 await milestones.create(priya, pDocs, { id: randomUUID(), name: "Wave 1 complete", dueOn: day(50), itemIds: [w4.id] });
 await milestones.create(priya, pBank, { id: randomUUID(), name: "Bank feeds live", dueOn: day(60) });
 
+// Example client rates (B1): three customers have their own, the rest use the $120 default.
+const customerRates = new DeskCustomers(pool, created.orgId, link);
+for (const [n, cents] of [[0, 14000], [1, 12500], [2, 13000]] as const) await customerRates.setRate(mike, ids[n]!, { cents, requestId: randomUUID() });
+
 // Example time: last week is submitted and approved, this week is still open.
 const time = new DeskTime(pool, created.orgId);
-const lastMonday = day(-(((new Date().getDay() + 6) % 7) + 7));
+const lastMonday = day(-(((new Date(`${day(0)}T12:00:00Z`).getUTCDay() + 6) % 7) + 7));
 const lm = (n: number) => new Date(new Date(`${lastMonday}T12:00:00Z`).getTime() + n * 86_400_000).toISOString().slice(0, 10);
 const logTime = (by: DeskUser, workDate: string, minutes: number, extra: Record<string, unknown> = {}) => time.addEntry(by, { id: randomUUID(), workDate, minutes, ...extra });
 await logTime(sam, lm(0), 240, { partyId: ids[0], workItemId: w1.id, description: "Reproduce the blank PDFs" });
 await logTime(sam, lm(1), 300, { partyId: ids[0], workItemId: w1.id, description: "Fix and test" });
 await logTime(sam, lm(2), 120, { partyId: ids[1], description: "Support call" });
+await logTime(sam, lm(3), 180, { partyId: ids[2], description: "Bank rules review" });
+await logTime(sam, lm(3), 60, { partyId: ids[3], description: "Statement question" });
+await logTime(sam, lm(4), 120, { partyId: ids[4], description: "Onboarding call" });
 await logTime(priya, lm(1), 360, { workItemId: w2.id, description: "Unread badge" });
 await time.submitWeek(sam, lm(0));
 await time.submitWeek(priya, lm(0));

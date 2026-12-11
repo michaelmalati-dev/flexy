@@ -1,6 +1,7 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { ApiError, settings as api, type Settings } from "./api";
 import { day, dollars } from "./InvoicesScreen";
+import { parseRate, rateText } from "./clientRate";
 
 const message = (e: unknown) => (e instanceof ApiError ? e.message : "Can't reach the server. Try again.");
 
@@ -9,6 +10,8 @@ export function SettingsScreen() {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [rate, setRate] = useState("");
+  const [clientRate, setClientRate] = useState("");
+  const [clientRateKey, setClientRateKey] = useState(() => crypto.randomUUID());
   const [holiday, setHoliday] = useState({ day: "", name: "" });
   const [mileage, setMileage] = useState({ id: crypto.randomUUID(), perMile: "", from: "" });
   const [closeTo, setCloseTo] = useState("");
@@ -23,6 +26,14 @@ export function SettingsScreen() {
     const n = Number(rate);
     if (!Number.isFinite(n) || n <= 0) { setError("The rate must be a number of dollars above $0."); return; }
     void run(() => api.setCostRate(Math.round(n * 100)), "Cost rate saved. Time logged from now on uses it; earlier time keeps its cost.");
+  }
+  async function saveClientRate(e: FormEvent) {
+    e.preventDefault();
+    const cents = parseRate(clientRate);
+    if (cents === null) { setError("Enter dollars an hour above $0 and at most $1,000, like 120."); return; }
+    if (await run(() => api.setDefaultClientRate(clientRateKey, cents), `Default client rate saved at ${rateText(cents)} an hour. Time logged from now on uses it; earlier time keeps its rate.`)) {
+      setClientRate(""); setClientRateKey(crypto.randomUUID());
+    }
   }
   async function addHoliday(e: FormEvent) {
     e.preventDefault();
@@ -61,6 +72,18 @@ export function SettingsScreen() {
             <button className="primary">Save</button>
           </form>
         ) : <p><strong>{dollars(s.costRateCents)}</strong> an hour</p>}
+      </section>
+
+      <section className="panel" style={{ margin: "1rem 0" }}>
+        <h2 style={{ marginTop: 0 }}>Default client rate</h2>
+        <p className="muted small">What an hour of client work is worth for customers without their own rate. A change applies to time logged from now on; hours already logged keep the rate they had.</p>
+        <p><strong>{rateText(s.defaultClientRate.cents)}</strong> an hour{s.defaultClientRate.setByName && s.defaultClientRate.from ? <span className="muted"> · set by {s.defaultClientRate.setByName}, {day(s.defaultClientRate.from)}</span> : null}</p>
+        {s.canChange && (
+          <form className="row" onSubmit={saveClientRate} noValidate>
+            <label>New rate, dollars an hour<input inputMode="decimal" value={clientRate} placeholder={String(s.defaultClientRate.cents / 100)} onChange={(e) => setClientRate(e.target.value)} style={{ width: "8rem" }} /></label>
+            <button className="primary">Save rate</button>
+          </form>
+        )}
       </section>
 
       <section className="panel" style={{ margin: "1rem 0" }}>

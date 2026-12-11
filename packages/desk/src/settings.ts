@@ -26,6 +26,7 @@ import { deskTimeZone, localDay, realDay } from "./clock";
 import { can } from "./permissions";
 import { readSettings } from "./books";
 import { ensurePerson, type LedgerLink } from "./ledger-link";
+import { clientRates, type RateInForce } from "./rates";
 
 const fail = (code: ConstructorParameters<typeof DeskAuthError>[0], message: string): never => { throw new DeskAuthError(code, message); };
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
@@ -37,6 +38,8 @@ export interface Holiday { day: string; name: string; byName: string | null }
 export interface MileageRateRow { from: string; perMile: string; inForce: boolean }
 export interface Settings {
   timeZone: string; today: string; costRateCents: number; currency: string; holidays: Holiday[]; canChange: boolean;
+  /** The hourly rate for customers without their own (B1): $120 until someone sets another. */
+  defaultClientRate: RateInForce;
   /** Mileage rates per mile in US dollars, oldest first; null when Desk isn't linked to the books. */
   mileageRates: MileageRateRow[] | null;
   /** The books are closed through this day (a month's end); null when no month is closed or Desk isn't linked. */
@@ -88,6 +91,7 @@ export class DeskSettings {
     }
     return {
       mileageRates, closedThrough, monthEnds,
+      defaultClientRate: await clientRates.inForce(c, null, this.now()),
       timeZone: deskTimeZone(), today: localDay(this.now()),
       costRateCents: rate ? Number(rate.loaded_cost_minor_per_hour) : DEFAULT_RATE_CENTS, currency: rate ? String(rate.currency).trim() : "USD",
       holidays: holidays.map((h) => ({ day: String(h.day), name: String(h.name), byName: (h.by_name as string | null) ?? null })),
@@ -110,6 +114,20 @@ export class DeskSettings {
         `insert into desk_time_setting (org_id, loaded_cost_minor_per_hour, currency, updated_at) values ($1, $2, 'USD', $3)
          on conflict (org_id) do update set loaded_cost_minor_per_hour = excluded.loaded_cost_minor_per_hour, updated_at = excluded.updated_at`,
         [this.orgId, cents, this.now()]);
+      return this.read(c, by);
+    });
+  }
+
+  /**
+   * Sets the default hourly rate for customers without their own, from today
+   * (B1). Time already logged keeps the rate it had. The request id makes a
+   * retry a no-op.
+   */
+  async setDefaultClientRate(by: DeskUser, input: { cents?: unknown; requestId?: unknown }): Promise<Settings> {
+    this.change(by);
+    return this.tx(async (c) => {
+      const cur = (await c.query("select currency from desk_time_setting")).rows[0];
+      await clientRates.set(c, this.orgId, by, { partyId: null, cents: input.cents, requestId: input.requestId, currency: cur ? String(cur.currency).trim() : "USD", now: this.now() });
       return this.read(c, by);
     });
   }

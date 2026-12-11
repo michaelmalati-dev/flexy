@@ -5,12 +5,13 @@
 // person who asked, never an insert from this module (see ledger-link.ts).
 
 import { randomUUID } from "node:crypto";
-import { appTransaction, type SqlPool } from "@flexy/db";
+import { appTransaction, type SqlClient, type SqlPool } from "@flexy/db";
 import { CONTACT_ROLES, type CommandError, type Party, type PartyAddress, type PartyContact, type PartyRole } from "@flexy/ledger";
 import { DeskAuthError, type AuthErrorCode } from "./auth";
 import { whileBusy } from "./busy";
 import { ensurePerson, type LedgerLink } from "./ledger-link";
 import { can, type Actor } from "./permissions";
+import { clientRates, ownRateSql, rateSql, type RateChange, type RateInForce } from "./rates";
 
 export interface CustomerSummary {
   id: string;
@@ -20,11 +21,24 @@ export interface CustomerSummary {
   contacts: number;
   logins: number;
   activeLogins: number;
+  /** The hourly rate in force today, in cents; isDefault when it is the company default (B1). */
+  hourlyRate: { cents: number; isDefault: boolean };
+}
+
+/** A customer's hourly rate as its page shows it (B1). */
+export interface CustomerRate extends RateInForce {
+  /** The loaded cost of an hour, to compare the rate with. */
+  costCents: number;
+  /** Partners and owners change rates. */
+  canChange: boolean;
+  /** The customer's own rates, newest first; empty when it has only ever used the default. */
+  history: RateChange[];
 }
 
 export interface CustomerDetail extends CustomerSummary {
   /** The party's version: an edit says which one it started from, so two people can't overwrite each other. */
   version: number;
+  rate: CustomerRate;
   taxId: string | null;
   contactList: { id: string; name: string; email: string | null; phone: string | null; roles: string[] }[];
   addresses: { id: string; kind: "billing" | "shipping"; label: string | null; lines: string[]; city: string | null; region: string | null; postalCode: string | null; country: string; isDefault: boolean }[];
@@ -35,6 +49,7 @@ type Row = Record<string, unknown>;
 const summary = (r: Row): CustomerSummary => ({
   id: r.id as string, name: r.name as string, email: (r.email as string | null) ?? null, termsDays: r.terms_days as number,
   contacts: Number(r.contacts), logins: Number(r.logins), activeLogins: Number(r.active_logins),
+  hourlyRate: { cents: Number(r.rate_cents), isDefault: !r.own_rate },
 });
 
 type Raw = Record<string, unknown>;
@@ -102,7 +117,15 @@ function refusal(errors: readonly CommandError[]): DeskAuthError {
 }
 
 export class DeskCustomers {
-  constructor(private readonly pool: SqlPool, private readonly orgId: string, private readonly ledger?: LedgerLink) {}
+  constructor(private readonly pool: SqlPool, private readonly orgId: string, private readonly ledger?: LedgerLink, private readonly now: () => Date = () => new Date()) {}
+
+  /** A read as the team: rates are kept from any session without the staff scope. */
+  private teamTx<T>(work: (c: SqlClient) => Promise<T>, readOnly = true): Promise<T> {
+    return appTransaction(this.pool, this.orgId, async (c) => {
+      await c.query("select set_config('app.desk_scope', 'staff', true)");
+      return work(c);
+    }, { readOnly });
+  }
 
   private requireEdit(by: Actor): void {
     if (by.kind !== "staff" || !can(by, "customers:edit")) throw new DeskAuthError("ROLE_NOT_ALLOWED", "You can't change customers.");
@@ -115,23 +138,30 @@ export class DeskCustomers {
 
   async list(by: Actor): Promise<CustomerSummary[]> {
     this.requireTeam(by);
-    return appTransaction(this.pool, this.orgId, async (c) => {
-      const { rows } = await c.query(this.query("true"), [this.orgId]);
+    return this.teamTx(async (c) => {
+      const { rows } = await c.query(this.query("true"), [this.orgId, this.now()]);
       return rows.map(summary);
-    }, { readOnly: true });
+    });
   }
 
   async get(id: string, by: Actor): Promise<CustomerDetail> {
     this.requireTeam(by);
-    return appTransaction(this.pool, this.orgId, async (c) => {
-      const { rows } = await c.query(this.query("p.id = $2"), [this.orgId, id]);
+    return this.teamTx(async (c) => {
+      const { rows } = await c.query(this.query("p.id = $3"), [this.orgId, this.now(), id]);
       if (!rows[0]) throw new DeskAuthError("NOT_FOUND", "No such customer.");
       const contacts = await c.query(
         "select id, name, email, phone, roles from party_contact where party_id = $1 and org_id = $2 order by position", [id, this.orgId]);
       const addresses = await c.query(
         "select id, kind, label, lines, city, region, postal_code, country, is_default from party_address where party_id = $1 and org_id = $2 order by position", [id, this.orgId]);
+      const cost = (await c.query("select loaded_cost_minor_per_hour from desk_time_setting")).rows[0];
+      const rate: CustomerRate = {
+        ...await clientRates.inForce(c, id, this.now()),
+        costCents: cost ? Number(cost.loaded_cost_minor_per_hour) : 9000,
+        canChange: by.kind === "staff" && can(by, "customers:edit"),
+        history: await clientRates.history(c, id),
+      };
       return {
-        ...summary(rows[0]), version: rows[0].version as number, taxId: (rows[0].tax_id as string | null) ?? null,
+        ...summary(rows[0]), version: rows[0].version as number, rate, taxId: (rows[0].tax_id as string | null) ?? null,
         contactList: contacts.rows.map((r) => ({ id: r.id as string, name: r.name as string, email: (r.email as string | null) ?? null, phone: (r.phone as string | null) ?? null, roles: r.roles as string[] })),
         addresses: addresses.rows.map((r) => ({
           id: r.id as string, kind: r.kind as "billing" | "shipping", label: (r.label as string | null) ?? null, lines: r.lines as string[],
@@ -139,7 +169,22 @@ export class DeskCustomers {
           country: r.country as string, isDefault: r.is_default as boolean,
         })),
       };
-    }, { readOnly: true });
+    });
+  }
+
+  /**
+   * Sets the customer's hourly rate from today, as the person (B1). Partners
+   * and owners only (decision 11). Time already logged keeps the rate it had;
+   * the request id makes a retry a no-op.
+   */
+  async setRate(by: Actor & { id: string; name: string }, id: string, input: { cents: unknown; requestId: unknown }): Promise<CustomerDetail> {
+    this.requireEdit(by);
+    await this.get(id, by);
+    await this.teamTx(async (c) => {
+      const cur = (await c.query("select currency from desk_time_setting")).rows[0];
+      await clientRates.set(c, this.orgId, by, { partyId: id, cents: input.cents, requestId: input.requestId, currency: cur ? String(cur.currency).trim() : "USD", now: this.now() });
+    }, false);
+    return this.get(id, by);
   }
 
 
@@ -270,7 +315,8 @@ export class DeskCustomers {
     return `select p.id, p.name, p.email, p.tax_id, p.version, r.terms_days,
               (select count(*) from party_contact x where x.party_id = p.id and x.org_id = p.org_id) as contacts,
               (select count(*) from desk_user u where u.party_id = p.id and u.org_id = p.org_id) as logins,
-              (select count(*) from desk_user u where u.party_id = p.id and u.org_id = p.org_id and u.status = 'active') as active_logins
+              (select count(*) from desk_user u where u.party_id = p.id and u.org_id = p.org_id and u.status = 'active') as active_logins,
+              ${rateSql("p.id", "$2::timestamptz")} as rate_cents, ${ownRateSql("p.id", "$2::timestamptz")} as own_rate
          from party p join party_role r on r.party_id = p.id and r.org_id = p.org_id and r.role = 'customer'
         where p.org_id = $1 and not p.archived and ${where}
         order by lower(p.name)`;

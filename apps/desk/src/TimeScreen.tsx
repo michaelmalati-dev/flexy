@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { companyDay } from "./today";
 import { ApiError, time, type Me, type PendingSheet, type TimeChoices, type TimeEntry, type TimeReport, type Timer, type Week } from "./api";
+import { hoursText, rateAt, rateText, valueOf, wholeMoney } from "./clientRate";
 
 const message = (e: unknown) => (e instanceof ApiError ? e.message : "Can't reach the server. Try again.");
 const pad = (n: number) => String(n).padStart(2, "0");
@@ -34,27 +35,43 @@ function Elapsed({ since }: { since: string }) {
   return <strong className="elapsed">{Math.floor(s / 3600)}:{pad(Math.floor(s / 60) % 60)}:{pad(s % 60)}</strong>;
 }
 
-function TargetFields({ choices, v, set }: { choices: TimeChoices | null; v: { partyId: string; workItemId: string; ticketId: string; description: string }; set: (p: Partial<typeof v>) => void }) {
+type Target = { kind: "client" | "internal"; partyId: string; workItemId: string; ticketId: string; description: string };
+
+/** What the time is for. Client work asks which client (B1); a ticket brings its client along. */
+function TargetFields({ choices, v, set, idp }: { choices: TimeChoices | null; v: Target; set: (p: Partial<Target>) => void; idp: string }) {
+  const rateNow = (id: string) => rateAt(choices, id, new Date().toISOString());
   return (
     <>
-      <label>Customer
-        <select value={v.partyId} onChange={(e) => set({ partyId: e.target.value })}>
-          <option value="">None</option>
-          {choices?.customers.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
-        </select>
-      </label>
+      <fieldset className="counts-as">
+        <legend>Counts as</legend>
+        <label className="check"><input type="radio" name={`${idp}-kind`} checked={v.kind === "client"} onChange={() => set({ kind: "client" })} /> Client work</label>
+        <label className="check"><input type="radio" name={`${idp}-kind`} checked={v.kind === "internal"} onChange={() => set({ kind: "internal", partyId: "", ticketId: "" })} /> Internal</label>
+      </fieldset>
+      {v.kind === "client" && (
+        <label>Which client
+          <select value={v.partyId} onChange={(e) => set({ partyId: e.target.value, ticketId: "" })}>
+            <option value="">Pick a client</option>
+            {choices?.customers.map((c) => <option key={c.id} value={c.id}>{c.name} · {rateText(rateNow(c.id) ?? 0)} an hour</option>)}
+          </select>
+        </label>
+      )}
       <label>Work item
         <select value={v.workItemId} onChange={(e) => set({ workItemId: e.target.value })}>
           <option value="">None</option>
           {choices?.workItems.map((w) => <option key={w.id} value={w.id}>TD-{w.number} {w.title}</option>)}
         </select>
       </label>
-      <label>Ticket
-        <select value={v.ticketId} onChange={(e) => set({ ticketId: e.target.value })}>
-          <option value="">None</option>
-          {choices?.tickets.map((t) => <option key={t.id} value={t.id}>#{t.number} {t.subject} ({t.companyName})</option>)}
-        </select>
-      </label>
+      {v.kind === "client" && (
+        <label>Ticket
+          <select value={v.ticketId} onChange={(e) => {
+            const t = choices?.tickets.find((x) => x.id === e.target.value);
+            set(t ? { ticketId: t.id, partyId: t.partyId } : { ticketId: "" });
+          }}>
+            <option value="">None</option>
+            {choices?.tickets.filter((t) => !v.partyId || t.partyId === v.partyId).map((t) => <option key={t.id} value={t.id}>#{t.number} {t.subject} ({t.companyName})</option>)}
+          </select>
+        </label>
+      )}
       <label>What you did
         <input value={v.description} maxLength={500} onChange={(e) => set({ description: e.target.value })} />
       </label>
@@ -62,10 +79,34 @@ function TargetFields({ choices, v, set }: { choices: TimeChoices | null; v: { p
   );
 }
 
-const blank = { partyId: "", workItemId: "", ticketId: "", description: "" };
-const targetBody = (v: typeof blank) => ({
-  partyId: v.partyId || null, workItemId: v.workItemId || null, ticketId: v.ticketId || null, description: v.description.trim() || null,
+const blank: Target = { kind: "internal", partyId: "", workItemId: "", ticketId: "", description: "" };
+const targetBody = (v: Target) => ({
+  partyId: v.kind === "client" ? v.partyId || null : null, workItemId: v.workItemId || null,
+  ticketId: v.kind === "client" ? v.ticketId || null : null, description: v.description.trim() || null,
 });
+/** Client work needs a client; null when the target is fine. */
+const targetProblem = (v: Target) => (v.kind === "client" && !v.partyId ? "Pick which client this time is for, or mark it as internal." : null);
+
+/** B1: what the entry costs and, for client work, what it is worth at the client's rate. */
+function EntryCard({ minutes, v, choices, editing }: { minutes: number | null; v: Target; choices: TimeChoices | null; editing: TimeEntry | null }) {
+  const costRate = editing?.costRateCents ?? choices?.costRateCents ?? 9000;
+  const currency = choices?.currency ?? "USD";
+  const at = editing?.loggedAt ?? new Date().toISOString();
+  const rate = v.kind === "client" && v.partyId ? rateAt(choices, v.partyId, at) : null;
+  const h = minutes != null && minutes > 0 ? hoursText(minutes) : null;
+  return (
+    <aside className="panel side-card" aria-label="This entry">
+      <h2 style={{ marginTop: 0, fontSize: "1rem" }}>This entry</h2>
+      <dl className="targets">
+        <dt>Cost</dt><dd>{h ? `${money(valueOf(minutes!, costRate), currency)} (${h} at ${rateText(costRate)} loaded)` : "—"}</dd>
+        <dt>Counts as</dt><dd>{v.kind === "client" ? "Client work" : "Internal"}</dd>
+        <dt>Value at client rate</dt>
+        <dd data-testid="entry-value">{v.kind === "internal" ? "None, internal" : rate == null ? <span className="muted">Pick a client</span>
+          : h ? <span className="value-strong">{money(valueOf(minutes!, rate), currency)} ({h} at {rateText(rate)})</span> : `${rateText(rate)} an hour`}</dd>
+      </dl>
+    </aside>
+  );
+}
 
 // ---- My time -------------------------------------------------------------------------
 
@@ -80,7 +121,7 @@ export function TimeScreen({ me }: { me: Me }) {
   const [busy, setBusy] = useState(false);
 
   // The entry form: new, or editing one.
-  const [editing, setEditing] = useState<string | null>(null);
+  const [editing, setEditing] = useState<TimeEntry | null>(null);
   const [entryId, setEntryId] = useState(() => crypto.randomUUID());
   const [date, setDate] = useState(todayIso);
   const [duration, setDuration] = useState("");
@@ -99,7 +140,7 @@ export function TimeScreen({ me }: { me: Me }) {
   useEffect(() => { setDate((d) => (d >= weekStart && d <= addDays(weekStart, 6) && d <= todayIso ? d : weekStart <= todayIso && todayIso <= addDays(weekStart, 6) ? todayIso : weekStart)); }, [weekStart, todayIso]);
 
   const locked = week?.status === "submitted" || week?.status === "approved";
-  const set = (p: Partial<typeof blank>) => setTarget((t) => ({ ...t, ...p }));
+  const set = (p: Partial<Target>) => setTarget((t) => ({ ...t, ...p }));
 
   async function run(work: () => Promise<unknown>) {
     setBusy(true);
@@ -112,19 +153,21 @@ export function TimeScreen({ me }: { me: Me }) {
     e.preventDefault();
     const minutes = parseDuration(duration);
     if (minutes == null || minutes < 1) { setError("Enter the time as hours (1.5), hours and minutes (1:30) or minutes (90m)."); return; }
+    const problem = targetProblem(target);
+    if (problem) { setError(problem); return; }
     await run(async () => {
-      if (editing) await time.update(editing, { workDate: date, minutes, ...targetBody(target) });
+      if (editing) await time.update(editing.id, { workDate: date, minutes, ...targetBody(target) });
       else await time.add({ id: entryId, workDate: date, minutes, ...targetBody(target) });
       resetForm();
     });
   }
 
   function edit(x: TimeEntry) {
-    setEditing(x.id); setDate(x.workDate); setDuration(hm(x.minutes));
-    setTarget({ partyId: x.partyId ?? "", workItemId: x.workItemId ?? "", ticketId: x.ticketId ?? "", description: x.description ?? "" });
+    setEditing(x); setDate(x.workDate); setDuration(hm(x.minutes));
+    setTarget({ kind: x.partyId ? "client" : "internal", partyId: x.partyId ?? "", workItemId: x.workItemId ?? "", ticketId: x.ticketId ?? "", description: x.description ?? "" });
   }
 
-  const tset = (p: Partial<typeof blank>) => setTimerTarget((t) => ({ ...t, ...p }));
+  const tset = (p: Partial<Target>) => setTimerTarget((t) => ({ ...t, ...p }));
   const week7 = [0, 1, 2, 3, 4, 5, 6].map((n) => addDays(weekStart, n));
   const thisWeek = mondayOf(todayIso);
 
@@ -146,8 +189,13 @@ export function TimeScreen({ me }: { me: Me }) {
             <button className="link" disabled={busy} onClick={() => run(() => time.discard())}>Discard</button>
           </div>
         ) : (
-          <form className="grid4" onSubmit={(e) => { e.preventDefault(); void run(() => time.start(targetBody(timerTarget))); }}>
-            <TargetFields choices={choices} v={timerTarget} set={tset} />
+          <form className="grid4" onSubmit={(e) => {
+            e.preventDefault();
+            const problem = targetProblem(timerTarget);
+            if (problem) { setError(problem); return; }
+            void run(() => time.start(targetBody(timerTarget)));
+          }}>
+            <TargetFields choices={choices} v={timerTarget} set={tset} idp="timer" />
             <button className="primary" disabled={busy}>Start timer</button>
           </form>
         )}
@@ -186,7 +234,8 @@ export function TimeScreen({ me }: { me: Me }) {
       )}
 
       {!locked && (
-        <form className="panel grid4" onSubmit={save} style={{ marginTop: "1rem" }}>
+        <div className="entry-split" style={{ marginTop: "1rem" }}>
+        <form className="panel grid4" onSubmit={save}>
           <h2 style={{ gridColumn: "1 / -1", margin: 0 }}>{editing ? "Edit entry" : "Add time"}</h2>
           <label>Day
             <input type="date" value={date} min={weekStart} max={addDays(weekStart, 6) < todayIso ? addDays(weekStart, 6) : todayIso} onChange={(e) => setDate(e.target.value)} required />
@@ -194,12 +243,14 @@ export function TimeScreen({ me }: { me: Me }) {
           <label>Time
             <input value={duration} placeholder="1.5, 1:30 or 90m" onChange={(e) => setDuration(e.target.value)} required />
           </label>
-          <TargetFields choices={choices} v={target} set={set} />
+          <TargetFields choices={choices} v={target} set={set} idp="entry" />
           <div className="row" style={{ gridColumn: "1 / -1" }}>
             <button className="primary" disabled={busy}>{editing ? "Save changes" : "Add entry"}</button>
             {editing && <button type="button" className="link" onClick={resetForm}>Cancel</button>}
           </div>
         </form>
+        <EntryCard minutes={parseDuration(duration)} v={target} choices={choices} editing={editing} />
+        </div>
       )}
     </>
   );
@@ -303,6 +354,35 @@ export function TimeReportScreen() {
           <tfoot><tr><td><strong>Total</strong></td><td>{hm(report.minutes)}</td><td>{hm(report.approvedMinutes)}</td><td>{money(report.costMinor, report.currency)}</td><td /></tr></tfoot>
         </table></div>
       )}
+      {report && <ClientHoursCard report={report} />}
     </>
+  );
+}
+
+const rangeText = (rates: number[]) => (rates.length <= 1 ? rateText(rates[0] ?? 0) : `${rateText(rates[0]!)} to ${rateText(rates.at(-1)!)}`);
+
+/** B1: client hours in the range valued at each customer's rate, against what they cost. */
+function ClientHoursCard({ report }: { report: TimeReport }) {
+  const ch = report.clientHours;
+  const hours = Number((ch.minutes / 60).toFixed(2)).toLocaleString();
+  return (
+    <section className="panel" style={{ marginTop: "1rem" }} aria-labelledby="client-hours-h">
+      <h2 id="client-hours-h" style={{ margin: 0 }}>Client hours at their rates</h2>
+      <p className="muted small" style={{ marginTop: ".2rem" }}>{hours} hours, {dayLabel(report.from)} to {dayLabel(report.to)}{report.everyone ? "" : ", your own time"}</p>
+      {ch.rows.length === 0 ? <p className="muted">No client time in this range.</p> : (
+        <>
+          <div className="table-scroll"><table>
+            <thead><tr><th>Customer</th><th>Hours</th><th className="num">Value</th></tr></thead>
+            <tbody>{ch.rows.map((r) => (
+              <tr key={r.key}><td>{r.label}</td><td>{hoursText(r.minutes)} at {rangeText(r.rates)}</td><td className="num">{wholeMoney(r.valueMinor)}</td></tr>
+            ))}</tbody>
+            <tfoot><tr><td><strong>Value</strong></td><td>{hoursText(ch.minutes)}</td><td className="num"><strong>{wholeMoney(ch.valueMinor)}</strong></td></tr></tfoot>
+          </table></div>
+          <p className="small" style={{ marginBottom: 0 }}>
+            Our cost for those hours is {wholeMoney(ch.costMinor)} at {rateText(ch.costRateCents)} an hour, so they are worth {wholeMoney(Math.abs(ch.aboveCostMinor))} {ch.aboveCostMinor >= 0 ? "above" : "below"} cost.
+          </p>
+        </>
+      )}
+    </section>
   );
 }

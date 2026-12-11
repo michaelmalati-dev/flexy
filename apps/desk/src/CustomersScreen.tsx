@@ -1,6 +1,7 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { ApiError, customers, type Customer, type CustomerDetail, type CustomerFields, type Me } from "./api";
 import { People } from "./AccessScreen";
+import { parseRate, rateText } from "./clientRate";
 
 const message = (e: unknown) => (e instanceof ApiError ? e.message : "Can't reach the server. Try again.");
 const CONTACT_ROLES = ["primary", "billing", "purchasing", "sales", "shipping", "accounting"];
@@ -146,18 +147,19 @@ export function CustomersScreen({ me }: { me: Me }) {
             <input type="search" placeholder="Search customers" value={filter} onChange={(e) => setFilter(e.target.value)} />
           </label>
           <div className="table-scroll"><table>
-            <thead><tr><th>Company</th><th>Email</th><th>Terms</th><th>Contacts</th><th>Portal logins</th></tr></thead>
+            <thead><tr><th>Company</th><th>Hourly rate</th><th>Email</th><th>Terms</th><th>Contacts</th><th>Portal logins</th></tr></thead>
             <tbody>
               {shown.map((c) => (
                 <tr key={c.id}>
                   <td><button className="link" onClick={() => setOpenId(c.id)}>{c.name}</button></td>
+                  <td className="nowrap">{c.hourlyRate.isDefault ? <span className="muted">{rateText(c.hourlyRate.cents)} default</span> : <strong>{rateText(c.hourlyRate.cents)}</strong>}</td>
                   <td>{c.email ?? <span className="muted">—</span>}</td>
                   <td>Net {c.termsDays}</td>
                   <td>{c.contacts}</td>
                   <td>{c.activeLogins} active{c.logins > c.activeLogins && <span className="muted"> of {c.logins}</span>}</td>
                 </tr>
               ))}
-              {shown.length === 0 && <tr><td colSpan={5} className="muted">No customers found.</td></tr>}
+              {shown.length === 0 && <tr><td colSpan={6} className="muted">No customers found.</td></tr>}
             </tbody>
           </table></div>
         </div>
@@ -202,6 +204,8 @@ function CustomerPage({ me, id, onBack }: { me: Me; id: string; onBack: () => vo
             Net {c.termsDays} terms{c.email ? ` · ${c.email}` : ""}{c.taxId ? ` · Tax ID ${c.taxId}` : ""}
           </p>
 
+          <HourlyRateCard c={c} onChange={setC} />
+
           <h2>Contacts</h2>
           <div className="table-scroll"><table>
             <thead><tr><th>Name</th><th>Email</th><th>Phone</th><th>For</th></tr></thead>
@@ -236,5 +240,55 @@ function CustomerPage({ me, id, onBack }: { me: Me; id: string; onBack: () => vo
         </div>
       )}
     </>
+  );
+}
+
+const setDay = (iso: string) => new Date(iso).toLocaleDateString([], { month: "short", day: "numeric" });
+
+/** B1: the customer's hourly rate against our cost, and a way for partners and owners to change it from today. */
+function HourlyRateCard({ c, onChange }: { c: CustomerDetail; onChange: (c: CustomerDetail) => void }) {
+  const r = c.rate;
+  const [open, setOpen] = useState(false);
+  const [amount, setAmount] = useState("");
+  const [requestId, setRequestId] = useState(() => crypto.randomUUID());
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const diff = r.cents - r.costCents;
+  const pct = r.cents > 0 ? Math.round((diff / r.cents) * 100) : 0;
+
+  async function save(e: FormEvent) {
+    e.preventDefault();
+    const cents = parseRate(amount);
+    if (cents === null) { setError("Enter dollars an hour above $0 and at most $1,000, like 140 or 142.50."); return; }
+    setBusy(true); setError("");
+    try { onChange(await customers.setRate(c.id, requestId, cents)); setOpen(false); setAmount(""); setRequestId(crypto.randomUUID()); }
+    catch (err) { setError(message(err)); } finally { setBusy(false); }
+  }
+
+  return (
+    <section className="panel rate-card" aria-labelledby="rate-h">
+      <h2 id="rate-h" style={{ margin: 0 }}>Hourly rate</h2>
+      <p className="muted small" style={{ marginTop: ".2rem" }}>Used to value time spent for this customer</p>
+      <p className="rate-big"><strong>{rateText(r.cents)}</strong> <span className="muted">an hour{r.isDefault ? ", company default" : ""}</span></p>
+      <dl className="targets">
+        <dt>Our cost</dt><dd>{rateText(r.costCents)} an hour, loaded</dd>
+        <dt>Difference</dt><dd>{diff < 0 ? "-" : ""}{rateText(Math.abs(diff))} an hour ({pct}%)</dd>
+        <dt>Set by</dt><dd>{r.isDefault ? (r.setByName && r.setAt ? `Company default, ${r.setByName}, ${setDay(r.setAt)}` : "Company default") : `${r.setByName ?? "Someone"}, ${r.setAt ? setDay(r.setAt) : ""}`}</dd>
+      </dl>
+      {r.canChange && !open && <p style={{ marginBottom: 0 }}><button className="link" onClick={() => { setOpen(true); setError(""); }}>Change rate</button></p>}
+      {open && (
+        <form className="stack" style={{ marginTop: ".75rem" }} onSubmit={save} noValidate>
+          <label>Amount per hour
+            <input inputMode="decimal" value={amount} placeholder={String(r.cents / 100)} autoFocus onChange={(e) => setAmount(e.target.value)} style={{ maxWidth: "10rem" }} />
+          </label>
+          <p className="muted small" style={{ margin: 0 }}>Applies to time logged from today. Hours already logged keep the rate they had.</p>
+          {error && <p role="alert" className="error" style={{ margin: 0 }}>{error}</p>}
+          <div className="row">
+            <button className="primary" disabled={busy}>Save rate</button>
+            <button type="button" className="link" onClick={() => { setOpen(false); setAmount(""); setError(""); }}>Cancel</button>
+          </div>
+        </form>
+      )}
+    </section>
   );
 }
