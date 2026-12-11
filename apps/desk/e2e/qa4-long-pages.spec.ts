@@ -1,7 +1,7 @@
 // QA round 4, H-2: one long unbroken value must not widen the eight non-table
 // pages QA found (the customer page with Change rate, Edit customer, the
 // project page with Add and Edit milestone, Pipeline "Mark won", Updates,
-// Books, the invoice page with Record payment, and Approve bills), at phone,
+// Books, the invoice page with Record payment, and Bills), at phone,
 // landscape phone, laptop and wide desktop sizes. Each page keeps its width,
 // and the things QA found off-screen (Books' buttons, the invoice total, the
 // amount being approved, Add milestone) stay on screen and tappable.
@@ -166,12 +166,15 @@ for (const [label, size] of SIZES) {
       await onScreen(page, page.getByRole("button", { name: "Record payment" }), "Record payment");
     });
 
-    test("Approve bills keeps the amount and Approve on screen", async ({ page }) => {
+    // Since B4 slice 7 (decision 43) Bills does the approving: the phone's "Approve a bill" layout, and the bill's own pane.
+    test("Bills keeps the long supplier's amount and Approve on screen", async ({ page }) => {
       await signIn(page, "priya@taper.example");
-      await open(page, "Approve bills");
-      const panel = page.locator(".panel").filter({ hasText: qa("h2_supplier") }).first();
-      await expect(panel).toBeVisible();
-      await fits(page, "Approve bills");
+      await open(page, "Bills");
+      await fits(page, "Bills");
+      await page.locator(".bill-cards button").filter({ hasText: qa("h2_supplier") }).first().click();
+      const panel = page.getByRole("region", { name: "Bill" });
+      await expect(panel).toContainText(qa("h2_supplier"));
+      await fits(page, "the bill");
       await onScreen(page, panel.getByText("$1,234.56").first(), "amount being approved");
       await onScreen(page, panel.getByRole("button", { name: /^Approve/ }).first(), "Approve");
     });

@@ -67,6 +67,8 @@ export interface ExpenseList {
   cardOwedCents: number;
   /** Whom the person asking may add an expense for: everyone on the team for partners and owners, else themselves. */
   team: { id: string; name: string }[];
+  /** Expenses dated this month that the person may see, voided ones left out (Expenses' subtitle, B4 slice 7). */
+  thisMonthCount: number;
 }
 /** `miles` makes an own-money expense a mileage trip: priced by the ledger at its mileage rate on the date, with no amount typed. */
 export interface ExpenseInput { spenderId?: unknown; date?: unknown; accountId?: unknown; description?: unknown; amountCents?: unknown; receipt?: unknown; miles?: unknown }
@@ -197,8 +199,10 @@ export class DeskExpenses {
       const view = filter.view;
       const shown = view === "waiting" ? all.filter((e) => ["draft", "sent_back", "needs_approval"].includes(e.status))
         : view === "pay_back" ? back : view === "card" ? onCard : view === "mine" ? all.filter((e) => e.spenderId === by.id) : all;
+      const month = this.core.today().slice(0, 7);
       return {
         today: this.core.today(), expenses: shown,
+        thisMonthCount: all.filter((e) => e.status !== "voided" && e.date.slice(0, 7) === month).length,
         waitingCount: waiting.length, waitingCents: waiting.reduce((t, e) => t + e.amountCents, 0),
         toPayBackCents: back.reduce((t, e) => t + e.owedCents, 0), toPayBackPeople: new Set(back.map((e) => e.spenderId)).size,
         cardWithoutReceiptCount: noReceipt.length, cardWithoutReceiptCents: noReceipt.reduce((t, e) => t + e.amountCents, 0),

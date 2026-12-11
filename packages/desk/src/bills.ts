@@ -86,6 +86,22 @@ export interface Supplier {
   version: number;
   /** What Taper owes the supplier on approved bills, and how many bills it has (not deleted or voided). */
   owedCents: number; bills: number;
+  /** Bills not yet paid or still waiting: while there are any, it can't be archived. */
+  openBills: number;
+  /** What was paid to it since January 1 (payments on accounts payable, reversals left out). */
+  paidThisYearCents: number;
+  /** Its type, such as "Hosting" or "Contractor" (decision 41, kept in Desk); null for none. */
+  type: string | null;
+}
+
+const SUPPLIER_TYPE_MAX = 40;
+/** A supplier type as typed: one line, trimmed; empty means none. */
+function supplierType(v: unknown): string | null {
+  if (v === undefined || v === null) return null;
+  if (typeof v !== "string") fail("BAD_INPUT", "The supplier's type must be text.");
+  const t = (v as string).replace(/\s+/g, " ").trim();
+  if (t.length > SUPPLIER_TYPE_MAX) fail("BAD_INPUT", `A supplier's type can be at most ${SUPPLIER_TYPE_MAX} characters.`);
+  return t || null;
 }
 
 export interface BillInput { supplierId?: unknown; reference?: unknown; billDate?: unknown; dueOn?: unknown; memo?: unknown; lines?: unknown }
@@ -235,7 +251,22 @@ export class DeskBills {
     this.core.need(by, "books:view", "see the books");
     const s = await this.core.settings();
     const setup = await this.core.link.store.setup();
-    const rows = await this.core.tx((c) => this.billRows(c, s, by), true);
+    const yearStart = `${this.core.today().slice(0, 4)}-01-01`;
+    const { rows, types, paid } = await this.core.tx(async (c) => ({
+      rows: await this.billRows(c, s, by),
+      types: new Map((await c.query(
+        `select distinct on (party_id) party_id, type from desk_supplier_type where org_id = $1 order by party_id, created_at desc, seq desc`,
+        [this.core.orgId])).rows.map((r) => [String(r.party_id), (r.type as string | null) ?? null])),
+      paid: new Map((await c.query(
+        `select l.party_id, sum(l.functional_amount)::text as paid from journal_line l
+           join journal j on j.id = l.journal_id
+           join book_layer b on b.id = l.book_layer_id and b.kind = 'base'
+          where l.org_id = $1 and l.entity_id = $2 and l.account_id = $3 and l.party_id is not null and l.functional_amount > 0
+            and l.effective_date >= $4::date and j.reverses_journal_id is null
+            and not exists (select 1 from journal r where r.reverses_journal_id = j.id)
+          group by l.party_id`,
+        [this.core.orgId, s.entityId, s.payablesAccountId, yearStart])).rows.map((r) => [String(r.party_id), Number(r.paid)])),
+    }), true);
     return setup.parties()
       .filter((p) => !p.archived && p.roles.some((r) => r.role === "supplier" && r.controlAccountId === s.payablesAccountId))
       .map((p) => {
@@ -245,6 +276,7 @@ export class DeskBills {
           id: p.id, name: p.name, email: p.email ?? null, termsDays: role.termsDays, defaultAccountId: role.defaultAccountId ?? null,
           defaultAccountName: role.defaultAccountId ? setup.account(role.defaultAccountId)?.name ?? null : null, version: p.version,
           owedCents: mine.filter((b) => ["to_pay", "late", "part_paid"].includes(b.status)).reduce((t, b) => t + b.openCents, 0), bills: mine.length,
+          openBills: mine.filter((b) => b.status !== "paid").length, paidThisYearCents: paid.get(p.id) ?? 0, type: types.get(p.id) ?? null,
         };
       })
       .sort((a, b) => a.name.localeCompare(b.name));
@@ -264,7 +296,7 @@ export class DeskBills {
    * is the version the form opened on; `requestId` makes a retry a no-op. A
    * ledger `party.update` run as the person, like customers.
    */
-  async updateSupplier(by: DeskUser, supplierId: string, input: { requestId?: unknown; expectedVersion?: unknown; name?: unknown; email?: unknown; termsDays?: unknown; defaultAccountId?: unknown }): Promise<Supplier> {
+  async updateSupplier(by: DeskUser, supplierId: string, input: { requestId?: unknown; expectedVersion?: unknown; name?: unknown; email?: unknown; termsDays?: unknown; defaultAccountId?: unknown; type?: unknown }): Promise<Supplier> {
     this.core.need(by, "books:post", "change suppliers");
     const id = uuidOf(supplierId, "supplier");
     const requestId = uuidOf(input.requestId, "request");
@@ -273,6 +305,7 @@ export class DeskBills {
     const setup = await this.core.link.store.setup();
     const old = setup.party(id);
     if (!old || old.archived || !old.roles.some((r) => r.role === "supplier" && r.controlAccountId === s.payablesAccountId)) fail("NOT_FOUND", "No such supplier.");
+    const type = "type" in input ? supplierType(input.type) : undefined;
     const changes: Record<string, unknown> = {};
     if ("name" in input) changes.name = oneLine(textOf(input.name, "name", 200) ?? fail("BAD_INPUT", "A supplier needs a name."), "name");
     if ("email" in input) changes.email = textOf(input.email, "email", 320) ?? null;
@@ -297,7 +330,21 @@ export class DeskBills {
         fail(e?.code === "VERSION_STALE" ? "VERSION_STALE" : "BAD_INPUT", e?.message ?? "The ledger refused this change.");
       }
     }
+    if (type !== undefined) await this.setType(by, id, requestId, type);
     return (await this.suppliers(by)).find((x) => x.id === id) ?? fail("NOT_FOUND", "No such supplier.");
+  }
+
+  /** Records a supplier's type when it differs from the one in force. `requestId` makes a retry a no-op. */
+  private async setType(by: DeskUser, partyId: string, requestId: string, type: string | null): Promise<void> {
+    await this.core.tx(async (c) => {
+      if ((await c.query("select 1 from desk_supplier_type where id = $1", [requestId])).rows.length) return;
+      const now = (await c.query(
+        "select type from desk_supplier_type where org_id = $1 and party_id = $2 order by created_at desc, seq desc limit 1", [this.core.orgId, partyId])).rows[0];
+      if ((now?.type ?? null) === type) return;
+      await c.query(
+        `insert into desk_supplier_type (id, org_id, party_id, type, set_by, created_at) values ($1, $2, $3, $4, $5, $6) on conflict (id) do nothing`,
+        [requestId, this.core.orgId, partyId, type, by.id, this.core.now()]);
+    });
   }
 
   /** Takes a supplier off the lists. Refused while it has bills not yet paid or still waiting. */
@@ -324,11 +371,12 @@ export class DeskBills {
   }
 
   /** Adds a supplier: a ledger party with a supplier role on accounts payable. The id makes a retry a no-op. */
-  async addSupplier(by: DeskUser, input: { id?: unknown; name?: unknown; email?: unknown; termsDays?: unknown; defaultAccountId?: unknown }): Promise<Supplier> {
+  async addSupplier(by: DeskUser, input: { id?: unknown; name?: unknown; email?: unknown; termsDays?: unknown; defaultAccountId?: unknown; type?: unknown }): Promise<Supplier> {
     this.core.need(by, "books:post", "add suppliers");
     const id = uuidOf(input.id, "supplier");
     const name = oneLine(textOf(input.name, "name", 200) ?? fail("BAD_INPUT", "A supplier needs a name."), "name");
     const email = textOf(input.email, "email", 320);
+    const type = supplierType(input.type);
     const termsDays = input.termsDays === undefined || input.termsDays === null || input.termsDays === "" ? 30 : input.termsDays;
     if (typeof termsDays !== "number" || !Number.isInteger(termsDays) || termsDays < 0 || termsDays > 365) fail("BAD_INPUT", "Payment terms are a whole number of days, 0 to 365.");
     const s = await this.core.settings();
@@ -344,6 +392,8 @@ export class DeskBills {
       };
       const r = await this.core.link.commands.execute({ key: `desk-supplier-create-${id}`, keyScope: "natural", principalId: await this.core.person(by), command: { type: "party.create", party } });
       if (r.status !== "done") fail("BAD_INPUT", r.status === "refused" ? r.errors.map((e) => e.message).join(" ") : "The ledger refused this supplier.");
+      // The supplier's id doubles as the request id of its first type, so a retry adds nothing.
+      if (type !== null) await this.setType(by, id, id, type);
     }
     return (await this.suppliers(by)).find((x) => x.id === id) ?? fail("NOT_FOUND", "No such supplier.");
   }

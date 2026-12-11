@@ -150,7 +150,7 @@ export class DeskOverview {
         const due = mine.map((x) => x.dueOn ?? x.billDate).sort()[0]!;
         const dupes = mine.filter((x) => x.duplicates.length).length;
         list.push({
-          kind: "bills", title: `Approve ${mine.length === 1 ? "a bill" : `${mine.length} bills`}`, page: "approve-bills", late: due < today, order: 2, at: Date.parse(due),
+          kind: "bills", title: `Approve ${mine.length === 1 ? "a bill" : `${mine.length} bills`}`, page: "bills", late: due < today, order: 2, at: Date.parse(due),
           detail: `${money(total)}, the first due ${dateText(due)}.${dupes ? ` ${dupes === 1 ? "One may be a duplicate" : `${dupes} may be duplicates`}; check before approving.` : ""}`,
         });
       }

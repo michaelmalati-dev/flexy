@@ -38,6 +38,7 @@ export const ICONS = {
   menu: P("M4 6h16M4 12h16M4 18h16"),
   close: P("M6 6l12 12M18 6L6 18"),
   undo: P("M9 14L4 9l5-5M4 9h11a5 5 0 0 1 0 10h-3"),
+  alert: P("M12 4L2.5 20h19zM12 10v4.5M12 17.5h.01"),
   // B4 slice 3: Help tickets' Views button and the priority arrows.
   filter: P("M4 5h16l-6 7v6l-4 2v-8z"),
   arrowUp: P("M12 19V5M6 11l6-6 6 6"),

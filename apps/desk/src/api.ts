@@ -445,7 +445,7 @@ export interface InvoiceDetail extends InvoiceRow {
   posting: { accountId: string; accountCode: string; accountName: string; debitCents: number; creditCents: number }[];
   payments: { date: string; amountCents: number }[];
 }
-export interface InvoiceList { today: string; invoices: InvoiceRow[]; owedCents: number; lateCents: number; avgDaysToPay: number | null }
+export interface InvoiceList { today: string; invoices: InvoiceRow[]; owedCents: number; lateCents: number; avgDaysToPay: number | null; paysLate: { customerId: string; avgDaysLate: number; paidCount: number }[] }
 export interface InvoiceFields {
   customerId: string; issuedOn: string; dueOn?: string | null; reference?: string | null; memo?: string | null;
   lines: { accountId: string; description: string; quantity: string; unitPrice: string }[];
@@ -478,7 +478,7 @@ export interface BillDetail extends BillRow {
   history: { kind: "entered" | "approved" | "sent_back" | "undone" | "duplicate_approved"; note: string | null; actorName: string | null; at: string }[];
 }
 export interface BillList { today: string; bills: BillRow[]; needsApprovalCount: number; needsApprovalCents: number; toPayCents: number; lateCents: number }
-export interface Supplier { id: string; name: string; email: string | null; termsDays: number; defaultAccountId: string | null; defaultAccountName: string | null; version: number; owedCents: number; bills: number }
+export interface Supplier { id: string; name: string; email: string | null; termsDays: number; defaultAccountId: string | null; defaultAccountName: string | null; version: number; owedCents: number; bills: number; openBills: number; paidThisYearCents: number; type: string | null }
 export interface BillFields {
   supplierId: string; reference?: string | null; billDate: string; dueOn?: string | null; memo?: string | null;
   lines: { accountId: string; description: string; quantity: string; unitPrice: string }[];
@@ -494,10 +494,10 @@ export const bills = {
   resubmit: (id: string, expectedVersion: number) => request<{ bill: BillDetail }>("POST", `/api/bills/${id}/resubmit`, { expectedVersion }).then((r) => r.bill),
   pay: (id: string, date: string, billIds: string[]) => request<{ paid: BillRow[] }>("POST", "/api/bills/pay", { id, date, billIds }),
   suppliers: () => request<{ suppliers: Supplier[] }>("GET", "/api/suppliers").then((r) => r.suppliers),
-  updateSupplier: (id: string, requestId: string, expectedVersion: number, s: { name: string; email: string | null; termsDays: number; defaultAccountId: string | null }) =>
+  updateSupplier: (id: string, requestId: string, expectedVersion: number, s: { name: string; email: string | null; termsDays: number; defaultAccountId: string | null; type?: string | null }) =>
     request<{ supplier: Supplier }>("POST", `/api/suppliers/${id}`, { requestId, expectedVersion, ...s }).then((r) => r.supplier),
   archiveSupplier: (id: string, requestId: string, expectedVersion: number) => request<{ ok: true }>("POST", `/api/suppliers/${id}/archive`, { requestId, expectedVersion }),
-  addSupplier: (s: { id: string; name: string; email?: string | null; termsDays?: number; defaultAccountId?: string | null }) =>
+  addSupplier: (s: { id: string; name: string; email?: string | null; termsDays?: number; defaultAccountId?: string | null; type?: string | null }) =>
     request<{ supplier: Supplier }>("POST", "/api/suppliers", s).then((r) => r.supplier),
 };
 
@@ -509,7 +509,7 @@ export interface Expense {
 }
 export interface ExpenseList {
   today: string; expenses: Expense[]; waitingCount: number; waitingCents: number; toPayBackCents: number; toPayBackPeople: number;
-  cardWithoutReceiptCount: number; cardWithoutReceiptCents: number; cardOwedCount: number; cardOwedCents: number; team: { id: string; name: string }[];
+  cardWithoutReceiptCount: number; cardWithoutReceiptCents: number; cardOwedCount: number; cardOwedCents: number; team: { id: string; name: string }[]; thisMonthCount: number;
 }
 export interface ExpenseFields { spenderId?: string | null; date: string; accountId: string; description: string; amountCents?: number; miles?: string; receipt?: string | null }
 export const expenses = {

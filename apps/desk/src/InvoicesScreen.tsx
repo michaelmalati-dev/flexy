@@ -6,6 +6,9 @@ const message = (e: unknown) => (e instanceof ApiError ? e.message : "Can't reac
 export const dollars = (cents: number) => `${cents < 0 ? "-" : ""}$${(Math.abs(cents) / 100).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 export const day = (iso: string) => new Date(`${iso}T12:00:00`).toLocaleDateString([], { month: "short", day: "numeric", year: "numeric" });
 import { todayIso } from "./today";
+import { useGo } from "./go";
+import { Icon } from "./icons";
+import { PageHead, Pill, type Tone } from "./kit";
 import { Suggestions } from "./Suggestions";
 export { todayIso };
 /** "1,234.5" → 123450 cents, exactly; null if it isn't an amount. */
@@ -167,9 +170,44 @@ function InvoicePanel({ id, me, onChanged, onEdit, onGone }: { id: string; me: M
 }
 
 const TABS: { id: string; label: string }[] = [{ id: "", label: "All" }, { id: "draft", label: "Draft" }, { id: "owed", label: "Owed" }, { id: "paid", label: "Paid" }];
+const shortDay = (iso: string) => new Date(`${iso}T12:00:00Z`).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
+const addDays = (iso: string, n: number) => new Date(Date.parse(`${iso}T00:00:00Z`) + n * 86_400_000).toISOString().slice(0, 10);
+const between = (a: string, b: string) => Math.round((Date.parse(`${b}T00:00:00Z`) - Date.parse(`${a}T00:00:00Z`)) / 86_400_000);
 
-export function InvoicesScreen({ me, startNew = false, openFirst = null }: { me: Me; startNew?: boolean; openFirst?: string | null }) {
+/** The Status pill, in the canvas's words where the ledger's state allows. */
+function statusPill(i: InvoiceList["invoices"][number]): { text: string; tone: Tone } {
+  if (i.status === "draft") return { text: "Draft", tone: "gray" };
+  if (i.status === "voided") return { text: "Voided", tone: "gray" };
+  if (i.status === "paid") return { text: i.paidOn ? `Paid ${shortDay(i.paidOn)}` : "Paid", tone: "green" };
+  if (i.status === "late") return { text: `${i.daysLate} ${i.daysLate === 1 ? "day" : "days"} late`, tone: "red" };
+  if (i.status === "part_paid") return { text: `Part paid, ${dollars(i.openCents)} owed`, tone: "amber" };
+  return { text: "Sent", tone: "indigo" };
+}
+
+/**
+ * "Taper expects payment": the due date moved by how late this customer usually
+ * pays (its last invoices paid in full, three or more; a plain average, not a
+ * forecast model), never earlier than today. Paid invoices say how late they were.
+ */
+export function expectsPayment(i: InvoiceList["invoices"][number], today: string, usual: number | null): { text: string; tone: Tone | null } {
+  if (i.status === "draft") return { text: "After you send it", tone: null };
+  if (i.status === "voided") return { text: "–", tone: null };
+  if (i.status === "paid") {
+    if (!i.paidOn || !i.dueOn) return { text: "Paid", tone: null };
+    const late = between(i.dueOn, i.paidOn);
+    return { text: late > 0 ? `Paid ${late} ${late === 1 ? "day" : "days"} late` : "Paid on time", tone: null };
+  }
+  if (!i.dueOn) return { text: "No due date", tone: null };
+  if (usual === null) return i.dueOn >= today ? { text: shortDay(i.dueOn), tone: "green" } : { text: "Not known yet", tone: null };
+  const on = addDays(i.dueOn, usual) < today ? today : addDays(i.dueOn, usual);
+  const late = between(i.dueOn, on);
+  return { text: late > 0 ? `${on === today ? "Today" : shortDay(on)}, ${late} ${late === 1 ? "day" : "days"} late` : shortDay(on), tone: late > 0 ? "amber" : "green" };
+}
+
+export function InvoicesScreen({ me, startNew = false, openFirst = null, customerFirst = null }: { me: Me; startNew?: boolean; openFirst?: string | null; customerFirst?: string | null }) {
+  const go = useGo();
   const [tab, setTab] = useState("");
+  const [customer, setCustomer] = useState(customerFirst ?? "");
   const [list, setList] = useState<InvoiceList | null>(null);
   const [error, setError] = useState("");
   const [open, setOpen] = useState<string | null>(openFirst);
@@ -182,37 +220,55 @@ export function InvoicesScreen({ me, startNew = false, openFirst = null }: { me:
     void books.accounts().then((a) => setAccounts(a.revenue)).catch(() => {});
     void customersApi.list().then(setCompanies).catch(() => {});
   }, []);
+  const shown = (list?.invoices ?? []).filter((i) => !customer || i.customerId === customer);
+  const usual = new Map((list?.paysLate ?? []).map((p) => [p.customerId, p.avgDaysLate]));
+  const named = customer ? companies.find((c) => c.id === customer)?.name ?? (list?.invoices.find((i) => i.customerId === customer)?.customerName ?? "this customer") : null;
   return (
     <>
-      <div className="row"><h1 style={{ margin: 0 }}>Invoices</h1><span className="grow" />
-        {me.can.includes("books:draft") && <button className="primary" onClick={() => { setOpen(null); setForm({ existing: null }); }}>New invoice</button>}</div>
-      <p className="muted">{list ? `${dollars(list.owedCents)} owed, ${dollars(list.lateCents)} of it late.` : " "} Paid, late and owed are worked out from the ledger, never typed in.</p>
+      <PageHead title="Invoices" subtitle={list ? `${dollars(list.owedCents)} owed, ${dollars(list.lateCents)} of it late` : " "}
+        actions={<>
+          {me.can.includes("books:draft") && list && list.lateCents > 0 && <button className="secondary" onClick={() => go?.("collections")}><Icon name="mail" size={16} />Send reminders</button>}
+          {me.can.includes("books:draft") && <button className="primary" onClick={() => { setOpen(null); setForm({ existing: null }); }}><Icon name="plus" size={16} />New invoice</button>}
+        </>} />
       {error && <p role="alert" className="error">{error}</p>}
       {form && <InvoiceForm existing={form.existing} accounts={accounts} companies={companies} onCancel={() => setForm(null)} onSaved={(i) => { setForm(null); setOpen(i.id); void load(); }} />}
-      {list && (
-        <div className="grid4" style={{ margin: "1rem 0" }}>
-          <div className="panel"><div className="muted small">Customers owe us</div><strong>{dollars(list.owedCents)}</strong></div>
-          <div className="panel"><div className="muted small">Late</div><strong>{dollars(list.lateCents)}</strong></div>
-          <div className="panel"><div className="muted small">Average days to get paid</div><strong>{list.avgDaysToPay ?? "–"}</strong></div>
-        </div>
-      )}
       <Suggestions screen="invoices" onOpen={(id) => { setForm(null); setOpen(id); }} />
-      <div className="tabs" role="tablist">{TABS.map((t) => <button key={t.id} role="tab" className={`tab${tab === t.id ? " on" : ""}`} onClick={() => { setTab(t.id); setOpen(null); }}>{t.label}</button>)}</div>
+      <div className="chip-bar">
+        <div className="chip-tabs" role="tablist" aria-label="Which invoices">{TABS.map((t) => <button key={t.id} role="tab" aria-selected={tab === t.id} className={`chip-tab${tab === t.id ? " on" : ""}`} onClick={() => { setTab(t.id); setOpen(null); }}>{t.label}</button>)}</div>
+        <label className="chip-select row">Customer
+          <select value={customer} onChange={(e) => { setCustomer(e.target.value); setOpen(null); }}>
+            <option value="">All customers</option>
+            {companies.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+          </select>
+        </label>
+        <span className="grow" />
+        {list && <span className="muted small">Average days to get paid: {list.avgDaysToPay ?? "–"}</span>}
+      </div>
       {open && !form && <InvoicePanel key={open} id={open} me={me} onChanged={() => void load()} onEdit={(i) => setForm({ existing: i })} onGone={() => setOpen(null)} />}
-      {!list ? <p className="muted">Loading…</p> : list.invoices.length === 0 ? <p className="muted">No invoices here yet.</p> : (
-        <div className="table-scroll"><table style={{ marginTop: "1rem" }}>
-          <thead><tr><th>Invoice</th><th>Customer</th><th>Issued</th><th>Due</th><th style={{ textAlign: "right" }}>Amount</th><th style={{ textAlign: "right" }}>Owed</th><th>Status</th></tr></thead>
-          <tbody>{list.invoices.map((i) => (
-            <tr key={i.id} onClick={() => { setForm(null); setOpen(i.id); }} style={{ cursor: "pointer" }}>
-              <td><button className="link" onClick={() => setOpen(i.id)}>{i.number ?? "Draft"}</button></td>
-              <td>{i.customerName}</td><td>{day(i.issuedOn)}</td><td>{i.dueOn ? day(i.dueOn) : "–"}</td>
-              <td style={{ textAlign: "right" }}>{dollars(i.totalCents)}</td>
-              <td style={{ textAlign: "right" }}>{i.status === "draft" || i.status === "voided" ? "–" : dollars(i.openCents)}</td>
-              <td><span className={`status ${STATUS_CLASS[i.status]}`}>{STATUS_LABEL[i.status]}</span>{i.daysLate ? <span className="muted small"> {i.daysLate} days</span> : null}</td>
-            </tr>
-          ))}</tbody>
-        </table></div>
+      {!list ? <p className="muted">Loading…</p> : shown.length === 0 ? <p className="muted">{named ? `No invoices for ${named} here.` : "No invoices here yet."}</p> : (
+        <div className="kit-card flush"><div className="table-scroll"><table className="invoices-table">
+          <thead><tr><th>Invoice</th><th>Customer</th><th>Issued</th><th>Due</th><th className="num">Amount</th><th>Status</th><th>Taper expects payment</th><th><span className="sr-only">Act</span></th></tr></thead>
+          <tbody>{shown.map((i) => {
+            const st = statusPill(i);
+            const ex = expectsPayment(i, list.today, i.customerId ? usual.get(i.customerId) ?? null : null);
+            const action = i.status === "draft" ? "Review" : i.status === "late" && me.can.includes("books:draft") ? "Remind" : "Open";
+            return (
+              <tr key={i.id} onClick={() => { setForm(null); setOpen(i.id); }} style={{ cursor: "pointer" }}>
+                <td className="muted nowrap">{i.number ?? "Draft"}</td>
+                <td><strong>{i.customerName}</strong></td><td className="nowrap">{shortDay(i.issuedOn)}</td><td className="nowrap">{i.dueOn ? shortDay(i.dueOn) : "–"}</td>
+                <td className="num"><strong>{dollars(i.totalCents)}</strong></td>
+                <td><Pill tone={st.tone}>{st.text}</Pill></td>
+                <td>{ex.tone ? <Pill tone={ex.tone}>{ex.text}</Pill> : <span className="muted">{ex.text}</span>}</td>
+                <td onClick={(e) => e.stopPropagation()}>
+                  <button className={`${action === "Review" ? "primary" : "secondary"} small-btn`} aria-label={`${action} ${i.number ?? "the draft"}`}
+                    onClick={() => { if (action === "Remind") go?.("collections"); else { setForm(null); setOpen(i.id); } }}>{action}</button>
+                </td>
+              </tr>
+            );
+          })}</tbody>
+        </table></div></div>
       )}
+      <p className="muted small">Paid, late and owed are worked out from the ledger, never typed in. Each invoice shows what it posted to the ledger when you open it.</p>
     </>
   );
 }

@@ -88,7 +88,6 @@ export const SCREEN_CARDS: Record<string, readonly SuggestionKind[]> = {
   overview: ["duplicate-bill", "clients-asking", "late-payer", "target-missed"],
   collections: ["collections-call"],
   bills: ["duplicate-bill", "bill-coding"],
-  "approve-bills": ["duplicate-bill"],
   books: ["duplicate-bill", "spending-up", "late-payer"],
   invoices: ["late-payer"],
   expenses: ["card-receipt"],

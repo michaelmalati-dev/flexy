@@ -357,11 +357,11 @@ export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServ
         if (su && method === "POST" && su[2]) { await bills.archiveSupplier(user, su[1]!, { requestId: body.requestId, expectedVersion: body.expectedVersion }); return json(200, { ok: true }); }
         if (su && method === "POST") {
           const patch: Record<string, unknown> = { requestId: body.requestId, expectedVersion: body.expectedVersion };
-          for (const k of ["name", "email", "termsDays", "defaultAccountId"]) if (k in body) patch[k] = body[k];
+          for (const k of ["name", "email", "termsDays", "defaultAccountId", "type"]) if (k in body) patch[k] = body[k];
           return json(200, { supplier: await bills.updateSupplier(user, su[1]!, patch) });
         }
         if (method === "POST" && req.path === "/api/suppliers") {
-          return json(201, { supplier: await bills.addSupplier(user, { id: body.id, name: body.name, email: body.email, termsDays: body.termsDays, defaultAccountId: body.defaultAccountId }) });
+          return json(201, { supplier: await bills.addSupplier(user, { id: body.id, name: body.name, email: body.email, termsDays: body.termsDays, defaultAccountId: body.defaultAccountId, type: body.type }) });
         }
         if (method === "GET" && req.path === "/api/bills") return json(200, await bills.list(user, { view: q.view }));
         const fields = { supplierId: body.supplierId, reference: body.reference, billDate: body.billDate, dueOn: body.dueOn, memo: body.memo, lines: body.lines };
