@@ -19,7 +19,7 @@ export type { Approvals, ApprovalRow, ClientHours, InternalKind, PendingSheet, R
 export { DESK_APP_NAME, ensureDeskApp, ensurePerson, ledgerRolesFor, syncAllPeople, syncPersonRoles } from "./ledger-link";
 export type { LedgerLink, LedgerPersonOf } from "./ledger-link";
 export { DeskProjects, PROJECT_STATUSES, healthOf } from "./projects";
-export type { NewProject, Project, ProjectDetail, ProjectHealth, ProjectItem, ProjectPatch, ProjectStatus } from "./projects";
+export type { NewProject, Project, ProjectActivity, ProjectDetail, ProjectHealth, ProjectItem, ProjectMoney, ProjectPatch, ProjectStatus, ProjectTask } from "./projects";
 export { DeskSchedule, HOURS_PER_DAY, computeSchedule, workdayDate, workdayIndex } from "./schedule";
 export type { ProjectSchedule, ScheduleInput, ScheduleResult, ScheduleTask, ScheduledTask } from "./schedule";
 export { DeskWorkload, DEFAULT_WEEKLY_HOURS, WEEKS_SHOWN, bandOf, personWeeks } from "./workload";

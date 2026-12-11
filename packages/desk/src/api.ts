@@ -238,13 +238,13 @@ export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServ
         const q = req.query ?? {};
         if (method === "GET" && req.path === "/api/projects") return json(200, { projects: await projects.list(user, q.status ? { status: q.status } : {}) });
         if (method === "POST" && req.path === "/api/projects") {
-          return json(201, { project: await projects.create(user, { id: body.id, name: body.name, description: body.description, ownerId: body.ownerId, partyId: body.partyId, startsOn: body.startsOn, targetOn: body.targetOn, budgetHours: body.budgetHours, status: body.status }) });
+          return json(201, { project: await projects.create(user, { id: body.id, name: body.name, code: body.code, description: body.description, ownerId: body.ownerId, partyId: body.partyId, startsOn: body.startsOn, targetOn: body.targetOn, budgetHours: body.budgetHours, status: body.status }) });
         }
         const pm = /^\/api\/projects\/([^/]+)(?:\/(items|remove-item))?$/.exec(req.path);
         if (pm && method === "GET" && !pm[2]) return json(200, await projects.get(pm[1]!, user));
         if (pm && method === "POST" && !pm[2]) {
           const patch: Record<string, unknown> = {};
-          for (const k of ["name", "description", "status", "ownerId", "partyId", "startsOn", "targetOn", "budgetHours", "expectedVersion"]) if (k in body) patch[k] = body[k];
+          for (const k of ["name", "code", "description", "status", "ownerId", "partyId", "startsOn", "targetOn", "budgetHours", "expectedVersion"]) if (k in body) patch[k] = body[k];
           return json(200, { project: await projects.update(user, pm[1]!, patch) });
         }
         if (pm && method === "POST" && pm[2] === "items") return json(200, { project: await projects.addItem(user, pm[1]!, body.workItemId) });

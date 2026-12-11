@@ -19,7 +19,7 @@ async function code(p: Promise<unknown>): Promise<string> {
 
 const project = (o: Partial<Project>): Project => ({
   id: "p1", name: "Documents and payments", description: null, status: "active", health: "on_track", ownerId: null, ownerName: null,
-  partyId: null, companyName: null, startsOn: null, targetOn: null, budgetHours: 200, items: 19, doneItems: 12, progress: 63, hoursUsed: 148, version: 1, ...o,
+  partyId: null, companyName: null, startsOn: null, targetOn: null, budgetHours: 200, items: 19, doneItems: 12, progress: 63, hoursUsed: 148, version: 1, code: null, team: [], weeklyHours: [], overdueItems: 0, ...o,
 });
 
 describe("projectHoursCards (B3 card 6)", () => {

@@ -294,14 +294,19 @@ export interface Project {
   ownerId: string | null; ownerName: string | null; partyId: string | null; companyName: string | null;
   startsOn: string | null; targetOn: string | null; budgetHours: number | null;
   items: number; doneItems: number; progress: number; hoursUsed: number; version: number;
+  /** B4 slice 5: the short code (decision 41), the people on its work, hours a week for six weeks, open work past its milestone. */
+  code: string | null; team: { id: string; name: string }[]; weeklyHours: number[]; overdueItems: number;
 }
 export interface ProjectItem { id: string; number: number; title: string; status: string; priority: string; assigneeName: string | null; points: number | null }
+export interface ProjectTask extends ProjectItem { assigneeId: string | null; milestoneId: string | null; estimateHours: number | null; doneOn: string | null }
+export interface ProjectMoney { minutes: number; costCents: number; valueCents: number | null; budgetCostCents: number | null; costPerHourCents: number }
+export interface ProjectActivity { at: string; actorName: string; itemNumber: number; itemTitle: string; kind: string; from: string | null; to: string | null }
 export interface ProjectDetail {
-  project: Project; items: ProjectItem[]; available: ProjectItem[];
+  project: Project; items: ProjectTask[]; available: ProjectItem[]; money: ProjectMoney | null; activity: ProjectActivity[];
   team: { id: string; name: string }[]; customers: { id: string; name: string }[];
 }
 export interface ProjectInput {
-  name?: string; description?: string | null; status?: ProjectStatus; ownerId?: string | null; partyId?: string | null;
+  name?: string; code?: string | null; description?: string | null; status?: ProjectStatus; ownerId?: string | null; partyId?: string | null;
   startsOn?: string | null; targetOn?: string | null; budgetHours?: number | null; expectedVersion?: number;
 }
 

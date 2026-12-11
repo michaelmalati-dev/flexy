@@ -1,45 +1,23 @@
+// The Schedule (decision 13) as the canvas draws it (B4 slice 5): a project's
+// timeline with who has each task, the orange path, the release, the one-click
+// what-if and its result. The build's estimates and "waits for" table, the
+// only place to change them, stays below (decision 46).
+
 import { useCallback, useEffect, useState } from "react";
 import { ApiError, projects, schedule, type Me, type Project, type ProjectSchedule, type ScheduleTask } from "./api";
+import { useGo } from "./go";
+import { Icon } from "./icons";
+import { PageHead } from "./kit";
+import { ProjectGantt } from "./ProjectGantt";
+import { ProjectTabs } from "./ProjectsScreen";
 import { Suggestions } from "./Suggestions";
 
 const message = (e: unknown) => (e instanceof ApiError ? e.message : "Can't reach the server. Try again.");
 const dayLabel = (iso: string) => new Date(`${iso}T12:00:00`).toLocaleDateString([], { month: "short", day: "numeric" });
-const dayNum = (iso: string) => Math.floor(Date.parse(`${iso}T00:00:00Z`) / 86_400_000);
-
-function Gantt({ s }: { s: ProjectSchedule }) {
-  const open = s.tasks.filter((t) => !t.done);
-  if (open.length === 0) return <p className="muted">Everything in this project is done.</p>;
-  const from = Math.min(dayNum(s.today), ...open.map((t) => dayNum(t.startsOn)));
-  const to = Math.max(...open.map((t) => dayNum(t.finishesOn))) + 2;
-  const span = to - from + 1;
-  const pct = (iso: string) => ((dayNum(iso) - from) / span) * 100;
-  const ticks: string[] = [];
-  for (let d = from; d <= to; d += Math.max(1, Math.ceil(span / 8))) ticks.push(new Date(d * 86_400_000).toISOString().slice(0, 10));
-  return (
-    <div className="gantt-scroll">
-      <div className="gantt" role="img" aria-label="Schedule chart">
-        <div className="gantt-axis">
-          {ticks.map((t) => <span key={t} style={{ left: `${pct(t)}%` }}>{dayLabel(t)}</span>)}
-          <span className="today" style={{ left: `${pct(s.today)}%` }}>Today</span>
-        </div>
-        {open.map((t) => (
-          <div className="gantt-row" key={t.id}>
-            <span className="gantt-label">TD-{t.number} {t.title}</span>
-            <div className="gantt-track">
-              <span className="todayline" style={{ left: `${pct(s.today)}%` }} />
-              <span className={t.critical ? "bar critical" : "bar"} style={{ left: `${pct(t.startsOn)}%`, width: `${((dayNum(t.finishesOn) - dayNum(t.startsOn) + 1) / span) * 100}%` }}>
-                {t.days} day{t.days === 1 ? "" : "s"}
-              </span>
-            </div>
-          </div>
-        ))}
-      </div>
-    </div>
-  );
-}
 
 export function ScheduleScreen({ me, openFirst = null }: { me: Me; openFirst?: string | null }) {
   const canEdit = me.can.includes("plan:edit");
+  const go = useGo();
   const [list, setList] = useState<Project[] | null>(null);
   const [pid, setPid] = useState("");
   const [s, setS] = useState<ProjectSchedule | null>(null);
@@ -72,31 +50,44 @@ export function ScheduleScreen({ me, openFirst = null }: { me: Me; openFirst?: s
   if (list.length === 0) return <><h1>Schedule</h1>{error && <p role="alert" className="error">{error}</p>}<p className="muted">No open projects. Create one in Projects first.</p></>;
 
   const open = s?.tasks.filter((t) => !t.done) ?? [];
-  const num = (id: string) => s?.tasks.find((t) => t.id === id)?.number;
+  const num = (id: string) => s?.tasks.find((t) => t.id === id);
+  const name = list.find((p) => p.id === pid)?.name ?? "";
+  // The canvas's one-click what-if: the first task on the orange path slipping three working days.
+  const lead = open.find((t) => t.critical);
+  const slipped = slip ? num(slip.itemId) : undefined;
   return (
     <>
-      <div className="row"><h1 style={{ margin: 0 }}>Schedule</h1><span className="grow" />
-        <label className="pick-project">Project
-          <select value={pid} onChange={(e) => { setPid(e.target.value); setSlip(null); setS(null); }}>
-            {list.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
-          </select>
-        </label>
-      </div>
+      <PageHead crumb={<button className="link" onClick={() => go?.("projects")}>Projects</button>}
+        title={`Schedule for ${name}`} subtitle="Orange tasks decide the finish date"
+        actions={<>
+          <label className="pick-project"><span className="sr">Project</span>
+            <select aria-label="Project" value={pid} onChange={(e) => { setPid(e.target.value); setSlip(null); setS(null); }}>
+              {list.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
+            </select>
+          </label>
+          {slip ? <button className="secondary" onClick={() => setSlip(null)}><Icon name="undo" size={16} />Undo the what-if</button>
+            : lead && <button className="secondary" onClick={() => setSlip({ itemId: lead.id, days: 3 })}><Icon name="sparkle" size={16} />What if {lead.title} slips 3 days?</button>}
+          <button className="secondary" onClick={() => go?.("updates")}><Icon name="mail" size={16} />Share</button>
+        </>} />
+      <ProjectTabs current="schedule" onPick={(t) => { if (t !== "schedule") go?.("projects", `${pid}:${t}`); }} />
       {error && <p role="alert" className="error">{error}</p>}
       {s && (
         <>
-          <p className="muted">
-            {s.releaseOn ? <>Finish: <b>{dayLabel(s.releaseOn)}</b>{s.targetOn ? <> · target {dayLabel(s.targetOn)}{s.releaseOn > s.targetOn ? <span className="late"> (after the target)</span> : ""}</> : null}.</> : "Nothing left to do."}
-            {" "}Orange work decides the finish date.
-          </p>
-          <div className="panel"><Gantt s={s} /></div>
-          <Suggestions screen="schedule" q={{ project: s.projectId }} />
-          <div className={`panel why ${slip ? "whatif" : ""}`}>
-            {slip && s.baselineReleaseOn && s.releaseOn ? (
-              <p><b>A {slip.days}-day slip on TD-{num(slip.itemId)} {s.shiftDays > 0 ? `moves the finish from ${dayLabel(s.baselineReleaseOn)} to ${dayLabel(s.releaseOn)}` : "doesn't move the finish"}.</b>{" "}
-                {s.shiftDays > 0 ? `That is ${s.shiftDays} working day${s.shiftDays === 1 ? "" : "s"} later.` : "It uses up spare time."}{" "}
-                <button className="link" onClick={() => setSlip(null)}>Undo the what-if</button></p>
-            ) : <p><b>Why this date:</b> {s.because}</p>}
+          <div className="kit-card"><ProjectGantt s={s} /></div>
+          {slip && slipped && s.baselineReleaseOn && s.releaseOn ? (
+            <section className="suggestion whatif-card" aria-label="What-if">
+              <b className="suggestion-title">{s.shiftDays > 0 ? `A ${slip.days}-day slip moves the release to ${dayLabel(s.releaseOn)}` : `A ${slip.days}-day slip on ${slipped.title} doesn't move the release`}</b>
+              <p className="suggestion-body" style={{ margin: 0 }}>{s.shiftDays > 0
+                ? `Only the orange tasks and the release move: ${dayLabel(s.baselineReleaseOn)} becomes ${dayLabel(s.releaseOn)}, ${s.shiftDays} working day${s.shiftDays === 1 ? "" : "s"} later.`
+                : "It uses up spare time, so the finish stays where it was."}</p>
+              <p className="suggestion-because"><b>Because</b> each task starts the day the one before it ends. A what-if is only a look; nothing is saved.</p>
+              <div className="suggestion-actions"><button className="secondary" onClick={() => setSlip(null)}>Undo the what-if</button></div>
+            </section>
+          ) : <p className="muted small" style={{ margin: "12px 0" }}><b>Why this date:</b> {s.because}</p>}
+          <div style={{ marginTop: 16 }}><Suggestions screen="schedule" q={{ project: s.projectId }} /></div>
+
+          <section className="build-only stack" aria-labelledby="est-h">
+            <h2 id="est-h">Estimates and what waits for what</h2>
             <div className="toolbar">
               <label>What if
                 <select value={slipItem} onChange={(e) => setSlipItem(e.target.value)}>
@@ -107,16 +98,14 @@ export function ScheduleScreen({ me, openFirst = null }: { me: Me; openFirst?: s
               <label>slips (working days)<input type="number" min={1} max={365} value={slipDays} onChange={(e) => setSlipDays(e.target.value)} style={{ width: "5rem" }} /></label>
               <button className="secondary" disabled={!slipItem || !Number(slipDays)} onClick={() => setSlip({ itemId: slipItem, days: Number(slipDays) })}>Try the what-if</button>
             </div>
-            <p className="muted small">A what-if is only a look. Nothing is saved.</p>
-          </div>
-          <h2>Estimates and what waits for what</h2>
-          <div className="table-scroll"><table>
-            <thead><tr><th>Work</th><th>Estimate (hours)</th><th>Waits for</th><th>Starts</th><th>Finishes</th><th>Spare days</th></tr></thead>
-            <tbody>
-              {s.tasks.map((t) => <Row key={t.id} t={t} s={s} canEdit={canEdit} run={run} />)}
-            </tbody>
-          </table></div>
-          <p className="muted small">Dates count working days (Monday to Friday, 8 hours a day) and ignore who is busy; the Workload screen covers that. Work with no estimate counts as one day.</p>
+            <div className="table-scroll"><table>
+              <thead><tr><th>Work</th><th>Estimate (hours)</th><th>Waits for</th><th>Starts</th><th>Finishes</th><th>Spare days</th></tr></thead>
+              <tbody>
+                {s.tasks.map((t) => <Row key={t.id} t={t} s={s} canEdit={canEdit} run={run} />)}
+              </tbody>
+            </table></div>
+            <p className="muted small">Dates count working days (Monday to Friday, 8 hours a day) and ignore who is busy; the Workload screen covers that. Work with no estimate counts as one day.</p>
+          </section>
         </>
       )}
     </>
