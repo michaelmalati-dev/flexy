@@ -24,7 +24,8 @@ test.describe("Overview, Books and Statements at 1280 px", () => {
     const today = page.getByRole("region", { name: "Today, in the order I would do it" });
     await expect(today).toContainText("Ranked by deadline, money at stake and who is waiting");
     await expect(today.getByRole("listitem").first()).toContainText(/\S/);
-    // Today sits left of the suggestion cards.
+    // Today sits left of the suggestion cards, once they have loaded (the column only appears with them).
+    await expect(page.locator(".overview-split > .suggestions .suggestion").first()).toBeVisible();
     const t = await today.boundingBox(), s = await page.locator(".overview-split > .suggestions").boundingBox();
     expect(t!.x + t!.width).toBeLessThanOrEqual(s!.x + 1);
     // Create offers what + New offers, and opens the screen with its form.
