@@ -747,3 +747,5 @@ th { font-size: 13px; font-weight: 500; text-transform: none; letter-spacing: 0;
 .bs-lines dd { margin: 0; white-space: nowrap; }
 .bs-lines > div.total { font-weight: 700; border-top: 1px solid var(--line); }
 .statements-foot { margin-top: 16px; }
+/* A long amount in a card's note wraps inside the card rather than widening the page (CI, qa4 long pages). */
+.stat-card .pill { white-space: normal; max-width: 100%; overflow-wrap: anywhere; }
