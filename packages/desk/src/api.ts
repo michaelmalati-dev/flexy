@@ -200,6 +200,8 @@ export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServ
         if (method === "POST" && req.path === "/api/work/items") {
           return json(201, { item: await work.create(user, { id: body.id, title: body.title, kind: body.kind, description: body.description, priority: body.priority, points: body.points, assigneeId: body.assigneeId, sprintId: body.sprintId, ticketNumber: body.ticketNumber }) });
         }
+        const wu = /^\/api\/work\/items\/([^/]+)\/unlink-ticket$/.exec(req.path);
+        if (wu && method === "POST") return json(200, { item: await work.unlinkTicket(user, wu[1]!, body.ticketId) });
         const wi = /^\/api\/work\/items\/([^/]+)$/.exec(req.path);
         if (wi && method === "GET") return json(200, await work.get(wi[1]!, user));
         if (wi && method === "POST") {

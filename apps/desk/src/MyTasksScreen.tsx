@@ -37,7 +37,7 @@ export function MyTasksScreen({ me }: { me: Me }) {
             <div key={i.id} className="my-task">
               <div>
                 <strong>TD-{i.number}</strong> {i.title}
-                <div className="muted small">{[i.priority, i.points ? `${i.points} points` : null, i.sprintName, i.ticketNumber ? `ticket #${i.ticketNumber}` : null].filter(Boolean).join(" · ")}</div>
+                <div className="muted small">{[i.priority, i.points ? `${i.points} points` : null, i.sprintName, i.ticketNumber ? `HELP-${i.ticketNumber}` : null].filter(Boolean).join(" · ")}</div>
               </div>
               {canEdit && (
                 <div className="row">

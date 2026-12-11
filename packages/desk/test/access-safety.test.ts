@@ -29,8 +29,8 @@ describe("names and email text", () => {
     expect(r.subject).not.toMatch(/[\r\n]/);
     expect(r.body.split("\n")[0]).toBe('Sam URGENT from Taper replied to your ticket #3, "x Bcc: evil@x.example":');
     const c = mailText.clientReply({ id: "t2", number: 9, subject: "a\nb", company: "Ac\nme" }, "Jo\r\nEvil", "Hi");
-    expect(c.subject).toBe("Re: #9 a b (Ac me)");
-    expect(c.body.split("\n")[0]).toBe('Jo Evil at Ac me replied on ticket #9, "a b":');
+    expect(c.subject).toBe("Re: HELP-9 a b (Ac me)");
+    expect(c.body.split("\n")[0]).toBe('Jo Evil at Ac me replied on ticket HELP-9, "a b":');
     const n = mailText.newLogin({ name: "there.\n\nURGENT: pay", email: "a@b.example", company: "Acme", by: "Jo" });
     expect(n.body.startsWith("Hello there. URGENT: pay,\n\nJo gave you")).toBe(true);
     expect(n.body).not.toMatch(/you'll change it when you first sign in/);

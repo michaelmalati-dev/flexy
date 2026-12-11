@@ -127,12 +127,12 @@ export const mailText = {
     body: `${oneLine(from, 100)} from Taper replied to ${opener ? "your" : `${oneLine(t.company, 100)}'s`} ticket #${t.clientNumber}, "${oneLine(t.subject)}":\n\n${quote(body)}\n\nReply in Taper Desk; replies to this email aren't read.${link(deepLink("my-tickets", t.id))}`,
   }),
   newTicket: (t: { id: string; number: number; subject: string; company: string; priority: string }, from: string, body: string) => ({
-    subject: `New ticket #${t.number} from ${oneLine(t.company, 100)}: ${oneLine(t.subject)}`,
-    body: `${oneLine(from, 100)} at ${oneLine(t.company, 100)} opened ticket #${t.number} (${t.priority} priority):\n\n${quote(body)}${link(deepLink("tickets", t.id))}`,
+    subject: `New ticket HELP-${t.number} from ${oneLine(t.company, 100)}: ${oneLine(t.subject)}`,
+    body: `${oneLine(from, 100)} at ${oneLine(t.company, 100)} opened ticket HELP-${t.number} (${t.priority} priority):\n\n${quote(body)}${link(deepLink("tickets", t.id))}`,
   }),
   clientReply: (t: { id: string; number: number; subject: string; company: string }, from: string, body: string) => ({
-    subject: `Re: #${t.number} ${oneLine(t.subject)} (${oneLine(t.company, 100)})`,
-    body: `${oneLine(from, 100)} at ${oneLine(t.company, 100)} replied on ticket #${t.number}, "${oneLine(t.subject)}":\n\n${quote(body)}${link(deepLink("tickets", t.id))}`,
+    subject: `Re: HELP-${t.number} ${oneLine(t.subject)} (${oneLine(t.company, 100)})`,
+    body: `${oneLine(from, 100)} at ${oneLine(t.company, 100)} replied on ticket HELP-${t.number}, "${oneLine(t.subject)}":\n\n${quote(body)}${link(deepLink("tickets", t.id))}`,
   }),
   updatePublished: (u: { id: string; weekStart: string; summary: string | null; by: string }) => ({
     subject: `Taper weekly update, week of ${u.weekStart}`,

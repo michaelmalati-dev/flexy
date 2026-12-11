@@ -121,13 +121,13 @@ export class DeskOverview {
       if (t.firstResponseAt === null && can(by, "tickets:reply")) {
         const due = Date.parse(t.replyDueAt), left = due - nowMs;
         if (left < DAY) list.push({
-          kind: "ticket", title: `Reply to #${t.number}, ${t.subject}`, page: "tickets", late: left < 0, order: left < 0 ? 0 : 1, at: due,
+          kind: "ticket", title: `Reply to HELP-${t.number}, ${t.subject}`, page: "tickets", late: left < 0, order: left < 0 ? 0 : 1, at: due,
           detail: `${t.companyName}, ${t.priority} priority${whose}. ${left < 0 ? `Its reply target passed ${inWords(left)} ago.` : `Its reply target passes in ${inWords(left)}.`}`,
         });
       } else if (t.assigneeId === by.id) {
         const due = Date.parse(t.fixDueAt), left = due - nowMs;
         if (left < DAY) list.push({
-          kind: "ticket", title: `Fix #${t.number}, ${t.subject}`, page: "tickets", late: left < 0, order: left < 0 ? 0 : 1, at: due,
+          kind: "ticket", title: `Fix HELP-${t.number}, ${t.subject}`, page: "tickets", late: left < 0, order: left < 0 ? 0 : 1, at: due,
           detail: `${t.companyName}. ${left < 0 ? `Its fix target passed ${inWords(left)} ago.` : `Its fix target passes in ${inWords(left)}.`}`,
         });
       }

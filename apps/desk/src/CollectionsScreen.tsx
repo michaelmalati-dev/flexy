@@ -28,7 +28,7 @@ function Detail({ row, me, onChange }: { row: CollectionRow; me: Me; onChange: (
     <div className="panel" style={{ display: "grid", gap: ".5rem", margin: "1rem 0" }}>
       <div className="row"><h2 style={{ margin: 0 }}>{row.customerName} · {row.number}</h2><span className="grow" /><strong>{dollars(row.owedCents)}</strong></div>
       <p className="muted small" style={{ margin: 0 }}>Due {day(row.dueOn)} · {lateBy(row.daysLate)}</p>
-      {row.hold && <p className="error" style={{ background: "#fff7ed", color: "#9a3412" }}>On hold since {day(row.hold.since)}{row.hold.ticketNumber ? ` (ticket #${row.hold.ticketNumber})` : ""}: {row.hold.reason}</p>}
+      {row.hold && <p className="error" style={{ background: "#fff7ed", color: "#9a3412" }}>On hold since {day(row.hold.since)}{row.hold.ticketNumber ? ` (ticket HELP-${row.hold.ticketNumber})` : ""}: {row.hold.reason}</p>}
       <div>
         <strong>Done so far</strong>
         {row.stepsDone.length === 0 ? <p className="muted small" style={{ margin: ".2rem 0" }}>Nothing logged yet.</p> : (
@@ -102,7 +102,7 @@ export function CollectionsScreen({ me }: { me: Me }) {
                 <tr key={r.invoiceId} style={{ cursor: "pointer" }} onClick={() => setOpen(r.invoiceId)}>
                   <td>{r.customerName}</td><td>{r.number}</td><td style={{ textAlign: "right" }}>{dollars(r.owedCents)}</td>
                   <td>{lateBy(r.daysLate)}</td>
-                  <td>{r.next.kind === "on_hold" ? <span className="status submitted">On hold{r.hold?.ticketNumber ? `: ticket #${r.hold.ticketNumber}` : ""}</span>
+                  <td>{r.next.kind === "on_hold" ? <span className="status submitted">On hold{r.hold?.ticketNumber ? `: ticket HELP-${r.hold.ticketNumber}` : ""}</span>
                     : r.next.kind === "due" ? <span className="status rejected">{r.next.label}</span>
                     : r.next.kind === "upcoming" ? <span className="muted">{r.next.label} on {day(r.next.on!)}</span> : <span className="muted">{r.next.label}</span>}</td>
                 </tr>

@@ -56,7 +56,8 @@ export interface Sprint {
 }
 
 export interface WorkEvent {
-  kind: "status" | "priority" | "assignee" | "sprint";
+  /** "ticket": the item was unlinked from a ticket (B4 slice 3, migration 0074); from is the ticket's HELP-n. */
+  kind: "status" | "priority" | "assignee" | "sprint" | "ticket";
   actorName: string;
   from: string | null;
   to: string | null;
@@ -368,7 +369,7 @@ export class DeskWork {
       let ticketId: string | null = null;
       if (ticketNumber !== null) {
         const t = await c.query("select id from desk_ticket where number = $1", [ticketNumber]);
-        if (!t.rows[0]) fail("NOT_FOUND", `No ticket #${ticketNumber as number}.`);
+        if (!t.rows[0]) fail("NOT_FOUND", `No ticket HELP-${ticketNumber as number}.`);
         ticketId = t.rows[0]!.id as string;
       }
       const n = await c.query(
@@ -429,6 +430,30 @@ export class DeskWork {
       if (next.priority !== cur!.priority) await this.event(c, iid, by, "priority", cur!.priority as string, next.priority, now);
       if (next.assignee !== cur!.assignee_id) await this.event(c, iid, by, "assignee", await this.userName(c, cur!.assignee_id), await this.userName(c, next.assignee), now);
       if (next.sprint !== cur!.sprint_id) await this.event(c, iid, by, "sprint", await this.sprintName(c, cur!.sprint_id), await this.sprintName(c, next.sprint), now);
+      return item((await c.query(`${ITEM_SQL} where i.id = $1`, [iid])).rows[0]!);
+    });
+  }
+
+  /**
+   * Undoes a ticket's "Escalate to dev" (B4 slice 3): the item keeps its place
+   * in the backlog and loses the link, and its history says who unlinked which
+   * ticket. `ticketId` must be the ticket it is linked to, so a stale page
+   * can't unlink a later link. Unlinking twice changes nothing.
+   */
+  async unlinkTicket(by: DeskUser, itemId: string, ticketId: unknown): Promise<WorkItem> {
+    this.edit(by);
+    const iid = id(itemId, "work item");
+    const tid = id(ticketId, "ticket");
+    return this.tx(async (c) => {
+      const { rows } = await c.query("select i.ticket_id, t.number from desk_work_item i left join desk_ticket t on t.id = i.ticket_id and t.org_id = i.org_id where i.id = $1 for update of i", [iid]);
+      const cur = rows[0];
+      if (!cur) fail("NOT_FOUND", "No such work item.");
+      if (cur!.ticket_id !== null && cur!.ticket_id !== tid) fail("BAD_INPUT", "That work item is linked to another ticket.");
+      if (cur!.ticket_id === tid) {
+        const now = this.now();
+        await c.query("update desk_work_item set ticket_id = null, updated_at = $2, version = version + 1 where id = $1", [iid, now]);
+        await this.event(c, iid, by, "ticket", `HELP-${cur!.number as number}`, null, now);
+      }
       return item((await c.query(`${ITEM_SQL} where i.id = $1`, [iid])).rows[0]!);
     });
   }

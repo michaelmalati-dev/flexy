@@ -27,7 +27,7 @@ function Card({ i, onOpen, canEdit, onMove, draggable }: { i: WorkItem; onOpen: 
         {i.kind !== "task" && <span className={`kind ${i.kind}`}>{i.kind}</span>}
         <span className={`prio ${i.priority}`}>{cap(i.priority)}</span>
         {i.points != null && <span className="chip">{i.points} pts</span>}
-        {i.ticketNumber != null && <span className="chip">Ticket #{i.ticketNumber}</span>}
+        {i.ticketNumber != null && <span className="chip">HELP-{i.ticketNumber}</span>}
         <span className="grow" />
         <span className="avatar" title={i.assigneeName ?? "Unassigned"}>{i.assigneeName ? i.assigneeName.charAt(0) : "–"}</span>
       </div>
@@ -290,7 +290,7 @@ function BacklogRow({ i, canEdit, showProject, live, onOpen, act }: {
   return (
     <tr>
       <td className="muted">TD-{i.number}</td>
-      <td><button className="link wtitle" onClick={() => onOpen(i.id)}>{i.title}</button>{i.kind !== "task" && <span className={`kind ${i.kind}`}>{i.kind}</span>}{i.ticketNumber != null && <span className="chip">Ticket #{i.ticketNumber}</span>}{i.projectName && showProject && <span className="chip">{i.projectName}</span>}</td>
+      <td><button className="link wtitle" onClick={() => onOpen(i.id)}>{i.title}</button>{i.kind !== "task" && <span className={`kind ${i.kind}`}>{i.kind}</span>}{i.ticketNumber != null && <span className="chip">HELP-{i.ticketNumber}</span>}{i.projectName && showProject && <span className="chip">{i.projectName}</span>}</td>
       <td><span className={`prio ${i.priority}`}>{cap(i.priority)}</span></td>
       <td>{i.points ?? <span className="muted">–</span>}</td>
       <td>{i.assigneeName ?? <span className="muted">Unassigned</span>}</td>
@@ -383,7 +383,7 @@ function ItemDialog({ me, id, onClose, onChanged }: { me: Me; id: string; onClos
             </div>
             <label>Description<textarea rows={4} value={description} disabled={!canEdit} onChange={(e) => setDescription(e.target.value)}
               onBlur={() => { if (description !== (i.description ?? "")) void save({ description }); }} /></label>
-            <p className="muted small">Created by {i.createdByName}{i.ticketNumber != null ? ` from ticket #${i.ticketNumber}` : ""}.</p>
+            <p className="muted small">Created by {i.createdByName}{i.ticketNumber != null ? ` from ticket HELP-${i.ticketNumber}` : ""}.</p>
             {d.events.length > 0 && (
               <details><summary>History ({d.events.length})</summary>
                 <ul className="history">

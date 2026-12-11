@@ -86,7 +86,7 @@ describe.skipIf(!DATABASE_URL)("Taper Desk overview", () => {
     const o = await overview.get(sam);
     expect(o.name).toBe("Sam");
     expect(o.todayList.map((x) => [x.kind, x.late])).toEqual([["ticket", true], ["ticket", false], ["work", false]]);
-    expect(o.todayList[0]!.title).toMatch(/^Reply to #1, Invoices won't send/);
+    expect(o.todayList[0]!.title).toMatch(/^Reply to HELP-1, Invoices won't send/);
     expect(o.todayList[0]!.detail).toMatch(/nobody has it yet.*passed 1 hour ago/);
     expect(o.todayList[2]!.title).toBe("Carry on with TD-1, Ledger export");
     expect(o.todayList[2]!.detail).toBe("1 in progress or review, 1 more to do in Sprint 4.");

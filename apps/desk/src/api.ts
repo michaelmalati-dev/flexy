@@ -122,10 +122,19 @@ export interface Ticket {
   clientNumber?: number;
   partyId?: string; assigneeId?: string | null; assigneeName?: string | null;
   replyDueAt?: string; fixDueAt?: string; firstResponseAt?: string | null; replyOverdue?: boolean; fixOverdue?: boolean;
+  /** Linked work items (Escalate to dev): not done; in progress or review; done. */
+  devOpen?: number; devActive?: number; devDone?: number;
 }
 export interface TicketMessage { id: string; authorName: string; fromTeam: boolean; mine: boolean; body: string; createdAt: string; visibility?: "client" | "internal" }
 export interface TicketEvent { kind: "status" | "priority" | "assignee"; actorName: string; from: string | null; to: string | null; createdAt: string }
-export interface TicketDetail { kind: "client" | "staff"; ticket: Ticket; messages: TicketMessage[]; events?: TicketEvent[]; team?: { id: string; name: string }[] }
+/** A work item linked to a ticket by "Escalate to dev" (B4 slice 3). */
+export interface LinkedWork { id: string; number: number; title: string; kind: string; status: string }
+/** The company behind a ticket: its open tickets, and those of the last 90 days with how many went to dev. */
+export interface TicketCustomer { id: string; name: string; openTickets: number; last90: number; last90Escalated: number }
+export interface TicketDetail {
+  kind: "client" | "staff"; ticket: Ticket; messages: TicketMessage[]; events?: TicketEvent[]; team?: { id: string; name: string }[];
+  work?: LinkedWork[]; customer?: TicketCustomer;
+}
 export interface TargetRow { priority: Priority; replyHours: number; fixHours: number; open: number; awaitingReply: number; replyOverdue: number; fixOverdue: number }
 
 const qs = (q: Record<string, string | undefined>) => {
@@ -173,6 +182,8 @@ export const work = {
   get: (id: string) => request<WorkDetail>("GET", `/api/work/items/${id}`),
   create: (i: NewWorkItem) => request<{ item: WorkItem }>("POST", "/api/work/items", i).then((r) => r.item),
   update: (id: string, patch: WorkPatch) => request<{ item: WorkItem }>("POST", `/api/work/items/${id}`, patch).then((r) => r.item),
+  /** Undoes a ticket's "Escalate to dev": the item stays in the backlog without the link (B4 slice 3). */
+  unlinkTicket: (id: string, ticketId: string) => request<{ item: WorkItem }>("POST", `/api/work/items/${id}/unlink-ticket`, { ticketId }).then((r) => r.item),
   sprints: () => request<{ sprints: Sprint[] }>("GET", "/api/work/sprints").then((r) => r.sprints),
   createSprint: (s: { id: string; name: string; goal?: string; startsOn: string; endsOn: string }) => request<{ sprint: Sprint }>("POST", "/api/work/sprints", s).then((r) => r.sprint),
   start: (id: string) => request<{ sprint: Sprint }>("POST", `/api/work/sprints/${id}/start`, {}).then((r) => r.sprint),

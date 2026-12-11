@@ -77,8 +77,8 @@ export function Ring({ value, whole = 1, label, tone = "green", size = 76, text 
 }
 
 /** A plain bar chart: one bar per label, the tallest filling the plot. */
-export function BarChart({ bars, label, height = 170, colour = "#C7D2FE" }: { bars: readonly { label: string; value: number; colour?: string }[]; label: string; height?: number; colour?: string }) {
-  const width = 300, base = height - 22, plot = base - 10;
+export function BarChart({ bars, label, height = 170, colour = "#C7D2FE", values = false }: { bars: readonly { label: string; value: number; colour?: string }[]; label: string; height?: number; colour?: string; values?: boolean }) {
+  const width = 300, base = height - 22, plot = base - (values ? 26 : 10);
   const hs = barHeights(bars.map((b) => b.value), plot);
   const slot = width / Math.max(1, bars.length);
   const bw = Math.min(42, slot * 0.56);
@@ -90,6 +90,7 @@ export function BarChart({ bars, label, height = 170, colour = "#C7D2FE" }: { ba
         return (
           <g key={`${b.label}-${i}`}>
             <rect x={x} y={base - hs[i]!} width={bw} height={hs[i]!} rx="3" fill={b.colour ?? colour} />
+            {values && <text x={x + bw / 2} y={base - hs[i]! - 6} fontSize="12" fill="#0F172A" textAnchor="middle">{b.value}</text>}
             <text x={x + bw / 2} y={height - 6} fontSize="11" fill="#5B6576" textAnchor="middle">{b.label}</text>
           </g>
         );
