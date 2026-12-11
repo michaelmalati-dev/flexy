@@ -91,12 +91,14 @@ export function personName(v: unknown): string {
 
 /**
  * Characters that show as nothing, or reorder or hide text (QA round 3, L-3;
- * round 4, L-4): zero-width and direction marks, the soft hyphen, the
+ * round 4, L-4): the zero-width space and direction marks (not the zero-width
+ * joiner and non-joiner, U+200C and U+200D, which emoji such as 👩‍💻 and
+ * Persian and Indic names need: QA round 5, R5-L-4), the soft hyphen, the
  * combining grapheme joiner, the Mongolian vowel separator, Hangul fillers,
  * the blank Braille pattern, Khmer inherent vowels, and tag characters.
  */
 // Combining marks (U+034F, U+17B4, U+17B5, U+180B to U+180D, U+180F) sit outside the class, one by one, so each is matched alone.
-const HIDDEN = /[\u00ad\u061c\u115f\u1160\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\u2800\u3164\ufeff\uffa0\u{e0000}-\u{e007f}]|\u034f|\u17b4|\u17b5|\u180b|\u180c|\u180d|\u180f/u;
+const HIDDEN = /[\u00ad\u061c\u115f\u1160\u180e\u200b\u200e\u200f\u202a-\u202e\u2060-\u206f\u2800\u3164\ufeff\uffa0\u{e0000}-\u{e007f}]|\u034f|\u17b4|\u17b5|\u180b|\u180c|\u180d|\u180f/u;
 
 /**
  * Whether a name carries a web address (QA round 2 and 3, L-3), since names go

@@ -133,26 +133,6 @@ export function BacklogScreen({ me }: { me: Me }) {
   const planned = live.filter((s) => s.status === "planned");
   const backlog = items.filter((i) => i.sprintId === null && i.status !== "done");
 
-  const Row = ({ i, sprintOptions }: { i: WorkItem; sprintOptions: boolean }) => (
-    <tr>
-      <td className="muted">TD-{i.number}</td>
-      <td><button className="link wtitle" onClick={() => setOpenId(i.id)}>{i.title}</button>{i.kind !== "task" && <span className={`kind ${i.kind}`}>{i.kind}</span>}{i.ticketNumber != null && <span className="chip">Ticket #{i.ticketNumber}</span>}{i.projectName && !projectFilter && <span className="chip">{i.projectName}</span>}</td>
-      <td><span className={`prio ${i.priority}`}>{cap(i.priority)}</span></td>
-      <td>{i.points ?? <span className="muted">–</span>}</td>
-      <td>{i.assigneeName ?? <span className="muted">Unassigned</span>}</td>
-      <td><span className={`wstatus ${i.status}`}>{statusLabel(i.status)}</span></td>
-      <td>
-        {canEdit && sprintOptions && (
-          <label><span className="sr">Sprint for TD-{i.number}</span>
-            <select value={i.sprintId ?? ""} onChange={(e) => void act(() => work.update(i.id, { sprintId: e.target.value || null }), `TD-${i.number} moved.`)}>
-              <option value="">Backlog</option>
-              {live.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
-            </select>
-          </label>
-        )}
-      </td>
-    </tr>
-  );
   const Head = () => <thead><tr><th>#</th><th>Title</th><th>Priority</th><th>Points</th><th>Assignee</th><th>Status</th><th>Sprint</th></tr></thead>;
 
   return (
@@ -203,7 +183,7 @@ export function BacklogScreen({ me }: { me: Me }) {
                 )}
               </div>
               <div className="table-scroll"><table><Head /><tbody>
-                {mine.map((i) => <Row key={i.id} i={i} sprintOptions />)}
+                {mine.map((i) => <BacklogRow key={i.id} i={i} canEdit={canEdit} showProject={!projectFilter} live={live} onOpen={setOpenId} act={act} />)}
                 {mine.length === 0 && <tr><td colSpan={7} className="muted">Nothing in this sprint yet.</td></tr>}
               </tbody></table></div>
             </section>
@@ -213,7 +193,7 @@ export function BacklogScreen({ me }: { me: Me }) {
         <section className="stack">
           <h2 className="h2">Backlog <span className="muted">{backlog.length}</span></h2>
           <div className="table-scroll"><table><Head /><tbody>
-            {backlog.map((i) => <Row key={i.id} i={i} sprintOptions />)}
+            {backlog.map((i) => <BacklogRow key={i.id} i={i} canEdit={canEdit} showProject={!projectFilter} live={live} onOpen={setOpenId} act={act} />)}
             {backlog.length === 0 && <tr><td colSpan={7} className="muted">The backlog is empty.</td></tr>}
           </tbody></table></div>
         </section>
@@ -296,6 +276,39 @@ function NewSprint({ onCreated }: { onCreated: (s: Sprint) => void }) {
   );
 }
 
+/**
+ * One Backlog row. A component of its own, not one declared inside
+ * BacklogScreen: declared there, every render (opening the dialog included)
+ * made it a new component type, so React rebuilt every row and the title
+ * button that opened the dialog was gone by the time focus went back to it
+ * (QA round 5, R5-M-1).
+ */
+function BacklogRow({ i, canEdit, showProject, live, onOpen, act }: {
+  i: WorkItem; canEdit: boolean; showProject: boolean; live: Sprint[]; onOpen: (id: string) => void;
+  act: (run: () => Promise<unknown>, done: string) => Promise<void>;
+}) {
+  return (
+    <tr>
+      <td className="muted">TD-{i.number}</td>
+      <td><button className="link wtitle" onClick={() => onOpen(i.id)}>{i.title}</button>{i.kind !== "task" && <span className={`kind ${i.kind}`}>{i.kind}</span>}{i.ticketNumber != null && <span className="chip">Ticket #{i.ticketNumber}</span>}{i.projectName && showProject && <span className="chip">{i.projectName}</span>}</td>
+      <td><span className={`prio ${i.priority}`}>{cap(i.priority)}</span></td>
+      <td>{i.points ?? <span className="muted">–</span>}</td>
+      <td>{i.assigneeName ?? <span className="muted">Unassigned</span>}</td>
+      <td><span className={`wstatus ${i.status}`}>{statusLabel(i.status)}</span></td>
+      <td>
+        {canEdit && (
+          <label><span className="sr">Sprint for TD-{i.number}</span>
+            <select value={i.sprintId ?? ""} onChange={(e) => void act(() => work.update(i.id, { sprintId: e.target.value || null }), `TD-${i.number} moved.`)}>
+              <option value="">Backlog</option>
+              {live.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+            </select>
+          </label>
+        )}
+      </td>
+    </tr>
+  );
+}
+
 // ---- one item -------------------------------------------------------------------------
 
 function ItemDialog({ me, id, onClose, onChanged }: { me: Me; id: string; onClose: () => void; onChanged: () => void }) {
@@ -311,9 +324,22 @@ function ItemDialog({ me, id, onClose, onChanged }: { me: Me; id: string; onClos
     work.get(id).then((x) => { setD(x); setTitle(x.item.title); setDescription(x.item.description ?? ""); setError(""); }).catch((e) => setError(message(e)));
   }, [id]);
   useEffect(() => { load(); }, [load]);
+  // A title or description typed but not yet saved (its field still has focus). Close saves it through the
+  // field's blur; Escape and a backdrop tap close with no blur, so they save it here (QA round 5, R5-L-3).
+  const pending = useRef<WorkPatch | null>(null);
+  const item = d?.item;
+  pending.current = item && canEdit ? {
+    ...(title.trim() && title !== item.title ? { title } : {}),
+    ...(description !== (item.description ?? "") ? { description } : {}),
+  } : null;
+  const closeSaving = useCallback(() => {
+    const patch = pending.current;
+    if (patch && Object.keys(patch).length) void work.update(id, patch).then(onChanged, () => undefined);
+    onClose();
+  }, [id, onChanged, onClose]);
   // Focus moves in, Tab stays inside, Escape closes it, and focus goes back to the card (QA round 4, M-12).
   const box = useRef<HTMLDivElement>(null);
-  useModal(box, onClose);
+  useModal(box, closeSaving);
 
   async function save(patch: WorkPatch) {
     setError("");
@@ -322,7 +348,10 @@ function ItemDialog({ me, id, onClose, onChanged }: { me: Me; id: string; onClos
 
   const i = d?.item;
   return (
-    <div className="overlay" role="presentation" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
+    <div className="overlay" role="presentation" onMouseDown={(e) => {
+      // preventDefault keeps the browser from moving focus to the page after useModal has put it back (QA round 5, R5-L-2).
+      if (e.target === e.currentTarget) { e.preventDefault(); closeSaving(); }
+    }}>
       <div className="panel dialog stack" role="dialog" aria-modal="true" aria-label={i ? `TD-${i.number}` : "Work item"} ref={box} tabIndex={-1}>
         <div className="row-end"><strong>{i ? `TD-${i.number}` : "Work item"}</strong><button className="link" onClick={onClose}>Close</button></div>
         {error && <p role="alert" className="error">{error}</p>}

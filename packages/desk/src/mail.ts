@@ -168,7 +168,11 @@ export interface OutboxRow {
   /** When a queued email is next tried. */
   nextAttemptAt: string | null;
 }
-export interface Outbox { configured: boolean; from: string | null; queued: number; failed: number; rows: OutboxRow[] }
+export interface Outbox {
+  configured: boolean; from: string | null; queued: number; failed: number; rows: OutboxRow[];
+  /** Why sending last stopped, until an email goes out again (QA round 5, R5-L-5). */
+  stopped: { reason: string; at: string } | null;
+}
 export interface SendResult {
   sent: number; failed: number; retrying: number; configured: boolean;
   /** Why the run stopped early with emails still queued: the sending setup was refused. */
@@ -235,8 +239,10 @@ export class DeskOutbox {
         `select * from desk_outbox where ($1::text is null or status = $1) order by created_at desc limit 200`, [status]);
       const counts = (await c.query("select status, count(*)::int as n from desk_outbox where status <> 'sent' group by status")).rows;
       const n = (s: string) => Number(counts.find((r) => r.status === s)?.n ?? 0);
+      const halt = (await c.query("select stopped, stopped_at from desk_mail_status where stopped is not null")).rows[0];
       return {
         configured: !!this.mail.sender && !!this.mail.from, from: this.mail.from ?? null, queued: n("queued"), failed: n("failed"),
+        stopped: halt ? { reason: String(halt.stopped), at: new Date(halt.stopped_at as string).toISOString() } : null,
         rows: rows.map((r) => ({
           id: String(r.id), kind: r.kind as MailKind, toEmail: String(r.to_email), toName: (r.to_name as string | null) ?? null,
           subject: String(r.subject), body: String(r.body), status: r.status as OutboxRow["status"], attempts: Number(r.attempts),
@@ -290,6 +296,8 @@ export class DeskOutbox {
         try {
           const providerId = await sender({ from, to: String(r.to_email), subject: String(r.subject), text: String(r.body) });
           await c.query("update desk_outbox set status = 'sent', sent_at = $2, attempts = attempts + 1, provider_id = $3, last_error = null where id = $1", [r.id, now, providerId.slice(0, 200)]);
+          // An email went out, so sending works again.
+          await c.query("update desk_mail_status set stopped = null, stopped_at = null where stopped is not null");
           return "sent" as const;
         } catch (e) {
           const message = (e instanceof Error ? e.message : String(e)).slice(0, 1000);
@@ -297,6 +305,10 @@ export class DeskOutbox {
             // Not this email's fault: it stays queued, its tries unspent, and the run ends here.
             await c.query("update desk_outbox set last_error = $2 where id = $1", [r.id, message]);
             stopped = `Sending is set up wrong, so nothing more was sent: ${message}`;
+            // Kept until an email goes out, so the Outbox says so after a reload or a scheduled run (QA round 5, R5-L-5).
+            await c.query(
+              `insert into desk_mail_status (org_id, stopped, stopped_at) values ($1, $2, $3)
+               on conflict (org_id) do update set stopped = excluded.stopped, stopped_at = excluded.stopped_at`, [this.orgId, stopped.slice(0, 1000), now]);
             return "stopped" as const;
           }
           const attempts = Number(r.attempts) + 1;

@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { ApiError, customers, type Customer, type CustomerDetail, type CustomerFields, type Me } from "./api";
 import { People } from "./AccessScreen";
 import { parseRate, rateText } from "./clientRate";
@@ -249,6 +249,12 @@ const setDay = (iso: string) => new Date(iso).toLocaleDateString([], { month: "s
 function HourlyRateCard({ c, onChange }: { c: CustomerDetail; onChange: (c: CustomerDetail) => void }) {
   const r = c.rate;
   const [open, setOpen] = useState(false);
+  // The form replaces the "Change rate" button while it is open, so on closing focus goes to the button that comes
+  // back, instead of dropping to the page (QA round 5, R5-L-2).
+  const changeButton = useRef<HTMLButtonElement>(null);
+  const refocus = useRef(false);
+  useEffect(() => { if (!open && refocus.current) { refocus.current = false; changeButton.current?.focus(); } }, [open]);
+  const close = () => { refocus.current = true; setOpen(false); setAmount(""); setError(""); };
   const [amount, setAmount] = useState("");
   const [requestId, setRequestId] = useState(() => crypto.randomUUID());
   const [error, setError] = useState("");
@@ -261,7 +267,7 @@ function HourlyRateCard({ c, onChange }: { c: CustomerDetail; onChange: (c: Cust
     const cents = parseRate(amount);
     if (cents === null) { setError("Enter dollars an hour above $0 and at most $1,000, like 140 or 142.50."); return; }
     setBusy(true); setError("");
-    try { onChange(await customers.setRate(c.id, requestId, cents)); setOpen(false); setAmount(""); setRequestId(crypto.randomUUID()); }
+    try { onChange(await customers.setRate(c.id, requestId, cents)); close(); setRequestId(crypto.randomUUID()); }
     catch (err) { setError(message(err)); } finally { setBusy(false); }
   }
 
@@ -275,10 +281,10 @@ function HourlyRateCard({ c, onChange }: { c: CustomerDetail; onChange: (c: Cust
         <dt>Difference</dt><dd>{diff < 0 ? "-" : ""}{rateText(Math.abs(diff))} an hour ({pct}%)</dd>
         <dt>Set by</dt><dd>{r.isDefault ? (r.setByName && r.setAt ? `Company default, ${r.setByName}, ${setDay(r.setAt)}` : "Company default") : `${r.setByName ?? "Someone"}, ${r.setAt ? setDay(r.setAt) : ""}`}</dd>
       </dl>
-      {r.canChange && !open && <p style={{ marginBottom: 0 }}><button className="link" onClick={() => { setOpen(true); setError(""); }}>Change rate</button></p>}
+      {r.canChange && !open && <p style={{ marginBottom: 0 }}><button ref={changeButton} className="link" onClick={() => { setOpen(true); setError(""); }}>Change rate</button></p>}
       {open && (
         <form className="stack" style={{ marginTop: ".75rem" }} onSubmit={save} noValidate
-          onKeyDown={(e) => { if (e.key === "Escape") { e.stopPropagation(); setOpen(false); setAmount(""); setError(""); } }}>
+          onKeyDown={(e) => { if (e.key === "Escape") { e.stopPropagation(); close(); } }}>
           <label>Amount per hour
             <input inputMode="decimal" value={amount} placeholder={String(r.cents / 100)} autoFocus onChange={(e) => setAmount(e.target.value)} style={{ maxWidth: "10rem" }} />
           </label>
@@ -286,7 +292,7 @@ function HourlyRateCard({ c, onChange }: { c: CustomerDetail; onChange: (c: Cust
           {error && <p role="alert" className="error" style={{ margin: 0 }}>{error}</p>}
           <div className="row">
             <button className="primary" disabled={busy}>Save rate</button>
-            <button type="button" className="link" onClick={() => { setOpen(false); setAmount(""); setError(""); }}>Cancel</button>
+            <button type="button" className="link" onClick={close}>Cancel</button>
           </div>
         </form>
       )}

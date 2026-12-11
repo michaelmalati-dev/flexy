@@ -40,6 +40,11 @@ export function OutboxScreen() {
         <p role="status" className="notice">Email isn't set up on this site yet, so emails wait here. Add DESK_RESEND_API_KEY and DESK_MAIL_FROM to the site's settings and they start going out.</p>
       )}
       {o.configured && <p className="muted small">Sending from {o.from}.</p>}
+      {o.configured && o.stopped && (
+        <p role="alert" className="error" data-testid="sending-stopped">
+          Sending stopped {new Date(o.stopped.at).toLocaleString()}. {o.stopped.reason} Emails wait here until the setting is fixed; the next email that goes out clears this.
+        </p>
+      )}
       {error && <p role="alert" className="error">{error}</p>}
       {notice && <p role="status" className="notice">{notice}</p>}
       <div className="row" style={{ alignItems: "flex-end" }}>

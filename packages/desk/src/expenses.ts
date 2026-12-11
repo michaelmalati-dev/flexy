@@ -257,7 +257,7 @@ export class DeskExpenses {
     const r = await this.core.docs.loadDocument(id);
     const meta = await this.core.tx(async (c) => (await c.query("select spender_id, paid_with, created_by from desk_expense where org_id = $1 and document_id = $2", [this.core.orgId, id])).rows[0], true);
     if (!r || !meta || r.status === "deleted") fail("NOT_FOUND", "No such expense.");
-    return { doc: r!, spenderId: String(meta!.spender_id), paidWith: meta!.paid_with as PaidWith, enteredBy: String(meta!.created_by) };
+    return { doc: { ...r!, moves: await this.core.moves(id) }, spenderId: String(meta!.spender_id), paidWith: meta!.paid_with as PaidWith, enteredBy: String(meta!.created_by) };
   }
 
   /**
@@ -424,8 +424,11 @@ export class DeskExpenses {
     const asked = versionOf(input.expectedVersion);
     const note = textOf(input.note, "reason", 1000) ?? fail("BAD_INPUT", "Say why it's going back.");
     const { doc } = await this.load(id);
+    // A retry of this send-back, which already landed (sent back, one move on), gets the expense as it is.
+    if (doc.status === "draft" && revisionOf(doc) === asked + 1) return this.get(by, id);
     if (doc.status !== "submitted") fail("DOCUMENT_STATE", "Only an expense waiting for approval can be sent back.");
     saved(await this.core.documents.withdraw(id, ledgerVersionFor(doc, asked)));
+    await this.core.moved(id);
     await this.core.tx((c) => c.query("insert into desk_bill_event (org_id, document_id, kind, note, actor_id) values ($1, $2, 'sent_back', $3, $4)", [this.core.orgId, id, note, by.id]));
     return this.get(by, id);
   }
@@ -438,8 +441,10 @@ export class DeskExpenses {
     const { doc, spenderId, enteredBy } = await this.load(id);
     // A sent-back expense stays with its spender (and whoever entered it for them), as editing it does.
     if (by.id !== spenderId && by.id !== enteredBy) fail("ROLE_NOT_ALLOWED", "Only the person who spent it, or who entered it, sends it for approval again.");
-    if (!(doc.status === "submitted" && revisionOf(doc) === asked)) {
+    // Already sent on: by this request (a retry, one move on) or before it.
+    if (!(doc.status === "submitted" && (revisionOf(doc) === asked || revisionOf(doc) === asked + 1))) {
       saved(await this.core.documents.submit(id, ledgerVersionFor(doc, asked)));
+      await this.core.moved(id);
       await this.core.tx((c) => recordChange(c, this.core.orgId, "expense", id, by.id, "resubmitted"));
     }
     return this.get(by, id);
