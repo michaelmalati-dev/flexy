@@ -126,7 +126,7 @@ describe.skipIf(!DATABASE_URL)("Taper Desk time", () => {
     expect(await code(time.updateEntry(priya, e.id, { minutes: 5 }))).toBe("NOT_FOUND");
     const u = await time.updateEntry(sam, e.id, { minutes: 60, description: "Final" });
     expect(u).toMatchObject({ minutes: 60, costMinor: 9000, description: "Final" });
-    await time.deleteEntry(priya, e.id); // not hers: does nothing
+    expect(await code(time.deleteEntry(priya, e.id))).toBe("NOT_FOUND"); // not hers: not found, and nothing changes (QA round 4, L-8)
     expect((await time.week(sam, W)).entries.some((x) => x.id === e.id)).toBe(true);
     await time.deleteEntry(sam, e.id);
     expect((await time.week(sam, W)).entries.some((x) => x.id === e.id)).toBe(false);
@@ -203,13 +203,13 @@ describe.skipIf(!DATABASE_URL)("Taper Desk time", () => {
     expect(await code(time.decide(priya, sam.id, W, "maybe"))).toBe("BAD_INPUT");
     const r = await time.decide(priya, sam.id, W, "reject", "Acme call was 30 minutes, not 90");
     expect(r).toMatchObject({ status: "rejected", decidedByName: "Priya", decisionNote: "Acme call was 30 minutes, not 90" });
-    expect(await code(time.decide(priya, sam.id, W, "approve"))).toBe("BAD_INPUT"); // not submitted now
+    expect(await code(time.decide(priya, sam.id, W, "approve"))).toBe("TIMESHEET_LOCKED"); // not submitted now: a conflict (QA round 4, L-10)
     const call = r.entries.find((e) => e.description === "Call")!;
     await time.updateEntry(sam, call.id, { minutes: 30 }); // a rejected week is editable
     expect((await time.submitWeek(sam, W)).status).toBe("submitted");
     const ok = await time.decide(priya, sam.id, W, "approve");
     expect(ok).toMatchObject({ status: "approved", decidedByName: "Priya", decisionNote: null });
-    expect(await code(time.decide(priya, sam.id, W, "approve"))).toBe("BAD_INPUT");
+    expect(await code(time.decide(priya, sam.id, W, "approve"))).toBe("TIMESHEET_LOCKED"); // decided already: a conflict (QA round 4, L-10)
     expect(await code(log(sam, "2026-12-09", 5))).toBe("TIMESHEET_LOCKED");
     const { rows } = await db.owner.query("select event from desk_timesheet_event where user_id = $1 order by id", [sam.id]);
     expect(rows.map((x) => x.event)).toEqual(["submitted", "rejected", "submitted", "approved"]);

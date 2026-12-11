@@ -101,7 +101,7 @@ export function MilestonesPanel({ projectId, items, canEdit, onChanged }: { proj
                 <td>{m.items.length === 0 ? <span className="muted">None</span> : <>{m.doneItems} of {m.items.length} done
                   <div className="muted small">{m.items.slice(0, 3).map((i) => `TD-${i.number}`).join(", ")}{m.items.length > 3 ? ` and ${m.items.length - 3} more` : ""}</div></>}</td>
                 {canEdit && (
-                  <td style={{ whiteSpace: "nowrap" }}>
+                  <td className="actions">
                     <button className="link" onClick={() => { setEditing(m.id); setAdding(false); }}>Edit</button>{" · "}
                     {m.items.length === 0 && (m.markedReached
                       ? <><button className="link" onClick={() => run(() => api.update(m.id, { reached: false, expectedVersion: m.version }))}>Not reached</button>{" · "}</>

@@ -1,7 +1,7 @@
 // B1 on screen: reading a rate typed in, showing one, and which rate an entry gets before it is saved.
 
 import { describe, expect, it } from "vitest";
-import { hoursText, parseRate, rateAt, rateText, valueOf } from "../src/clientRate";
+import { costRatesText, hoursText, parseRate, rateAt, rateText, valueOf } from "../src/clientRate";
 import type { TimeChoices } from "../src/api";
 
 describe("parseRate", () => {
@@ -43,5 +43,14 @@ describe("rateAt", () => {
   it("gives no rate for internal time", () => {
     expect(rateAt(choices, null, "2026-12-10T00:00:00.000Z")).toBeNull();
     expect(rateAt(null, "a", "2026-12-10T00:00:00.000Z")).toBeNull();
+  });
+});
+
+describe("the cost sentence (QA round 4, L-11)", () => {
+  it("names one rate, or says the hours were logged at different rates", () => {
+    expect(costRatesText([9000], 9000)).toBe("at $90 an hour");
+    expect(costRatesText([9500], 9000)).toBe("at $95 an hour");
+    expect(costRatesText([], 9000)).toBe("at $90 an hour");
+    expect(costRatesText([9000, 9500], 9000)).toBe("at the rates when logged ($90 to $95 an hour)");
   });
 });

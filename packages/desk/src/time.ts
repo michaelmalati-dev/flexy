@@ -65,8 +65,10 @@ export interface ClientHours {
   valueMinor: number;
   /** What those hours cost, as logged. */
   costMinor: number;
-  /** The loaded cost of an hour today, for the sentence under the card. */
+  /** The loaded cost of an hour today. */
   costRateCents: number;
+  /** The cost rates these hours were logged at (QA round 4, L-11): one, or several when the rate changed in the range. */
+  costRates: number[];
   aboveCostMinor: number;
 }
 
@@ -349,8 +351,10 @@ export class DeskTime {
     this.track(by);
     const eid = id(entryId, "entry");
     await this.tx(async (c) => {
-      const { rows } = await c.query("select work_date from desk_time_entry where id = $1 and user_id = $2 for update", [eid, by.id]);
+      const { rows } = await c.query("select work_date, user_id from desk_time_entry where id = $1 for update", [eid]);
       if (!rows[0]) return; // already gone: deleting twice is fine
+      // Someone else's entry: not found, as editing it answers (QA round 4, L-8), not a quiet "ok".
+      if (rows[0].user_id !== by.id) fail("NOT_FOUND", "No such time entry.");
       await this.requireOpenWeek(c, by.id, date(rows[0].work_date));
       await c.query("delete from desk_time_entry where id = $1", [eid]);
     });
@@ -470,7 +474,8 @@ export class DeskTime {
     await this.tx(async (c) => {
       const { rows } = await c.query("select status from desk_timesheet where user_id = $1 and week_start = $2 for update", [uid, ws]);
       if (!rows[0]) fail("NOT_FOUND", "No such timesheet.");
-      if (rows[0]!.status !== "submitted") fail("BAD_INPUT", `That timesheet is already ${rows[0]!.status as string}.`);
+      // Decided already, by a quicker approver or this one twice: a conflict (409), not bad input (QA round 4, L-10).
+      if (rows[0]!.status !== "submitted") fail("TIMESHEET_LOCKED", `That timesheet is already ${rows[0]!.status as string}.`);
       const now = this.now();
       const status = decision === "approve" ? "approved" : "rejected";
       const total = await c.query("select coalesce(sum(minutes), 0) as m from desk_time_entry where user_id = $1 and work_date between $2 and $3", [uid, ws, addDays(ws, 6)]);
@@ -614,13 +619,15 @@ export class DeskTime {
    */
   private async clientHours(c: SqlClient, from: string, to: string, everyone: boolean, userId: string, costRateCents: number): Promise<ClientHours> {
     const { rows } = await c.query(
-      `select e.party_id, p.name, e.minutes, e.cost_minor, ${rateSql("e.party_id", "e.created_at")} as rate, ${ownRateSql("e.party_id", "e.created_at")} as own
+      `select e.party_id, p.name, e.minutes, e.cost_minor, e.rate_minor_per_hour as cost_rate, ${rateSql("e.party_id", "e.created_at")} as rate, ${ownRateSql("e.party_id", "e.created_at")} as own
          from desk_time_entry e join party p on p.id = e.party_id and p.org_id = e.org_id
         where e.party_id is not null and e.work_date between $1 and $2 and ($3 or e.user_id = $4)`, [from, to, everyone, userId]);
     type Acc = { key: string; label: string; minutes: number; rates: Set<number>; valueMinor: number; isDefault: boolean };
     const groups = new Map<string, Acc>();
     let minutes = 0, valueMinor = 0, costMinor = 0;
+    const costRates = new Set<number>();
     for (const x of rows) {
+      if (x.cost_rate != null) costRates.add(Number(x.cost_rate));
       const m = Number(x.minutes), rate = Number(x.rate), value = valueOf(m, rate);
       const own = x.own as boolean;
       // A customer that had its own rate for any of these hours keeps its own row.
@@ -641,6 +648,6 @@ export class DeskTime {
       out.push({ key: "default", label: "Other customers", minutes: others.reduce((a, g) => a + g.minutes, 0), rates: [...rates].sort((a, b) => a - b), valueMinor: others.reduce((a, g) => a + g.valueMinor, 0), isDefault: true });
     }
     out.sort((a, b) => (a.isDefault === b.isDefault ? b.valueMinor - a.valueMinor || a.label.localeCompare(b.label) : a.isDefault ? 1 : -1));
-    return { rows: out, minutes, valueMinor, costMinor, costRateCents, aboveCostMinor: valueMinor - costMinor };
+    return { rows: out, minutes, valueMinor, costMinor, costRateCents, costRates: [...costRates].sort((a, b) => a - b), aboveCostMinor: valueMinor - costMinor };
   }
 }

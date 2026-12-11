@@ -129,7 +129,7 @@ function Shell({ me, onSignedOut }: { me: Me; onSignedOut: () => void }) {
         <header className="topbar">
           <button ref={menuButton} className="menu-btn" aria-expanded={menu} onClick={() => setMenu(!menu)}>{menu ? "Close" : "Menu"}</button>
           <span>{me.user.kind === "client" ? "Support portal" : "Taper Desk"}</span>
-          <span className="who">{me.user.name} · {me.user.role.replace("_", " ")}
+          <span className="who"><span className="who-name" title={me.user.name}>{me.user.name}</span><span className="who-role">· {me.user.role.replace("_", " ")}</span>
             <button className="link" onClick={() => setAccount(true)}>Password</button>
             <button className="link" onClick={signOut}>Sign out</button>
           </span>

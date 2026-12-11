@@ -171,7 +171,7 @@ export interface PendingSheet { userId: string; userName: string; weekStart: str
 export interface ReportRow { key: string; label: string; minutes: number; approvedMinutes: number; costMinor: number; entries: number }
 export interface ClientHours {
   rows: { key: string; label: string; minutes: number; rates: number[]; valueMinor: number; isDefault: boolean }[];
-  minutes: number; valueMinor: number; costMinor: number; costRateCents: number; aboveCostMinor: number;
+  minutes: number; valueMinor: number; costMinor: number; costRateCents: number; costRates: number[]; aboveCostMinor: number;
 }
 export interface TimeReport {
   from: string; to: string; groupBy: string; rows: ReportRow[]; minutes: number; approvedMinutes: number; costMinor: number; currency: string; everyone: boolean;

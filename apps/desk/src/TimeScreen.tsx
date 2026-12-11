@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { companyDay } from "./today";
 import { ApiError, time, type Me, type PendingSheet, type TimeChoices, type TimeEntry, type TimeReport, type Timer, type Week } from "./api";
-import { hoursText, rateAt, rateText, valueOf, wholeMoney } from "./clientRate";
+import { costRatesText, hoursText, rateAt, rateText, valueOf, wholeMoney } from "./clientRate";
 
 const message = (e: unknown) => (e instanceof ApiError ? e.message : "Can't reach the server. Try again.");
 const pad = (n: number) => String(n).padStart(2, "0");
@@ -379,7 +379,7 @@ function ClientHoursCard({ report }: { report: TimeReport }) {
             <tfoot><tr><td><strong>Value</strong></td><td>{hoursText(ch.minutes)}</td><td className="num"><strong>{wholeMoney(ch.valueMinor)}</strong></td></tr></tfoot>
           </table></div>
           <p className="small" style={{ marginBottom: 0 }}>
-            Our cost for those hours is {wholeMoney(ch.costMinor)} at {rateText(ch.costRateCents)} an hour, so they are worth {wholeMoney(Math.abs(ch.aboveCostMinor))} {ch.aboveCostMinor >= 0 ? "above" : "below"} cost.
+            Our cost for those hours is {wholeMoney(ch.costMinor)} {costRatesText(ch.costRates, ch.costRateCents)}, so they are worth {wholeMoney(Math.abs(ch.aboveCostMinor))} {ch.aboveCostMinor >= 0 ? "above" : "below"} cost.
           </p>
         </>
       )}

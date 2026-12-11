@@ -282,6 +282,12 @@ export function refusal(errors: readonly DocumentError[]): never {
     fail("DOCUMENT_STATE", "Someone else recorded a payment on this at the same time. Reload to see what's still owed.");
   }
   // Decision 38: nothing posts into a month whose books are closed, a void or undo included (they reverse on the original date).
+  // The loser of a race with another money action finds the item already cleared or settled (QA round 4, L-10): a conflict (409).
+  if (codes.some((c) => c === "OPEN_ITEM_PAST_ZERO" || c === "SETTLEMENT_INVALID")) {
+    fail("DOCUMENT_STATE", "Someone else changed this at the same moment. Reload to see where it stands.");
+  }
+  // The same request id sent with different content (QA round 4, L-9): taken, like every other reused id (409).
+  if (codes.includes("IDEMPOTENCY_CONFLICT")) fail("ID_TAKEN", "That request id was already used for something different. Start again.");
   if (codes.includes("PERIOD_CLOSED")) fail("DOCUMENT_STATE", "That date falls in a month whose books are closed. A partner or owner can reopen the month in Settings.");
   if (codes.includes("VERSION_STALE")) fail("VERSION_STALE", "Someone changed this since you opened it. Reopen it to see their changes.");
   if (codes.some((c) => c === "NOT_A_DRAFT" || c === "NOT_APPROVED" || c === "SETTLED")) fail("DOCUMENT_STATE", first?.message ?? "This can't be done in its current state.");

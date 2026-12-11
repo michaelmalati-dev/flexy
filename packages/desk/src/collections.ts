@@ -194,6 +194,10 @@ export class DeskCollections {
       if (sched.offsetDays > row.daysLate) fail("DOCUMENT_STATE", `It isn't time for that step yet. It is due on ${addDays(row.dueOn, sched.offsetDays)}.`);
       let to: { email: string; name: string | null } | null = null;
       if (input.send === true) {
+        // An earlier reminder after a later one would repeat the same past-due email (QA round 4, L-3).
+        const order = (x: string) => REMINDER_SCHEDULE.findIndex((r) => r.step === x);
+        const later = row.stepsDone.map((d) => REMINDER_SCHEDULE[order(d.step)]).filter((r) => r && order(r.step) > order(step));
+        if (later.length) fail("DOCUMENT_STATE", `A later step ("${later[0]!.label}") is already done, so this one isn't emailed. Log it without the email if you need it on record.`);
         to = await this.billingEmail(c, row.customerId);
         if (!to) fail("BAD_INPUT", `${row.customerName ?? "This customer"} has no email address. Add a billing contact's email first.`);
       }
