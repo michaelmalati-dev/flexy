@@ -13,8 +13,8 @@ export { CLIENT_MESSAGES_PER_WINDOW, CLIENT_TICKETS_PER_HOUR, CLIENT_WINDOW_MS, 
 export type { ClientTicket, Priority, StaffTicket, TargetRow, TicketDetail, TicketEvent, TicketFilter, TicketMessage, TicketStatus, Visibility } from "./tickets";
 export { DeskWork, WORK_KINDS, WORK_PRIORITIES, WORK_STATUSES } from "./work";
 export type { Sprint, WorkDetail, WorkEvent, WorkFilter, WorkItem, WorkKind, WorkPriority, WorkStatus } from "./work";
-export { DeskTime, weekStartOf } from "./time";
-export type { ClientHours, PendingSheet, RateFrom, ReportRow, SheetStatus, TimeChoices, TimeEntry, TimeReport, TimerState, Week } from "./time";
+export { DeskTime, INTERNAL_KINDS, REPORT_GROUPS, weekStartOf } from "./time";
+export type { Approvals, ApprovalRow, ClientHours, InternalKind, PendingSheet, RateFrom, ReportGroup, ReportPerson, ReportRow, SheetStatus, TimeChoices, TimeEntry, TimeReport, TimerState, Week } from "./time";
 export { DESK_APP_NAME, ensureDeskApp, ensurePerson, ledgerRolesFor, syncAllPeople, syncPersonRoles } from "./ledger-link";
 export type { LedgerLink, LedgerPersonOf } from "./ledger-link";
 export { DeskProjects, PROJECT_STATUSES, healthOf } from "./projects";
@@ -57,3 +57,5 @@ export { DeskCards, CARD_KEY, fingerprintOf } from "./cards";
 export type { CardBase } from "./cards";
 export { DeskMenu } from "./menu";
 export type { MenuCounts, MenuFacts, MenuServices } from "./menu";
+export { PROJECT_HOURS_SHARE, projectHoursCards } from "./time-cards";
+export type { ProjectHoursCard } from "./time-cards";

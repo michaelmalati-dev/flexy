@@ -86,10 +86,10 @@ function ProjectForm({ detail, onSaved, onCancel }: { detail?: ProjectDetail; on
   );
 }
 
-function ProjectPage({ id, canEdit, onBack }: { id: string; canEdit: boolean; onBack: () => void }) {
+function ProjectPage({ id, canEdit, onBack, startEditing = false }: { id: string; canEdit: boolean; onBack: () => void; startEditing?: boolean }) {
   const [d, setD] = useState<ProjectDetail | null>(null);
   const [error, setError] = useState("");
-  const [editing, setEditing] = useState(false);
+  const [editing, setEditing] = useState(startEditing && canEdit);
   const [add, setAdd] = useState("");
 
   const [forecast, setForecast] = useState<ProjectSchedule | null>(null);
@@ -161,12 +161,13 @@ function ProjectPage({ id, canEdit, onBack }: { id: string; canEdit: boolean; on
   );
 }
 
-export function ProjectsScreen({ me, startNew = false }: { me: Me; startNew?: boolean }) {
+/** openFirst opens one project, and editFirst its edit form (a suggestion card's buttons, B4 slice 1). */
+export function ProjectsScreen({ me, startNew = false, openFirst = null, editFirst = false }: { me: Me; startNew?: boolean; openFirst?: string | null; editFirst?: boolean }) {
   const canEdit = me.can.includes("plan:edit");
   const [tab, setTab] = useState<(typeof TABS)[number]["id"]>("active");
   const [rows, setRows] = useState<Project[] | null>(null);
   const [error, setError] = useState("");
-  const [open, setOpen] = useState<string | null>(null);
+  const [open, setOpen] = useState<string | null>(openFirst);
   const [creating, setCreating] = useState(startNew && me.can.includes("plan:edit"));
 
   const load = useCallback(() => {
@@ -175,7 +176,7 @@ export function ProjectsScreen({ me, startNew = false }: { me: Me; startNew?: bo
   }, [tab]);
   useEffect(() => { load(); }, [load]);
 
-  if (open) return <ProjectPage id={open} canEdit={canEdit} onBack={() => { setOpen(null); load(); }} />;
+  if (open) return <ProjectPage id={open} canEdit={canEdit} startEditing={editFirst && open === openFirst} onBack={() => { setOpen(null); load(); }} />;
   return (
     <>
       <div className="row"><h1 style={{ margin: 0 }}>Projects</h1><span className="grow" />

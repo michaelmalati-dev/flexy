@@ -42,6 +42,7 @@ import { TimeReportScreen, TimeScreen, TimesheetsScreen } from "./TimeScreen";
 import { BacklogScreen, BoardScreen } from "./WorkScreen";
 import { Icon, LogoMark } from "./icons";
 import { Avatar } from "./kit";
+import { roleLabel } from "./kit-math";
 import { menuFor, newItemsFor, type CountKey } from "./nav";
 
 const accessMode: Record<string, AccessMode> = { "client-access": "client", access: "staff", "my-people": "own" };
@@ -51,11 +52,6 @@ const COUNT_WORDS: Record<CountKey, string> = {
   leads: "new this week", tickets: "open", ideas: "need a decision", bills: "need approval", expenses: "waiting to approve",
 };
 
-/** A role as the footer shows it: the build's own role names (Michael, Dec 11, decision 2), capitalised. */
-export function roleLabel(role: string): string {
-  const words = role.replace("_", " ");
-  return words.charAt(0).toUpperCase() + words.slice(1);
-}
 
 /**
  * A small menu that opens from a button: closes on Escape (focus back on the
@@ -108,6 +104,8 @@ export function Shell({ me, onSignedOut }: { me: Me; onSignedOut: () => void }) 
   const [page, setPage] = useState(link?.page ?? first?.id ?? "");
   // "+ New" opens a screen with its create form open; the count makes a fresh screen each time it's chosen.
   const [fresh, setFresh] = useState<{ page: string; n: number } | null>(null);
+  // A screen opened at one thing on it (a project, from a suggestion card), and maybe its edit form.
+  const [focus, setFocus] = useState<{ page: string; id: string; edit: boolean; n: number } | null>(null);
   // Once opened, the link leaves the address bar, so a reload starts fresh.
   useEffect(() => { if (window.location.search.includes("go=")) window.history.replaceState(null, "", window.location.pathname); }, []);
   const [account, setAccount] = useState(false);
@@ -143,10 +141,17 @@ export function Shell({ me, onSignedOut }: { me: Me; onSignedOut: () => void }) 
   async function signOut() {
     try { await api.signOut(); } finally { onSignedOut(); }
   }
-  const go = (p: string) => { setPage(p); setFresh(null); setMenu(false); };
-  const startNew = (p: string) => { setPage(p); setFresh((f) => ({ page: p, n: (f?.n ?? 0) + 1 })); setMenu(false); };
+  const go = (p: string) => { setPage(p); setFresh(null); setFocus(null); setMenu(false); };
+  /** Opens a screen at one thing on it: a screen that can't takes the page alone. */
+  const goTo = (p: string, id?: string, edit = false) => {
+    if (!visible.has(p)) return;
+    go(p);
+    if (id) setFocus((f) => ({ page: p, id, edit, n: (f?.n ?? 0) + 1 }));
+  };
+  const startNew = (p: string) => { setPage(p); setFocus(null); setFresh((f) => ({ page: p, n: (f?.n ?? 0) + 1 })); setMenu(false); };
   const isNew = fresh?.page === page;
-  const screenKey = isNew ? `${page}-new-${fresh!.n}` : page;
+  const focused = focus?.page === page ? focus : null;
+  const screenKey = isNew ? `${page}-new-${fresh!.n}` : focused ? `${page}-at-${focused.n}` : page;
 
   const accountItems = (close: (refocus?: boolean) => void) => (
     <>
@@ -221,7 +226,7 @@ export function Shell({ me, onSignedOut }: { me: Me; onSignedOut: () => void }) 
             : page === "my-tasks" ? <MyTasksScreen key={page} me={me} />
             : page === "board" ? <BoardScreen key={page} me={me} />
             : page === "backlog" ? <BacklogScreen key={screenKey} me={me} startNew={isNew} />
-            : page === "projects" ? <ProjectsScreen key={screenKey} me={me} startNew={isNew} />
+            : page === "projects" ? <ProjectsScreen key={screenKey} me={me} startNew={isNew} openFirst={focused?.id ?? null} editFirst={focused?.edit ?? false} />
             : page === "schedule" ? <ScheduleScreen key={page} me={me} />
             : page === "workload" ? <WorkloadScreen key={page} me={me} />
             : page === "roadmap" ? <RoadmapScreen key={page} />
@@ -241,9 +246,9 @@ export function Shell({ me, onSignedOut }: { me: Me; onSignedOut: () => void }) 
             : page === "leads" ? <LeadsScreen key={screenKey} me={me} startNew={isNew} />
             : page === "ideas" ? <IdeasScreen key={screenKey} me={me} startNew={isNew} />
             : page === "updates" ? <UpdatesScreen key={page} me={me} openFirst={link?.page === page ? link.id : null} />
-            : page === "time" ? <TimeScreen key={page} me={me} />
-            : page === "timesheets" ? <TimesheetsScreen key={page} me={me} />
-            : page === "time-report" ? <TimeReportScreen key={page} />
+            : page === "time" ? <TimeScreen key={page} me={me} go={goTo} />
+            : page === "timesheets" ? <TimesheetsScreen key={page} me={me} go={goTo} />
+            : page === "time-report" ? <TimeReportScreen key={page} me={me} go={goTo} />
             : page === "targets" ? <TargetsScreen key={page} /> : (
             <>
               <h1>{current?.label ?? "Welcome"}</h1>

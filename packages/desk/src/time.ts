@@ -14,6 +14,8 @@ import { deskTimeZone, localDay, realDay } from "./clock";
 import { appTransaction, type SqlClient, type SqlPool } from "@flexy/db";
 import { DeskAuthError, type DeskUser } from "./auth";
 import { can } from "./permissions";
+import { DEFAULT_WEEKLY_HOURS } from "./workload";
+import { companyHolidays } from "./schedule";
 import { CLIENT_RATE_DEFAULT_CENTS, ownRateSql, rateSql, valueOf } from "./rates";
 
 export interface TimeEntry {
@@ -40,7 +42,16 @@ export interface TimeEntry {
   clientRateCents: number | null;
   /** The entry at that rate, worked out on read; null for internal time. */
   valueMinor: number | null;
+  /** What internal time went on: meetings, admin, or neither (B4 slice 1, migration 0073). Null for time tied to a customer, work item or ticket. */
+  internalKind: InternalKind | null;
+  /** The ticket's subject and the work item's project, for the Time screen's rows (B4 slice 1). */
+  ticketSubject: string | null;
+  projectName: string | null;
 }
+
+/** Meetings and admin, the two kinds of internal time the Time screen names. */
+export const INTERNAL_KINDS = ["meetings", "admin"] as const;
+export type InternalKind = (typeof INTERNAL_KINDS)[number];
 
 /** A rate from the moment it was set, for working out a value on the entry form before saving. */
 export interface RateFrom { at: string; cents: number }
@@ -88,6 +99,10 @@ export interface Week {
   minutes: number;
   costMinor: number;
   currency: string;
+  /** When it was sent for approval; null while open. */
+  submittedAt: string | null;
+  /** The hours this person works a week (Workload, decision 14): 40 unless a partner or owner set another. */
+  weeklyHours: number;
 }
 
 export interface TimerState {
@@ -100,6 +115,7 @@ export interface TimerState {
   ticketId: string | null;
   ticketNumber: number | null;
   description: string | null;
+  internalKind: InternalKind | null;
 }
 
 export interface PendingSheet {
@@ -119,12 +135,31 @@ export interface ReportRow {
   approvedMinutes: number;
   costMinor: number;
   entries: number;
+  /** Time on work items (product work, B4 slice 1). */
+  productMinutes: number;
 }
+
+/** One person over the report's dates (B4 slice 1): logged, product and other time, and what needs a look. */
+export interface ReportPerson {
+  userId: string;
+  name: string;
+  role: string;
+  minutes: number;
+  productMinutes: number;
+  otherMinutes: number;
+  /** Minutes past the person's weekly hours, added up over the weeks in the range. */
+  overMinutes: number;
+  /** Weeks wholly inside the range and already over that were never submitted. */
+  missingWeeks: number;
+}
+
+export const REPORT_GROUPS = ["customer", "project", "person", "work_item"] as const;
+export type ReportGroup = (typeof REPORT_GROUPS)[number];
 
 export interface TimeReport {
   from: string;
   to: string;
-  groupBy: "customer" | "person" | "work_item";
+  groupBy: ReportGroup;
   rows: ReportRow[];
   minutes: number;
   approvedMinutes: number;
@@ -133,6 +168,42 @@ export interface TimeReport {
   /** False when the report covers only the caller's own time. */
   everyone: boolean;
   clientHours: ClientHours;
+  /** Time on work items. */
+  productMinutes: number;
+  /** Time on tickets not also on a work item. */
+  supportMinutes: number;
+  /** The same people's time over as many days just before "from", to compare with. */
+  previousMinutes: number;
+  /** Working hours in the range up to today (weekly hours over five days, holidays out), for "Capacity used". */
+  capacityMinutes: number;
+  people: ReportPerson[];
+  /** Each day from "from" to "to": all time, and time on work items, for the number cards' sparklines. */
+  daily: { day: string; minutes: number; productMinutes: number }[];
+}
+
+/** One person's week for the approvals screen (B4 slice 1). */
+export interface ApprovalRow {
+  userId: string;
+  userName: string;
+  role: string;
+  status: SheetStatus;
+  minutes: number;
+  productMinutes: number;
+  supportMinutes: number;
+  internalMinutes: number;
+  costMinor: number;
+  weeklyHours: number;
+  submittedAt: string | null;
+  decidedByName: string | null;
+  /** The approver's own sheet: they can't decide it. */
+  mine: boolean;
+}
+export interface Approvals {
+  weekStart: string;
+  rows: ApprovalRow[];
+  /** Sheets waiting in other weeks, so none is missed. */
+  otherWeeks: PendingSheet[];
+  currency: string;
 }
 
 export interface TimeTarget {
@@ -140,6 +211,8 @@ export interface TimeTarget {
   workItemId?: unknown;
   ticketId?: unknown;
   description?: unknown;
+  /** Meetings or admin, for internal time only. */
+  internalKind?: unknown;
 }
 
 type Row = Record<string, unknown>;
@@ -169,6 +242,11 @@ function minutesOf(v: unknown): number {
   if (typeof v !== "number" || !Number.isInteger(v) || v < 1 || v > 1440) fail("BAD_INPUT", "Time must be a whole number of minutes, from 1 to 1,440.");
   return v as number;
 }
+function kindOf(v: unknown): InternalKind | null {
+  if (v === undefined || v === null || v === "") return null;
+  if (!INTERNAL_KINDS.includes(v as InternalKind)) fail("BAD_INPUT", "Internal time is meetings, admin or neither.");
+  return v as InternalKind;
+}
 function note(v: unknown, max: number): string | null {
   if (v === undefined || v === null || (typeof v === "string" && v.trim() === "")) return null;
   if (typeof v !== "string") fail("BAD_INPUT", "That note isn't text.");
@@ -186,11 +264,13 @@ export function weekStartOf(d: string): string {
 const addDays = (d: string, n: number) => new Date(new Date(`${d}T00:00:00Z`).getTime() + n * DAY_MS).toISOString().slice(0, 10);
 
 const ENTRY_SQL = `
-  select e.*, ${rateSql("e.party_id", "e.created_at")} as client_rate, u.name as user_name, p.name as company_name, w.number as work_item_number, w.title as work_item_title, t.number as ticket_number
+  select e.*, ${rateSql("e.party_id", "e.created_at")} as client_rate, u.name as user_name, p.name as company_name, w.number as work_item_number, w.title as work_item_title,
+         t.number as ticket_number, t.subject as ticket_subject, pr.name as project_name
     from desk_time_entry e
     join desk_user u on u.id = e.user_id and u.org_id = e.org_id
     left join party p on p.id = e.party_id and p.org_id = e.org_id
     left join desk_work_item w on w.id = e.work_item_id and w.org_id = e.org_id
+    left join desk_project pr on pr.id = w.project_id and pr.org_id = w.org_id
     left join desk_ticket t on t.id = e.ticket_id and t.org_id = e.org_id`;
 
 const entry = (r: Row): TimeEntry => ({
@@ -203,6 +283,9 @@ const entry = (r: Row): TimeEntry => ({
   loggedAt: new Date(r.created_at as string).toISOString(),
   clientRateCents: r.client_rate == null ? null : Number(r.client_rate),
   valueMinor: r.client_rate == null ? null : valueOf(r.minutes as number, Number(r.client_rate)),
+  internalKind: (r.internal_kind as InternalKind | null) ?? null,
+  ticketSubject: (r.ticket_subject as string | null) ?? null,
+  projectName: (r.project_name as string | null) ?? null,
 });
 
 export class DeskTime {
@@ -236,11 +319,13 @@ export class DeskTime {
   }
 
   /** What an entry can be tied to, resolved and checked. A ticket brings its company along. */
-  private async target(c: SqlClient, t: TimeTarget): Promise<{ partyId: string | null; workItemId: string | null; ticketId: string | null; description: string | null }> {
+  private async target(c: SqlClient, t: TimeTarget): Promise<{ partyId: string | null; workItemId: string | null; ticketId: string | null; description: string | null; internalKind: InternalKind | null }> {
     let partyId = optionalId(t.partyId, "customer");
     const workItemId = optionalId(t.workItemId, "work item");
     const ticketId = optionalId(t.ticketId, "ticket");
     const description = note(t.description, 500);
+    const internalKind = kindOf(t.internalKind);
+    if (internalKind && (partyId || workItemId || ticketId)) fail("BAD_INPUT", "Meetings and admin are internal time: leave out the customer, work item and ticket.");
     if (partyId) {
       const p = await c.query(
         `select 1 from party p join party_role r on r.party_id = p.id and r.org_id = p.org_id and r.role = 'customer' where p.id = $1 and not p.archived`, [partyId]);
@@ -252,7 +337,7 @@ export class DeskTime {
       if (!t2.rows[0]) fail("NOT_FOUND", "No such ticket.");
       partyId = partyId ?? (t2.rows[0]!.party_id as string);
     }
-    return { partyId, workItemId, ticketId, description };
+    return { partyId, workItemId, ticketId, description, internalKind };
   }
 
   // ---- choices for the entry form ------------------------------------------------
@@ -303,9 +388,9 @@ export class DeskTime {
       const t = await this.target(c, input);
       const r = await this.rate(c);
       const added = await c.query(
-        `insert into desk_time_entry (id, org_id, user_id, work_date, minutes, party_id, work_item_id, ticket_id, description, cost_minor, currency, created_at, updated_at, rate_minor_per_hour)
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $12, $13) on conflict (id) do nothing returning id`,
-        [eid, this.orgId, by.id, workDate, minutes, t.partyId, t.workItemId, t.ticketId, t.description, this.cost(minutes, r.perHour), r.currency, this.now(), r.perHour]);
+        `insert into desk_time_entry (id, org_id, user_id, work_date, minutes, party_id, work_item_id, ticket_id, description, cost_minor, currency, created_at, updated_at, rate_minor_per_hour, internal_kind)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $12, $13, $14) on conflict (id) do nothing returning id`,
+        [eid, this.orgId, by.id, workDate, minutes, t.partyId, t.workItemId, t.ticketId, t.description, this.cost(minutes, r.perHour), r.currency, this.now(), r.perHour, t.internalKind]);
       // The id was taken meanwhile on another day, or by another organization: the key decides, never a 500.
       if (!added.rows.length) return (await this.existing(c, eid, by.id)) ?? fail("ID_TAKEN", "That entry id is already used.");
       return entry((await c.query(`${ENTRY_SQL} where e.id = $1`, [eid])).rows[0]!);
@@ -326,10 +411,17 @@ export class DeskTime {
       await this.requireOpenWeek(c, by.id, workDate);
       await this.lockDay(c, by.id, workDate);
       await this.checkDayRoom(c, by.id, workDate, minutes, eid);
-      const touched = ["partyId", "workItemId", "ticketId", "description"].some((k) => k in patch);
+      const touched = ["partyId", "workItemId", "ticketId", "description", "internalKind"].some((k) => k in patch);
+      const next = {
+        partyId: "partyId" in patch ? patch.partyId : cur!.party_id, workItemId: "workItemId" in patch ? patch.workItemId : cur!.work_item_id,
+        ticketId: "ticketId" in patch ? patch.ticketId : cur!.ticket_id, description: "description" in patch ? patch.description : cur!.description,
+      };
+      // Tied to a customer, work item or ticket now and the kind not given: the entry stops being internal, so its kind goes.
+      const linked = [next.partyId, next.workItemId, next.ticketId].some((v) => v !== undefined && v !== null && v !== "");
+      const internalKind = "internalKind" in patch ? patch.internalKind : linked ? null : cur!.internal_kind;
       const t = touched
-        ? await this.target(c, { partyId: "partyId" in patch ? patch.partyId : cur!.party_id, workItemId: "workItemId" in patch ? patch.workItemId : cur!.work_item_id, ticketId: "ticketId" in patch ? patch.ticketId : cur!.ticket_id, description: "description" in patch ? patch.description : cur!.description })
-        : { partyId: cur!.party_id as string | null, workItemId: cur!.work_item_id as string | null, ticketId: cur!.ticket_id as string | null, description: cur!.description as string | null };
+        ? await this.target(c, { ...next, internalKind })
+        : { partyId: cur!.party_id as string | null, workItemId: cur!.work_item_id as string | null, ticketId: cur!.ticket_id as string | null, description: cur!.description as string | null, internalKind: (cur!.internal_kind as InternalKind | null) ?? null };
       // An entry keeps the rate it was logged at (decision 29): a later rate
       // change never reprices it, and new minutes are priced from that rate,
       // not by scaling the already rounded cost (QA round 2). An entry logged
@@ -341,8 +433,8 @@ export class DeskTime {
         : this.cost(minutes, Math.round((Number(cur!.cost_minor) * 60) / oldMinutes));
       await c.query(
         `update desk_time_entry set work_date = $2, minutes = $3, party_id = $4, work_item_id = $5, ticket_id = $6, description = $7,
-                cost_minor = $8, updated_at = $9, version = version + 1 where id = $1`,
-        [eid, workDate, minutes, t.partyId, t.workItemId, t.ticketId, t.description, cost, this.now()]);
+                cost_minor = $8, updated_at = $9, internal_kind = $10, version = version + 1 where id = $1`,
+        [eid, workDate, minutes, t.partyId, t.workItemId, t.ticketId, t.description, cost, this.now(), t.internalKind]);
       return entry((await c.query(`${ENTRY_SQL} where e.id = $1`, [eid])).rows[0]!);
     });
   }
@@ -358,6 +450,12 @@ export class DeskTime {
       await this.requireOpenWeek(c, by.id, date(rows[0].work_date));
       await c.query("delete from desk_time_entry where id = $1", [eid]);
     });
+  }
+
+  /** The hours a person works a week (Workload, decision 14): 40 unless a partner or owner set another. */
+  private async weeklyHours(c: SqlClient, userId: string): Promise<number> {
+    const { rows } = await c.query("select weekly_hours from desk_capacity where user_id = $1", [userId]);
+    return rows[0] ? Number(rows[0].weekly_hours) : DEFAULT_WEEKLY_HOURS;
   }
 
   private async requireOpenWeek(c: SqlClient, userId: string, workDate: string): Promise<void> {
@@ -408,6 +506,7 @@ export class DeskTime {
       const days = [0, 1, 2, 3, 4, 5, 6].map((n) => entries.filter((x) => x.workDate === addDays(ws, n)).reduce((a, x) => a + x.minutes, 0));
       const r = await this.rate(c);
       const sh = s.rows[0];
+      const weeklyHours = await this.weeklyHours(c, uid);
       return {
         weekStart: ws, userId: uid, userName: u.rows[0]!.name as string,
         status: (sh?.status as SheetStatus | undefined) ?? "open",
@@ -415,6 +514,7 @@ export class DeskTime {
         decidedAt: sh?.decided_at ? iso(sh.decided_at) : null,
         decisionNote: (sh?.decision_note as string | null) ?? null,
         entries, days, minutes: days.reduce((a, b) => a + b, 0), costMinor: entries.reduce((a, x) => a + x.costMinor, 0), currency: entries[0]?.currency ?? r.currency,
+        submittedAt: sh?.submitted_at ? iso(sh.submitted_at) : null, weeklyHours,
       };
     }, true);
   }
@@ -459,6 +559,56 @@ export class DeskTime {
         userId: x.user_id as string, userName: x.name as string, weekStart: date(x.week_start), submittedAt: iso(x.submitted_at),
         minutes: Number(x.minutes), costMinor: Number(x.cost), currency: r.currency,
       }));
+    }, true);
+  }
+
+  /**
+   * Everyone who logs time, for one week (last week unless asked): their status,
+   * hours split into product, support and internal, and cost. Approvers only.
+   */
+  async approvals(by: DeskUser, weekStart?: unknown): Promise<Approvals> {
+    if (!this.approver(by)) fail("ROLE_NOT_ALLOWED", "You can't approve timesheets.");
+    const ws = weekStart === undefined || weekStart === "" ? addDays(weekStartOf(this.today()), -7) : weekStartOf(day(weekStart, "week"));
+    return this.tx(async (c) => {
+      const people = (await c.query(
+        `select u.id, u.name, u.role, coalesce(k.weekly_hours, $1) as weekly_hours,
+                s.status, s.submitted_at, d.name as decided_by_name,
+                coalesce(sum(e.minutes), 0) as minutes,
+                coalesce(sum(e.minutes) filter (where e.work_item_id is not null), 0) as product,
+                coalesce(sum(e.minutes) filter (where e.work_item_id is null and e.ticket_id is not null), 0) as support,
+                coalesce(sum(e.cost_minor), 0) as cost
+           from desk_user u
+           left join desk_capacity k on k.user_id = u.id and k.org_id = u.org_id
+           left join desk_timesheet s on s.user_id = u.id and s.org_id = u.org_id and s.week_start = $2
+           left join desk_user d on d.id = s.decided_by and d.org_id = s.org_id
+           left join desk_time_entry e on e.user_id = u.id and e.org_id = u.org_id and e.work_date between $2 and $3
+          where u.kind = 'staff' and (u.status = 'active' or e.id is not null)
+          group by u.id, u.name, u.role, k.weekly_hours, s.status, s.submitted_at, d.name
+          order by lower(u.name), u.id`, [DEFAULT_WEEKLY_HOURS, ws, addDays(ws, 6)])).rows
+        .filter((x) => can({ kind: "staff", role: x.role as DeskUser["role"], partyId: null }, "time:track"));
+      const r = await this.rate(c);
+      const rows: ApprovalRow[] = people.map((x) => {
+        const minutes = Number(x.minutes), product = Number(x.product), support = Number(x.support);
+        return {
+          userId: x.id as string, userName: x.name as string, role: x.role as string,
+          status: (x.status as SheetStatus | null) ?? "open", minutes, productMinutes: product, supportMinutes: support, internalMinutes: minutes - product - support,
+          costMinor: Number(x.cost), weeklyHours: Number(x.weekly_hours), submittedAt: x.submitted_at ? iso(x.submitted_at) : null,
+          decidedByName: (x.decided_by_name as string | null) ?? null, mine: x.id === by.id,
+        };
+      });
+      const others = (await c.query(
+        `select s.user_id, s.week_start, s.submitted_at, u.name,
+                (select coalesce(sum(e.minutes), 0) from desk_time_entry e where e.user_id = s.user_id and e.work_date between s.week_start and s.week_start + 6) as minutes,
+                (select coalesce(sum(e.cost_minor), 0) from desk_time_entry e where e.user_id = s.user_id and e.work_date between s.week_start and s.week_start + 6) as cost
+           from desk_timesheet s join desk_user u on u.id = s.user_id and u.org_id = s.org_id
+          where s.status = 'submitted' and s.week_start <> $1 order by s.week_start, lower(u.name)`, [ws])).rows;
+      return {
+        weekStart: ws, rows, currency: r.currency,
+        otherWeeks: others.map((x) => ({
+          userId: x.user_id as string, userName: x.name as string, weekStart: date(x.week_start), submittedAt: iso(x.submitted_at),
+          minutes: Number(x.minutes), costMinor: Number(x.cost), currency: r.currency,
+        })),
+      };
     }, true);
   }
 
@@ -510,6 +660,7 @@ export class DeskTime {
       startedAt: iso(r.started_at), partyId: (r.party_id as string | null) ?? null, companyName: (r.company_name as string | null) ?? null,
       workItemId: (r.work_item_id as string | null) ?? null, workItemNumber: (r.work_item_number as number | null) ?? null, workItemTitle: (r.work_item_title as string | null) ?? null,
       ticketId: (r.ticket_id as string | null) ?? null, ticketNumber: (r.ticket_number as number | null) ?? null, description: (r.description as string | null) ?? null,
+      internalKind: (r.internal_kind as InternalKind | null) ?? null,
     };
   }
 
@@ -522,8 +673,8 @@ export class DeskTime {
       const t = await this.target(c, input);
       // Two starts at once both found no timer; the second is refused as running (QA round 4, M-5).
       const added = await c.query(
-        "insert into desk_timer (user_id, org_id, started_at, party_id, work_item_id, ticket_id, description) values ($1, $2, $3, $4, $5, $6, $7) on conflict do nothing returning user_id",
-        [by.id, this.orgId, this.now(), t.partyId, t.workItemId, t.ticketId, t.description]);
+        "insert into desk_timer (user_id, org_id, started_at, party_id, work_item_id, ticket_id, description, internal_kind) values ($1, $2, $3, $4, $5, $6, $7, $8) on conflict do nothing returning user_id",
+        [by.id, this.orgId, this.now(), t.partyId, t.workItemId, t.ticketId, t.description, t.internalKind]);
       if (!added.rows.length) fail("TIMER_RUNNING", "A timer is already running. Stop it first.");
       return (await this.loadTimer(c, by.id))!;
     });
@@ -560,9 +711,9 @@ export class DeskTime {
       await this.checkDayRoom(c, by.id, workDate, minutes, null);
       const r = await this.rate(c);
       await c.query(
-        `insert into desk_time_entry (id, org_id, user_id, work_date, minutes, party_id, work_item_id, ticket_id, description, cost_minor, currency, created_at, updated_at, rate_minor_per_hour)
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $12, $13)`,
-        [eid, this.orgId, by.id, workDate, minutes, t!.party_id, t!.work_item_id, t!.ticket_id, t!.description, this.cost(minutes, r.perHour), r.currency, now, r.perHour]);
+        `insert into desk_time_entry (id, org_id, user_id, work_date, minutes, party_id, work_item_id, ticket_id, description, cost_minor, currency, created_at, updated_at, rate_minor_per_hour, internal_kind)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $12, $13, $14)`,
+        [eid, this.orgId, by.id, workDate, minutes, t!.party_id, t!.work_item_id, t!.ticket_id, t!.description, this.cost(minutes, r.perHour), r.currency, now, r.perHour, t!.internal_kind]);
       await c.query("delete from desk_timer where user_id = $1", [by.id]);
       return entry((await c.query(`${ENTRY_SQL} where e.id = $1`, [eid])).rows[0]!);
     });
@@ -582,33 +733,99 @@ export class DeskTime {
     if (to < from) fail("BAD_INPUT", "The report can't end before it starts.");
     if (new Date(`${to}T00:00:00Z`).getTime() - new Date(`${from}T00:00:00Z`).getTime() > 366 * DAY_MS) fail("BAD_INPUT", "A report covers at most a year.");
     const g = input.groupBy === undefined ? "customer" : input.groupBy;
-    if (g !== "customer" && g !== "person" && g !== "work_item") fail("BAD_INPUT", "Group by customer, person or work item.");
-    const groupBy = g as "customer" | "person" | "work_item";
+    if (!REPORT_GROUPS.includes(g as ReportGroup)) fail("BAD_INPUT", "Group by customer, project, person or work item.");
+    const groupBy = g as ReportGroup;
     const everyone = this.approver(by);
-    const key = { customer: "coalesce(e.party_id::text, '')", person: "e.user_id::text", work_item: "coalesce(e.work_item_id::text, '')" }[groupBy];
+    const key = { customer: "coalesce(e.party_id::text, '')", project: "coalesce(w.project_id::text, '')", person: "e.user_id::text", work_item: "coalesce(e.work_item_id::text, '')" }[groupBy];
     const label = {
-      customer: "coalesce(p.name, 'No customer')", person: "u.name",
+      customer: "coalesce(p.name, 'No customer')", project: "coalesce(pr.name, 'No project')", person: "u.name",
       work_item: "case when w.id is null then 'No work item' else 'TD-' || w.number || ' ' || w.title end",
     }[groupBy];
     return this.tx(async (c) => {
       const { rows } = await c.query(
         `select ${key} as k, ${label} as label, sum(e.minutes) as minutes, sum(e.cost_minor) as cost, count(*) as entries,
-                coalesce(sum(e.minutes) filter (where s.status = 'approved'), 0) as approved
+                coalesce(sum(e.minutes) filter (where s.status = 'approved'), 0) as approved,
+                coalesce(sum(e.minutes) filter (where e.work_item_id is not null), 0) as product,
+                coalesce(sum(e.minutes) filter (where e.work_item_id is null and e.ticket_id is not null), 0) as support
            from desk_time_entry e
            join desk_user u on u.id = e.user_id and u.org_id = e.org_id
            left join party p on p.id = e.party_id and p.org_id = e.org_id
            left join desk_work_item w on w.id = e.work_item_id and w.org_id = e.org_id
+           left join desk_project pr on pr.id = w.project_id and pr.org_id = w.org_id
            left join desk_timesheet s on s.user_id = e.user_id and s.week_start = date_trunc('week', e.work_date)::date
           where e.work_date between $1 and $2 and ($3 or e.user_id = $4)
           group by 1, 2 order by sum(e.minutes) desc, 2`, [from, to, everyone, by.id]);
       const r = await this.rate(c);
-      const out = rows.map((x) => ({ key: x.k as string, label: x.label as string, minutes: Number(x.minutes), approvedMinutes: Number(x.approved), costMinor: Number(x.cost), entries: Number(x.entries) }));
+      const out = rows.map((x) => ({ key: x.k as string, label: x.label as string, minutes: Number(x.minutes), approvedMinutes: Number(x.approved), costMinor: Number(x.cost), entries: Number(x.entries), productMinutes: Number(x.product) }));
       const clientHours = await this.clientHours(c, from, to, everyone, by.id, r.perHour);
+      const span = Math.round((new Date(`${to}T00:00:00Z`).getTime() - new Date(`${from}T00:00:00Z`).getTime()) / DAY_MS) + 1;
+      const prev = await c.query("select coalesce(sum(minutes), 0) as m from desk_time_entry where work_date between $1 and $2 and ($3 or user_id = $4)",
+        [addDays(from, -span), addDays(from, -1), everyone, by.id]);
+      const people = await this.reportPeople(c, from, to, everyone, by.id);
+      const perDay = new Map((await c.query(
+        `select work_date, sum(minutes) as m, coalesce(sum(minutes) filter (where work_item_id is not null), 0) as p
+           from desk_time_entry where work_date between $1 and $2 and ($3 or user_id = $4) group by 1`, [from, to, everyone, by.id])).rows
+        .map((x) => [date(x.work_date), { minutes: Number(x.m), productMinutes: Number(x.p) }]));
+      const daily: TimeReport["daily"] = [];
+      for (let d = from; d <= to; d = addDays(d, 1)) daily.push({ day: d, ...(perDay.get(d) ?? { minutes: 0, productMinutes: 0 }) });
+      // Capacity counts working days up to today: days still to come can't be logged yet.
+      const holidays = new Set(await companyHolidays(c));
+      const last = to < this.today() ? to : this.today();
+      let workdays = 0;
+      for (let d = from; d <= last; d = addDays(d, 1)) {
+        const dow = new Date(`${d}T00:00:00Z`).getUTCDay();
+        if (dow !== 0 && dow !== 6 && !holidays.has(d)) workdays++;
+      }
+      const capacityMinutes = Math.round(people.reduce((a, p) => a + (p.weeklyHours * 60 * workdays) / 5, 0));
       return {
         from, to, groupBy, rows: out, everyone, currency: r.currency, clientHours,
         minutes: out.reduce((a, x) => a + x.minutes, 0), approvedMinutes: out.reduce((a, x) => a + x.approvedMinutes, 0), costMinor: out.reduce((a, x) => a + x.costMinor, 0),
+        productMinutes: out.reduce((a, x) => a + x.productMinutes, 0),
+        supportMinutes: rows.reduce((a, x) => a + Number(x.support), 0),
+        previousMinutes: Number(prev.rows[0]!.m), capacityMinutes,
+        people: people.map(({ weeklyHours: _w, ...p }) => p), daily,
       };
     }, true);
+  }
+
+  /**
+   * Each person who logs time (or did in the range), with their time split and
+   * what needs a look: hours past their weekly hours, and whole past weeks in
+   * the range never submitted. Only the caller unless they see everyone's.
+   */
+  private async reportPeople(c: SqlClient, from: string, to: string, everyone: boolean, userId: string): Promise<(ReportPerson & { weeklyHours: number })[]> {
+    const users = (await c.query(
+      `select u.id, u.name, u.role, coalesce(k.weekly_hours, $1) as weekly_hours, u.status
+         from desk_user u left join desk_capacity k on k.user_id = u.id and k.org_id = u.org_id
+        where u.kind = 'staff' and ($2 or u.id = $3)
+        order by lower(u.name), u.id`, [DEFAULT_WEEKLY_HOURS, everyone, userId])).rows;
+    const weeks = (await c.query(
+      `select e.user_id, date_trunc('week', e.work_date)::date as wk, sum(e.minutes) as minutes,
+              coalesce(sum(e.minutes) filter (where e.work_item_id is not null), 0) as product
+         from desk_time_entry e where e.work_date between $1 and $2 and ($3 or e.user_id = $4)
+        group by 1, 2`, [from, to, everyone, userId])).rows;
+    const sheets = (await c.query(
+      "select user_id, week_start from desk_timesheet where status in ('submitted', 'approved') and week_start between $1 and $2 and ($3 or user_id = $4)",
+      [weekStartOf(from), to, everyone, userId])).rows;
+    const sent = new Set(sheets.map((x) => `${x.user_id}|${date(x.week_start)}`));
+    // Whole weeks inside the range that are already over.
+    const whole: string[] = [];
+    for (let w = weekStartOf(from) < from ? addDays(weekStartOf(from), 7) : from; addDays(w, 6) <= to && addDays(w, 6) < this.today(); w = addDays(w, 7)) whole.push(w);
+    const out: (ReportPerson & { weeklyHours: number })[] = [];
+    for (const u of users) {
+      const mine = weeks.filter((x) => x.user_id === u.id);
+      const minutes = mine.reduce((a, x) => a + Number(x.minutes), 0);
+      const tracks = can({ kind: "staff", role: u.role as DeskUser["role"], partyId: null }, "time:track");
+      // Someone who can't log time, or has left and logged nothing here, isn't listed.
+      if (!tracks && minutes === 0) continue;
+      if (u.status !== "active" && minutes === 0) continue;
+      const weekly = Number(u.weekly_hours);
+      const product = mine.reduce((a, x) => a + Number(x.product), 0);
+      const over = mine.reduce((a, x) => a + Math.max(0, Number(x.minutes) - weekly * 60), 0);
+      const missing = tracks && u.status === "active" ? whole.filter((w) => !sent.has(`${u.id}|${w}`)).length : 0;
+      out.push({ userId: u.id as string, name: u.name as string, role: u.role as string, minutes, productMinutes: product, otherMinutes: minutes - product, overMinutes: over, missingWeeks: missing, weeklyHours: weekly });
+    }
+    return out;
   }
 
   /**

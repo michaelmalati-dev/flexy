@@ -169,18 +169,36 @@ export interface TimeEntry {
   ticketId: string | null; ticketNumber: number | null; description: string | null; costMinor: number; currency: string;
   /** B1: when it was logged, and the client rate then in force with the value at it (null for internal time). */
   costRateCents: number; loggedAt: string; clientRateCents: number | null; valueMinor: number | null;
+  /** Meetings or admin, for internal time only (B4 slice 1). */
+  internalKind: InternalKind | null;
+  ticketSubject: string | null; projectName: string | null;
 }
+export type InternalKind = "meetings" | "admin";
 export type SheetStatus = "open" | "submitted" | "approved" | "rejected";
 export interface Week {
   weekStart: string; userId: string; userName: string; status: SheetStatus; decidedByName: string | null; decidedAt: string | null; decisionNote: string | null;
   entries: TimeEntry[]; days: number[]; minutes: number; costMinor: number; currency: string;
+  submittedAt: string | null;
+  /** The hours this person works a week (Workload): 40 unless set. */
+  weeklyHours: number;
 }
 export interface Timer {
   startedAt: string; partyId: string | null; companyName: string | null; workItemId: string | null; workItemNumber: number | null; workItemTitle: string | null;
-  ticketId: string | null; ticketNumber: number | null; description: string | null;
+  ticketId: string | null; ticketNumber: number | null; description: string | null; internalKind: InternalKind | null;
 }
 export interface PendingSheet { userId: string; userName: string; weekStart: string; submittedAt: string; minutes: number; costMinor: number; currency: string }
-export interface ReportRow { key: string; label: string; minutes: number; approvedMinutes: number; costMinor: number; entries: number }
+export interface ReportRow { key: string; label: string; minutes: number; approvedMinutes: number; costMinor: number; entries: number; productMinutes: number }
+export interface ReportPerson { userId: string; name: string; role: string; minutes: number; productMinutes: number; otherMinutes: number; overMinutes: number; missingWeeks: number }
+export interface ApprovalRow {
+  userId: string; userName: string; role: string; status: SheetStatus; minutes: number; productMinutes: number; supportMinutes: number; internalMinutes: number;
+  costMinor: number; weeklyHours: number; submittedAt: string | null; decidedByName: string | null; mine: boolean;
+}
+export interface Approvals { weekStart: string; rows: ApprovalRow[]; otherWeeks: PendingSheet[]; currency: string }
+/** B3 card 6: a project that has used most of its hours. */
+export interface ProjectHoursCard {
+  kind: "project-hours"; key: string; fingerprint: string; projectId: string; projectName: string;
+  usedPct: number; hoursUsed: number; budgetHours: number; progress: number; projectedHours: number | null;
+}
 export interface ClientHours {
   rows: { key: string; label: string; minutes: number; rates: number[]; valueMinor: number; isDefault: boolean }[];
   minutes: number; valueMinor: number; costMinor: number; costRateCents: number; costRates: number[]; aboveCostMinor: number;
@@ -188,6 +206,8 @@ export interface ClientHours {
 export interface TimeReport {
   from: string; to: string; groupBy: string; rows: ReportRow[]; minutes: number; approvedMinutes: number; costMinor: number; currency: string; everyone: boolean;
   clientHours: ClientHours;
+  productMinutes: number; supportMinutes: number; previousMinutes: number; capacityMinutes: number;
+  people: ReportPerson[]; daily: { day: string; minutes: number; productMinutes: number }[];
 }
 export interface RateFrom { at: string; cents: number }
 export interface TimeChoices {
@@ -195,7 +215,7 @@ export interface TimeChoices {
   tickets: { id: string; number: number; subject: string; companyName: string; partyId: string }[];
   defaultRates: RateFrom[]; baseRateCents: number; costRateCents: number; currency: string;
 }
-export interface TimeTarget { partyId?: string | null; workItemId?: string | null; ticketId?: string | null; description?: string | null }
+export interface TimeTarget { partyId?: string | null; workItemId?: string | null; ticketId?: string | null; description?: string | null; internalKind?: InternalKind | null }
 
 export const time = {
   choices: () => request<TimeChoices>("GET", "/api/time/choices"),
@@ -212,6 +232,9 @@ export const time = {
   stop: (id: string, workDate: string) => request<{ entry: TimeEntry }>("POST", "/api/time/timer/stop", { id, workDate }).then((r) => r.entry),
   discard: () => request<{ ok: true }>("POST", "/api/time/timer/discard", {}),
   report: (q: { from: string; to: string; groupBy: string }) => request<{ report: TimeReport }>("GET", `/api/time/report${qs(q)}`).then((r) => r.report),
+  /** The report with the suggestion cards that go with it (B3 card 6). */
+  reportWithCards: (q: { from: string; to: string; groupBy: string }) => request<{ report: TimeReport; cards: ProjectHoursCard[] }>("GET", `/api/time/report${qs(q)}`),
+  approvals: (week?: string) => request<Approvals>("GET", `/api/time/approvals${qs({ week })}`),
 };
 
 export type ProjectStatus = "planned" | "active" | "done";
