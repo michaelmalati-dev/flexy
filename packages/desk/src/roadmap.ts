@@ -20,6 +20,8 @@ export interface RoadmapProject {
   daysLate: number | null;
   because: string;
   milestones: RoadmapMilestone[];
+  /** Hours logged on its work in each of the last six weeks, oldest first (Projects' Trend; Overview's forecast card). */
+  weeklyHours: number[];
 }
 export interface RoadmapMilestone {
   id: string; name: string; dueOn: string; state: MilestoneState; reachedOn: string | null; forecastOn: string | null; daysLate: number | null;
@@ -62,7 +64,7 @@ export class DeskRoadmap {
       const end = forecastOn ?? p.targetOn;
       rows.push({
         id: p.id, name: p.name, status: p.status, health: p.health, ownerName: p.ownerName, companyName: p.companyName,
-        startsOn: p.startsOn, targetOn: p.targetOn, forecastOn,
+        startsOn: p.startsOn, targetOn: p.targetOn, forecastOn, weeklyHours: p.weeklyHours,
         daysLate: forecastOn && p.targetOn ? days(p.targetOn, forecastOn) : null,
         because: forecastOn ? s.because : end ? "No open work to schedule." : "No dates and no open work yet.",
         milestones: ms.filter((m) => m.projectId === p.id).map((m) => ({

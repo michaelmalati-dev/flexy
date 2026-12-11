@@ -14,6 +14,7 @@
 
 import { Fragment, useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { readLink } from "./link";
+import { PopMenu } from "./PopMenu";
 import { setCompanyTimeZone } from "./today";
 import { api, menuApi, type Me, type MenuFacts } from "./api";
 import { AccessScreen, AccountDialog, type AccessMode } from "./AccessScreen";
@@ -59,42 +60,6 @@ const COUNT_WORDS: Record<CountKey, string> = {
  * button), on a click outside, or when an entry is chosen; arrow keys move
  * between entries.
  */
-function PopMenu({ label, button, className, align, children }: {
-  label: string; button: ReactNode; className: string; align: "up" | "down"; children: (close: (refocus?: boolean) => void) => ReactNode;
-}) {
-  const [open, setOpen] = useState(false);
-  const trigger = useRef<HTMLButtonElement>(null);
-  const box = useRef<HTMLDivElement>(null);
-  const close = useCallback((refocus = true) => { setOpen(false); if (refocus) trigger.current?.focus(); }, []);
-  useEffect(() => {
-    if (!open) return undefined;
-    box.current?.querySelector<HTMLElement>("[role=menuitem]")?.focus();
-    const outside = (e: MouseEvent) => {
-      const t = e.target as Node;
-      if (!box.current?.contains(t) && !trigger.current?.contains(t)) setOpen(false);
-    };
-    document.addEventListener("mousedown", outside);
-    return () => document.removeEventListener("mousedown", outside);
-  }, [open]);
-  function keys(e: ReactKeyboardEvent<HTMLDivElement>) {
-    if (e.key === "Escape") { e.stopPropagation(); close(); return; }
-    if (e.key === "Tab") { setOpen(false); return; }
-    if (e.key !== "ArrowDown" && e.key !== "ArrowUp" && e.key !== "Home" && e.key !== "End") return;
-    e.preventDefault();
-    const items = [...(box.current?.querySelectorAll<HTMLElement>("[role=menuitem]") ?? [])];
-    const at = items.indexOf(document.activeElement as HTMLElement);
-    const next = e.key === "Home" ? 0 : e.key === "End" ? items.length - 1
-      : (at + (e.key === "ArrowDown" ? 1 : -1) + items.length) % items.length;
-    items[next]?.focus();
-  }
-  return (
-    <div className={`popmenu ${className}`}>
-      <button ref={trigger} type="button" className="popmenu-button" aria-label={label} aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(!open)}>{button}</button>
-      {open && <div ref={box} role="menu" aria-label={label} className={`popmenu-list ${align}`} onKeyDown={keys}>{children(close)}</div>}
-    </div>
-  );
-}
-
 export function Shell({ me, onSignedOut }: { me: Me; onSignedOut: () => void }) {
   setCompanyTimeZone(me.timeZone); // before any screen works out "today"
   const groups = menuFor(me.user.kind, me.can);
@@ -231,7 +196,7 @@ export function Shell({ me, onSignedOut }: { me: Me; onSignedOut: () => void }) 
             : page === "schedule" ? <ScheduleScreen key={screenKey} me={me} openFirst={focused?.id ?? null} />
             : page === "workload" ? <WorkloadScreen key={page} me={me} />
             : page === "roadmap" ? <RoadmapScreen key={page} />
-            : page === "overview" ? <OverviewScreen key={page} go={(p) => { if (!visible.has(p)) return false; go(p); return true; }} />
+            : page === "overview" ? <OverviewScreen key={page} newItems={newItems} startNew={startNew} go={(p) => { if (!visible.has(p)) return false; go(p); return true; }} />
             : page === "books" ? <BooksScreen key={page} me={me} go={(p) => { if (visible.has(p)) go(p); }} />
             : page === "statements" ? <StatementsScreen key={screenKey} openFirst={focused?.id ?? null} />
             : page === "reports" ? <ReportsScreen key={page} />

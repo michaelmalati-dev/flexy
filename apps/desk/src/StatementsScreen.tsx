@@ -1,8 +1,10 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { companyDay } from "./today";
 import { ApiError, statements, type AccountLines, type Statements } from "./api";
 import { day, dollars } from "./InvoicesScreen";
 import { download } from "./csv";
+import { Icon } from "./icons";
+import { Card, PageHead, Pill, Sparkline } from "./kit";
 import { Suggestions } from "./Suggestions";
 
 const message = (e: unknown) => (e instanceof ApiError ? e.message : "Can't reach the server. Try again.");
@@ -23,6 +25,20 @@ function rangeOf(p: Period, today: string, custom: { from: string; to: string })
 const change = (now: number, before: number) => {
   const d = now - before;
   return d === 0 ? "–" : `${d > 0 ? "+" : ""}${dollars(d)}`;
+};
+const monthLong = (iso: string) => new Date(`${iso}T12:00:00Z`).toLocaleDateString("en-US", { month: "long", timeZone: "UTC" });
+/** What the period is, in the canvas's words: "December so far.", "November.", "2026 so far." */
+function periodLine(p: Period, from: string, to: string, today: string): string {
+  if (p === "month") return `${monthLong(to)} so far.`;
+  if (p === "last_month") return `${monthLong(from)}.`;
+  if (p === "year") return `${to.slice(0, 4)} so far.`;
+  return `${day(from)} to ${day(to)}${to === today ? ", so far" : ""}.`;
+}
+/** Whether a change is good news: more revenue or less spending. */
+const tone = (kind: "revenue" | "expense", now: number, before: number) => {
+  const d = now - before;
+  if (d === 0) return "same";
+  return (kind === "revenue") === d > 0 ? "good" : "bad";
 };
 
 function Lines({ accountId, from, to, onClose }: { accountId: string; from: string; to: string; onClose: () => void }) {
@@ -56,6 +72,20 @@ function Lines({ accountId, from, to, onClose }: { accountId: string; from: stri
         </>
       )}
     </div>
+  );
+}
+
+/** One account on the profit and loss: actual, the period before, the difference, and its last six months. */
+function PlRow({ kind, l, name }: { kind: "revenue" | "expense"; l: Statements["profitAndLoss"]["revenue"][number]; name: ReactNode }) {
+  const t = tone(kind, l.cents, l.priorCents);
+  return (
+    <tr>
+      <td>{name}</td>
+      <td className="num">{dollars(l.cents)}</td>
+      <td className="num muted">{dollars(l.priorCents)}</td>
+      <td className={`num ${t}`}>{change(l.cents, l.priorCents)}</td>
+      <td className="spark-col">{l.months.length > 1 && <Sparkline values={l.months} width={84} height={24} colour={t === "bad" ? "#D97706" : "#16A34A"} label={`${l.name} in each of the last six months`} />}</td>
+    </tr>
   );
 }
 
@@ -105,9 +135,9 @@ export function StatementsScreen({ openFirst = null }: { openFirst?: string | nu
 
   return (
     <>
-      <div className="row"><h1 style={{ margin: 0 }}>Statements</h1><span className="grow" />{data && <button className="secondary" onClick={exportTab}>Export</button>}</div>
-      <p className="muted">From the ledger's posted journals, worked out when you open it. Click an account to see the journals behind it.</p>
-      <div className="row" style={{ flexWrap: "wrap", gap: ".5rem", margin: ".5rem 0" }}>
+      <PageHead title="Statements for Taper" subtitle={`${periodLine(period, from, to, today)} From the ledger's posted journals, worked out when you open it.`}
+        actions={data && <button className="secondary" onClick={exportTab}><Icon name="download" size={16} />Export CSV</button>} />
+      <div className="row period-row" style={{ flexWrap: "wrap", gap: ".5rem", margin: "0 0 .5rem" }}>
         <label className="small">Period{" "}
           <select value={period} onChange={(e) => { setPeriod(e.target.value as Period); setOpen(null); }}>
             <option value="month">This month so far</option><option value="last_month">Last month</option><option value="year">This year so far</option><option value="custom">Pick dates</option>
@@ -131,19 +161,33 @@ export function StatementsScreen({ openFirst = null }: { openFirst?: string | nu
       {open && <Lines key={open + from + to} accountId={open} from={tab === "bs" ? `${to.slice(0, 4)}-01-01` : from} to={to} onClose={() => setOpen(null)} />}
 
       {tab === "pl" && pl && (
-        <>
-          <p>{pl.profitCents >= 0 ? `Profit of ${dollars(pl.profitCents)}` : `A loss of ${dollars(-pl.profitCents)}`}, against {dollars(pl.priorProfitCents)} for {day(pl.priorFrom)} to {day(pl.priorTo)}.</p>
-          <div className="table-scroll"><table>
-            <thead><tr><th>Account</th><th style={{ textAlign: "right" }}>This period</th><th style={{ textAlign: "right" }}>Period before</th><th style={{ textAlign: "right" }}>Change</th></tr></thead>
-            <tbody>
-              {pl.revenue.map((l) => <tr key={l.accountId}><td>{link(l.accountId, l.name)}</td><td style={{ textAlign: "right" }}>{dollars(l.cents)}</td><td style={{ textAlign: "right" }}>{dollars(l.priorCents)}</td><td style={{ textAlign: "right" }}>{change(l.cents, l.priorCents)}</td></tr>)}
-              <tr><td><strong>Revenue</strong></td><td style={{ textAlign: "right" }}><strong>{dollars(pl.revenueCents)}</strong></td><td style={{ textAlign: "right" }}>{dollars(pl.priorRevenueCents)}</td><td style={{ textAlign: "right" }}>{change(pl.revenueCents, pl.priorRevenueCents)}</td></tr>
-              {pl.expenses.map((l) => <tr key={l.accountId}><td>{link(l.accountId, l.name)}</td><td style={{ textAlign: "right" }}>{dollars(l.cents)}</td><td style={{ textAlign: "right" }}>{dollars(l.priorCents)}</td><td style={{ textAlign: "right" }}>{change(l.cents, l.priorCents)}</td></tr>)}
-              <tr><td><strong>Spending</strong></td><td style={{ textAlign: "right" }}><strong>{dollars(pl.expenseCents)}</strong></td><td style={{ textAlign: "right" }}>{dollars(pl.priorExpenseCents)}</td><td style={{ textAlign: "right" }}>{change(pl.expenseCents, pl.priorExpenseCents)}</td></tr>
-              <tr><td><strong>Profit</strong></td><td style={{ textAlign: "right" }}><strong>{dollars(pl.profitCents)}</strong></td><td style={{ textAlign: "right" }}>{dollars(pl.priorProfitCents)}</td><td style={{ textAlign: "right" }}>{change(pl.profitCents, pl.priorProfitCents)}</td></tr>
-            </tbody>
-          </table></div>
-        </>
+        <div className="pl-split">
+          <div>
+            <div className="kit-card flush pl-card"><div className="table-scroll"><table className="pl-table">
+              <thead><tr><th>Account</th><th className="num">Actual</th><th className="num">{period === "month" || period === "last_month" ? "Last month" : "Period before"}</th><th className="num">Difference</th><th className="spark-col">Last 6 months</th></tr></thead>
+              <tbody>
+                {pl.revenue.map((l) => <PlRow key={l.accountId} kind="revenue" l={l} name={link(l.accountId, l.name)} />)}
+                <tr className="total"><td>Revenue</td><td className="num">{dollars(pl.revenueCents)}</td><td className="num muted">{dollars(pl.priorRevenueCents)}</td><td className={`num ${tone("revenue", pl.revenueCents, pl.priorRevenueCents)}`}>{change(pl.revenueCents, pl.priorRevenueCents)}</td><td /></tr>
+                {pl.expenses.map((l) => <PlRow key={l.accountId} kind="expense" l={l} name={link(l.accountId, l.name)} />)}
+                <tr className="total"><td>Spending</td><td className="num">{dollars(pl.expenseCents)}</td><td className="num muted">{dollars(pl.priorExpenseCents)}</td><td className={`num ${tone("expense", pl.expenseCents, pl.priorExpenseCents)}`}>{change(pl.expenseCents, pl.priorExpenseCents)}</td><td /></tr>
+                <tr className="total"><td>Profit</td><td className="num">{dollars(pl.profitCents)}</td><td className="num muted">{dollars(pl.priorProfitCents)}</td><td className={`num ${tone("revenue", pl.profitCents, pl.priorProfitCents)}`}>{change(pl.profitCents, pl.priorProfitCents)}</td><td /></tr>
+              </tbody>
+            </table></div></div>
+            <p className="muted small pl-period">Compared with {day(pl.priorFrom)} to {day(pl.priorTo)}. Last 6 months runs to {day(pl.to)}.</p>
+          </div>
+          {bs && (
+            <Card title={bs.asOf === today ? "Balance sheet, today" : `Balance sheet, ${day(bs.asOf)}`} className="bs-today">
+              <dl className="bs-lines">
+                {bs.assets.map((l) => <div key={l.accountId}><dt>{l.name}</dt><dd>{dollars(l.cents)}</dd></div>)}
+                <div className="total"><dt>Total assets</dt><dd>{dollars(bs.totalAssetsCents)}</dd></div>
+                {bs.liabilities.map((l) => <div key={l.accountId}><dt>{l.name}</dt><dd>{dollars(l.cents)}</dd></div>)}
+                <div><dt>Owner's equity</dt><dd>{dollars(bs.totalEquityCents)}</dd></div>
+                <div className="total"><dt>Liabilities and equity</dt><dd>{dollars(bs.totalLiabilitiesCents + bs.totalEquityCents)}</dd></div>
+              </dl>
+              {bs.balanced ? <span><Pill tone="green">Balanced</Pill></span> : <span><Pill tone="red">Out of balance by {dollars(bs.totalAssetsCents - bs.totalLiabilitiesCents - bs.totalEquityCents)}</Pill></span>}
+            </Card>
+          )}
+        </div>
       )}
 
       {tab === "bs" && bs && (
@@ -180,6 +224,7 @@ export function StatementsScreen({ openFirst = null }: { openFirst?: string | nu
           <p className="small">{link(cf.accountId, "See every line on the operating account")}</p>
         </>
       )}
+      {data && <p className="muted small statements-foot">Every number opens the journals behind it. Posted journals can only be reversed, never changed.</p>}
     </>
   );
 }

@@ -544,12 +544,12 @@ export const collections = {
   release: (invoiceId: string) => request<Collections>("POST", `/api/collections/${invoiceId}/release`, { id: crypto.randomUUID() }),
 };
 
-export interface StatementLine { accountId: string; code: string; name: string; cents: number; priorCents: number }
+export interface StatementLine { accountId: string; code: string; name: string; cents: number; priorCents: number; months: number[] }
 export interface BalanceLine { accountId: string; code: string; name: string; cents: number }
 export interface Statements {
   today: string;
   profitAndLoss: {
-    from: string; to: string; priorFrom: string; priorTo: string; revenue: StatementLine[]; expenses: StatementLine[];
+    from: string; to: string; priorFrom: string; priorTo: string; months: string[]; revenue: StatementLine[]; expenses: StatementLine[];
     revenueCents: number; priorRevenueCents: number; expenseCents: number; priorExpenseCents: number; profitCents: number; priorProfitCents: number;
   };
   balanceSheet: {
@@ -571,6 +571,8 @@ export interface BooksOverview {
   possibleDuplicates: { billId: string; number: string | null; supplierName: string | null; totalCents: number; matches: string }[];
   expensesWaiting: number; expensesWaitingCents: number; cardWithoutReceipt: number; profitThisMonthCents: number; profitLastMonthCents: number;
   cashAhead: { weekOf: string; inCents: number; outCents: number; endCents: number }[]; cashLow: { weekOf: string; cents: number }; lateNotCountedCents: number;
+  history: { on: string; cashCents: number; owedToUsCents: number; weOweCents: number }[]; profitByMonth: number[];
+  aging: { id: "not_due" | "d1_30" | "d31_60" | "over_60"; label: string; cents: number; invoices: number }[]; owedInvoices: number; expensesThisMonth: number;
 }
 const range = (from?: string, to?: string) => qs({ from, to });
 export const statements = {
@@ -602,10 +604,10 @@ export const reports = { get: (days: number) => request<Reports>("GET", `/api/re
 
 export interface Overview {
   today: string; name: string;
-  cash: { cents: number; changeCents: number } | null;
-  tickets: { open: number; firstRepliesOnTimePct: number | null } | null;
-  sprint: { name: string; donePoints: number; points: number; endsOn: string; aheadBy: number } | null;
-  forecast: { projectName: string; forecastOn: string; targetOn: string | null; daysLate: number | null } | null;
+  cash: { cents: number; changeCents: number; weekly: number[] } | null;
+  tickets: { open: number; firstRepliesOnTimePct: number | null; perDay: number[] } | null;
+  sprint: { name: string; donePoints: number; points: number; endsOn: string; aheadBy: number; doneByDay: number[] } | null;
+  forecast: { projectName: string; forecastOn: string; targetOn: string | null; daysLate: number | null; weeklyHours: number[] } | null;
   slipping: { name: string; forecastOn: string; targetOn: string; daysLate: number; because: string }[];
   overloaded: { name: string; weekStart: string; assignedHours: number; capacityHours: number; items: { number: number; title: string; hours: number }[] }[];
   todayList: { kind: string; title: string; detail: string; page: string; late: boolean }[];

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { AVATAR_COLOURS, avatarColour, barHeights, initials, ringDash, share, sparkline } from "../src/kit-math";
+import { AVATAR_COLOURS, avatarColour, barHeights, cashAxis, initials, ringDash, share, sparkline } from "../src/kit-math";
 
 describe("graphics kit maths (B4 slice 0)", () => {
   it("writes initials as the canvas does", () => {
@@ -45,5 +45,19 @@ describe("graphics kit maths (B4 slice 0)", () => {
     expect(ringDash(2, 10).drawn).toBe(ringDash(1, 10).circumference);
     expect(barHeights([4, 2, 0, -3], 100)).toEqual([100, 50, 0, 0]);
     expect(barHeights([0, 0], 100)).toEqual([0, 0]);
+  });
+
+  it("draws Books' cash axis from zero in even steps past the highest week, and below zero when cash goes negative (B4 slice 6)", () => {
+    // $2,511 to $6,900: $0 to $8,000 in $2,000 steps, as the cash chart labels them ($0k … $8k).
+    expect(cashAxis([251_100, 290_000, 690_000])).toEqual({ lo: 0, hi: 800_000, ticks: [0, 200_000, 400_000, 600_000, 800_000] });
+    // The canvas's $40k to $64k, still from zero.
+    expect(cashAxis([4_480_000, 6_400_000]).ticks).toEqual([0, 2_000_000, 4_000_000, 6_000_000, 8_000_000]);
+    // Below zero: the axis reaches down to take it in.
+    const neg = cashAxis([-150_000, 300_000]);
+    expect(neg.lo).toBeLessThanOrEqual(-150_000);
+    expect(neg.ticks).toContain(0);
+    expect(neg.hi).toBeGreaterThanOrEqual(300_000);
+    // Nothing at all still gives an axis to draw.
+    expect(cashAxis([0, 0]).hi).toBeGreaterThan(0);
   });
 });

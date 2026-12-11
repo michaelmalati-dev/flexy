@@ -47,10 +47,14 @@ export interface TodayItem {
 export interface Overview {
   today: string;
   name: string;
-  cash: { cents: number; changeCents: number } | null;
-  tickets: { open: number; firstRepliesOnTimePct: number | null } | null;
-  sprint: { name: string; donePoints: number; points: number; endsOn: string; aheadBy: number } | null;
-  forecast: { projectName: string; forecastOn: string; targetOn: string | null; daysLate: number | null } | null;
+  /** Each card carries the series its sparkline draws (B4 slice 6), oldest first. */
+  cash: { cents: number; changeCents: number; weekly: number[] } | null;
+  /** `perDay`: tickets opened on each of the last 7 days, today last. */
+  tickets: { open: number; firstRepliesOnTimePct: number | null; perDay: number[] } | null;
+  /** `doneByDay`: points done by the end of each day of the sprint so far. */
+  sprint: { name: string; donePoints: number; points: number; endsOn: string; aheadBy: number; doneByDay: number[] } | null;
+  /** `weeklyHours`: hours logged on the project's work in each of the last six weeks. */
+  forecast: { projectName: string; forecastOn: string; targetOn: string | null; daysLate: number | null; weeklyHours: number[] } | null;
   slipping: { name: string; forecastOn: string; targetOn: string; daysLate: number; because: string }[];
   overloaded: { name: string; weekStart: string; assignedHours: number; capacityHours: number; items: { number: number; title: string; hours: number }[] }[];
   todayList: TodayItem[];
@@ -86,9 +90,10 @@ export class DeskOverview {
     const today = localDay(nowMs);
     const { s } = this;
     const books = can(by, "books:view") && s.statements && s.bills && s.expenses && s.collections;
-    const [sprints, tickets, roadmap, workload, report, books_] = await Promise.all([
+    const [sprints, tickets, allTickets, roadmap, workload, report, books_] = await Promise.all([
       s.work.sprints(by),
       can(by, "tickets:view_all") ? s.tickets.list(by, { view: "open" }) as Promise<StaffTicket[]> : Promise.resolve(null),
+      can(by, "tickets:view_all") ? s.tickets.list(by, { view: "all" }) as Promise<StaffTicket[]> : Promise.resolve(null),
       can(by, "plan:view") ? s.roadmap.get(by) : Promise.resolve(null),
       can(by, "plan:view") ? s.workload.get(by) : Promise.resolve(null),
       can(by, "tickets:view_all") ? s.reports.get(by, { days: 30 }) : Promise.resolve(null),
@@ -100,7 +105,12 @@ export class DeskOverview {
     const sprint = active ? {
       name: active.name, donePoints: active.donePoints, points: active.points, endsOn: active.endsOn,
       aheadBy: sprintPace(active.points, active.donePoints, active.startsOn, active.endsOn, today),
+      doneByDay: (report?.delivery.burndown?.days ?? []).map((d) => report!.delivery.burndown!.totalPoints - d.left),
     } : null;
+    const perDay = Array.from({ length: 7 }, (_, i) => {
+      const d = localDay(Date.parse(`${today}T12:00:00Z`) - (6 - i) * DAY);
+      return (allTickets ?? []).filter((t) => localDay(Date.parse(t.createdAt)) === d).length;
+    });
     const targets = report?.support.targets ?? [];
     const counted = targets.reduce((t, x) => t + x.replyCounted, 0), met = targets.reduce((t, x) => t + x.replyMet, 0);
     const latest = roadmap?.projects.filter((p) => p.forecastOn).sort((a, b) => (b.forecastOn! > a.forecastOn! ? 1 : -1))[0] ?? null;
@@ -175,10 +185,10 @@ export class DeskOverview {
 
     return {
       today, name: by.name,
-      cash: books_ ? { cents: books_.cashCents, changeCents: books_.cashChangeCents } : null,
-      tickets: tickets ? { open: tickets.length, firstRepliesOnTimePct: counted ? Math.round((met / counted) * 100) : null } : null,
+      cash: books_ ? { cents: books_.cashCents, changeCents: books_.cashChangeCents, weekly: books_.history.map((h) => h.cashCents) } : null,
+      tickets: tickets ? { open: tickets.length, firstRepliesOnTimePct: counted ? Math.round((met / counted) * 100) : null, perDay } : null,
       sprint,
-      forecast: latest ? { projectName: latest.name, forecastOn: latest.forecastOn!, targetOn: latest.targetOn, daysLate: latest.daysLate } : null,
+      forecast: latest ? { projectName: latest.name, forecastOn: latest.forecastOn!, targetOn: latest.targetOn, daysLate: latest.daysLate, weeklyHours: latest.weeklyHours } : null,
       slipping, overloaded,
       todayList: list.map(({ order: _o, at: _a, ...rest }) => rest),
     };

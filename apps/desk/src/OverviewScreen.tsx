@@ -1,60 +1,88 @@
+// Overview, the home page, as the canvas draws it (B4 slice 6): the day, a
+// Create menu, four number cards with sparklines, "Today, in the order I would
+// do it" beside the suggestion cards. Everything is worked out on read from the
+// other screens (decision 26). The build's "Worth a look" stays below
+// (decision 46).
+
 import { useEffect, useState } from "react";
 import { ApiError, overview, type Overview } from "./api";
-import { day, dollars } from "./InvoicesScreen";
+import { wholeMoney } from "./clientRate";
+import { day } from "./InvoicesScreen";
+import { Icon } from "./icons";
+import { Card, PageHead, Pill, StatCard, type Tone } from "./kit";
+import type { NewItem } from "./nav";
+import { PopMenu } from "./PopMenu";
 import { Suggestions } from "./Suggestions";
 
 const message = (e: unknown) => (e instanceof ApiError ? e.message : "Can't reach the server. Try again.");
-const short = (iso: string) => new Date(`${iso}T12:00:00`).toLocaleDateString([], { month: "short", day: "numeric" });
-const longDay = (iso: string) => new Date(`${iso}T12:00:00`).toLocaleDateString([], { weekday: "long", month: "short", day: "numeric" });
+const short = (iso: string) => new Date(`${iso}T12:00:00Z`).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
+const longDay = (iso: string) => new Date(`${iso}T12:00:00Z`).toLocaleDateString("en-US", { weekday: "long", month: "short", day: "numeric", timeZone: "UTC" });
 
-function Tile({ label, value, note, onClick }: { label: string; value: string; note: string; onClick?: (() => void) | undefined }) {
-  const body = <><div className="muted small">{label}</div><strong>{value}</strong><div className="muted small">{note}</div></>;
-  return onClick
-    ? <button className="panel" style={{ textAlign: "left", font: "inherit", cursor: "pointer" }} onClick={onClick}>{body}</button>
-    : <div className="panel">{body}</div>;
+function forecastNote(f: NonNullable<Overview["forecast"]>): { text: string; tone: Tone } {
+  if (f.targetOn === null) return { text: "No target date", tone: "gray" };
+  if (f.daysLate === null || f.daysLate <= 0) return { text: `On time for the ${short(f.targetOn)} target`, tone: "green" };
+  return { text: `${f.daysLate} ${f.daysLate === 1 ? "day" : "days"} after the ${short(f.targetOn)} target`, tone: "amber" };
 }
 
-export function OverviewScreen({ go }: { go: (page: string) => boolean }) {
+export function OverviewScreen({ go, newItems = [], startNew }: { go: (page: string) => boolean; newItems?: NewItem[]; startNew?: (page: string) => void }) {
   const [o, setO] = useState<Overview | null>(null);
   const [error, setError] = useState("");
   useEffect(() => { overview.get().then(setO, (e) => setError(message(e))); }, []);
   const link = (page: string) => () => { go(page); };
+  const fc = o?.forecast ? forecastNote(o.forecast) : null;
 
   return (
     <>
-      <h1>Here is where things stand</h1>
-      <p className="muted">{o ? `${longDay(o.today)}. Worked out from Desk and the books when you open this page.` : " "}</p>
+      <PageHead title="Here is where things stand" subtitle={o ? longDay(o.today) : " "}
+        actions={newItems.length > 0 && startNew && (
+          <PopMenu label="Create" className="create-menu" align="down" button={<span className="create-button"><Icon name="plus" size={16} />Create</span>}>
+            {(close) => newItems.map((n) => (
+              <button key={n.page} type="button" role="menuitem" onClick={() => { close(false); startNew(n.page); }}><Icon name="plus" size={16} />{n.label}</button>
+            ))}
+          </PopMenu>
+        )} />
       {error && <p role="alert" className="error">{error}</p>}
       {o && (
         <>
-          <div className="grid4" style={{ margin: "1rem 0" }}>
-            {o.cash && <Tile label="Cash in the books" value={dollars(o.cash.cents)} note={o.cash.changeCents === 0 ? "No change this week" : `${o.cash.changeCents > 0 ? "Up" : "Down"} ${dollars(Math.abs(o.cash.changeCents))} this week`} onClick={link("books")} />}
-            {o.tickets && <Tile label="Open tickets" value={String(o.tickets.open)} note={o.tickets.firstRepliesOnTimePct === null ? "No replies due in 30 days" : `First replies on time: ${o.tickets.firstRepliesOnTimePct}% (30 days)`} onClick={link("tickets")} />}
-            {o.sprint ? <Tile label={`${o.sprint.name} points done`} value={`${o.sprint.donePoints} of ${o.sprint.points}`} note={o.sprint.aheadBy === 0 ? "On pace" : `${Math.abs(o.sprint.aheadBy)} ${Math.abs(o.sprint.aheadBy) === 1 ? "point" : "points"} ${o.sprint.aheadBy > 0 ? "ahead of" : "behind"} pace`} onClick={link("board")} />
-              : <Tile label="Sprint" value="None running" note="Start one from the backlog" onClick={link("backlog")} />}
-            {o.forecast && <Tile label={`${o.forecast.projectName} forecast`} value={short(o.forecast.forecastOn)}
-              note={o.forecast.targetOn === null ? "No target date" : o.forecast.daysLate === null || o.forecast.daysLate <= 0 ? `On time for ${short(o.forecast.targetOn)}` : `${o.forecast.daysLate} days after the ${short(o.forecast.targetOn)} target`} onClick={link("roadmap")} />}
+          <div className="stat-grid">
+            {o.cash && <StatCard label="Cash in the books" value={wholeMoney(o.cash.cents)} onClick={link("books")}
+              note={o.cash.changeCents === 0 ? "No change this week" : `${o.cash.changeCents > 0 ? "Up" : "Down"} ${wholeMoney(Math.abs(o.cash.changeCents))} this week`}
+              noteTone={o.cash.changeCents < 0 ? "amber" : o.cash.changeCents > 0 ? "green" : "gray"}
+              spark={{ values: o.cash.weekly, label: "Cash at the end of each of the last eight weeks" }} />}
+            {o.tickets && <StatCard label="Open tickets" value={o.tickets.open} onClick={link("tickets")} plainNote
+              note={o.tickets.firstRepliesOnTimePct === null ? "No replies due in 30 days" : `First replies on time: ${o.tickets.firstRepliesOnTimePct}%`}
+              spark={{ values: o.tickets.perDay, label: "Tickets opened on each of the last 7 days", colour: "#16A34A" }} />}
+            {o.sprint
+              ? <StatCard label={`${o.sprint.name} points done`} value={`${o.sprint.donePoints} of ${o.sprint.points}`} onClick={link("board")}
+                  note={o.sprint.aheadBy === 0 ? "On pace" : `${Math.abs(o.sprint.aheadBy)} ${Math.abs(o.sprint.aheadBy) === 1 ? "point" : "points"} ${o.sprint.aheadBy > 0 ? "ahead of" : "behind"} pace`}
+                  noteTone={o.sprint.aheadBy < 0 ? "amber" : "green"}
+                  {...(o.sprint.doneByDay.length > 1 ? { spark: { values: o.sprint.doneByDay, label: `Points done by the end of each day of ${o.sprint.name}`, colour: "#16A34A" } } : {})} />
+              : <StatCard label="Sprint" value="None running" note="Start one from the backlog" onClick={link("backlog")} />}
+            {o.forecast && fc && <StatCard label={`${o.forecast.projectName} forecast`} value={short(o.forecast.forecastOn)} onClick={link("roadmap")}
+              note={fc.text} noteTone={fc.tone}
+              spark={{ values: o.forecast.weeklyHours, label: `Hours logged on ${o.forecast.projectName} in each of the last six weeks`, colour: "#D97706" }} />}
           </div>
           <div className="overview-split">
-          <div>
-          <h2>Today, in order</h2>
-          <p className="muted small" style={{ marginTop: 0 }}>What you can do now: anything past its target first, then what falls due soonest, then money waiting on you, then decisions, then your own work.</p>
-          {o.todayList.length === 0 ? <p className="muted">Nothing is waiting on you.</p> : (
-            <ol style={{ display: "grid", gap: ".5rem", padding: 0, listStyle: "none" }}>
-              {o.todayList.map((t, i) => (
-                <li key={i} className="panel row" style={{ flexWrap: "wrap", gap: ".75rem", borderLeft: t.late ? "4px solid #dc2626" : undefined }}>
-                  <strong style={{ color: "var(--indigo)", minWidth: "1.5rem" }}>{i + 1}</strong>
-                  <div style={{ flex: "1 1 16rem", minWidth: 0 }}><div><strong>{t.title}</strong>{t.late && <span className="badge" style={{ marginLeft: ".4rem", background: "#fee2e2", color: "#991b1b" }}>Late</span>}</div><div className="muted small">{t.detail}</div></div>
-                  <button className="secondary" onClick={link(t.page)}>Open</button>
-                </li>
-              ))}
-            </ol>
-          )}
-          </div>
-          <Suggestions screen="overview" />
+            <Card title="Today, in the order I would do it" subtitle="Ranked by deadline, money at stake and who is waiting" className="today-card">
+              {o.todayList.length === 0 ? <p className="muted today-empty">Nothing is waiting on you.</p> : (
+                <ol className="today-list">
+                  {o.todayList.map((t, i) => (
+                    <li key={i}>
+                      <span className={i === 0 ? "today-n first" : "today-n"} aria-hidden="true">{i + 1}</span>
+                      <div className="today-text">
+                        <div className="today-title">{t.title}{t.late && <> <Pill tone="red">Late</Pill></>}</div>
+                        <div className="today-detail">{t.detail}</div>
+                      </div>
+                      <button className="secondary" aria-label={`Open: ${t.title}`} onClick={link(t.page)}>Open</button>
+                    </li>
+                  ))}
+                </ol>
+              )}
+            </Card>
+            <Suggestions screen="overview" />
           </div>
 
-          {(o.slipping.length > 0 || o.overloaded.length > 0) && <h2>Worth a look</h2>}
+          {(o.slipping.length > 0 || o.overloaded.length > 0) && <h2 className="below-mock">Worth a look</h2>}
           {o.slipping.length > 0 && (
             <div className="panel" style={{ margin: ".5rem 0" }}>
               <strong>{o.slipping.length === 1 ? "One project is forecast to finish late" : `${o.slipping.length} projects are forecast to finish late`}</strong>

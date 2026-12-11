@@ -577,7 +577,7 @@ th { font-size: 13px; font-weight: 500; text-transform: none; letter-spacing: 0;
 .rate-card .rate-big { display: flex; justify-content: space-between; align-items: baseline; margin: 0; }
 .rate-card .rate-big strong { font-size: 30px; }
 .rate-card .rate-big .muted { font-size: 14px; }
-.wide-btn { width: 100%; display: inline-flex; justify-content: center; align-items: center; gap: 6px; }
+.wide-btn, .secondary.wide { width: 100%; display: inline-flex; justify-content: center; align-items: center; gap: 6px; }
 .rate-buttons { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .login-list { list-style: none; margin: 0; padding: 0; }
 .login-list > li { border-top: 1px solid var(--line); padding: 10px 0; }
@@ -693,3 +693,59 @@ th { font-size: 13px; font-weight: 500; text-transform: none; letter-spacing: 0;
 .pg-bar-out { position: absolute; top: 11px; line-height: 22px; font-size: 12px; font-weight: 500; color: var(--ink-2); white-space: nowrap; z-index: 2; }
 .page-actions .pick-project { display: inline-flex; flex: 0 1 16rem; width: auto; }
 .page-actions .pick-project select { width: 16rem; max-width: 100%; min-height: 40px; }
+/* B4 slice 6: Overview, Books and Statements as the canvas draws them. */
+.stat-link { font: inherit; color: inherit; text-align: left; cursor: pointer; }
+.stat-link:hover { border-color: var(--indigo-line); }
+.stat-note { font-size: 13px; color: var(--ink-2); }
+.books-split { display: grid; grid-template-columns: minmax(0, 1.65fr) minmax(0, 1fr); gap: 16px; margin-bottom: 20px; align-items: stretch; }
+@media (max-width: 1100px) { .books-split { grid-template-columns: minmax(0, 1fr); } }
+.cash-chart { display: block; min-width: 440px; }
+.cash-story { margin: 0; font-size: 14px; color: var(--ink-2); line-height: 1.45; }
+.aging-card .bar-chart { max-width: 380px; }
+.aging-card .link { align-self: flex-start; padding: 0; }
+.expenses-card { margin-bottom: 20px; }
+.expenses-ring { display: flex; align-items: center; gap: 16px; }
+.expenses-ring p { margin: 0; font-size: 14px; }
+.below-mock { margin-top: 28px; }
+/* The figure keeps its line beside the sparkline; a very long figure takes the line and the sparkline goes under it. */
+.stat-row { flex-wrap: wrap; }
+.stat-row .stat-value { flex: 0 1 auto; max-width: 100%; }
+.stat-row .sparkline { flex: 1 1 64px; max-width: 96px; min-width: 44px; width: auto; height: 30px; }
+.create-button { display: inline-flex; align-items: center; gap: 6px; font-size: 14px; font-weight: 600; padding: 10px 16px; min-height: 40px; box-sizing: border-box; border-radius: 8px; background: var(--indigo); color: #fff; white-space: nowrap; }
+.create-menu { position: relative; }
+.today-card { padding: 0; gap: 0; }
+.today-card > .kit-card-head { padding: 16px 16px 12px; border-bottom: 1px solid var(--line); }
+.today-empty { padding: 16px; margin: 0; }
+.today-list { list-style: none; margin: 0; padding: 0; }
+.today-list li { display: flex; align-items: center; gap: 12px; padding: 12px 16px; border-top: 1px solid var(--line); }
+.today-list li:first-child { border-top: 0; }
+.today-n { flex: 0 0 auto; width: 24px; height: 24px; border-radius: 99px; background: #F1F5F9; color: var(--ink-2); font-size: 12px; font-weight: 600; display: inline-flex; align-items: center; justify-content: center; }
+.today-n.first { background: var(--ink); color: #fff; }
+.today-text { flex: 1 1 auto; min-width: 0; }
+.today-title { font-size: 14px; font-weight: 500; overflow-wrap: anywhere; }
+.today-detail { font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
+.today-list .secondary { flex: 0 0 auto; }
+.overview-split > .suggestions { margin-top: 0; }
+.pl-split { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 340px); gap: 20px; align-items: start; }
+@media (max-width: 1100px) { .pl-split { grid-template-columns: minmax(0, 1fr); } }
+.pl-card { margin-bottom: 8px; }
+.pl-table th.num, .pl-table td.num { text-align: right; white-space: nowrap; }
+.pl-table td { padding-top: 12px; padding-bottom: 12px; }
+.pl-table tr.total td { font-weight: 700; }
+.pl-table tr.total td.muted { font-weight: 400; }
+.pl-table td.good { color: #15803D; }
+.pl-table td.bad { color: #B91C1C; }
+.pl-table td.same { color: var(--muted); }
+.pl-table .spark-col { width: 100px; white-space: nowrap; }
+.pl-table td.spark-col { padding-top: 6px; padding-bottom: 6px; }
+.pl-table td .link { color: var(--ink); }
+.pl-period { margin: 0 0 12px; }
+.bs-today { gap: 10px; }
+.bs-lines { margin: 0; display: grid; }
+.bs-lines > div { display: flex; justify-content: space-between; gap: 12px; padding: 7px 0; font-size: 14px; }
+.bs-lines dt { min-width: 0; overflow-wrap: anywhere; }
+.bs-lines dd { margin: 0; white-space: nowrap; }
+.bs-lines > div.total { font-weight: 700; border-top: 1px solid var(--line); }
+.statements-foot { margin-top: 16px; }
+/* A long amount in a card's note wraps inside the card rather than widening the page (CI, qa4 long pages). */
+.stat-card .pill { white-space: normal; max-width: 100%; overflow-wrap: anywhere; }
