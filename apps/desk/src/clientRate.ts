@@ -42,3 +42,9 @@ export function rateAt(choices: TimeChoices | null, partyId: string | null, at: 
 export function hoursText(minutes: number): string {
   return `${Number((minutes / 60).toFixed(2)).toLocaleString()} h`;
 }
+
+/** "at $90 an hour", or, when the hours were logged at different cost rates (QA round 4, L-11), "at the rates when logged ($90 to $95 an hour)". */
+export function costRatesText(rates: number[], today: number): string {
+  if (rates.length <= 1) return `at ${rateText(rates[0] ?? today)} an hour`;
+  return `at the rates when logged (${rateText(rates[0]!)} to ${rateText(rates.at(-1)!)} an hour)`;
+}

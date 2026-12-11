@@ -224,7 +224,7 @@ export function BillsScreen({ me }: { me: Me }) {
           <thead><tr>{tab === "to_pay" && me.can.includes("books:post") && <th />}<th>Supplier</th><th>Bill</th><th>Dated</th><th>Due</th><th style={{ textAlign: "right" }}>Amount</th><th>Status</th></tr></thead>
           <tbody>{list.bills.map((b) => (
             <tr key={b.id} style={{ cursor: "pointer" }} onClick={() => { setForm(null); setOpen(b.id); }}>
-              {tab === "to_pay" && me.can.includes("books:post") && <td onClick={(e) => e.stopPropagation()}>{payable(b) && <input type="checkbox" aria-label={`Pay ${b.number}`} checked={picked.has(b.id)} onChange={(e) => { const n = new Set(picked); if (e.target.checked) n.add(b.id); else n.delete(b.id); setPicked(n); }} />}</td>}
+              {tab === "to_pay" && me.can.includes("books:post") && <td onClick={(e) => e.stopPropagation()}>{payable(b) && <label className="tap"><input type="checkbox" aria-label={`Pay ${b.number}`} checked={picked.has(b.id)} onChange={(e) => { const n = new Set(picked); if (e.target.checked) n.add(b.id); else n.delete(b.id); setPicked(n); }} /></label>}</td>}
               <td>{b.supplierName}</td>
               <td>{b.number ?? "–"}{b.reference ? <span className="muted small"> · {b.reference}</span> : null}</td>
               <td>{day(b.billDate)}</td><td>{b.dueOn ? day(b.dueOn) : "–"}</td>

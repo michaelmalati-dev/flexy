@@ -109,8 +109,9 @@ td[style*="text-align: right"], td.amount { white-space: nowrap; }
 th { font-size: .72rem; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
 tr.off td { color: var(--muted); }
 select { font: inherit; padding: .35rem .5rem; border: 1px solid #d1d5db; border-radius: 8px; background: #fff; }
-.actions { white-space: nowrap; }
-.actions .link { margin-right: .75rem; }
+/* Row actions wrap onto a second line rather than run past their cell (QA round 4, L-12); each one stays whole. */
+.actions { white-space: normal; }
+.actions .link { margin-right: .75rem; white-space: nowrap; }
 .badge { display: inline-block; font-size: .72rem; padding: .1rem .5rem; border-radius: 999px; background: #e5e7eb; margin-right: .3rem; }
 .badge.active { background: #dcfce7; color: #166534; }
 .badge.disabled, .badge.locked { background: #fee2e2; color: #991b1b; }
@@ -272,3 +273,15 @@ li.panel.row > * { min-width: 0; }
 th.num, td.num { text-align: right; }
 .nowrap { white-space: nowrap; }
 .cash-ahead { overflow-x: auto; overscroll-behavior-x: contain; }
+/* QA round 4, L-13: a checkbox alone in a cell gets a 40 px target around it. */
+label.tap { display: inline-flex; align-items: center; justify-content: center; min-width: 2.5rem; min-height: 2.5rem; margin: -.4rem 0; cursor: pointer; }
+/* QA round 4, L-15: a long name is cut short with "…", so Password and Sign out keep their words and the bar stays one line. */
+.who-name { min-width: 0; max-width: 16rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.who-role, .who .link { white-space: nowrap; flex: none; }
+@media (max-width: 900px) {
+  /* On a phone the name gives way first: it shrinks (with "…") so the name, role, Password and Sign out keep one row. */
+  .who { flex-wrap: nowrap; }
+  .who-name { flex: 0 1 auto; max-width: none; }
+  /* QA round 4, L-16: a details toggle is 40 px to tap. */
+  summary { min-height: 2.5rem; padding: .6rem 0; cursor: pointer; }
+}

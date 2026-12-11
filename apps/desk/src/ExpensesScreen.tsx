@@ -162,7 +162,7 @@ export function ExpensesScreen({ me }: { me: Me }) {
           <thead><tr>{canPay && <th />}<th>Who</th><th>What</th><th style={{ textAlign: "right" }}>Amount</th><th>Paid with</th><th>Status</th></tr></thead>
           <tbody>{list.expenses.map((e) => (
             <tr key={e.id} style={{ cursor: "pointer" }} onClick={() => { setForm(null); setOpen(e.id); }}>
-              {canPay && <td onClick={(ev) => ev.stopPropagation()}>{payable(e) && <input type="checkbox" aria-label={`Pay ${e.description}`} checked={picked.has(e.id)} onChange={(ev) => { const n = new Set(picked); if (ev.target.checked) n.add(e.id); else n.delete(e.id); setPicked(n); }} />}</td>}
+              {canPay && <td onClick={(ev) => ev.stopPropagation()}>{payable(e) && <label className="tap"><input type="checkbox" aria-label={`Pay ${e.description}`} checked={picked.has(e.id)} onChange={(ev) => { const n = new Set(picked); if (ev.target.checked) n.add(e.id); else n.delete(e.id); setPicked(n); }} /></label>}</td>}
               <td>{e.spenderName}</td>
               <td>{e.description}<div className="muted small">{e.accountName} · {day(e.date)}{e.receipt ? " · receipt" : " · no receipt"}</div></td>
               <td style={{ textAlign: "right" }}>{dollars(e.amountCents)}</td>

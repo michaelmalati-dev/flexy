@@ -354,10 +354,13 @@ export class DeskTickets {
         await this.clientMessageLimit(c, by, this.now());
         await this.clientFlood(c, partyId);
       }
+      // The shared number is the team's (migration 0070, QA round 4, L-7): taken as the team, then back to this scope.
+      if (!staff) await c.query("select set_config('app.desk_scope', 'staff', true)");
       const n = await c.query(
         `insert into desk_ticket_counter (org_id, last_number) values ($1, 1)
            on conflict (org_id) do update set last_number = desk_ticket_counter.last_number + 1
          returning last_number`, [this.orgId]);
+      if (!staff) await c.query("select set_config('app.desk_scope', $1, true)", [partyId]);
       const cn = await c.query(
         `insert into desk_ticket_client_counter (org_id, party_id, last_number) values ($1, $2, 1)
            on conflict (org_id, party_id) do update set last_number = desk_ticket_client_counter.last_number + 1

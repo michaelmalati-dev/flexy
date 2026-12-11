@@ -481,13 +481,18 @@ export class DeskBills {
     const id = uuidOf(billId, "bill");
     const asked = versionOf(input.expectedVersion);
     const s = await this.core.settings();
-    const doc = await this.load(id, s);
-    if (doc.status !== "approved") fail("DOCUMENT_STATE", "Only an approved bill can have its approval undone.");
-    const row = (await this.core.tx((c) => this.billRows(c, s, by, id), true))[0]!;
-    if (row.openCents < row.totalCents) fail("DOCUMENT_STATE", "This bill has been paid, so its approval can't be undone.");
-    const version = ledgerVersionFor(doc, asked);
-    saved(await this.core.documents.unapprove(id, version, await this.core.person(by)));
-    await this.event(id, "undone", by, null);
+    const principalId = await this.core.person(by);
+    // Under the bill's lease, which a pay run holds while it pays (QA round 4, L-10): an undo racing a pay run
+    // waits, then sees the payment and is refused as a conflict.
+    await this.core.whileBusy([id], async () => {
+      const doc = await this.load(id, s);
+      if (doc.status !== "approved") fail("DOCUMENT_STATE", "Only an approved bill can have its approval undone.");
+      const row = (await this.core.tx((c) => this.billRows(c, s, by, id), true))[0]!;
+      if (row.openCents < row.totalCents) fail("DOCUMENT_STATE", "This bill has been paid, so its approval can't be undone.");
+      const version = ledgerVersionFor(doc, asked);
+      saved(await this.core.documents.unapprove(id, version, principalId));
+      await this.event(id, "undone", by, null);
+    }, { waitMs: 10_000 });
     return this.get(by, id);
   }
 

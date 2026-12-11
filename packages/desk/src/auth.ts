@@ -84,17 +84,29 @@ export function personName(v: unknown): string {
   if (/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(name)) throw new DeskAuthError("BAD_INPUT", "A name is one line of text, with no line breaks.");
   if (name.length > 100) throw new DeskAuthError("BAD_INPUT", "A name can be at most 100 characters.");
   // Invisible characters that reorder or hide text (QA round 3, L-3): a name is shown in emails as written.
-  if (/[\u200b-\u200f\u202a-\u202e\u2060-\u2069\u061c\ufeff]/.test(name)) throw new DeskAuthError("BAD_INPUT", "A name can't contain hidden formatting characters.");
+  if (HIDDEN.test(name)) throw new DeskAuthError("BAD_INPUT", "A name can't contain hidden formatting characters.");
   if (looksLikeWebAddress(name)) throw new DeskAuthError("BAD_INPUT", "A name can't contain a web address.");
   return name;
 }
+
+/**
+ * Characters that show as nothing, or reorder or hide text (QA round 3, L-3;
+ * round 4, L-4): zero-width and direction marks, the soft hyphen, the
+ * combining grapheme joiner, the Mongolian vowel separator, Hangul fillers,
+ * the blank Braille pattern, Khmer inherent vowels, and tag characters.
+ */
+// Combining marks (U+034F, U+17B4, U+17B5, U+180B to U+180D, U+180F) sit outside the class, one by one, so each is matched alone.
+const HIDDEN = /[\u00ad\u061c\u115f\u1160\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\u2800\u3164\ufeff\uffa0\u{e0000}-\u{e007f}]|\u034f|\u17b4|\u17b5|\u180b|\u180c|\u180d|\u180f/u;
 
 /**
  * Whether a name carries a web address (QA round 2 and 3, L-3), since names go
  * into emails: a scheme or "www.", any domain ending in a lowercase top-level
  * label ("evil.shop", "evil-pay.store", with any of the dots people use in
  * place of "."), or a bare IP address. Capitalized words joined by a dot,
- * like "St.John", aren't domains.
+ * like "St.John", aren't domains. QA round 4, L-4: a lowercase label before
+ * a top-level label in any case ("evil.Shop", "evil.SHOP"), an all-capitals
+ * top-level label, a punycode one ("xn--p1ai"), and an IP address straight
+ * after a letter ("x1.2.3.4") count too.
  */
 export function looksLikeWebAddress(name: string): boolean {
   const n = name.normalize("NFKC").replace(/[\u3002\uff0e\uff61]/g, ".");
@@ -102,7 +114,10 @@ export function looksLikeWebAddress(name: string): boolean {
     || /[a-z0-9-]\.[a-z0-9-]+\.[a-z]{2,}/i.test(n)
     || /[A-Za-z0-9-]\.[a-z]{2,24}(?=$|[\s/:?#),;!'"])/.test(n)
     || /\.(com|net|org|io|co|us|uk|info|biz|xyz|app|dev|me|ly|ru|cn|top|site|online|link|click|ai|example)\b/i.test(n)
-    || /\b\d{1,3}(\.\d{1,3}){3}\b/.test(n);
+    || /(?:^|[^A-Za-z0-9])[a-z0-9][a-z0-9_-]*\.[A-Za-z]{2,24}(?=$|[\s/:?#),;!'"])/.test(n)
+    || /[A-Za-z0-9-]\.[A-Z]{2,24}(?=$|[\s/:?#),;!'"])/.test(n)
+    || /\.xn--[a-z0-9-]+/i.test(n)
+    || /(?<!\d)\d{1,3}(\.\d{1,3}){3}(?!\d)/.test(n);
 }
 
 /** Mail providers anyone can sign up to: a client admin can't add people by these domains. */
@@ -184,13 +199,20 @@ export class DeskAuth {
         if ((await c.query("select 1 from desk_user where kind = 'staff' and lower(split_part(email, '@', 2)) = $1 limit 1", [domain])).rows.length) throw outside();
         // One company's additions are counted one at a time, so parallel requests can't slip past the limit.
         await c.query("select pg_advisory_xact_lock(hashtext($1))", [`desk-new-login:${input.partyId}`]);
+        const now = this.now().getTime();
         const { rows: n } = await c.query(
-          `select count(*) filter (where u.created_at > $2)::int as hour, count(*)::int as day
+          `select count(*) filter (where u.created_at > $2)::int as hour, count(*)::int as day,
+                  min(u.created_at) filter (where u.created_at > $2) as hour_oldest, min(u.created_at) as day_oldest
              from desk_user u join desk_user b on b.id = u.created_by and b.org_id = u.org_id
             where u.party_id = $1 and b.kind = 'client' and u.created_at > $3`,
-          [input.partyId, new Date(this.now().getTime() - 3_600_000), new Date(this.now().getTime() - 86_400_000)]);
-        if (Number(n[0]!.hour) >= CLIENT_NEW_LOGINS.hour || Number(n[0]!.day) >= CLIENT_NEW_LOGINS.day) {
-          throw new DeskAuthError("TOO_MANY", "Your company has added as many logins as it can for now. Try again later, or ask Taper.");
+          [input.partyId, new Date(now - 3_600_000), new Date(now - 86_400_000)]);
+        const r = n[0]!;
+        // When the next one is allowed (QA round 4, L-1): Retry-After, as the other limits give.
+        const waits: number[] = [];
+        if (Number(r.hour) >= CLIENT_NEW_LOGINS.hour) waits.push(new Date(r.hour_oldest as string).getTime() + 3_600_000 - now);
+        if (Number(r.day) >= CLIENT_NEW_LOGINS.day) waits.push(new Date(r.day_oldest as string).getTime() + 86_400_000 - now);
+        if (waits.length) {
+          throw new DeskAuthError("TOO_MANY", "Your company has added as many logins as it can for now. Try again later, or ask Taper.", Math.max(60, Math.ceil(Math.max(...waits) / 1000)));
         }
       }
       const taken = await c.query("select party_id from desk_user where org_id = $1 and lower(email) = lower($2)", [this.orgId, email]);
@@ -430,7 +452,11 @@ export class DeskAuth {
       const sameKind = (target.kind === "staff" ? STAFF_ROLES : CLIENT_ROLES) as readonly string[];
       if (!sameKind.includes(role)) throw new DeskAuthError("BAD_INPUT", "A staff login stays staff and a client login stays a client.");
       if (target.role === "owner" && role !== "owner") await this.requireOtherOwner(c, userId);
+      if (target.role === role) return;
       await c.query("update desk_user set role = $2, version = version + 1 where id = $1", [userId, role]);
+      // A new role starts a new session (QA round 4, L-6), as disabling and a new password do: an open
+      // browser would otherwise keep the old role's menu until it reloads.
+      await c.query("update desk_session set revoked_at = $2 where user_id = $1 and revoked_at is null", [userId, this.now()]);
     });
   }
 
@@ -554,6 +580,8 @@ export class DeskAuth {
   }
 
   private checkPassword(password: string, policy: SecurityPolicy): void {
+    // Spaces and tabs alone aren't a password (QA round 4, L-5), however many there are.
+    if (password.trim() === "") throw new DeskAuthError("WEAK_PASSWORD", "A password can't be only spaces.");
     if (password.length < policy.minPasswordLength) {
       throw new DeskAuthError("WEAK_PASSWORD", `A password needs at least ${policy.minPasswordLength} characters.`);
     }

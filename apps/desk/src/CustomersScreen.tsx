@@ -277,7 +277,8 @@ function HourlyRateCard({ c, onChange }: { c: CustomerDetail; onChange: (c: Cust
       </dl>
       {r.canChange && !open && <p style={{ marginBottom: 0 }}><button className="link" onClick={() => { setOpen(true); setError(""); }}>Change rate</button></p>}
       {open && (
-        <form className="stack" style={{ marginTop: ".75rem" }} onSubmit={save} noValidate>
+        <form className="stack" style={{ marginTop: ".75rem" }} onSubmit={save} noValidate
+          onKeyDown={(e) => { if (e.key === "Escape") { e.stopPropagation(); setOpen(false); setAmount(""); setError(""); } }}>
           <label>Amount per hour
             <input inputMode="decimal" value={amount} placeholder={String(r.cents / 100)} autoFocus onChange={(e) => setAmount(e.target.value)} style={{ maxWidth: "10rem" }} />
           </label>
