@@ -129,11 +129,26 @@ function shiftMonths(d: string, n: number): string {
   return iso(Date.UTC(ty, tm, Math.min(day, lastOfMonth(ty, tm))));
 }
 
-/** The period to compare a range with (see the top of the file). */
+/** Whether a day is the last of its month. */
+const isMonthEnd = (d: string) => Number(d.slice(8, 10)) === lastOfMonth(Number(d.slice(0, 4)), Number(d.slice(5, 7)) - 1);
+/** The last day of the month `n` months away from a day's month. */
+function monthEndAway(d: string, n: number): string {
+  const m = Number(d.slice(5, 7)) - 1 + n;
+  const ty = Number(d.slice(0, 4)) + Math.floor(m / 12), tm = ((m % 12) + 12) % 12;
+  return iso(Date.UTC(ty, tm, lastOfMonth(ty, tm)));
+}
+
+/**
+ * The period to compare a range with (see the top of the file). A range that
+ * runs to a month's last day compares with periods that also run to their
+ * month's last day, so November (1–30) compares with October 1–31, not 1–30,
+ * and February with all of January (QA round 4, H-1).
+ */
 export function priorRange(from: string, to: string): { from: string; to: string } {
   const sameMonth = from.slice(0, 7) === to.slice(0, 7);
-  if (from.endsWith("-01") && sameMonth) return { from: shiftMonths(from, -1), to: shiftMonths(to, -1) };
-  if (from.slice(5) === "01-01" && from.slice(0, 4) === to.slice(0, 4)) return { from: shiftMonths(from, -12), to: shiftMonths(to, -12) };
+  const back = (months: number) => (isMonthEnd(to) ? monthEndAway(to, months) : shiftMonths(to, months));
+  if (from.endsWith("-01") && sameMonth) return { from: shiftMonths(from, -1), to: back(-1) };
+  if (from.slice(5) === "01-01" && from.slice(0, 4) === to.slice(0, 4)) return { from: shiftMonths(from, -12), to: back(-12) };
   const days = daysBetween(from, to) + 1;
   return { from: addDays(from, -days), to: addDays(from, -1) };
 }

@@ -31,7 +31,20 @@ button[type=submit]:disabled { opacity: .6; cursor: default; }
 .who { display: flex; gap: .75rem; align-items: center; color: var(--muted); min-width: 0; overflow-wrap: anywhere; }
 .topbar > * { min-width: 0; }
 .link { font: inherit; background: none; border: 0; color: var(--indigo); cursor: pointer; padding: 0; }
-.content { padding: 1.5rem 1.25rem; overflow-wrap: break-word; }
+/* QA round 4, H-2: "anywhere", not "break-word", so a long unbroken value
+   also stops counting toward its box's narrowest width. With break-word it
+   wrapped when drawn, yet the grids and flex rows around it (the customer
+   page, Books, the invoice page, Approve bills and the rest) still sized
+   themselves to the whole string and widened the page. Tables keep
+   break-word (below), so their columns don't squeeze words letter by letter. */
+.content { padding: 1.5rem 1.25rem; overflow-wrap: anywhere; }
+.content th, .content td { overflow-wrap: break-word; }
+/* Grid and flex children can shrink below their content, and the pages' grids
+   size their one column to the page, not to the widest thing in it. */
+.content :is(.stack, .why, .targets, .row, .row-end, .grid4, .ticket-layout, .panel, form, dl) > * { min-width: 0; }
+.content div[style*="grid"] > *, .content form[style*="grid"] > * { min-width: 0; }
+/* A button holding a name (the "← name" back link) wraps like text. */
+.content :is(.link, button):not(td *, th *) { max-width: 100%; overflow-wrap: anywhere; }
 .menu-btn { display: none; }
 .menu-close { display: none; }
 /* QA round 1, P3: phones held sideways (844 px and below) get the phone layout too. */
@@ -68,7 +81,7 @@ button[type=submit]:disabled { opacity: .6; cursor: default; }
 .my-task > :first-child { min-width: 0; overflow-wrap: anywhere; }
 .my-task:last-child { border-bottom: 0; }
 h1 + .muted { margin-top: -.5rem; }
-.stack { display: grid; gap: 1rem; }
+.stack { display: grid; gap: 1rem; grid-template-columns: minmax(0, 1fr); }
 .h2 { font-size: 1rem; margin: .5rem 0 0; }
 /* QA round 3, L-13: a wide table scrolls inside this box, while the table itself
    keeps its own layout, so its rows always span the full width. */
@@ -134,7 +147,7 @@ textarea:focus-visible, select:focus-visible { outline: 2px solid var(--indigo);
 .late { color: #b91c1c; font-weight: 600; }
 .small { font-size: .8rem; }
 .ticket-layout { display: grid; grid-template-columns: minmax(0, 1fr) 260px; gap: 1.25rem; align-items: start; }
-@media (max-width: 960px) { .ticket-layout { grid-template-columns: 1fr; } }
+@media (max-width: 960px) { .ticket-layout { grid-template-columns: minmax(0, 1fr); } }
 .side label { font-size: .8rem; }
 .chat { list-style: none; margin: 0; padding: 0; display: grid; gap: .75rem; }
 .msg { background: #fff; border: 1px solid var(--line); border-radius: 12px; padding: .75rem .9rem; max-width: 46rem; }
@@ -147,7 +160,7 @@ textarea:focus-visible, select:focus-visible { outline: 2px solid var(--indigo);
 .composer.internal { background: #fffbeb; border-color: #fcd34d; }
 .composer .tabs { margin-bottom: 0; }
 .row-end { display: flex; justify-content: space-between; align-items: center; gap: .75rem; }
-.targets { display: grid; grid-template-columns: auto 1fr; gap: .3rem .75rem; margin: 0; font-size: .82rem; }
+.targets { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: .3rem .75rem; margin: 0; font-size: .82rem; }
 .targets dt { color: var(--muted); } .targets dd { margin: 0; }
 .history { margin: .5rem 0 0; padding-left: 1rem; font-size: .8rem; display: grid; gap: .3rem; }
 details summary { cursor: pointer; font-size: .85rem; color: var(--indigo); }
@@ -211,7 +224,7 @@ label.check { display: inline-flex; flex-direction: row; align-items: center; ga
 .todayline { position: absolute; top: 0; bottom: 0; width: 2px; background: #0f172a; }
 .bar { position: absolute; top: .3rem; height: 1.3rem; border-radius: 6px; background: var(--indigo); color: #fff; font-size: .72rem; line-height: 1.3rem; padding: 0 .4rem; white-space: nowrap; overflow: hidden; box-sizing: border-box; }
 .bar.critical { background: #d97706; color: #0f172a; }
-.why { margin: .75rem 0; display: grid; gap: .5rem; }
+.why { margin: .75rem 0; display: grid; gap: .5rem; grid-template-columns: minmax(0, 1fr); }
 .why.whatif { background: #fffbeb; border-color: #fde68a; }
 .chip button.link { padding: 0; }
 

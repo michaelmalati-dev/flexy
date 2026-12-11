@@ -18,6 +18,9 @@
 
 import { deskTimeZone, localDay, realDay } from "./clock";
 import { whileBusy } from "./busy";
+
+/** How long a payment or a void waits for the other to finish on the same invoice before it is refused as busy. */
+const INVOICE_WAIT_MS = 10_000;
 import { createHash, randomUUID } from "node:crypto";
 import { appTransaction, PgDocumentStore, type SqlClient, type SqlPool } from "@flexy/db";
 import { PostingEngine, parseDecimal, pow10, roundDiv, type Account, type Id, type SetupCommand } from "@flexy/ledger";
@@ -500,8 +503,8 @@ export class BooksCore {
   }
 
   /** Runs work holding a short lease on each of these bills or expenses (QA round 3, M-1, M-2); see busy.ts. */
-  whileBusy<T>(ids: readonly string[], work: () => Promise<T>): Promise<T> {
-    return whileBusy(this.pool, this.orgId, ids, work, () => fail("VERSION_STALE", BUSY_MESSAGE));
+  whileBusy<T>(ids: readonly string[], work: () => Promise<T>, options: { waitMs?: number } = {}): Promise<T> {
+    return whileBusy(this.pool, this.orgId, ids, work, () => fail("VERSION_STALE", BUSY_MESSAGE), options);
   }
 
   /**
@@ -776,8 +779,16 @@ export class DeskBooks {
     const cents = centsOf(input.amountCents, "amount");
     const reference = textOf(input.reference, "reference", 100);
     const s = await this.core.settings();
-    const record = await this.loadInvoice(id, s);
     const principalId = await this.core.person(by);
+    // The invoice's lease, shared with void (QA round 4, C-1): a payment and a void never overlap, so each one's checks see the other's result.
+    return this.core.whileBusy([id], async () => {
+      await this.receivePaymentLeased(s, id, principalId, requestId, date, cents, reference);
+      return this.getInvoice(by, id);
+    }, { waitMs: INVOICE_WAIT_MS });
+  }
+
+  private async receivePaymentLeased(s: BooksSettings, id: string, principalId: string, requestId: string, date: string, cents: number, reference: string | undefined): Promise<void> {
+    const record = await this.loadInvoice(id, s);
     const key = `desk:invoice-payment:${requestId}`;
     const row = (await this.core.tx(async (c) => this.invoiceRows(c, s, id), true))[0]!;
     if (record.status !== "approved" || row.itemIds.length !== 1 || !row.customerId) fail("DOCUMENT_STATE", "Only a created invoice takes a payment.");
@@ -793,21 +804,29 @@ export class DeskBooks {
       amount: centsToDecimal(cents), via: { accountId: s.bankAccountId }, applications: [{ itemId: row.itemIds[0]!, amount: centsToDecimal(cents) }],
       ...(reference ? { reference } : {}),
     }));
-    return this.getInvoice(by, id);
   }
 
-  /** Voids a created invoice for good: reverses its journal and keeps its number. Refused once it has a payment. */
+  /**
+   * Voids a created invoice for good: reverses its journal and keeps its number.
+   * Refused once it has a payment. The payment check runs holding the invoice's
+   * lease, the one a payment holds while it posts (QA round 4, C-1), so a
+   * payment can't land between the check and the void: the ledger's void would
+   * otherwise release it and leave the customer's cash unapplied.
+   */
   async void(by: DeskUser, invoiceId: string, input: { expectedVersion?: unknown }): Promise<InvoiceDetail> {
     this.core.need(by, "books:post", "void invoices");
     const id = uuidOf(invoiceId, "invoice");
     const version = versionOf(input.expectedVersion);
     const s = await this.core.settings();
-    const record = await this.loadInvoice(id, s);
-    if (record.status === "approved") {
-      const row = (await this.core.tx(async (c) => this.invoiceRows(c, s, id), true))[0]!;
-      if (row.openCents < row.totalCents) fail("DOCUMENT_STATE", "This invoice has a payment against it, so it can't be voided.");
-    }
-    saved(await this.core.documents.void(id, version, await this.core.person(by)));
+    const principalId = await this.core.person(by);
+    await this.core.whileBusy([id], async () => {
+      const record = await this.loadInvoice(id, s);
+      if (record.status === "approved") {
+        const row = (await this.core.tx(async (c) => this.invoiceRows(c, s, id), true))[0]!;
+        if (row.openCents < row.totalCents) fail("DOCUMENT_STATE", "This invoice has a payment against it, so it can't be voided.");
+      }
+      saved(await this.core.documents.void(id, version, principalId));
+    }, { waitMs: INVOICE_WAIT_MS });
     return this.getInvoice(by, id);
   }
 }
