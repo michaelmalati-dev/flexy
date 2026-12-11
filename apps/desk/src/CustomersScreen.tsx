@@ -350,7 +350,7 @@ function CustomerPage({ me, id, onBack }: { me: Me; id: string; onBack: () => vo
                 <dt>Pays on average</dt><dd>{p.money.avgDaysLate === null ? "No paid invoices yet" : p.money.avgDaysLate === 0 ? "On time" : `${plural(p.money.avgDaysLate, "day")} late`}</dd>
                 {p.supportMinutesThisYear !== null && <><dt>Support hours this year</dt><dd>{Number((p.supportMinutesThisYear / 60).toFixed(1))} h</dd></>}
               </dl>
-              <button className="link" style={{ alignSelf: "flex-start", padding: 0 }} onClick={() => go?.("invoices")}>See their invoices</button>
+              <button className="link" style={{ alignSelf: "flex-start", padding: 0 }} onClick={() => go?.("invoices", `customer:${c.id}`)}>See their invoices</button>
             </Card>
           )}
           {me.can.includes("access:manage") && <PortalLoginsCard me={me} companyId={c.id} companyName={c.name} />}

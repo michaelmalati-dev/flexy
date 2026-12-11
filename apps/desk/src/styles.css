@@ -91,7 +91,7 @@ h1 + .muted { margin-top: -.5rem; }
 .h2 { font-size: 1rem; margin: .5rem 0 0; }
 /* QA round 3, L-13: a wide table scrolls inside this box, while the table itself
    keeps its own layout, so its rows always span the full width. */
-.table-scroll { max-width: 100%; overflow-x: auto; }
+.table-scroll { max-width: 100%; overflow-x: auto; position: relative; }
 table { width: 100%; border-collapse: collapse; background: #fff; border: 1px solid var(--line); border-radius: 8px; font-size: .88rem; }
 th, td { text-align: left; padding: .55rem .7rem; border-bottom: 1px solid var(--line); vertical-align: middle; }
 /* QA round 2 and 3 (H-1, M-5): a long value (a URL subject, a long name) wraps
@@ -749,3 +749,81 @@ th { font-size: 13px; font-weight: 500; text-transform: none; letter-spacing: 0;
 .statements-foot { margin-top: 16px; }
 /* A long amount in a card's note wraps inside the card rather than widening the page (CI, qa4 long pages). */
 .stat-card .pill { white-space: normal; max-width: 100%; overflow-wrap: anywhere; }
+/* B4 slice 7: Invoices, Bills, Expenses, Collections and Suppliers. */
+.split-side { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 310px); gap: 20px; align-items: start; }
+.split-side-main, .split-side-aside { display: flex; flex-direction: column; gap: 20px; min-width: 0; }
+.split-side-main > .kit-card.flush, .split-side-aside > .suggestions { margin-bottom: 0; }
+@media (max-width: 1100px) { .split-side { grid-template-columns: minmax(0, 1fr); } }
+.owes-bars { display: grid; gap: 10px; }
+.owes-row { display: grid; grid-template-columns: 8rem minmax(0, 1fr) 6.5rem; gap: 12px; align-items: center; font-size: 14px; }
+.owes-row strong { text-align: right; }
+@media (max-width: 600px) { .owes-row { grid-template-columns: 6.5rem minmax(0, 1fr) 5.5rem; gap: 8px; font-size: 13px; } }
+.schedule-list { margin: 0; display: grid; }
+.schedule-list > div { display: grid; grid-template-columns: 7rem minmax(0, 1fr); gap: 10px; padding: 8px 0; border-top: 1px solid var(--line); font-size: 14px; }
+.schedule-list > div:first-child { border-top: 0; }
+.schedule-list dt { font-weight: 600; }
+.schedule-list dd { margin: 0; color: var(--muted); }
+.collections-table td, .suppliers-table td, .expenses-table td, .invoices-table td { vertical-align: middle; }
+.row-actions { white-space: nowrap; }
+.row-actions .small-btn + .small-btn { margin-left: 6px; }
+.rules-list { list-style: none; margin: 0; padding: 0; display: grid; }
+.rules-list li { display: flex; gap: 10px; align-items: flex-start; padding: 9px 0; border-top: 1px solid var(--line); font-size: 14px; }
+.rules-list li:first-child { border-top: 0; }
+.rules-list svg { flex: 0 0 auto; margin-top: 2px; }
+td.pills .pill + .pill { margin-left: 4px; }
+.chip-select { font-size: 13px; gap: 6px; }
+.chip-select select { min-height: 32px; max-width: 14rem; }
+.bills-split { display: grid; grid-template-columns: minmax(0, 300px) minmax(0, 1fr); gap: 20px; align-items: start; margin-bottom: 20px; }
+@media (max-width: 1000px) { .bills-split { grid-template-columns: minmax(0, 1fr); } }
+.bill-inbox { padding: 0; gap: 0; overflow: hidden; }
+.bill-inbox > .kit-card-head { padding: 14px 14px 10px; border-bottom: 1px solid var(--line); }
+.bill-inbox > p { padding: 14px; }
+.bill-cards { list-style: none; margin: 0; padding: 0; }
+.bill-cards li { display: flex; align-items: stretch; border-top: 1px solid var(--line); }
+.bill-cards li:first-child { border-top: 0; }
+.bill-cards li.on { background: var(--indigo-soft); }
+.bill-cards li > button { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 4px; text-align: left; font: inherit; color: inherit; background: none; border: 0; padding: 12px 14px; cursor: pointer; }
+.bill-cards li > button:hover { background: #f8fafc; }
+.bill-cards li.on > button:hover { background: transparent; }
+.bc-top { display: flex; justify-content: space-between; gap: 10px; font-size: 14px; }
+.bc-top strong:first-child { min-width: 0; overflow-wrap: anywhere; }
+.bc-top strong:last-child { white-space: nowrap; }
+.bc-pills { display: flex; flex-wrap: wrap; gap: 6px; }
+.bill-pick { padding-left: 10px; display: flex; align-items: center; }
+.bill-side { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+.bill-side > .suggestions { margin-bottom: 0; }
+.bill-detail { gap: 16px; padding: 20px; }
+.bill-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
+.bill-head h2 { margin: 0; font-size: 20px; overflow-wrap: anywhere; }
+.bill-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 20px; align-items: start; }
+@media (max-width: 760px) { .bill-grid { grid-template-columns: minmax(0, 1fr); } }
+.bill-invoice { border: 1px solid var(--line); border-radius: 10px; padding: 16px; box-shadow: 0 1px 3px rgba(15, 23, 42, .06); display: grid; gap: 8px; }
+.bill-invoice h3 { margin: 0; font-size: 16px; }
+.bill-invoice ul { list-style: none; margin: 4px 0 0; padding: 8px 0 0; border-top: 1px solid var(--line); display: grid; gap: 6px; font-size: 13px; }
+.bill-invoice li { display: flex; justify-content: space-between; gap: 10px; }
+.bill-invoice li > span:first-child { min-width: 0; overflow-wrap: anywhere; }
+.bill-total { display: flex; justify-content: space-between; font-weight: 700; border-top: 1px solid var(--line); padding-top: 8px; }
+.bill-facts { margin: 0; display: grid; }
+.bill-facts > div { display: flex; justify-content: space-between; gap: 12px; padding: 8px 0; border-top: 1px solid var(--line); font-size: 14px; }
+.bill-facts > div:first-child { border-top: 0; }
+.bill-facts dt { color: var(--muted); }
+.bill-facts dd { margin: 0; font-weight: 500; text-align: right; overflow-wrap: anywhere; min-width: 0; }
+.bill-checks h3 { margin: 0 0 4px; font-size: 15px; }
+.bill-checks ul { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--line); }
+.bill-checks li { display: flex; gap: 10px; align-items: flex-start; padding: 9px 0; border-bottom: 1px solid var(--line); font-size: 14px; }
+.bill-checks li svg { flex: 0 0 auto; margin-top: 2px; }
+.bill-checks li .muted { display: block; }
+.bill-actions { flex-wrap: wrap; gap: 8px; }
+.bill-actions .primary, .bill-actions .secondary { min-height: 44px; }
+.phone-bill { display: flex; flex-direction: column; gap: 14px; margin-bottom: 8px; }
+.phone-bill-top { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+.phone-bill-amount { font-size: 32px; font-weight: 700; letter-spacing: -.01em; }
+.phone-actions { display: flex; flex-direction: column; gap: 10px; }
+.phone-actions button { width: 100%; min-height: 48px; justify-content: center; }
+.dup-card .suggestion-because { margin: 0; }
+td.nowrap { white-space: nowrap; }
+.bill-invoice li > span:last-child { white-space: nowrap; }
+.split-side-main > .tabs { margin-bottom: -8px; }
+.collections-table td:nth-child(2), .collections-table .small-btn { white-space: nowrap; }
+/* On a phone these tables keep readable columns and scroll inside their card. */
+.expenses-table { min-width: 600px; } .invoices-table { min-width: 760px; } .collections-table { min-width: 600px; } .suppliers-table { min-width: 600px; }

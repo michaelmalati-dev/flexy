@@ -23,7 +23,7 @@ import { ProjectsScreen } from "./ProjectsScreen";
 import { ScheduleScreen } from "./ScheduleScreen";
 import { IdeasScreen } from "./IdeasScreen";
 import { InvoicesScreen } from "./InvoicesScreen";
-import { ApproveBillsScreen, BillsScreen } from "./BillsScreen";
+import { BillsScreen } from "./BillsScreen";
 import { ExpensesScreen } from "./ExpensesScreen";
 import { BooksScreen } from "./BooksScreen";
 import { StatementsScreen } from "./StatementsScreen";
@@ -206,8 +206,9 @@ export function Shell({ me, onSignedOut }: { me: Me; onSignedOut: () => void }) 
             : page === "suppliers" ? <SuppliersScreen key={page} me={me} />
             : page === "expenses" ? <ExpensesScreen key={screenKey} me={me} startNew={isNew} openFirst={focused?.id ?? null} />
             : page === "bills" ? <BillsScreen key={screenKey} me={me} startNew={isNew} openFirst={focused?.id ?? null} />
-            : page === "approve-bills" ? <ApproveBillsScreen key={page} me={me} />
-            : page === "invoices" ? <InvoicesScreen key={screenKey} me={me} startNew={isNew} openFirst={focused?.id ?? null} />
+            : page === "invoices" ? <InvoicesScreen key={screenKey} me={me} startNew={isNew}
+                openFirst={focused?.id && !focused.id.startsWith("customer:") ? focused.id : null}
+                customerFirst={focused?.id?.startsWith("customer:") ? focused.id.slice("customer:".length) : null} />
             : page === "pipeline" ? <PipelineScreen key={screenKey} me={me} openFirst={focused?.id ?? null} />
             : page === "leads" ? <LeadsScreen key={screenKey} me={me} startNew={isNew} />
             : page === "ideas" ? <IdeasScreen key={screenKey} me={me} startNew={isNew} openFirst={focused?.id ?? null} />

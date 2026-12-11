@@ -1,0 +1,6 @@
+Extra page width beyond the screen, signed in as the owner with the seed data (0 = nothing widens the page)
+Invoices     1280: 0 px  375: 0 px
+Bills        1280: 0 px  375: 0 px (the phone opens on Approve a bill)
+Expenses     1280: 0 px  375: 0 px
+Collections  1280: 0 px  375: 0 px
+Suppliers    1280: 0 px  375: 0 px

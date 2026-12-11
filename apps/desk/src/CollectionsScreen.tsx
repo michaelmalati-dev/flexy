@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { ApiError, collections, type CollectionRow, type Collections, type Me } from "./api";
 import { day, dollars } from "./InvoicesScreen";
+import { Icon } from "./icons";
+import { Card, PageHead, Pill, ProgressBar, type Tone } from "./kit";
 import { Suggestions } from "./Suggestions";
 
 const message = (e: unknown) => (e instanceof ApiError ? e.message : "Can't reach the server. Try again.");
@@ -71,52 +73,96 @@ function Detail({ row, me, onChange }: { row: CollectionRow; me: Me; onChange: (
   );
 }
 
+const BAR_TONE: Record<string, Tone> = { current: "green", "1_30": "amber", "31_60": "amber", "61_90": "red", over_90: "red" };
+
 export function CollectionsScreen({ me }: { me: Me }) {
   const [data, setData] = useState<Collections | null>(null);
   const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [busy, setBusy] = useState(false);
   const [open, setOpen] = useState<string | null>(null);
   const load = useCallback(async () => { try { setData(await collections.get()); } catch (e) { setError(message(e)); } }, []);
   useEffect(() => { void load(); }, [load]);
   const row = data?.rows.find((r) => r.invoiceId === open) ?? null;
   const late = data?.rows.filter((r) => r.daysLate > 0) ?? [];
+  const canWork = me.can.includes("books:draft");
+  // Reminders that can go by email now: due, not on hold, and not the 30-day call.
+  const emailable = (data?.rows ?? []).filter((r) => r.next.kind === "due" && r.next.step && r.next.step !== "day_30");
+  const top = Math.max(1, ...(data?.buckets ?? []).map((b) => b.cents));
+
+  /** "Send all due reminders": the same "Email it" as each row, one after another; a failure stops and says which. */
+  async function sendAll() {
+    if (!emailable.length || !window.confirm(`Email ${emailable.length} ${emailable.length === 1 ? "reminder" : "reminders"} to the billing contacts?`)) return;
+    setBusy(true); setError(""); setNotice("");
+    let sent = 0;
+    try {
+      for (const r of emailable) { setData(await collections.logStep(r.invoiceId, r.next.step!, undefined, true)); sent += 1; }
+      setNotice(`${sent} ${sent === 1 ? "reminder" : "reminders"} written to the outbox.`);
+    } catch (e) {
+      setError(`${sent} sent. ${message(e)}`);
+      await load();
+    } finally { setBusy(false); }
+  }
+
+  const held = (data?.rows ?? []).filter((r) => r.hold);
+  const holdLine = held.length === 0 ? "" : held.length === 1
+    ? ` ${held[0]!.customerName}'s part is on hold${held[0]!.hold!.ticketNumber ? ` while ticket HELP-${held[0]!.hold!.ticketNumber} is open` : ""}.`
+    : ` ${dollars(data!.onHoldCents)} is on hold.`;
+  const summary = data ? `${dollars(data.lateCents)} is late.${holdLine} ${data.dueNow} ${data.dueNow === 1 ? "step is" : "steps are"} due.` : " ";
   return (
     <>
-      <h1>Collections</h1>
-      <p className="muted">{data ? `${dollars(data.lateCents)} is late.${data.onHoldCents ? ` ${dollars(data.onHoldCents)} is on hold.` : ""} ${data.dueNow} ${data.dueNow === 1 ? "step is" : "steps are"} due.` : " "}</p>
+      <PageHead title="Collections" subtitle={summary}
+        actions={canWork && <button className="primary" disabled={busy || emailable.length === 0} onClick={() => void sendAll()}><Icon name="mail" size={16} />Send all due reminders</button>} />
       {error && <p role="alert" className="error">{error}</p>}
+      {notice && <p role="status" className="notice">{notice}</p>}
       {data && (
-        <>
-          <div className="panel" style={{ margin: "1rem 0" }}>
-            <div className="row-end"><strong>Who owes us: {dollars(data.totalCents)}</strong>
-              <span className={data.matchesBooks ? "muted small" : "error"}>{data.matchesBooks ? "Matches accounts receivable in the books" : `Accounts receivable in the books is ${dollars(data.receivablesCents)}; the difference is ${dollars(data.receivablesCents - data.totalCents)}`}</span></div>
-            <div className="grid4" style={{ marginTop: ".75rem" }}>
-              {data.buckets.map((b) => <div key={b.id}><div className="muted small">{b.label}</div><strong>{dollars(b.cents)}</strong></div>)}
-            </div>
+        <div className="split-side">
+          <div className="split-side-main">
+            <Card title="Who owes us" subtitle={`${dollars(data.totalCents)} in total${data.matchesBooks ? ", matches receivables in the books" : `; accounts receivable in the books is ${dollars(data.receivablesCents)}, a difference of ${dollars(data.receivablesCents - data.totalCents)}`}`} className="owes-card">
+              <div className="owes-bars">
+                {data.buckets.map((b) => (
+                  <div key={b.id} className="owes-row">
+                    <span>{b.label}</span>
+                    <ProgressBar value={b.cents} whole={top} tone={BAR_TONE[b.id] ?? "indigo"} label={`${b.label}: ${dollars(b.cents)}`} />
+                    <strong>{dollars(b.cents)}</strong>
+                  </div>
+                ))}
+              </div>
+              {!data.matchesBooks && <p className="error" style={{ margin: 0 }}>The invoices and the books don't agree; tell the team.</p>}
+            </Card>
+            {row && <Detail key={row.invoiceId + row.stepsDone.length + row.notes.length + String(!!row.hold)} row={row} me={me} onChange={setData} />}
+            {data.rows.length === 0 ? <p className="muted">Nobody owes us anything right now.</p> : (
+              <div className="kit-card flush"><div className="table-scroll"><table className="collections-table">
+                <thead><tr><th>Customer</th><th>Invoice</th><th className="num">Owed</th><th>Late by</th><th>Next step</th><th><span className="sr-only">Act</span></th></tr></thead>
+                <tbody>{data.rows.map((r) => {
+                  const email = canWork && r.next.kind === "due" && r.next.step && r.next.step !== "day_30";
+                  return (
+                    <tr key={r.invoiceId} style={{ cursor: "pointer" }} onClick={() => setOpen(r.invoiceId)}>
+                      <td><strong>{r.customerName}</strong></td><td>{r.number}</td><td className="num">{dollars(r.owedCents)}</td>
+                      <td>{lateBy(r.daysLate)}</td>
+                      <td>{r.next.kind === "on_hold" ? <Pill tone="gray">On hold{r.hold?.ticketNumber ? `: ticket HELP-${r.hold.ticketNumber}` : ""}</Pill>
+                        : r.next.kind === "due" ? <Pill tone={r.next.step === "day_30" ? "amber" : "red"}>{r.next.label}</Pill>
+                        : r.next.kind === "upcoming" ? <span className="muted">{r.next.label} on {day(r.next.on!)}</span>
+                        : r.stepsDone.length ? <Pill tone="indigo">{STEP_LABEL[r.stepsDone.at(-1)!.step]} sent {day(r.stepsDone.at(-1)!.on)}</Pill> : <span className="muted">{r.next.label}</span>}</td>
+                      <td onClick={(e) => e.stopPropagation()}>
+                        {email ? <button className="secondary small-btn" disabled={busy} aria-label={`Send ${r.number}'s reminder`} onClick={() => { setError(""); collections.logStep(r.invoiceId, r.next.step!, undefined, true).then(setData, (e) => setError(message(e))); }}>Send</button>
+                          : <button className="secondary small-btn" aria-label={`Open ${r.number}`} onClick={() => setOpen(r.invoiceId)}>{r.next.kind === "due" && r.next.step === "day_30" ? "Plan call" : "Open"}</button>}
+                      </td>
+                    </tr>
+                  );
+                })}</tbody>
+              </table></div></div>
+            )}
+            {late.length === 0 && data.rows.length > 0 && <p className="muted small">Nothing is late.</p>}
           </div>
-          <Suggestions screen="collections" onChanged={() => void load()} />
-          {row && <Detail key={row.invoiceId + row.stepsDone.length + row.notes.length + String(!!row.hold)} row={row} me={me} onChange={setData} />}
-          {data.rows.length === 0 ? <p className="muted">Nobody owes us anything right now.</p> : (
-            <div className="table-scroll"><table>
-              <thead><tr><th>Customer</th><th>Invoice</th><th style={{ textAlign: "right" }}>Owed</th><th>Late by</th><th>Next step</th></tr></thead>
-              <tbody>{data.rows.map((r) => (
-                <tr key={r.invoiceId} style={{ cursor: "pointer" }} onClick={() => setOpen(r.invoiceId)}>
-                  <td>{r.customerName}</td><td>{r.number}</td><td style={{ textAlign: "right" }}>{dollars(r.owedCents)}</td>
-                  <td>{lateBy(r.daysLate)}</td>
-                  <td>{r.next.kind === "on_hold" ? <span className="status submitted">On hold{r.hold?.ticketNumber ? `: ticket HELP-${r.hold.ticketNumber}` : ""}</span>
-                    : r.next.kind === "due" ? <span className="status rejected">{r.next.label}</span>
-                    : r.next.kind === "upcoming" ? <span className="muted">{r.next.label} on {day(r.next.on!)}</span> : <span className="muted">{r.next.label}</span>}</td>
-                </tr>
-              ))}</tbody>
-            </table></div>
-          )}
-          {late.length === 0 && data.rows.length > 0 && <p className="muted small">Nothing is late.</p>}
-        </>
+          <div className="split-side-aside">
+            <Suggestions screen="collections" onChanged={() => void load()} />
+            <Card title="Reminder schedule" subtitle="The same for every customer, set once" className="schedule-card">
+              <dl className="schedule-list">{SCHEDULE.map(([when, what]) => <div key={when}><dt>{when}</dt><dd>{what}</dd></div>)}</dl>
+            </Card>
+          </div>
+        </div>
       )}
-      <div className="panel why" style={{ marginTop: "1rem" }}>
-        <strong>Reminder schedule</strong>
-        <span className="muted small">The same for every customer, set once.</span>
-        {SCHEDULE.map(([when, what]) => <div key={when} className="row-end"><span>{when}</span><span>{what}</span></div>)}
-      </div>
     </>
   );
 }

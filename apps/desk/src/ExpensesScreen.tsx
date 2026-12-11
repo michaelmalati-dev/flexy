@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { ApiError, books, expenses, type BookAccount, type Expense, type ExpenseList, type ExpenseStatus, type Me } from "./api";
 import { day, dollars, toCents, todayIso } from "./InvoicesScreen";
+import { Icon } from "./icons";
+import { Card, PageHead, Pill, StatCard, type Tone } from "./kit";
 import { Suggestions } from "./Suggestions";
 
 const message = (e: unknown) => (e instanceof ApiError ? e.message : "Can't reach the server. Try again.");
@@ -133,53 +135,60 @@ export function ExpensesScreen({ me, startNew = false, openFirst = null }: { me:
       setError(message(e)); setRunId(crypto.randomUUID()); await load();
     }
   }
+  const tone = (e: Expense): Tone => (e.status === "needs_approval" ? "indigo" : e.status === "sent_back" ? "red" : e.status === "to_pay_back" || e.status === "on_card" ? "amber" : e.status === "voided" || e.status === "draft" ? "gray" : "green");
   return (
     <>
-      <div className="row"><h1 style={{ margin: 0 }}>Expenses</h1><span className="grow" />
-        {me.can.includes("books:draft") && <button className="primary" onClick={() => { setOpen(null); setForm({ existing: null }); }}>Add an expense</button>}</div>
-      <p className="muted">Money the team spent for Taper. A person checks each one, and it posts only once approved.</p>
+      <PageHead title="Expenses"
+        subtitle={list ? `${list.thisMonthCount} this month. A person checks each one and its receipt, and it posts only once approved.` : " "}
+        actions={me.can.includes("books:draft") && <button className="primary" onClick={() => { setOpen(null); setForm({ existing: null }); }}><Icon name="plus" size={16} />Add an expense</button>} />
       {error && <p role="alert" className="error">{error}</p>}
       {form && <ExpenseForm me={me} existing={form.existing} accounts={accounts} team={list?.team ?? []} onCancel={() => setForm(null)} onSaved={(e) => { setForm(null); setOpen(e.id); void load(); }} />}
       {list && (
-        <div className="grid4" style={{ margin: "1rem 0" }}>
-          <div className="panel"><div className="muted small">Waiting to approve</div><strong>{list.waitingCount}</strong><div className="muted small">{dollars(list.waitingCents)} in total</div></div>
-          <div className="panel"><div className="muted small">To pay back to people</div><strong>{dollars(list.toPayBackCents)}</strong><div className="muted small">{list.toPayBackPeople} {list.toPayBackPeople === 1 ? "person" : "people"}</div></div>
-          <div className="panel"><div className="muted small">Owed on the company card</div><strong>{dollars(list.cardOwedCents)}</strong><div className="muted small">{list.cardOwedCount} approved {list.cardOwedCount === 1 ? "charge" : "charges"}</div></div>
-          <div className="panel"><div className="muted small">Card charges without a receipt</div><strong>{list.cardWithoutReceiptCount}</strong><div className="muted small">{dollars(list.cardWithoutReceiptCents)}</div></div>
+        <div className="stat-grid">
+          <StatCard label="Waiting to approve" value={list.waitingCount} note={`${dollars(list.waitingCents)} in total`} noteTone="indigo" />
+          <StatCard label="To pay back to people" value={dollars(list.toPayBackCents)} note={`${list.toPayBackPeople} ${list.toPayBackPeople === 1 ? "person" : "people"}`} />
+          <StatCard label="Card charges without a receipt" value={list.cardWithoutReceiptCount} note={dollars(list.cardWithoutReceiptCents)} noteTone={list.cardWithoutReceiptCount ? "red" : "gray"} />
+          <StatCard label="Owed on the company card" value={dollars(list.cardOwedCents)} note={`${list.cardOwedCount} approved ${list.cardOwedCount === 1 ? "charge" : "charges"}`} />
         </div>
       )}
-      <Suggestions screen="expenses" onOpen={(id) => { setForm(null); setTab(""); setOpen(id); }} />
-      <div className="tabs" role="tablist">{TABS.map((t) => <button key={t.id} role="tab" className={`tab${tab === t.id ? " on" : ""}`} onClick={() => { setTab(t.id); setOpen(null); setPicked(new Set()); }}>{t.label}</button>)}</div>
-      {opened && !form && <ExpensePanel key={`${opened.id}-${opened.version}-${opened.receipt}`} e={opened} me={me} onChanged={() => void load()} onEdit={(x) => setForm({ existing: x })} />}
-      {canPay && picked.size > 0 && (
-        <div className="panel row" style={{ margin: "1rem 0", flexWrap: "wrap" }}>
-          <strong>{tab === "card" ? "Pay the card for" : "Pay back"} {picked.size}, {dollars((list?.expenses ?? []).filter((e) => picked.has(e.id)).reduce((t, e) => t + e.owedCents, 0))}</strong>
-          <label className="row">on<input type="date" value={payDate} onChange={(e) => setPayDate(e.target.value)} /></label>
-          <span className="muted small">{tab === "card" ? "from the Operating account, one payment to the card." : "from the Operating account, one payment per person."}</span><span className="grow" />
-          <button className="primary" onClick={() => void payBack()}>Record payment</button>
+      <div className="split-side">
+        <div className="split-side-main">
+          <div className="tabs" role="tablist">{TABS.map((t) => <button key={t.id} role="tab" aria-selected={tab === t.id} className={`tab${tab === t.id ? " on" : ""}`} onClick={() => { setTab(t.id); setOpen(null); setPicked(new Set()); }}>{t.label}</button>)}</div>
+          {opened && !form && <ExpensePanel key={`${opened.id}-${opened.version}-${opened.receipt}`} e={opened} me={me} onChanged={() => void load()} onEdit={(x) => setForm({ existing: x })} />}
+          {canPay && picked.size > 0 && (
+            <div className="panel row" style={{ flexWrap: "wrap" }}>
+              <strong>{tab === "card" ? "Pay the card for" : "Pay back"} {picked.size}, {dollars((list?.expenses ?? []).filter((e) => picked.has(e.id)).reduce((t, e) => t + e.owedCents, 0))}</strong>
+              <label className="row">on<input type="date" value={payDate} onChange={(e) => setPayDate(e.target.value)} /></label>
+              <span className="muted small">{tab === "card" ? "from the Operating account, one payment to the card." : "from the Operating account, one payment per person."}</span><span className="grow" />
+              <button className="primary" onClick={() => void payBack()}>Record payment</button>
+            </div>
+          )}
+          {!list ? <p className="muted">Loading…</p> : list.expenses.length === 0 ? <p className="muted">No expenses here.</p> : (
+            <div className="kit-card flush"><div className="table-scroll"><table className="expenses-table">
+              <thead><tr>{canPay && <th />}<th>Who</th><th>What</th><th className="num">Amount</th><th>Paid with</th><th>Status</th></tr></thead>
+              <tbody>{list.expenses.map((e) => (
+                <tr key={e.id} style={{ cursor: "pointer" }} onClick={() => { setForm(null); setOpen(e.id); }}>
+                  {canPay && <td onClick={(ev) => ev.stopPropagation()}>{payable(e) && <label className="tap"><input type="checkbox" aria-label={`Pay ${e.description}`} checked={picked.has(e.id)} onChange={(ev) => { const n = new Set(picked); if (ev.target.checked) n.add(e.id); else n.delete(e.id); setPicked(n); }} /></label>}</td>}
+                  <td><strong>{e.spenderName}</strong></td>
+                  <td>{e.description}<div className="muted small">{e.accountName}{e.miles ? `, ${e.miles} mi` : ""}, {e.receipt ? "receipt noted" : "no receipt"} · {day(e.date)}</div></td>
+                  <td className="num">{dollars(e.amountCents)}</td>
+                  <td>{e.paidWith === "card" ? "Company card" : "Own money"}</td>
+                  <td className="pills">{e.paidWith === "card" && !e.receipt && e.status !== "voided" ? <Pill tone="red">Receipt missing</Pill> : <Pill tone={tone(e)}>{LABEL[e.status]}</Pill>}</td>
+                </tr>
+              ))}</tbody>
+            </table></div></div>
+          )}
+          <Suggestions screen="expenses" onOpen={(id) => { setForm(null); setTab(""); setOpen(id); }} />
         </div>
-      )}
-      {!list ? <p className="muted">Loading…</p> : list.expenses.length === 0 ? <p className="muted">No expenses here.</p> : (
-        <div className="table-scroll"><table>
-          <thead><tr>{canPay && <th />}<th>Who</th><th>What</th><th style={{ textAlign: "right" }}>Amount</th><th>Paid with</th><th>Status</th></tr></thead>
-          <tbody>{list.expenses.map((e) => (
-            <tr key={e.id} style={{ cursor: "pointer" }} onClick={() => { setForm(null); setOpen(e.id); }}>
-              {canPay && <td onClick={(ev) => ev.stopPropagation()}>{payable(e) && <label className="tap"><input type="checkbox" aria-label={`Pay ${e.description}`} checked={picked.has(e.id)} onChange={(ev) => { const n = new Set(picked); if (ev.target.checked) n.add(e.id); else n.delete(e.id); setPicked(n); }} /></label>}</td>}
-              <td>{e.spenderName}</td>
-              <td>{e.description}<div className="muted small">{e.accountName} · {day(e.date)}{e.receipt ? " · receipt" : " · no receipt"}</div></td>
-              <td style={{ textAlign: "right" }}>{dollars(e.amountCents)}</td>
-              <td>{e.paidWith === "card" ? "Company card" : "Own money"}</td>
-              <td><span className={`status ${CLASS[e.status]}`}>{LABEL[e.status]}</span>{e.paidWith === "card" && !e.receipt && e.status !== "voided" ? <span className="status rejected" style={{ marginLeft: ".3rem" }}>Receipt missing</span> : null}</td>
-            </tr>
-          ))}</tbody>
-        </table></div>
-      )}
-      <div className="panel why" style={{ marginTop: "1rem" }}>
-        <strong>Rules</strong>
-        <span>Nobody approves their own expense, or one they entered.</span>
-        <span>Over $500 needs an owner or partner.</span>
-        <span>A company card purchase is never paid back to a person; it is paid to the card from On the card.</span>
-        <span>An expense can't be a negative amount; use a credit instead.</span>
+        <div className="split-side-aside">
+          <Card title="Rules" className="rules-card">
+            <ul className="rules-list">
+              {["Nobody approves their own expense, or one they entered", "Over $500 needs an owner or partner", "A card purchase is never paid back to a person; it is paid to the card from On the card", "An expense can't be a negative amount; use a credit instead"].map((r) => (
+                <li key={r}><Icon name="shield" size={16} color="#4F46E5" />{r}</li>
+              ))}
+            </ul>
+          </Card>
+        </div>
       </div>
     </>
   );

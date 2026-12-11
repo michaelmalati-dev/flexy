@@ -205,6 +205,13 @@ export interface InvoiceList {
   lateCents: number;
   /** Average days from issue to paid, over invoices paid in full; null with none. */
   avgDaysToPay: number | null;
+  /**
+   * How late each customer usually pays: the average days past due over its
+   * last six invoices paid in full, for "Taper expects payment" (B4 slice 7).
+   * Only customers with at least three such invoices; a plain average, not a
+   * prediction model.
+   */
+  paysLate: { customerId: string; avgDaysLate: number; paidCount: number }[];
 }
 
 export interface BookAccount { id: string; code: string; name: string; type: Account["type"] }
@@ -216,6 +223,19 @@ export const DECIMAL = /^\d{1,12}(\.\d{1,6})?$/;
 export const MAX_CENTS = 100_000_000_00; // $100 million: far above any Taper invoice, well inside a safe number.
 
 export const fail = (code: AuthErrorCode, message: string): never => { throw new DeskAuthError(code, message); };
+/** Each customer's average days paid past due over its last six invoices paid in full, with three or more of them. */
+export function paysLate(invoices: readonly { customerId: string | null; status: InvoiceStatus; dueOn: string | null; paidOn: string | null }[]): InvoiceList["paysLate"] {
+  const by = new Map<string, { dueOn: string; paidOn: string }[]>();
+  for (const i of invoices) {
+    if (i.status !== "paid" || !i.customerId || !i.dueOn || !i.paidOn) continue;
+    by.set(i.customerId, [...(by.get(i.customerId) ?? []), { dueOn: i.dueOn, paidOn: i.paidOn }]);
+  }
+  return [...by].flatMap(([customerId, list]) => {
+    const last = [...list].sort((a, b) => b.paidOn.localeCompare(a.paidOn)).slice(0, 6);
+    if (last.length < 3) return [];
+    return [{ customerId, paidCount: last.length, avgDaysLate: Math.round(last.reduce((t, i) => t + Math.max(0, daysBetween(i.dueOn, i.paidOn)), 0) / last.length) }];
+  }).sort((a, b) => a.customerId.localeCompare(b.customerId));
+}
 export const daysBetween = (a: string, b: string) => Math.round((Date.parse(`${b}T00:00:00Z`) - Date.parse(`${a}T00:00:00Z`)) / 86_400_000);
 export const num = (v: bigint | string | number | null | undefined): number => Number(v ?? 0);
 
@@ -704,6 +724,7 @@ export class DeskBooks {
         owedCents: created.reduce((t, i) => t + i.openCents, 0),
         lateCents: created.filter((i) => i.status === "late").reduce((t, i) => t + i.openCents, 0),
         avgDaysToPay: paid.length ? Math.round(paid.reduce((t, i) => t + daysBetween(i.issuedOn, i.paidOn!), 0) / paid.length) : null,
+        paysLate: paysLate(all),
       };
     }, true);
   }

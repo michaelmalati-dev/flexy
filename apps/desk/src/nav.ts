@@ -47,7 +47,6 @@ export const STAFF_NAV: NavGroup[] = [
     { id: "collections", label: "Collections", needs: "books:view", icon: "clock" },
     { id: "bills", label: "Bills", needs: "books:view", icon: "receipt", count: "bills" },
     // Goes in B4 slice 7, when Bills takes the phone approval layout (Michael, Dec 11, decision 6).
-    { id: "approve-bills", label: "Approve bills", needs: "books:draft", icon: "check" },
     { id: "suppliers", label: "Suppliers", needs: "books:view", icon: "people" },
     { id: "expenses", label: "Expenses", needs: "books:view", icon: "doc", count: "expenses" },
     { id: "statements", label: "Statements", needs: "books:view", icon: "table" },

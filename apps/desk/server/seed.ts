@@ -235,11 +235,11 @@ await invoice(0, 0, [["Subscriptions", "Monthly subscription, December", "1", "7
 // (one a likely duplicate of a bill paid last month), two approved, one paid.
 const billsDesk = new DeskBills(pool, created.orgId, link);
 const exp = Object.fromEntries((await books.accounts(mike)).expense.map((a) => [a.name, a.id]));
-const supplier = async (name: string, termsDays: number, account: string) => (await billsDesk.addSupplier(priya, { id: randomUUID(), name, termsDays, defaultAccountId: exp[account] })).id;
-const dev2 = await supplier("Developer 2 contracting", 7, "Contract developers");
-const dev3 = await supplier("Developer 3 contracting", 7, "Contract developers");
-const softSup = await supplier("Software subscriptions", 15, "Software and other");
-const aiSup = await supplier("AI provider", 15, "AI usage");
+const supplier = async (name: string, termsDays: number, account: string, type: string) => (await billsDesk.addSupplier(priya, { id: randomUUID(), name, termsDays, defaultAccountId: exp[account], type })).id;
+const dev2 = await supplier("Developer 2 contracting", 7, "Contract developers", "Contractor");
+const dev3 = await supplier("Developer 3 contracting", 7, "Contract developers", "Contractor");
+const softSup = await supplier("Software subscriptions", 15, "Software and other", "Software");
+const aiSup = await supplier("AI provider", 15, "AI usage", "Software");
 const enterBill = (supplierId: string, ref: string, billed: number, due: number, account: string, description: string, quantity: string, unitPrice: string) =>
   billsDesk.enter(sam, { id: randomUUID(), supplierId, reference: ref, billDate: on(billed), dueOn: on(due), lines: [{ accountId: exp[account], description, quantity, unitPrice }] });
 const oldBill = await enterBill(dev2, "D2-1116", -24, -17, "Contract developers", "Engineering, Nov 16 to Nov 30", "80", "30.00");

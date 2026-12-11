@@ -95,7 +95,7 @@ describe.skipIf(!DATABASE_URL)("Taper Desk overview", () => {
   it("gives a partner the bill to approve and the idea to decide, in that order after the tickets", async () => {
     const o = await overview.get(priya);
     expect(o.todayList.map((x) => x.kind)).toEqual(["ticket", "ticket", "bills", "idea"]);
-    expect(o.todayList[2]).toMatchObject({ title: "Approve a bill", page: "approve-bills" });
+    expect(o.todayList[2]).toMatchObject({ title: "Approve a bill", page: "bills" });
     expect(o.todayList[2]!.detail).toMatch(/^\$800\.00, the first due Dec 22\./);
     expect(o.todayList[3]!.title).toBe('Decide on "Approve bills from a phone"');
   });

@@ -5,7 +5,7 @@ import { PHONE, accountButton, accountMenu, open, overflow, signIn } from "./hel
 
 const STAFF_SCREENS = ["Overview", "My tasks", "Board", "Backlog", "Pipeline", "Leads", "Customers", "Tickets", "Targets", "Client access",
   "Projects", "Schedule", "Workload", "Time", "Timesheets", "Time report", "Updates", "Ideas", "Roadmap", "Books", "Invoices",
-  "Collections", "Bills", "Approve bills", "Suppliers", "Expenses", "Statements", "Reports", "Access", "Settings", "Outbox"];
+  "Collections", "Bills", "Suppliers", "Expenses", "Statements", "Reports", "Access", "Settings", "Outbox"];
 
 async function menuLabels(page: Page): Promise<string[]> {
   return page.locator("nav[aria-label=Main] .item .item-label").allInnerTexts();
