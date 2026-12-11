@@ -3,6 +3,7 @@ import { companyDay } from "./today";
 import { ApiError, statements, type AccountLines, type Statements } from "./api";
 import { day, dollars } from "./InvoicesScreen";
 import { download } from "./csv";
+import { Suggestions } from "./Suggestions";
 
 const message = (e: unknown) => (e instanceof ApiError ? e.message : "Can't reach the server. Try again.");
 type Tab = "pl" | "bs" | "cf";
@@ -58,14 +59,14 @@ function Lines({ accountId, from, to, onClose }: { accountId: string; from: stri
   );
 }
 
-export function StatementsScreen() {
+export function StatementsScreen({ openFirst = null }: { openFirst?: string | null } = {}) {
   const [tab, setTab] = useState<Tab>("pl");
   const [period, setPeriod] = useState<Period>("month");
   const [today, setToday] = useState(iso(new Date()));
   const [custom, setCustom] = useState({ from: `${iso(new Date()).slice(0, 7)}-01`, to: iso(new Date()) });
   const [data, setData] = useState<Statements | null>(null);
   const [error, setError] = useState("");
-  const [open, setOpen] = useState<string | null>(null);
+  const [open, setOpen] = useState<string | null>(openFirst);
   const { from, to } = rangeOf(period, today, custom);
 
   const load = useCallback(async () => {
@@ -126,6 +127,7 @@ export function StatementsScreen() {
         ))}
       </div>
       {error && <p role="alert" className="error">{error}</p>}
+      {data && <Suggestions screen="statements" q={{ from, to }} onOpen={(id) => { setTab("pl"); setOpen(id); }} />}
       {open && <Lines key={open + from + to} accountId={open} from={tab === "bs" ? `${to.slice(0, 4)}-01-01` : from} to={to} onClose={() => setOpen(null)} />}
 
       {tab === "pl" && pl && (

@@ -48,6 +48,8 @@ export interface DeskUserRow extends DeskUser {
   companyName: string | null;
   lockedUntil: string | null;
   lastSignIn: string | null;
+  /** When the login was made. */
+  createdAt: string | null;
 }
 
 export interface NewDeskUser {
@@ -429,7 +431,7 @@ export class DeskAuth {
           order by u.kind, lower(u.name)`,
         [staffWide ? null : by.partyId]);
       const iso = (v: unknown) => (v ? new Date(v as string).toISOString() : null);
-      return rows.map((r) => ({ ...toUser(r), companyName: (r.company_name as string | null) ?? null, lockedUntil: iso(r.locked_until), lastSignIn: iso(r.last_sign_in) }));
+      return rows.map((r) => ({ ...toUser(r), companyName: (r.company_name as string | null) ?? null, lockedUntil: iso(r.locked_until), lastSignIn: iso(r.last_sign_in), createdAt: iso(r.created_at) }));
     }, { readOnly: true });
   }
 

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { ApiError, customers, ticketsApi, work, type Me, type Priority, type TargetRow, type Ticket, type TicketDetail, type TicketStatus } from "./api";
+import { Suggestions } from "./Suggestions";
 
 const message = (e: unknown) => (e instanceof ApiError ? e.message : "Can't reach the server. Try again.");
 const PRIORITIES: Priority[] = ["highest", "high", "medium", "low"];
@@ -54,6 +55,7 @@ function TicketList({ me, onOpen, startNew = false }: { me: Me; onOpen: (id: str
       <h1>{client ? "My tickets" : "Tickets"}</h1>
       <p className="muted">{client ? `Your requests to the Taper team, for ${me.user.name.split(" ")[0]} and everyone at your company.` : "Every customer's help tickets, newest activity first."}</p>
       {error && <p role="alert" className="error">{error}</p>}
+      {!client && <Suggestions screen="tickets" />}
       <div className="stack">
         <div className="toolbar">
           <div className="tabs" role="tablist">
@@ -343,6 +345,7 @@ export function TargetsScreen() {
       <h1>Targets</h1>
       <p className="muted">Response targets by priority, in business hours (8 am to 5 pm, Monday to Friday, skipping company holidays) from when a ticket is opened, and the open tickets against them now.</p>
       {error && <p role="alert" className="error">{error}</p>}
+      <Suggestions screen="targets" />
       {!rows && !error && <p className="muted">Loading…</p>}
       {rows && (
         <div className="table-scroll"><table>

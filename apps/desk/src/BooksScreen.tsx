@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { ApiError, statements, type BooksOverview, type Me } from "./api";
 import { day, dollars } from "./InvoicesScreen";
+import { Suggestions } from "./Suggestions";
 
 const message = (e: unknown) => (e instanceof ApiError ? e.message : "Can't reach the server. Try again.");
 const short = (iso: string) => new Date(`${iso}T12:00:00`).toLocaleDateString([], { month: "short", day: "numeric" });
@@ -75,6 +76,7 @@ export function BooksScreen({ me, go }: { me: Me; go: (page: string) => void }) 
               : <>The low point is {dollars(o.cashLow.cents)} in the week of {short(o.cashLow.weekOf)}.</>}
               {o.lateNotCountedCents > 0 && <span className="muted"> Late invoices ({dollars(o.lateNotCountedCents)}) aren't counted, since nobody knows when they'll be paid.</span>}</p>
           </div>
+          <Suggestions screen="books" layout="row" />
 
           <h2>Needs someone</h2>
           {attention.length === 0 ? <p className="muted">Nothing is waiting. Bills, expenses and collections are up to date.</p> : (

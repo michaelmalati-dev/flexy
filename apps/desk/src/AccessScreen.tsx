@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { useModal } from "./modal";
 import { ApiError, access, type AccessUser, type Me, type Policy, type RoleInfo } from "./api";
+import { Suggestions } from "./Suggestions";
 
 export type AccessMode = "client" | "staff" | "own";
 
@@ -30,6 +31,7 @@ export function AccessScreen({ me, mode }: { me: Me; mode: AccessMode }) {
         {mode === "staff" && "Logins for the team and what each role may do."}
         {mode === "own" && "The people at your company who can use the support portal."}
       </p>
+      {mode === "client" && <Suggestions screen="client-access" />}
       {canPolicy && (
         <div className="tabs" role="tablist">
           <button role="tab" aria-selected={tab === "people"} className={tab === "people" ? "tab on" : "tab"} onClick={() => setTab("people")}>People</button>

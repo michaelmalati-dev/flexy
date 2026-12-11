@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { ApiError, collections, type CollectionRow, type Collections, type Me } from "./api";
 import { day, dollars } from "./InvoicesScreen";
+import { Suggestions } from "./Suggestions";
 
 const message = (e: unknown) => (e instanceof ApiError ? e.message : "Can't reach the server. Try again.");
 const SCHEDULE: [string, string][] = [
@@ -92,6 +93,7 @@ export function CollectionsScreen({ me }: { me: Me }) {
               {data.buckets.map((b) => <div key={b.id}><div className="muted small">{b.label}</div><strong>{dollars(b.cents)}</strong></div>)}
             </div>
           </div>
+          <Suggestions screen="collections" onChanged={() => void load()} />
           {row && <Detail key={row.invoiceId + row.stepsDone.length + row.notes.length + String(!!row.hold)} row={row} me={me} onChange={setData} />}
           {data.rows.length === 0 ? <p className="muted">Nobody owes us anything right now.</p> : (
             <div className="table-scroll"><table>

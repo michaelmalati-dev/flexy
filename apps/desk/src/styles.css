@@ -493,3 +493,15 @@ th { font-size: 13px; font-weight: 500; text-transform: none; letter-spacing: 0;
 .people-table th, .people-table td { padding-left: 8px; padding-right: 8px; }
 /* Every tap target is at least 40 px on a phone (QA round 2, Low): the week arrows too. */
 @media (max-width: 900px) { .icon-btn { width: 2.5rem; height: 2.5rem; } }
+
+/* B4 slice 2: a screen's suggestion cards, one under the other and the screen's full width, as the canvas draws them. */
+.suggestions { display: flex; flex-direction: column; gap: 12px; margin-bottom: 20px; min-width: 0; }
+.suggestions > div { min-width: 0; }
+.suggestions.row { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); }
+.suggestions.row > div > .suggestion { height: 100%; box-sizing: border-box; }
+/* Overview: "Today, in order" on the left and the cards in a column on the right (canvas Main); one column on a phone. */
+.overview-split { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 440px); gap: 20px; align-items: start; }
+.overview-split > * { min-width: 0; }
+.overview-split:not(:has(> .suggestions)) { grid-template-columns: minmax(0, 1fr); }
+.overview-split > .suggestions { margin-top: 1rem; }
+@media (max-width: 1100px) { .overview-split { grid-template-columns: minmax(0, 1fr); } .overview-split > .suggestions { order: -1; } }

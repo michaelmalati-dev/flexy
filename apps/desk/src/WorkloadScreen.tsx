@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { ApiError, work, workload, type LoadCell, type Me, type Workload, type WorkloadPerson } from "./api";
+import { Suggestions } from "./Suggestions";
 
 const message = (e: unknown) => (e instanceof ApiError ? e.message : "Can't reach the server. Try again.");
 const dayLabel = (iso: string) => new Date(`${iso}T12:00:00`).toLocaleDateString([], { month: "short", day: "numeric" });
@@ -96,6 +97,7 @@ export function WorkloadScreen({ me }: { me: Me }) {
           ))}
         </tbody>
       </table></div>
+      <Suggestions key={w.weeks.join()} screen="workload" onChanged={() => void load()} />
       {chosen && cell && pick && (
         <div className={`panel why ${cell.band === "over" ? "whatif" : ""}`}>
           <div className="row"><h2 style={{ margin: 0 }}>{chosen.name}, week of {dayLabel(cell.weekStart)}</h2><span className="grow" />

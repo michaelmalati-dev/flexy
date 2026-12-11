@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { ApiError, projects, schedule, type Me, type Project, type ProjectDetail, type ProjectHealth, type ProjectInput, type ProjectSchedule } from "./api";
 import { MilestonesPanel } from "./Milestones";
+import { Suggestions } from "./Suggestions";
 
 const message = (e: unknown) => (e instanceof ApiError ? e.message : "Can't reach the server. Try again.");
 const HEALTH: Record<ProjectHealth, string> = { on_track: "On track", at_risk: "At risk", late: "Late", planned: "Planned", done: "Done" };
@@ -186,6 +187,7 @@ export function ProjectsScreen({ me, startNew = false, openFirst = null, editFir
       <div className="tabs" role="tablist">
         {TABS.map((t) => <button key={t.id} role="tab" aria-selected={tab === t.id} className={tab === t.id ? "tab on" : "tab"} onClick={() => setTab(t.id)}>{t.label}</button>)}
       </div>
+      <Suggestions screen="projects" />
       {error && <p role="alert" className="error">{error}</p>}
       {rows === null ? <p className="muted">Loading…</p> : rows.length === 0 ? <p className="muted">No {tab} projects.</p> : (
         <div className="table-scroll"><table>

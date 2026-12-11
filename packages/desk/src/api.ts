@@ -31,6 +31,7 @@ import { syncPersonRoles, type LedgerLink } from "./ledger-link";
 import type { DeskWorkload } from "./workload";
 import type { DeskWork } from "./work";
 import type { DeskCards } from "./cards";
+import type { DeskSuggestions } from "./suggestions";
 import { projectHoursCards } from "./time-cards";
 import type { DeskMenu } from "./menu";
 import { actionsOf, can, grantableRoles, roleMatrix, type DeskRole } from "./permissions";
@@ -99,6 +100,8 @@ export interface ApiServices {
   outbox?: DeskOutbox;
   /** Dismissing suggestion cards (B3, B4 slice 0). */
   cards?: DeskCards;
+  /** Suggestion cards for each screen (B3, B4 slice 2). */
+  suggestions?: DeskSuggestions;
   /** The menu's workspace line and counts (B4 slice 0). */
   menu?: DeskMenu;
   /** The ledger, to keep each login's ledger roles in line with its desk role. */
@@ -106,7 +109,7 @@ export interface ApiServices {
 }
 
 export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServices = {}) {
-  const { customers, tickets, work, time, projects, schedule, workload, updates, ideas, roadmap, milestones, crm, books, bills, expenses, collections, statements, reports, overview, settings, outbox, ledger, cards, menu } = services;
+  const { customers, tickets, work, time, projects, schedule, workload, updates, ideas, roadmap, milestones, crm, books, bills, expenses, collections, statements, reports, overview, settings, outbox, ledger, cards, suggestions, menu } = services;
   const setCookie = (token: string, maxAgeSeconds: number) =>
     `${COOKIE}=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAgeSeconds}${options.secureCookies ? "; Secure" : ""}`;
 
@@ -159,6 +162,11 @@ export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServ
       if (cards && method === "POST" && req.path === "/api/cards/dismiss") {
         await cards.dismiss(user, { key: body.key, fingerprint: body.fingerprint });
         return json(200, { ok: true });
+      }
+      if (suggestions && method === "GET" && req.path === "/api/cards") {
+        const q = req.query ?? {};
+        const pick = (k: string) => (typeof q[k] === "string" && q[k] !== "" ? { [k]: q[k] } : {});
+        return json(200, { cards: await suggestions.forScreen(user, q.screen ?? "", { ...pick("project"), ...pick("week"), ...pick("from"), ...pick("to"), ...pick("days") }) });
       }
       if (tickets && req.path.startsWith("/api/tickets")) {
         const q = req.query ?? {};

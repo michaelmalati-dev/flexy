@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { ApiError, work, type Me, type WorkItem } from "./api";
+import { Suggestions } from "./Suggestions";
 
 const message = (e: unknown) => (e instanceof ApiError ? e.message : "Can't reach the server. Try again.");
 const PRIORITY: Record<string, number> = { highest: 0, high: 1, medium: 2, low: 3 };
@@ -28,6 +29,7 @@ export function MyTasksScreen({ me }: { me: Me }) {
       <h1>My tasks</h1>
       <p className="muted">{items.length === 0 ? "Nothing is assigned to you." : `${items.length} open${items.some((i) => i.priority === "highest" || i.priority === "high") ? `, ${items.filter((i) => i.priority === "highest" || i.priority === "high").length} high priority` : ""}`}</p>
       {error && <p role="alert" className="error">{error}</p>}
+      <Suggestions screen="my-tasks" />
       {groups.map((g) => (
         <div key={g.s} className="panel">
           <h2 className="h2" style={{ marginTop: 0 }}>{WHAT[g.s]}</h2>

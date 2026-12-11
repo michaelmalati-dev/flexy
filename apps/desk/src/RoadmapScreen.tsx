@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { ApiError, roadmap, type Roadmap } from "./api";
 import { MILESTONE_STATE, MilestoneBadge, milestoneWhen } from "./Milestones";
+import { Suggestions } from "./Suggestions";
 
 const DAY = 86_400_000;
 const t = (d: string) => Date.parse(`${d}T00:00:00Z`);
@@ -41,6 +42,7 @@ export function RoadmapScreen() {
           </p>
         )}
       </div>
+      <Suggestions screen="roadmap" />
       {r.projects.length > 0 && (
         <div className="panel" style={{ overflowX: "auto" }}>
           <div style={{ display: "grid", gridTemplateColumns: "12rem 1fr", gap: ".25rem .75rem", minWidth: "40rem" }}>
