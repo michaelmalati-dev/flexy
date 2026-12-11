@@ -3,7 +3,7 @@
 // landscape phone couldn't be scrolled to its heading or its Cancel button.
 
 import { expect, test } from "@playwright/test";
-import { LANDSCAPE, PHONE, open, signIn, tappable } from "./helpers";
+import { LANDSCAPE, PHONE, open, signIn, tappable, accountMenu } from "./helpers";
 
 test.describe("work item dialog on a 375 px phone", () => {
   test.use(PHONE);
@@ -28,7 +28,7 @@ for (const size of [{ width: 812, height: 375 }, { width: 568, height: 320 }]) {
     test.use({ ...LANDSCAPE, viewport: size });
     test("scrolls to its heading and its Cancel button when it's taller than the screen", async ({ page }) => {
       await signIn(page, "bob@globex.example");
-      await page.getByRole("button", { name: "Password" }).click();
+      await accountMenu(page, "Password");
       const dialog = page.getByRole("dialog", { name: "Change password" });
       await dialog.getByLabel("Current password").fill("qa_test_wrong-password");
       await dialog.getByLabel("New password").fill("qa_test_brand-new-password-1");

@@ -7,7 +7,7 @@
 
 import { randomUUID } from "node:crypto";
 import { expect, test, type Page } from "@playwright/test";
-import { PASSWORD, api, open, overflow, qa, signIn, tappable } from "./helpers";
+import { PASSWORD, api, open, overflow, qa, signIn, tappable, accountButton } from "./helpers";
 
 const UNBROKEN = (what: string) => `${qa(what)}_${"x".repeat(200)}`.slice(0, 200);
 const URL_SUBJECT = `https://portal.acme.example/${"a1b2c3d4".repeat(22)}`.slice(0, 200);
@@ -32,12 +32,12 @@ test.beforeAll(async ({ browser }) => {
   await api(jo, "/api/access/users", { email: longClient, name: NAME_100("client"), role: "client_admin", password: PASSWORD }, [409]);
 });
 
-/** Fails with what is too wide: the page's extra width and where Sign out sits. */
+/** Fails with what is too wide: the page's extra width and where the account menu (Password, Sign out) sits. */
 async function fits(page: Page, width: number, what: string) {
   await page.waitForLoadState("networkidle");
   expect(await overflow(page), `${what}: page wider than ${width}`).toBeLessThanOrEqual(0);
-  const out = (await page.getByRole("button", { name: "Sign out" }).boundingBox())!;
-  expect(out.x + out.width, `${what}: Sign out`).toBeLessThanOrEqual(width);
+  const out = (await accountButton(page).boundingBox())!;
+  expect(out.x + out.width, `${what}: account menu`).toBeLessThanOrEqual(width);
 }
 
 for (const width of [1280, 1440]) {

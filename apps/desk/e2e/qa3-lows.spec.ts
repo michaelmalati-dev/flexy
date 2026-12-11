@@ -9,7 +9,7 @@
 
 import { randomUUID } from "node:crypto";
 import { expect, test, type Page } from "@playwright/test";
-import { LANDSCAPE, PHONE, api, open, overflow, qa, signIn } from "./helpers";
+import { LANDSCAPE, PHONE, api, open, overflow, qa, signIn, accountMenu } from "./helpers";
 
 const SMALLEST = 39.5;
 const COMPANY = `${qa("pipeline")}_${"c".repeat(198)}`.slice(0, 198);
@@ -69,7 +69,7 @@ test.describe("on a 375 px phone", () => {
 
   test("L-12: Escape closes the Password dialog", async ({ page }) => {
     await signIn(page, "sam@taper.example");
-    await page.getByRole("button", { name: "Password" }).click();
+    await accountMenu(page, "Password");
     await expect(page.getByRole("dialog", { name: "Change password" })).toBeVisible();
     await page.keyboard.press("Escape");
     await expect(page.getByRole("dialog", { name: "Change password" })).toBeHidden();

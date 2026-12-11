@@ -4,7 +4,7 @@
 // opens the ticket it is about.
 
 import { expect, test, type Page } from "@playwright/test";
-import { PHONE, open, signIn, tappable } from "./helpers";
+import { PHONE, open, signIn, tappable, accountMenu } from "./helpers";
 
 const SMALLEST = 39.5; // 40 px, less sub-pixel rounding
 
@@ -47,7 +47,7 @@ test.describe("on a 375 px phone", () => {
       await page.waitForLoadState("networkidle");
       found.push(...(await small(page, ".main")).map((s) => `${screen}: ${s}`));
     }
-    await page.getByRole("button", { name: "Password" }).click();
+    await accountMenu(page, "Password");
     found.push(...(await small(page, "[role=dialog]")).map((s) => `Password dialog: ${s}`));
     expect(found).toEqual([]);
   });

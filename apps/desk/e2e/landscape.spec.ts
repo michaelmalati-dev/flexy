@@ -3,7 +3,7 @@
 // Sign out stay on it.
 
 import { expect, test } from "@playwright/test";
-import { LANDSCAPE, open, overflow, signIn } from "./helpers";
+import { LANDSCAPE, open, overflow, signIn, accountButton } from "./helpers";
 
 test.use({ ...LANDSCAPE, viewport: { width: 844, height: 390 } });
 
@@ -17,7 +17,10 @@ test("no screen overflows a landscape phone", async ({ page }) => {
     const extra = await overflow(page);
     if (extra > 0) wide.push(`${screen}: ${extra}px`);
   }
-  const signOut = (await page.getByRole("button", { name: "Sign out" }).boundingBox())!;
+  const account = (await accountButton(page).boundingBox())!;
+  expect(account.x + account.width).toBeLessThanOrEqual(844);
+  await accountButton(page).click();
+  const signOut = (await page.getByRole("menuitem", { name: "Sign out" }).boundingBox())!;
   expect(signOut.x + signOut.width).toBeLessThanOrEqual(844);
   expect(wide).toEqual([]);
 });

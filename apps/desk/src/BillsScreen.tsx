@@ -168,12 +168,12 @@ export function BillPanel({ id, me, onChanged, onEdit, compact = false }: { id: 
 
 const TABS = [{ id: "inbox", label: "Inbox" }, { id: "to_pay", label: "To pay" }, { id: "paid", label: "Paid" }, { id: "", label: "All" }];
 
-export function BillsScreen({ me }: { me: Me }) {
+export function BillsScreen({ me, startNew = false }: { me: Me; startNew?: boolean }) {
   const [tab, setTab] = useState("inbox");
   const [list, setList] = useState<BillList | null>(null);
   const [error, setError] = useState("");
   const [open, setOpen] = useState<string | null>(null);
-  const [form, setForm] = useState<{ existing: BillDetail | null } | null>(null);
+  const [form, setForm] = useState<{ existing: BillDetail | null } | null>(startNew && me.can.includes("books:draft") ? { existing: null } : null);
   const [accounts, setAccounts] = useState<BookAccount[]>([]);
   const [suppliers, setSuppliers] = useState<Supplier[]>([]);
   const [picked, setPicked] = useState<Set<string>>(new Set());

@@ -110,12 +110,12 @@ function CustomerForm({ initial, submitLabel, onSubmit, onCancel }: { initial: D
   );
 }
 
-export function CustomersScreen({ me }: { me: Me }) {
+export function CustomersScreen({ me, startNew = false }: { me: Me; startNew?: boolean }) {
   const [list, setList] = useState<Customer[] | null>(null);
   const [error, setError] = useState("");
   const [openId, setOpenId] = useState<string | null>(null);
   const [filter, setFilter] = useState("");
-  const [adding, setAdding] = useState(false);
+  const [adding, setAdding] = useState(startNew && me.can.includes("customers:edit"));
   // One id per form opening, so a retried submit adds one customer, not two.
   const [newId, setNewId] = useState(() => crypto.randomUUID());
   const canEdit = me.can.includes("customers:edit");

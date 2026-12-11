@@ -17,7 +17,21 @@ export async function signIn(page: Page, email: string, password = PASSWORD): Pr
   await page.getByLabel("Email").fill(email);
   await page.getByLabel("Password").fill(password);
   await page.getByRole("button", { name: "Sign in" }).click();
-  await expect(page.getByRole("button", { name: "Sign out" })).toBeVisible();
+  await expect(accountButton(page)).toBeVisible();
+}
+
+/**
+ * The button that opens the account menu (Password, Sign out): the person at
+ * the foot of the sidebar, or the avatar in a phone's top bar (B4 slice 0).
+ */
+export function accountButton(page: Page) {
+  return page.getByRole("button", { name: /^Account: / });
+}
+
+/** Opens the account menu and chooses Password or Sign out. */
+export async function accountMenu(page: Page, item: "Password" | "Sign out"): Promise<void> {
+  await accountButton(page).click();
+  await page.getByRole("menuitem", { name: item }).click();
 }
 
 /** Opens a screen from the menu, through the Menu button on a phone. */

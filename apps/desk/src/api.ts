@@ -27,6 +27,18 @@ export const api = {
   signOut: () => request<{ ok: true }>("POST", "/api/sign-out", {}),
 };
 
+/** The menu's workspace line and counts (B4 slice 0). A client gets no counts and no people. */
+export interface MenuFacts {
+  people: number | null;
+  counts: { leads?: number; tickets?: number; ideas?: number; bills?: number; expenses?: number };
+}
+export const menuApi = { facts: () => request<MenuFacts>("GET", "/api/menu") };
+
+/** Hides a suggestion card for the person signed in until the data behind it changes (B3 rule 4). */
+export const cardsApi = {
+  dismiss: (key: string, fingerprint: string) => request<{ ok: true }>("POST", "/api/cards/dismiss", { key, fingerprint }),
+};
+
 export interface AccessUser extends DeskUser {
   status: "invited" | "active" | "disabled";
   companyName: string | null; lockedUntil: string | null; lastSignIn: string | null;

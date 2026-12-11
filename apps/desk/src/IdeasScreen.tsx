@@ -100,11 +100,11 @@ function Detail({ idea, me, onChanged, onEdit }: { idea: Idea; me: Me; onChanged
   );
 }
 
-export function IdeasScreen({ me }: { me: Me }) {
+export function IdeasScreen({ me, startNew = false }: { me: Me; startNew?: boolean }) {
   const [rows, setRows] = useState<Idea[] | null>(null);
   const [tab, setTab] = useState<IdeaStatus>("needs_decision");
   const [open, setOpen] = useState<string | null>(null);
-  const [form, setForm] = useState<"new" | "edit" | null>(null);
+  const [form, setForm] = useState<"new" | "edit" | null>(startNew && me.can.includes("plan:edit") ? "new" : null);
   const [error, setError] = useState("");
 
   const load = useCallback(async () => { try { setRows(await ideas.list()); } catch (e) { setError(message(e)); setRows([]); } }, []);

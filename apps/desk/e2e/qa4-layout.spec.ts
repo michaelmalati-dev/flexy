@@ -6,7 +6,7 @@
 
 import { randomUUID } from "node:crypto";
 import { expect, test, type Page } from "@playwright/test";
-import { LANDSCAPE, PHONE, api, open, overflow, qa, signIn } from "./helpers";
+import { LANDSCAPE, PHONE, api, open, overflow, qa, signIn, accountButton } from "./helpers";
 
 const PROJECT = `${qa("m11")}${"W".repeat(100)}`.slice(0, 100);
 const ITEM = qa("m11_item");
@@ -61,8 +61,11 @@ for (const [label, size] of SIZES) {
 
     test("M-12: the Password dialog takes focus and keeps Tab inside it", async ({ page }) => {
       await signIn(page, "mike@taper.example");
-      const opener = page.getByRole("button", { name: "Password" });
+      // Password is in the account menu (B4 slice 0): open it from the keyboard, then choose Password.
+      const opener = accountButton(page);
       await opener.focus();
+      await page.keyboard.press("Enter");
+      await expect(page.getByRole("menuitem", { name: "Password" })).toBeFocused();
       await page.keyboard.press("Enter");
       const dialog = page.getByRole("dialog", { name: "Change password" });
       await expect(dialog).toBeVisible();

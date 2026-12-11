@@ -30,6 +30,8 @@ import type { DeskOutbox } from "./mail";
 import { syncPersonRoles, type LedgerLink } from "./ledger-link";
 import type { DeskWorkload } from "./workload";
 import type { DeskWork } from "./work";
+import type { DeskCards } from "./cards";
+import type { DeskMenu } from "./menu";
 import { actionsOf, can, grantableRoles, roleMatrix, type DeskRole } from "./permissions";
 
 export interface ApiRequest {
@@ -94,12 +96,16 @@ export interface ApiServices {
   overview?: DeskOverview;
   settings?: DeskSettings;
   outbox?: DeskOutbox;
+  /** Dismissing suggestion cards (B3, B4 slice 0). */
+  cards?: DeskCards;
+  /** The menu's workspace line and counts (B4 slice 0). */
+  menu?: DeskMenu;
   /** The ledger, to keep each login's ledger roles in line with its desk role. */
   ledger?: LedgerLink;
 }
 
 export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServices = {}) {
-  const { customers, tickets, work, time, projects, schedule, workload, updates, ideas, roadmap, milestones, crm, books, bills, expenses, collections, statements, reports, overview, settings, outbox, ledger } = services;
+  const { customers, tickets, work, time, projects, schedule, workload, updates, ideas, roadmap, milestones, crm, books, bills, expenses, collections, statements, reports, overview, settings, outbox, ledger, cards, menu } = services;
   const setCookie = (token: string, maxAgeSeconds: number) =>
     `${COOKIE}=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAgeSeconds}${options.secureCookies ? "; Secure" : ""}`;
 
@@ -146,6 +152,11 @@ export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServ
         const o = str("oldPassword"), n = str("newPassword");
         if (!o || !n) return json(400, { error: "BAD_REQUEST", message: "Both passwords are required." });
         await auth.changePassword(user.id, o, n, token);
+        return json(200, { ok: true });
+      }
+      if (menu && method === "GET" && req.path === "/api/menu") return json(200, await menu.facts(user));
+      if (cards && method === "POST" && req.path === "/api/cards/dismiss") {
+        await cards.dismiss(user, { key: body.key, fingerprint: body.fingerprint });
         return json(200, { ok: true });
       }
       if (tickets && req.path.startsWith("/api/tickets")) {

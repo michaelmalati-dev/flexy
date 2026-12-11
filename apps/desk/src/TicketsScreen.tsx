@@ -25,21 +25,21 @@ function due(iso: string, met: boolean): { text: string; late: boolean } {
 
 // ---- list -----------------------------------------------------------------------
 
-export function TicketsScreen({ me, openFirst = null }: { me: Me; openFirst?: string | null }) {
+export function TicketsScreen({ me, openFirst = null, startNew = false }: { me: Me; openFirst?: string | null; startNew?: boolean }) {
   const [openId, setOpenId] = useState<string | null>(openFirst);
   if (openId) return <TicketPage me={me} id={openId} onBack={() => setOpenId(null)} />;
-  return <TicketList me={me} onOpen={setOpenId} />;
+  return <TicketList me={me} onOpen={setOpenId} startNew={startNew} />;
 }
 
-function TicketList({ me, onOpen }: { me: Me; onOpen: (id: string) => void }) {
+function TicketList({ me, onOpen, startNew = false }: { me: Me; onOpen: (id: string) => void; startNew?: boolean }) {
   const client = me.user.kind === "client";
   const [view, setView] = useState<"open" | "done" | "all">("open");
   const [mine, setMine] = useState(false);
   const [list, setList] = useState<Ticket[] | null>(null);
   const [error, setError] = useState("");
-  const [adding, setAdding] = useState(false);
-  const [filter, setFilter] = useState("");
   const canCreate = me.can.includes(client ? "portal:create_ticket" : "tickets:reply");
+  const [adding, setAdding] = useState(startNew && canCreate);
+  const [filter, setFilter] = useState("");
 
   const reload = useCallback(() => {
     ticketsApi.list({ view, mine: mine ? "1" : undefined }).then((t) => { setList(t); setError(""); }).catch((e) => setError(message(e)));
