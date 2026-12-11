@@ -545,7 +545,7 @@ export interface OutboxRow {
   status: "queued" | "sent" | "failed"; attempts: number; lastError: string | null; createdAt: string; sentAt: string | null;
   nextAttemptAt: string | null;
 }
-export interface Outbox { configured: boolean; from: string | null; queued: number; failed: number; rows: OutboxRow[] }
+export interface Outbox { configured: boolean; from: string | null; queued: number; failed: number; rows: OutboxRow[]; stopped: { reason: string; at: string } | null }
 export const outbox = {
   list: (status?: string) => request<Outbox>("GET", `/api/outbox${status ? `?status=${encodeURIComponent(status)}` : ""}`),
   send: () => request<{ sent: number; failed: number; retrying: number; configured: boolean; stopped?: string }>("POST", "/api/outbox/send"),

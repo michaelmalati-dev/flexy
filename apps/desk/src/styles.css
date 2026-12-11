@@ -285,3 +285,9 @@ label.tap { display: inline-flex; align-items: center; justify-content: center; 
   /* QA round 4, L-16: a details toggle is 40 px to tap. */
   summary { min-height: 2.5rem; padding: .6rem 0; cursor: pointer; }
 }
+/* QA round 5, R5-L-1: on a landscape phone the bar has room for one row, so it keeps one and the name shrinks
+   with "…" instead of the whole login moving to a second row. (A portrait phone still wraps for everyone.) */
+@media (min-width: 600px) and (max-width: 900px) {
+  .topbar { flex-wrap: nowrap; }
+  .topbar > .who { flex: 1 1 0; justify-content: flex-end; }
+}

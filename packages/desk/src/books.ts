@@ -242,7 +242,7 @@ export function textOf(v: unknown, what: string, max: number): string | undefine
  * matched afterwards: a replayed undo reversed a later approval, and a void
  * could use the draft's version. Each of those posts, so each now moves this.
  */
-export const revisionOf = (doc: { currentVersion: number; eventCount: number }): number => doc.currentVersion + doc.eventCount;
+export const revisionOf = (doc: { currentVersion: number; eventCount: number; moves?: number }): number => doc.currentVersion + doc.eventCount + (doc.moves ?? 0);
 
 /**
  * The ledger version to act on, once the version the caller started from is
@@ -251,7 +251,7 @@ export const revisionOf = (doc: { currentVersion: number; eventCount: number }):
  * so the ledger answers the retry with the first result. Anything else is
  * stale (409).
  */
-export function ledgerVersionFor(doc: { currentVersion: number; eventCount: number; status: string }, expected: number, retryTo?: string): number {
+export function ledgerVersionFor(doc: { currentVersion: number; eventCount: number; moves?: number; status: string }, expected: number, retryTo?: string): number {
   const rev = revisionOf(doc);
   if (rev === expected || (retryTo && doc.status === retryTo && rev === expected + 1)) return doc.currentVersion;
   return fail("VERSION_STALE", "This changed since you opened it. Open it again to see the latest.");
@@ -383,6 +383,18 @@ export class BooksCore {
     if (p!.status === "not_yet_open") fail("BAD_INPUT", `The books aren't open for ${date} yet. Check the date.`);
   }
   tx<T>(work: (c: SqlClient) => Promise<T>, readOnly = false): Promise<T> { return staffTx(this.pool, this.orgId, work, readOnly); }
+  /**
+   * Times this bill or expense has been sent back or resubmitted (QA round 5,
+   * R5-L-6). Neither posts, so they add to the version here instead.
+   */
+  async moves(documentId: string): Promise<number> {
+    return this.tx(async (c) => Number((await c.query("select moves from desk_document_move where org_id = $1 and document_id = $2", [this.orgId, documentId])).rows[0]?.moves ?? 0), true);
+  }
+  async moved(documentId: string): Promise<void> {
+    await this.tx((c) => c.query(
+      `insert into desk_document_move (org_id, document_id, moves) values ($1, $2, 1)
+       on conflict (org_id, document_id) do update set moves = desk_document_move.moves + 1`, [this.orgId, documentId]));
+  }
   need(by: DeskUser, action: Action, what: string): void {
     if (by.kind !== "staff" || !can(by, action)) fail("ROLE_NOT_ALLOWED", `You can't ${what}.`);
   }
@@ -399,7 +411,7 @@ export class BooksCore {
   /** Documents of one kind and direction with what is still open on the items they opened on `controlAccountId`. */
   async rows(c: SqlClient, q: { kind: string; direction: "sales" | "purchase"; controlAccountId: string; entityId: string; onlyId?: string | undefined; expenses?: "only" | "exclude" | undefined }): Promise<DocRow[]> {
     const { rows } = await c.query(
-      `select d.id, d.status, d.number, d.current_version + d.event_count as revision, d.created_by, v.header::text as header, v.subtotal::text as subtotal,
+      `select d.id, d.status, d.number, d.current_version + d.event_count + coalesce((select m.moves from desk_document_move m where m.org_id = d.org_id and m.document_id = d.id), 0) as revision, d.created_by, v.header::text as header, v.subtotal::text as subtotal,
               p.name as party_name, u.name as created_by_name, coalesce(to_json(d.journal_ids)::text, '[]') as journal_ids,
               coalesce((select array_agg(distinct l.subledger_record_id::text) from journal_line l
                          where l.org_id = d.org_id and l.journal_id = any(d.journal_ids) and l.subledger_record_id is not null
@@ -812,14 +824,17 @@ export class DeskBooks {
     const reference = textOf(input.reference, "reference", 100);
     const s = await this.core.settings();
     const principalId = await this.core.person(by);
+    // What was owed when this request arrived, before any wait for the lease: a payment that fitted then but
+    // not after another one landed meanwhile lost a race (409), not a typo (400) (QA round 5, R5-L-7).
+    const owedBefore = (await this.core.tx(async (c) => this.invoiceRows(c, s, id), true))[0]?.openCents ?? 0;
     // The invoice's lease, shared with void (QA round 4, C-1): a payment and a void never overlap, so each one's checks see the other's result.
     return this.core.whileBusy([id], async () => {
-      await this.receivePaymentLeased(s, id, principalId, requestId, date, cents, reference);
+      await this.receivePaymentLeased(s, id, principalId, requestId, date, cents, reference, owedBefore);
       return this.getInvoice(by, id);
     }, { waitMs: INVOICE_WAIT_MS });
   }
 
-  private async receivePaymentLeased(s: BooksSettings, id: string, principalId: string, requestId: string, date: string, cents: number, reference: string | undefined): Promise<void> {
+  private async receivePaymentLeased(s: BooksSettings, id: string, principalId: string, requestId: string, date: string, cents: number, reference: string | undefined, owedBefore: number): Promise<void> {
     const record = await this.loadInvoice(id, s);
     const key = `desk:invoice-payment:${requestId}`;
     const row = (await this.core.tx(async (c) => this.invoiceRows(c, s, id), true))[0]!;
@@ -829,7 +844,10 @@ export class DeskBooks {
     if (!(await this.core.landed(principalId, key))) {
       if (date > this.core.today()) fail("BAD_INPUT", "The payment date can't be in the future.");
       if (date < row.issuedOn) fail("BAD_INPUT", "The payment date can't be before the invoice date.");
-      if (cents > row.openCents) fail("BAD_INPUT", `That's more than the $${centsToDecimal(row.openCents)} still owed.`);
+      if (cents > row.openCents) {
+        if (cents <= owedBefore) fail("DOCUMENT_STATE", `Someone else recorded a payment on this at the same time. Only $${centsToDecimal(row.openCents)} is still owed now.`);
+        fail("BAD_INPUT", `That's more than the $${centsToDecimal(row.openCents)} still owed.`);
+      }
     }
     posted(await this.core.payments.record({
       key, principalId, entityId: s.entityId, partyId: row.customerId!, role: "customer", direction: "in", date, currency: "USD",

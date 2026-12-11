@@ -375,7 +375,14 @@ export class DeskBills {
     // A company card charge is a purchase invoice too, but it is an expense, not a bill.
     const isExpense = await this.core.tx(async (c) => (await c.query("select 1 from desk_expense where org_id = $1 and document_id = $2", [this.core.orgId, id])).rows.length > 0, true);
     if (isExpense) fail("NOT_FOUND", "No such bill.");
-    return r!;
+    return { ...r!, moves: await this.core.moves(id) };
+  }
+
+  /** Whether the bill's latest Desk event is this kind: tells a retry from another change that left it in the same state. */
+  private async lastEventIs(documentId: string, kind: "sent_back" | "undone"): Promise<boolean> {
+    return this.core.tx(async (c) => (await c.query(
+      "select kind from desk_bill_event where org_id = $1 and document_id = $2 and kind in ('sent_back', 'undone') order by seq desc limit 1",
+      [this.core.orgId, documentId])).rows[0]?.kind === kind, true);
   }
 
   private async event(documentId: string, kind: "sent_back" | "undone" | "duplicate_approved", by: DeskUser, note: string | null): Promise<void> {
@@ -427,8 +434,10 @@ export class DeskBills {
     const id = uuidOf(billId, "bill");
     const asked = versionOf(input.expectedVersion);
     const doc = await this.load(id, await this.core.settings());
-    if (doc.status === "submitted" && revisionOf(doc) === asked) return this.get(by, id);
+    // Already sent on: by this request (a retry, one move on) or before it.
+    if (doc.status === "submitted" && (revisionOf(doc) === asked || revisionOf(doc) === asked + 1)) return this.get(by, id);
     saved(await this.core.documents.submit(id, ledgerVersionFor(doc, asked)));
+    await this.core.moved(id);
     return this.get(by, id);
   }
 
@@ -469,8 +478,11 @@ export class DeskBills {
     const asked = versionOf(input.expectedVersion);
     const note = textOf(input.note, "reason", 1000) ?? fail("BAD_INPUT", "Say why it's going back.");
     const doc = await this.load(id, await this.core.settings());
+    // A retry of this send-back, which already landed (sent back, one move on), gets the bill as it is.
+    if (doc.status === "draft" && revisionOf(doc) === asked + 1 && await this.lastEventIs(id, "sent_back")) return this.get(by, id);
     if (doc.status !== "submitted") fail("DOCUMENT_STATE", "Only a bill waiting for approval can be sent back.");
     saved(await this.core.documents.withdraw(id, ledgerVersionFor(doc, asked)));
+    await this.core.moved(id);
     await this.event(id, "sent_back", by, note);
     return this.get(by, id);
   }
@@ -486,6 +498,9 @@ export class DeskBills {
     // waits, then sees the payment and is refused as a conflict.
     await this.core.whileBusy([id], async () => {
       const doc = await this.load(id, s);
+      // A retry of this undo, which already landed (sent back, one posting on), gets the bill as it is
+      // (QA round 5, R5-L-8), as retries of approve, create and void do.
+      if (doc.status === "draft" && revisionOf(doc) === asked + 1 && await this.lastEventIs(id, "undone")) return;
       if (doc.status !== "approved") fail("DOCUMENT_STATE", "Only an approved bill can have its approval undone.");
       const row = (await this.core.tx((c) => this.billRows(c, s, by, id), true))[0]!;
       if (row.openCents < row.totalCents) fail("DOCUMENT_STATE", "This bill has been paid, so its approval can't be undone.");

@@ -122,7 +122,7 @@ for (const [label, size] of [["375×812", PHONE], ["1280×800", { viewport: { wi
 for (const [label, size, maxBar] of [
   ["1280×800", { viewport: { width: 1280, height: 800 } }, 80],
   ["1440×900", { viewport: { width: 1440, height: 900 } }, 80],
-  ["812×375", LANDSCAPE, 110],
+  ["812×375", LANDSCAPE, 62], // one row, as for a short name (QA round 5, R5-L-1)
   ["375×812", PHONE, 130],
 ] as const) {
   test.describe(`at ${label}`, () => {
