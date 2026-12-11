@@ -368,9 +368,13 @@ export class DeskWork {
       await this.checkSprint(c, sprintId);
       let ticketId: string | null = null;
       if (ticketNumber !== null) {
-        const t = await c.query("select id from desk_ticket where number = $1", [ticketNumber]);
+        // The ticket's row is locked so two escalations at once can't both pass the check below.
+        const t = await c.query("select id from desk_ticket where number = $1 for update", [ticketNumber]);
         if (!t.rows[0]) fail("NOT_FOUND", `No ticket HELP-${ticketNumber as number}.`);
         ticketId = t.rows[0]!.id as string;
+        // One open work item per ticket, as the single "Escalate to dev" button suggests (B4 midpoint QA).
+        const open = await c.query("select number from desk_work_item where ticket_id = $1 and status <> 'done' order by number limit 1", [ticketId]);
+        if (open.rows[0]) fail("TICKET_ESCALATED", `HELP-${ticketNumber as number} is already escalated to TD-${open.rows[0].number as number}.`);
       }
       const n = await c.query(
         `insert into desk_work_counter (org_id, last_number) values ($1, 1)
