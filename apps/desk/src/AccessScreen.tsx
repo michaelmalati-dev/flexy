@@ -2,6 +2,9 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from "react"
 import { useModal } from "./modal";
 import { ApiError, access, type AccessUser, type Me, type Policy, type RoleInfo } from "./api";
 import { Suggestions } from "./Suggestions";
+import { Icon } from "./icons";
+import { Pill } from "./kit";
+import { roleLabel } from "./kit-math";
 
 export type AccessMode = "client" | "staff" | "own";
 
@@ -121,6 +124,100 @@ export function People({ me, mode, companyId }: { me: Me; mode: AccessMode; comp
         </tbody>
       </table></div>
     </div>
+  );
+}
+
+/** "Today, 8:12 am", "Dec 3", "Never signed in": the canvas's Portal logins card. */
+function lastIn(iso: string | null): string {
+  if (!iso) return "Never signed in";
+  const d = new Date(iso);
+  const today = new Date();
+  if (d.toDateString() === today.toDateString()) return `Today, ${d.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" }).toLowerCase()}`;
+  return d.toLocaleDateString("en-US", { month: "short", day: "numeric", ...(d.getFullYear() !== today.getFullYear() ? { year: "numeric" } : {}) });
+}
+
+/**
+ * A customer's portal logins as the canvas's Customer page lists them (B4
+ * slice 4): each person with their role, last sign-in and status. Role,
+ * Disable and Set password sit behind each row's Manage button; "Invite
+ * someone" makes a login with a starting password shown once, since Desk sends
+ * no invite links (decision 40).
+ */
+export function PortalLoginsCard({ me, companyId, companyName }: { me: Me; companyId: string; companyName: string }) {
+  const [users, setUsers] = useState<AccessUser[] | null>(null);
+  const [roles, setRoles] = useState<RoleInfo[]>([]);
+  const [minLength, setMinLength] = useState(12);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [adding, setAdding] = useState(false);
+  const [managing, setManaging] = useState<string | null>(null);
+  const reload = useCallback(async () => {
+    try {
+      const [u, r] = await Promise.all([access.users(), access.roles()]);
+      setUsers(u); setRoles(r.roles);
+      if (r.policy) setMinLength(r.policy.minPasswordLength);
+    } catch (e) { setError(message(e)); }
+  }, []);
+  useEffect(() => { void reload(); }, [reload]);
+  const shown = (users ?? []).filter((u) => u.kind === "client" && u.partyId === companyId);
+  const clientRoles = roles.filter((r) => r.kind === "client");
+  async function act(work: () => Promise<unknown>, done: string) {
+    setError(""); setNotice("");
+    try { await work(); setNotice(done); await reload(); } catch (e) { setError(message(e)); }
+  }
+  async function reset(u: AccessUser) {
+    const password = generatePassword();
+    if (!window.confirm(`Set a new password for ${u.name}? Their sessions end now.`)) return;
+    await act(() => access.resetPassword(u.id, password), `New password for ${u.name}: ${password} — share it securely; they should change it after signing in.`);
+  }
+  return (
+    <section className="kit-card logins-card" aria-labelledby="logins-h">
+      <div className="kit-card-head"><div><h3 id="logins-h">Portal logins</h3><p className="kit-sub">Each person signs in with their own email</p></div></div>
+      {error && <p role="alert" className="error">{error}</p>}
+      {notice && <p role="status" className="notice">{notice}</p>}
+      {users === null && !error && <p className="muted">Loading…</p>}
+      <ul className="login-list">
+        {shown.map((u) => {
+          const locked = u.lockedUntil && new Date(u.lockedUntil) > new Date();
+          return (
+            <li key={u.id} className={u.status === "disabled" ? "off" : ""}>
+              <div className="login-row">
+                <div className="login-who"><strong>{u.name}</strong><span className="muted small">{roleLabel(u.role)} · {lastIn(u.lastSignIn)}</span>
+                  <button type="button" className="link manage-link" aria-expanded={managing === u.id} aria-label={`Manage ${u.name}`} onClick={() => setManaging(managing === u.id ? null : u.id)}>Manage</button>
+                </div>
+                <span className="login-state">
+                  <Pill tone={u.status === "active" ? "green" : u.status === "invited" ? "indigo" : "gray"}>{u.status === "active" ? "Active" : u.status === "invited" ? "Invited" : "Disabled"}</Pill>
+                  {locked && <Pill tone="amber">Locked</Pill>}
+                </span>
+              </div>
+              {managing === u.id && (
+                <div className="login-manage">
+                  <label>Role
+                    <select value={u.role} onChange={(e) => void act(() => access.setRole(u.id, e.target.value), `${u.name} is now ${label(e.target.value)}.`)}>
+                      {clientRoles.map((r) => <option key={r.role} value={r.role}>{roleLabel(r.role)}</option>)}
+                    </select>
+                  </label>
+                  <span className="row">
+                    {u.status === "active"
+                      ? <button type="button" className="secondary" onClick={() => void act(() => access.setStatus(u.id, "disabled"), `${u.name} is disabled.`)}>Disable</button>
+                      : <button type="button" className="secondary" onClick={() => void act(() => access.setStatus(u.id, "active"), `${u.name} is active again.`)}>Enable</button>}
+                    <button type="button" className="secondary" onClick={() => void reset(u)}>Set password</button>
+                  </span>
+                </div>
+              )}
+            </li>
+          );
+        })}
+        {users !== null && shown.length === 0 && <li className="muted small">No logins yet.</li>}
+      </ul>
+      <button type="button" className="secondary wide-btn" aria-expanded={adding} onClick={() => setAdding(!adding)}><Icon name="plus" size={16} />{adding ? "Cancel" : "Invite someone"}</button>
+      {adding && (
+        <AddLogin mode="client" companyId={companyId} roles={clientRoles} companies={[{ id: companyId, name: companyName }]} minLength={minLength}
+          onCreated={(name, password) => { setAdding(false); setNotice(`Login for ${name} created. Password: ${password} — share it securely; they should change it after signing in.`); void reload(); }}
+          onError={setError} />
+      )}
+      <p className="muted small" style={{ margin: 0 }}>They see only {companyName} tickets. Ending a login takes effect right away.</p>
+    </section>
   );
 }
 

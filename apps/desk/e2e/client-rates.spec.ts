@@ -21,7 +21,8 @@ test.beforeAll(async ({ browser }) => {
 });
 
 async function customerPage(page: Page, name: string) {
-  const back = page.getByRole("button", { name: "← All customers" });
+  // B4 slice 4: the crumb above the heading goes back to the list.
+  const back = page.locator(".crumb").getByRole("button", { name: "Customers", exact: true });
   if (await back.isVisible()) await back.click();
   else await open(page, "Customers");
   await page.getByRole("searchbox", { name: "Search customers" }).fill(name);
@@ -36,13 +37,20 @@ for (const [label, size, mine] of [["375 px phone", PHONE, CUSTOMER.phone], ["12
     test("Customers lists each customer's rate next to its name, the default in grey", async ({ page }) => {
       await signIn(page, "mike@taper.example");
       await open(page, "Customers");
+      // B4 slice 4: the canvas puts Plan between the company and the rate; on a phone the plan moves under the
+      // name, so the rate stays right after the company on screen.
       const headers = page.getByRole("columnheader");
-      await expect(headers.nth(1)).toHaveText("Hourly rate");
+      const col = label.startsWith("375") ? 1 : 2; // the phone hides the Plan column
+      await expect(headers.nth(col)).toHaveText("Hourly rate");
       const acme = page.getByRole("row").filter({ has: page.getByRole("button", { name: "Acme Corp", exact: true }) });
-      await expect(acme.getByRole("cell").nth(1).locator("strong")).toHaveText("$140");
+      await expect(acme.getByRole("cell").nth(col).locator("strong")).toHaveText("$140");
       const hooli = page.getByRole("row").filter({ has: page.getByRole("button", { name: "Hooli", exact: true }) });
-      await expect(hooli.getByRole("cell").nth(1)).toHaveText("$120 default");
-      await expect(hooli.getByRole("cell").nth(1).locator(".muted")).toBeVisible();
+      await expect(hooli.getByRole("cell").nth(col)).toHaveText("$120 default");
+      await expect(hooli.getByRole("cell").nth(col).locator(".muted")).toBeVisible();
+      if (label.startsWith("375")) {
+        const box = (await hooli.getByRole("cell").nth(col).boundingBox())!;
+        expect(box.x + box.width).toBeLessThanOrEqual(375); // on screen beside the company, without scrolling the table
+      }
       expect(await overflow(page)).toBe(0);
     });
 

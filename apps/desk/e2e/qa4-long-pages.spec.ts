@@ -96,9 +96,9 @@ for (const [label, size] of SIZES) {
       await onScreen(page, card.getByRole("button", { name: "Save rate" }), "Save rate");
       await card.getByRole("button", { name: "Cancel" }).click();
       await page.getByRole("button", { name: "Edit", exact: true }).click();
-      await expect(page.getByRole("button", { name: `← ${CUSTOMER}` })).toBeVisible();
+      await expect(page.locator(".crumb").getByRole("button", { name: CUSTOMER, exact: true })).toBeVisible();
       await fits(page, "Edit customer");
-      await onScreen(page, page.getByRole("button", { name: `← ${CUSTOMER}` }), "back link");
+      await onScreen(page, page.locator(".crumb").getByRole("button", { name: CUSTOMER, exact: true }), "back link");
     });
 
     test("the project page with Add and Edit milestone fits", async ({ page }) => {

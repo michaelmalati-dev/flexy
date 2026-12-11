@@ -151,6 +151,10 @@ await milestones.create(priya, pBank, { id: randomUUID(), name: "Bank feeds live
 // Example client rates (B1): three customers have their own, the rest use the $120 default.
 const customerRates = new DeskCustomers(pool, created.orgId, link);
 for (const [n, cents] of [[0, 14000], [1, 12500], [2, 13000]] as const) await customerRates.setRate(mike, ids[n]!, { cents, requestId: randomUUID() });
+// Plans (decision 41, B4 slice 4): what each customer pays a month.
+for (const [n, name, monthlyCents] of [[0, "Growth", 75000], [1, "Growth", 75000], [2, "Starter", 30000], [3, "Starter", 30000], [4, "Growth", 75000], [5, "Starter", 30000]] as const) {
+  await customerRates.setPlan(mike, ids[n]!, { name, monthlyCents, requestId: randomUUID() });
+}
 
 // Example time: last week is submitted and approved, this week is still open.
 const time = new DeskTime(pool, created.orgId);

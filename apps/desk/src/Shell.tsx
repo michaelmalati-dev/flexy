@@ -222,7 +222,7 @@ export function Shell({ me, onSignedOut }: { me: Me; onSignedOut: () => void }) 
           </span>
         </header>
         <section className="content"><GoContext.Provider value={goTo}>
-          {accessMode[page] ? <AccessScreen key={page} me={me} mode={accessMode[page]!} /> : page === "customers" ? <CustomersScreen key={screenKey} me={me} startNew={isNew} />
+          {accessMode[page] ? <AccessScreen key={page} me={me} mode={accessMode[page]!} /> : page === "customers" ? <CustomersScreen key={screenKey} me={me} startNew={isNew} openFirst={focused?.id ?? null} />
             : page === "tickets" || page === "my-tickets" ? <TicketsScreen key={screenKey} me={me} startNew={isNew} openFirst={focused?.id ?? (link?.page === page ? link.id : null)} />
             : page === "my-tasks" ? <MyTasksScreen key={page} me={me} />
             : page === "board" ? <BoardScreen key={page} me={me} />

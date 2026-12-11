@@ -30,6 +30,7 @@ export const ICONS = {
   plus: P("M12 5v14M5 12h14"),
   chevronDown: P("M6 9l6 6 6-6"),
   chevronRight: P("M9 6l6 6-6 6"),
+  download: P("M12 4v11M7 10l5 5 5-5M5 20h14"),
   sparkle: P("M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8zM19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8z"),
   lock: <><rect x="5" y="11" width="14" height="10" rx="2" /><path d="M8 11V7a4 4 0 0 1 8 0v4" /></>,
   key: <><circle cx="8" cy="15" r="4" /><path d="M11 12l9-9M17 6l3 3" /></>,

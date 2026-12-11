@@ -108,7 +108,8 @@ function TicketList({ me, onOpen, startNew = false }: { me: Me; onOpen: (id: str
   );
 }
 
-export function NewTicket({ me, onCreated }: { me: Me; onCreated: (t: Ticket) => void }) {
+/** A new ticket. `partyId` fixes the company, for "New ticket for them" on a customer's page (B4 slice 4). */
+export function NewTicket({ me, onCreated, partyId: fixed }: { me: Me; onCreated: (t: Ticket) => void; partyId?: string }) {
   const client = me.user.kind === "client";
   // One id per ticket being written, so a retried send can't make two.
   const [id] = useState(() => crypto.randomUUID());
@@ -116,12 +117,12 @@ export function NewTicket({ me, onCreated }: { me: Me; onCreated: (t: Ticket) =>
   const [body, setBody] = useState("");
   const [priority, setPriority] = useState<Priority>("medium");
   const [companies, setCompanies] = useState<{ id: string; name: string }[]>([]);
-  const [partyId, setPartyId] = useState("");
+  const [partyId, setPartyId] = useState(fixed ?? "");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
   useEffect(() => {
-    if (client) return;
+    if (client || fixed) return;
     customers.list().then((c) => { setCompanies(c); setPartyId((p) => p || (c[0]?.id ?? "")); }).catch((e) => setError(message(e)));
   }, [client]);
 
@@ -137,7 +138,7 @@ export function NewTicket({ me, onCreated }: { me: Me; onCreated: (t: Ticket) =>
     <form className="panel stack" onSubmit={submit}>
       {error && <p role="alert" className="error">{error}</p>}
       <div className="grid2">
-        {!client && (
+        {!client && !fixed && (
           <label>Customer
             <select value={partyId} onChange={(e) => setPartyId(e.target.value)} required>
               {companies.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
