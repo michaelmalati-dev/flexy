@@ -6,7 +6,8 @@ export function toCsv(rows: (string | number)[][]): string {
   const cell = (v: string | number) => {
     if (typeof v === "number") return (v / 100).toFixed(2);
     const t = /^[=+\-@\t\r]/.test(v) && !/^-?\d+(\.\d+)?$/.test(v) ? `'${v}` : v;
-    return /[",\n]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t;
+    // A carriage return is quoted too (QA round 4, M-7): spreadsheets read a bare one as the end of a row.
+    return /[",\r\n]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t;
   };
   return rows.map((r) => r.map(cell).join(",")).join("\n");
 }

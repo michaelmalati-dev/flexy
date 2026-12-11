@@ -5,6 +5,7 @@
 // person who asked, never an insert from this module (see ledger-link.ts).
 
 import { randomUUID } from "node:crypto";
+import { oneLine } from "./one-line";
 import { appTransaction, type SqlClient, type SqlPool } from "@flexy/db";
 import { CONTACT_ROLES, type CommandError, type Party, type PartyAddress, type PartyContact, type PartyRole } from "@flexy/ledger";
 import { DeskAuthError, type AuthErrorCode } from "./auth";
@@ -215,7 +216,7 @@ export class DeskCustomers {
   async create(by: Actor & { id: string; name: string }, input: { id: unknown; name: unknown; email?: unknown; taxId?: unknown; termsDays?: unknown; contacts?: unknown; billingAddress?: unknown; shippingAddress?: unknown }): Promise<CustomerDetail> {
     this.requireEdit(by);
     const id = uuid(input.id, "customer");
-    const name = text(input.name, "name", 200);
+    const name = oneLine(text(input.name, "name", 200), "name");
     if (!name) return bad("A customer needs a name.");
     const bill = billing(input.billingAddress);
     const ship = address(input.shippingAddress, "shipping");
@@ -245,7 +246,7 @@ export class DeskCustomers {
     const old = (await this.link().store.setup()).party(id);
     if (!old || old.archived || !old.roles.some((r) => r.role === "customer")) throw new DeskAuthError("NOT_FOUND", "No such customer.");
     const changes: Record<string, unknown> = {};
-    if ("name" in input) { const n = text(input.name, "name", 200); if (!n) return bad("A customer needs a name."); changes.name = n; }
+    if ("name" in input) { const n = oneLine(text(input.name, "name", 200), "name"); if (!n) return bad("A customer needs a name."); changes.name = n; }
     if ("email" in input) changes.email = text(input.email, "email", 320);
     if ("taxId" in input) changes.taxId = text(input.taxId, "tax id", 50);
     if ("termsDays" in input) {

@@ -548,6 +548,6 @@ export interface OutboxRow {
 export interface Outbox { configured: boolean; from: string | null; queued: number; failed: number; rows: OutboxRow[] }
 export const outbox = {
   list: (status?: string) => request<Outbox>("GET", `/api/outbox${status ? `?status=${encodeURIComponent(status)}` : ""}`),
-  send: () => request<{ sent: number; failed: number; retrying: number; configured: boolean }>("POST", "/api/outbox/send"),
+  send: () => request<{ sent: number; failed: number; retrying: number; configured: boolean; stopped?: string }>("POST", "/api/outbox/send"),
   retry: (id: string) => request<Outbox>("POST", "/api/outbox/retry", { id }),
 };

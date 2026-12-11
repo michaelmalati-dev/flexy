@@ -19,11 +19,12 @@
 // another supplier.
 
 import type { SqlClient, SqlPool } from "@flexy/db";
+import { oneLine } from "./one-line";
 import type { Party } from "@flexy/ledger";
 import type { DeskUser } from "./auth";
 import {
   BooksCore, centsToDecimal, dayOf, daysBetween, fail, posted, saved, textOf, uuidOf, versionOf,
-  type BooksSettings, type DocRow, type InvoiceLine, type InvoicePayment, type PostingLine,
+  ledgerVersionFor, revisionOf, type BooksSettings, type DocRow, type InvoiceLine, type InvoicePayment, type PostingLine,
 } from "./books";
 import type { LedgerLink } from "./ledger-link";
 import { can } from "./permissions";
@@ -273,7 +274,7 @@ export class DeskBills {
     const old = setup.party(id);
     if (!old || old.archived || !old.roles.some((r) => r.role === "supplier" && r.controlAccountId === s.payablesAccountId)) fail("NOT_FOUND", "No such supplier.");
     const changes: Record<string, unknown> = {};
-    if ("name" in input) changes.name = textOf(input.name, "name", 200) ?? fail("BAD_INPUT", "A supplier needs a name.");
+    if ("name" in input) changes.name = oneLine(textOf(input.name, "name", 200) ?? fail("BAD_INPUT", "A supplier needs a name."), "name");
     if ("email" in input) changes.email = textOf(input.email, "email", 320) ?? null;
     if ("termsDays" in input || "defaultAccountId" in input) {
       const t = input.termsDays;
@@ -326,7 +327,7 @@ export class DeskBills {
   async addSupplier(by: DeskUser, input: { id?: unknown; name?: unknown; email?: unknown; termsDays?: unknown; defaultAccountId?: unknown }): Promise<Supplier> {
     this.core.need(by, "books:post", "add suppliers");
     const id = uuidOf(input.id, "supplier");
-    const name = textOf(input.name, "name", 200) ?? fail("BAD_INPUT", "A supplier needs a name.");
+    const name = oneLine(textOf(input.name, "name", 200) ?? fail("BAD_INPUT", "A supplier needs a name."), "name");
     const email = textOf(input.email, "email", 320);
     const termsDays = input.termsDays === undefined || input.termsDays === null || input.termsDays === "" ? 30 : input.termsDays;
     if (typeof termsDays !== "number" || !Number.isInteger(termsDays) || termsDays < 0 || termsDays > 365) fail("BAD_INPUT", "Payment terms are a whole number of days, 0 to 365.");
@@ -407,10 +408,11 @@ export class DeskBills {
   async update(by: DeskUser, billId: string, input: BillInput & { expectedVersion?: unknown }): Promise<BillDetail> {
     this.core.need(by, "books:draft", "change bills");
     const id = uuidOf(billId, "bill");
-    const expectedVersion = versionOf(input.expectedVersion);
+    const asked = versionOf(input.expectedVersion);
     const s = await this.core.settings();
     const doc = await this.load(id, s);
     if (doc.status !== "draft") fail("DOCUMENT_STATE", "Only a bill that was sent back can be changed. Send it back first.");
+    const expectedVersion = ledgerVersionFor(doc, asked);
     const req = await this.request(s, input);
     // Recorded first: if the save then fails, the only effect is that this person can't approve it.
     await this.core.tx((c) => recordChange(c, this.core.orgId, "bill", id, by.id, "edited"));
@@ -423,10 +425,10 @@ export class DeskBills {
   async resubmit(by: DeskUser, billId: string, input: { expectedVersion?: unknown }): Promise<BillDetail> {
     this.core.need(by, "books:draft", "send bills for approval");
     const id = uuidOf(billId, "bill");
-    const version = versionOf(input.expectedVersion);
+    const asked = versionOf(input.expectedVersion);
     const doc = await this.load(id, await this.core.settings());
-    if (doc.status === "submitted" && doc.currentVersion === version) return this.get(by, id);
-    saved(await this.core.documents.submit(id, version));
+    if (doc.status === "submitted" && revisionOf(doc) === asked) return this.get(by, id);
+    saved(await this.core.documents.submit(id, ledgerVersionFor(doc, asked)));
     return this.get(by, id);
   }
 
@@ -438,7 +440,7 @@ export class DeskBills {
   async approve(by: DeskUser, billId: string, input: { expectedVersion?: unknown; approveDuplicate?: unknown }): Promise<BillDetail> {
     this.core.need(by, "books:draft", "approve bills");
     const id = uuidOf(billId, "bill");
-    const version = versionOf(input.expectedVersion);
+    const asked = versionOf(input.expectedVersion);
     const s = await this.core.settings();
     const doc = await this.load(id, s);
     let overrode = false;
@@ -454,6 +456,7 @@ export class DeskBills {
       fail("DOCUMENT_STATE", "Only a bill waiting for approval can be approved.");
     }
     // An approved bill here is a retry: the ledger answers it with the first approval, or refuses it.
+    const version = ledgerVersionFor(doc, asked, "approved");
     saved(await this.core.documents.approve(id, version, await this.core.person(by)));
     if (overrode) await this.event(id, "duplicate_approved", by, null);
     return this.get(by, id);
@@ -463,11 +466,11 @@ export class DeskBills {
   async sendBack(by: DeskUser, billId: string, input: { expectedVersion?: unknown; note?: unknown }): Promise<BillDetail> {
     this.core.need(by, "books:draft", "send bills back");
     const id = uuidOf(billId, "bill");
-    const version = versionOf(input.expectedVersion);
+    const asked = versionOf(input.expectedVersion);
     const note = textOf(input.note, "reason", 1000) ?? fail("BAD_INPUT", "Say why it's going back.");
     const doc = await this.load(id, await this.core.settings());
     if (doc.status !== "submitted") fail("DOCUMENT_STATE", "Only a bill waiting for approval can be sent back.");
-    saved(await this.core.documents.withdraw(id, version));
+    saved(await this.core.documents.withdraw(id, ledgerVersionFor(doc, asked)));
     await this.event(id, "sent_back", by, note);
     return this.get(by, id);
   }
@@ -476,12 +479,13 @@ export class DeskBills {
   async undoApproval(by: DeskUser, billId: string, input: { expectedVersion?: unknown }): Promise<BillDetail> {
     this.core.need(by, "books:approve_bill", "undo approvals");
     const id = uuidOf(billId, "bill");
-    const version = versionOf(input.expectedVersion);
+    const asked = versionOf(input.expectedVersion);
     const s = await this.core.settings();
     const doc = await this.load(id, s);
     if (doc.status !== "approved") fail("DOCUMENT_STATE", "Only an approved bill can have its approval undone.");
     const row = (await this.core.tx((c) => this.billRows(c, s, by, id), true))[0]!;
     if (row.openCents < row.totalCents) fail("DOCUMENT_STATE", "This bill has been paid, so its approval can't be undone.");
+    const version = ledgerVersionFor(doc, asked);
     saved(await this.core.documents.unapprove(id, version, await this.core.person(by)));
     await this.event(id, "undone", by, null);
     return this.get(by, id);

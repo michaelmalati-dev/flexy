@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { useModal } from "./modal";
 import { ApiError, access, type AccessUser, type Me, type Policy, type RoleInfo } from "./api";
 
 export type AccessMode = "client" | "staff" | "own";
@@ -231,14 +232,11 @@ export function AccountDialog({ onClose }: { onClose: () => void }) {
     setError("");
     try { await access.changeMyPassword(oldPassword, newPassword); setDone(true); } catch (err) { setError(message(err)); }
   }
-  // Escape closes it, as it does the work item dialog (QA round 3, L-12).
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  // Focus moves in, Tab stays inside, Escape closes it (QA round 3, L-12; round 4, M-12).
+  const box = useRef<HTMLDivElement>(null);
+  useModal(box, onClose);
   return (
-    <div className="overlay" role="dialog" aria-modal="true" aria-label="Change password">
+    <div className="overlay" role="dialog" aria-modal="true" aria-label="Change password" ref={box}>
       <form className="card" onSubmit={submit}>
         <h1>Change password</h1>
         {done ? <p role="status" className="notice">Password changed. Your other sessions have ended.</p> : (

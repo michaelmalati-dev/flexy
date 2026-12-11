@@ -19,7 +19,7 @@ import type { SqlClient, SqlPool } from "@flexy/db";
 import type { Party } from "@flexy/ledger";
 import type { DeskUser } from "./auth";
 import { BILL_APPROVAL_LIMIT_CENTS } from "./bills";
-import { BooksCore, centsOf, centsToDecimal, dayOf, fail, posted, saved, textOf, uuidOf, versionOf, type BooksSettings, type DocRow } from "./books";
+import { BooksCore, centsOf, centsToDecimal, dayOf, fail, posted, saved, textOf, uuidOf, versionOf, ledgerVersionFor, revisionOf, type BooksSettings, type DocRow } from "./books";
 import { appPrincipalId, ensurePerson, type LedgerLink } from "./ledger-link";
 import { can } from "./permissions";
 import { changers, recordChange } from "./changes";
@@ -292,14 +292,24 @@ export class DeskExpenses {
     return this.get(by, documentId);
   }
 
-  /** Fixes an expense that was sent back and sends it for approval again. How it was paid, and whose it is, stay. */
+  /**
+   * Fixes an expense that was sent back. The spender (or whoever entered it)
+   * sends it for approval again with the fix; a partner's or owner's
+   * correction leaves it sent back for the spender. How it was paid, and whose
+   * it is, stay.
+   */
   async update(by: DeskUser, expenseId: string, input: ExpenseInput & { expectedVersion?: unknown }): Promise<Expense> {
     this.core.need(by, "books:draft", "change expenses");
     const id = uuidOf(expenseId, "expense");
-    const expectedVersion = versionOf(input.expectedVersion);
-    const { doc, spenderId, paidWith } = await this.load(id);
+    const asked = versionOf(input.expectedVersion);
+    const { doc, spenderId, paidWith, enteredBy } = await this.load(id);
     if (spenderId !== by.id && !can(by, "books:post")) fail("ROLE_NOT_ALLOWED", "You can change only your own expenses.");
+    // A partner or owner may correct someone else's sent-back expense, but it stays with its spender to send
+    // again (QA round 4, M-2), as Resubmit does: otherwise the edit itself sent it for approval, and the
+    // company could end up owing someone for an expense they never re-sent.
+    const sendsAgain = by.id === spenderId || by.id === enteredBy;
     if (doc.status !== "draft") fail("DOCUMENT_STATE", "Only an expense that was sent back can be changed.");
+    const expectedVersion = ledgerVersionFor(doc, asked);
     const date = dayOf(input.date, "date");
     if (date > this.core.today()) fail("BAD_INPUT", "An expense can't be dated in the future.");
     const s = await this.core.settings();
@@ -312,7 +322,7 @@ export class DeskExpenses {
       header: { entityId: s.entityId, partyId: prior!.header.partyId, documentDate: date, dueDate: date, currency: "USD", taxMode: "none" }, lines: await this.lines(input, paidWith, date),
     }));
     if (input.receipt !== undefined) await this.setReceipt(by, id, { receipt: input.receipt });
-    saved(await this.core.documents.submit(id, r.version));
+    if (sendsAgain) saved(await this.core.documents.submit(id, r.version));
     return this.get(by, id);
   }
 
@@ -388,18 +398,20 @@ export class DeskExpenses {
   async approve(by: DeskUser, expenseId: string, input: { expectedVersion?: unknown }): Promise<Expense> {
     this.core.need(by, "books:draft", "approve expenses");
     const id = uuidOf(expenseId, "expense");
-    const version = versionOf(input.expectedVersion);
+    const asked = versionOf(input.expectedVersion);
     // Under the expense's lease, so a receipt swap can't happen part-way through (QA round 3, L-1).
     await this.core.whileBusy([id], async () => {
       const { doc, spenderId, enteredBy } = await this.load(id);
       const changedBy = [...((await this.core.tx((c) => changers(c, "expense", [id]), true)).get(id) ?? [])];
       if (doc.status === "submitted") {
-        const v = await this.core.docs.loadVersion(id, version) ?? fail("VERSION_STALE", "This expense changed since you opened it.");
+        const v = await this.core.docs.loadVersion(id, doc.currentVersion) ?? fail("VERSION_STALE", "This expense changed since you opened it.");
         const no = DeskExpenses.cannotApprove(by, { spenderId, enteredBy, amountCents: Number(v.subtotal), changedBy });
         if (no) fail("ROLE_NOT_ALLOWED", no);
       } else if (doc.status !== "approved") {
         fail("DOCUMENT_STATE", "Only an expense waiting for approval can be approved.");
       }
+      // Who may approve is answered first; then whether they saw the latest (QA round 4, M-1).
+      const version = ledgerVersionFor(doc, asked, "approved");
       saved(await this.core.documents.approve(id, version, await this.core.person(by)));
     });
     return this.get(by, id);
@@ -409,11 +421,11 @@ export class DeskExpenses {
   async sendBack(by: DeskUser, expenseId: string, input: { expectedVersion?: unknown; note?: unknown }): Promise<Expense> {
     this.core.need(by, "books:draft", "send expenses back");
     const id = uuidOf(expenseId, "expense");
-    const version = versionOf(input.expectedVersion);
+    const asked = versionOf(input.expectedVersion);
     const note = textOf(input.note, "reason", 1000) ?? fail("BAD_INPUT", "Say why it's going back.");
     const { doc } = await this.load(id);
     if (doc.status !== "submitted") fail("DOCUMENT_STATE", "Only an expense waiting for approval can be sent back.");
-    saved(await this.core.documents.withdraw(id, version));
+    saved(await this.core.documents.withdraw(id, ledgerVersionFor(doc, asked)));
     await this.core.tx((c) => c.query("insert into desk_bill_event (org_id, document_id, kind, note, actor_id) values ($1, $2, 'sent_back', $3, $4)", [this.core.orgId, id, note, by.id]));
     return this.get(by, id);
   }
@@ -422,12 +434,12 @@ export class DeskExpenses {
   async resubmit(by: DeskUser, expenseId: string, input: { expectedVersion?: unknown }): Promise<Expense> {
     this.core.need(by, "books:draft", "send expenses for approval");
     const id = uuidOf(expenseId, "expense");
-    const version = versionOf(input.expectedVersion);
+    const asked = versionOf(input.expectedVersion);
     const { doc, spenderId, enteredBy } = await this.load(id);
     // A sent-back expense stays with its spender (and whoever entered it for them), as editing it does.
     if (by.id !== spenderId && by.id !== enteredBy) fail("ROLE_NOT_ALLOWED", "Only the person who spent it, or who entered it, sends it for approval again.");
-    if (!(doc.status === "submitted" && doc.currentVersion === version)) {
-      saved(await this.core.documents.submit(id, version));
+    if (!(doc.status === "submitted" && revisionOf(doc) === asked)) {
+      saved(await this.core.documents.submit(id, ledgerVersionFor(doc, asked)));
       await this.core.tx((c) => recordChange(c, this.core.orgId, "expense", id, by.id, "resubmitted"));
     }
     return this.get(by, id);

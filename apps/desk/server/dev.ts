@@ -10,10 +10,10 @@
 import { createServer } from "node:http";
 import { TOO_LARGE } from "./web";
 import { readNodeBody } from "./node-body";
-import pg from "pg";
 import { checkSiteUrl, createApi } from "@flexy/desk";
 import { createServices } from "./services";
 import type { SqlPool } from "@flexy/db";
+import { createDeskPool } from "./pool";
 
 const url = process.env.DATABASE_URL;
 const orgId = process.env.DESK_ORG_ID;
@@ -27,7 +27,7 @@ try { checkSiteUrl(); } catch (e) {
   process.exit(1);
 }
 
-const pool = new pg.Pool({ connectionString: url, max: 10 }) as unknown as SqlPool;
+const pool: SqlPool = createDeskPool({ connectionString: url, max: 10 });
 const production = process.env.NODE_ENV === "production";
 // Development: the Vite dev server is another origin. Production is same-site only.
 const allowedOrigins = production ? [] : (process.env.DESK_ALLOWED_ORIGINS ?? "http://localhost:5173").split(",").map((o) => o.trim()).filter(Boolean);

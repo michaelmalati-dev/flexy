@@ -9,9 +9,9 @@
 //
 // Until both are set the function answers 503 and says so, and the sign-in page shows that error.
 
-import pg from "pg";
 import { createApi, isTimeZone, siteUrlProblem } from "@flexy/desk";
 import type { SqlPool } from "@flexy/db";
+import { createDeskPool } from "./pool";
 import { createServices } from "./services";
 import { toWebHandler } from "./web";
 
@@ -39,7 +39,7 @@ export function createDeskFunction(env: Env): (req: Request) => Promise<Response
       { status: 503, headers: { "content-type": "application/json", "cache-control": "no-store" } });
   }
   // One small pool per warm function instance: a function holds few connections, and the database is shared.
-  const pool = new pg.Pool({ connectionString: url, max: 3, idleTimeoutMillis: 10_000 }) as unknown as SqlPool;
+  const pool: SqlPool = createDeskPool({ connectionString: url, max: 3, idleTimeoutMillis: 10_000 });
   const { auth, services } = createServices(pool, orgId);
   const api = createApi(auth, { secureCookies: true, allowedOrigins: [] }, services);
   return toWebHandler(api);

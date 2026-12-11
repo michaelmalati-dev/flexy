@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState, type DragEvent, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type DragEvent, type FormEvent } from "react";
+import { useModal } from "./modal";
 import { companyDay } from "./today";
 import { ApiError, projects, work, type Me, type Priority, type Project, type Sprint, type WorkDetail, type WorkItem, type WorkKind, type WorkPatch, type WorkStatus } from "./api";
 
@@ -310,11 +311,9 @@ function ItemDialog({ me, id, onClose, onChanged }: { me: Me; id: string; onClos
     work.get(id).then((x) => { setD(x); setTitle(x.item.title); setDescription(x.item.description ?? ""); setError(""); }).catch((e) => setError(message(e)));
   }, [id]);
   useEffect(() => { load(); }, [load]);
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  // Focus moves in, Tab stays inside, Escape closes it, and focus goes back to the card (QA round 4, M-12).
+  const box = useRef<HTMLDivElement>(null);
+  useModal(box, onClose);
 
   async function save(patch: WorkPatch) {
     setError("");
@@ -324,7 +323,7 @@ function ItemDialog({ me, id, onClose, onChanged }: { me: Me; id: string; onClos
   const i = d?.item;
   return (
     <div className="overlay" role="presentation" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
-      <div className="panel dialog stack" role="dialog" aria-modal="true" aria-label={i ? `TD-${i.number}` : "Work item"}>
+      <div className="panel dialog stack" role="dialog" aria-modal="true" aria-label={i ? `TD-${i.number}` : "Work item"} ref={box} tabIndex={-1}>
         <div className="row-end"><strong>{i ? `TD-${i.number}` : "Work item"}</strong><button className="link" onClick={onClose}>Close</button></div>
         {error && <p role="alert" className="error">{error}</p>}
         {!i && !error && <p className="muted">Loading…</p>}

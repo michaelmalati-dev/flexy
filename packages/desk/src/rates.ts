@@ -104,15 +104,17 @@ export const clientRates = {
     if (typeof input.requestId !== "string" || !UUID.test(input.requestId)) fail("BAD_INPUT", "That request id isn't valid.");
     const cents = input.cents;
     if (typeof cents !== "number" || !Number.isInteger(cents) || cents < 1 || cents > MAX_CLIENT_RATE_CENTS) fail("BAD_INPUT", "The rate must be whole cents above $0 and at most $1,000 an hour.");
-    const prior = (await c.query("select party_id, rate_minor_per_hour from desk_client_rate where id = $1", [input.requestId])).rows[0];
-    if (prior) {
-      // A retry of the same change is a no-op; the same id for another change is refused.
-      if ((prior.party_id ?? null) !== input.partyId || Number(prior.rate_minor_per_hour) !== cents) fail("BAD_INPUT", "That request id was already used for another change.");
-      return;
-    }
-    await c.query(
+    // Insert first and let the key decide (QA round 4, M-3): two saves with the same request id at once no
+    // longer both pass a look-up and then collide on the key (a 500). The second waits for the first, adds
+    // nothing, and is then answered from the row the first one saved.
+    const added = await c.query(
       `insert into desk_client_rate (id, org_id, party_id, rate_minor_per_hour, currency, effective_from, set_by, created_at)
-       values ($1, $2, $3, $4, $5, $6, $7, $8)`,
+       values ($1, $2, $3, $4, $5, $6, $7, $8) on conflict (id) do nothing returning id`,
       [input.requestId, orgId, input.partyId, cents, input.currency, localDay(input.now), by.id, input.now]);
+    if (added.rows.length) return;
+    const prior = (await c.query("select party_id, rate_minor_per_hour from desk_client_rate where id = $1", [input.requestId])).rows[0];
+    // A retry of the same change is a no-op. The same id for another change, or one this organization can't
+    // see (QA round 4, L-2: another organization's), is refused as taken, without saying which.
+    if (!prior || (prior.party_id ?? null) !== input.partyId || Number(prior.rate_minor_per_hour) !== cents) fail("ID_TAKEN", "That request id was already used for another change. Start again.");
   },
 };

@@ -68,16 +68,27 @@ export class DeskSettings {
   private view(by: DeskUser): void { if (by.kind !== "staff" || !can(by, "plan:view")) fail("ROLE_NOT_ALLOWED", "You can't see the settings."); }
   private change(by: DeskUser): void { if (by.kind !== "staff" || !can(by, "time:approve")) fail("ROLE_NOT_ALLOWED", "Only partners and owners change the settings."); }
 
-  private async read(c: SqlClient, by: DeskUser): Promise<Settings> {
+  /**
+   * Reads the settings in a transaction of their own. The ledger's setup is
+   * fetched first, outside it: it takes its own connection, and a transaction
+   * waiting on a second connection while holding locks could hang every
+   * connection in the pool (QA round 4, M-3).
+   */
+  private async fresh(by: DeskUser): Promise<Settings> {
+    const setup = this.link ? await this.link.store.setup() : null;
+    return this.tx((c) => this.read(c, by, setup), true);
+  }
+
+  private async read(c: SqlClient, by: DeskUser, setup: Awaited<ReturnType<LedgerLink["store"]["setup"]>> | null): Promise<Settings> {
     const rate = (await c.query("select loaded_cost_minor_per_hour, currency from desk_time_setting")).rows[0];
     const holidays = (await c.query(
       `select h.day::text as day, h.name, u.name as by_name from desk_holiday h
          left join desk_user u on u.id = h.created_by and u.org_id = h.org_id order by h.day`)).rows;
     const books = this.link ? await readSettings(c) : null;
     let mileageRates: MileageRateRow[] | null = null;
-    if (this.link && books) {
+    if (setup && books) {
       const today = localDay(this.now());
-      const rows = standingMileageRates((await this.link.store.setup()).mileageRates(books.entityId)).filter((r) => r.unit === "mi" && r.currency === "USD");
+      const rows = standingMileageRates(setup.mileageRates(books.entityId)).filter((r) => r.unit === "mi" && r.currency === "USD");
       const current = rows.filter((r) => r.from <= today).at(-1);
       mileageRates = rows.map((r) => ({ from: r.from, perMile: r.rate!, inForce: r === current }));
     }
@@ -101,7 +112,7 @@ export class DeskSettings {
 
   async get(by: DeskUser): Promise<Settings> {
     this.view(by);
-    return this.tx((c) => this.read(c, by), true);
+    return this.fresh(by);
   }
 
   /** Sets the loaded cost of an hour, in cents. Time already logged keeps the cost it was logged at. */
@@ -109,13 +120,13 @@ export class DeskSettings {
     this.change(by);
     // Above zero (QA round 2): a $0 hour would cost all time logged from then on at nothing.
     if (typeof cents !== "number" || !Number.isInteger(cents) || cents < 1 || cents > MAX_RATE_CENTS) fail("BAD_INPUT", "The rate must be whole cents above $0 and at most $1,000 an hour.");
-    return this.tx(async (c) => {
+    await this.tx(async (c) => {
       await c.query(
         `insert into desk_time_setting (org_id, loaded_cost_minor_per_hour, currency, updated_at) values ($1, $2, 'USD', $3)
          on conflict (org_id) do update set loaded_cost_minor_per_hour = excluded.loaded_cost_minor_per_hour, updated_at = excluded.updated_at`,
         [this.orgId, cents, this.now()]);
-      return this.read(c, by);
     });
+    return this.fresh(by);
   }
 
   /**
@@ -125,11 +136,11 @@ export class DeskSettings {
    */
   async setDefaultClientRate(by: DeskUser, input: { cents?: unknown; requestId?: unknown }): Promise<Settings> {
     this.change(by);
-    return this.tx(async (c) => {
+    await this.tx(async (c) => {
       const cur = (await c.query("select currency from desk_time_setting")).rows[0];
       await clientRates.set(c, this.orgId, by, { partyId: null, cents: input.cents, requestId: input.requestId, currency: cur ? String(cur.currency).trim() : "USD", now: this.now() });
-      return this.read(c, by);
     });
+    return this.fresh(by);
   }
 
   /** Adds a holiday. Adding the same day again with the same name changes nothing; another name is refused. */
@@ -139,25 +150,25 @@ export class DeskSettings {
     if (typeof input.name !== "string" || !input.name.trim()) fail("BAD_INPUT", "Name the holiday.");
     const name = (input.name as string).trim();
     if (name.length > 100) fail("BAD_INPUT", "A holiday's name can be at most 100 characters.");
-    return this.tx(async (c) => {
+    await this.tx(async (c) => {
       const r = await c.query("insert into desk_holiday (org_id, day, name, created_by, created_at) values ($1, $2, $3, $4, $5) on conflict do nothing returning day",
         [this.orgId, day, name, by.id, this.now()]);
       if (!r.rows.length) {
         const have = (await c.query("select name from desk_holiday where day = $1", [day])).rows[0];
         if (have && String(have.name) !== name) fail("BAD_INPUT", `${day} is already a holiday (${String(have.name)}).`);
       }
-      return this.read(c, by);
     });
+    return this.fresh(by);
   }
 
   /** Removes a holiday. Removing one that isn't there changes nothing. */
   async removeHoliday(by: DeskUser, day: unknown): Promise<Settings> {
     this.change(by);
     const d = dayIn(day);
-    return this.tx(async (c) => {
+    await this.tx(async (c) => {
       await c.query("delete from desk_holiday where day = $1", [d]);
-      return this.read(c, by);
     });
+    return this.fresh(by);
   }
 
   /**

@@ -20,3 +20,14 @@ describe("reading a CSV of leads", () => {
     expect(leadsFromCsv("Name,Email\nx,y").problems[0]).toMatch(/Company/);
   });
 });
+
+describe("a carriage return in a cell (QA round 4, M-7)", () => {
+  it("is quoted, so no row starts part-way through a cell with a formula", () => {
+    const csv = toCsv([["qa_test_cr\r=1+1", 0], ["ok", 100]]);
+    expect(csv).toBe('"qa_test_cr\r=1+1",0.00\nok,1.00');
+    // Read back as a spreadsheet would, the cell is still one cell and nothing starts a row with "=".
+    const rows = csv.split(/\n(?=(?:[^"]*"[^"]*")*[^"]*$)/);
+    expect(rows).toHaveLength(2);
+    expect(rows.every((r) => !/^[=+\-@]/.test(r))).toBe(true);
+  });
+});
