@@ -49,9 +49,19 @@ export const access = {
   changeMyPassword: (oldPassword: string, newPassword: string) => request<{ ok: true }>("POST", "/api/me/password", { oldPassword, newPassword }),
 };
 
-export interface Customer { id: string; name: string; email: string | null; termsDays: number; contacts: number; logins: number; activeLogins: number }
+export interface Customer {
+  id: string; name: string; email: string | null; termsDays: number; contacts: number; logins: number; activeLogins: number;
+  /** The hourly rate in force now, in cents (B1). */
+  hourlyRate: { cents: number; isDefault: boolean };
+}
+export interface RateInForce { cents: number; currency: string; isDefault: boolean; from: string | null; setByName: string | null; setAt: string | null }
+export interface CustomerRate extends RateInForce {
+  costCents: number; canChange: boolean;
+  history: { cents: number; from: string; setByName: string | null; setAt: string }[];
+}
 export interface CustomerDetail extends Customer {
   version: number;
+  rate: CustomerRate;
   taxId: string | null;
   contactList: { id: string; name: string; email: string | null; phone: string | null; roles: string[] }[];
   addresses: { id: string; kind: "billing" | "shipping"; label: string | null; lines: string[]; city: string | null; region: string | null; postalCode: string | null; country: string; isDefault: boolean }[];
@@ -69,6 +79,7 @@ export const customers = {
   update: (id: string, requestId: string, expectedVersion: number, f: CustomerFields) =>
     request<{ customer: CustomerDetail }>("POST", `/api/customers/${id}`, { requestId, expectedVersion, ...f }).then((r) => r.customer),
   archive: (id: string, requestId: string, expectedVersion: number) => request<{ ok: true }>("POST", `/api/customers/${id}/archive`, { requestId, expectedVersion }),
+  setRate: (id: string, requestId: string, cents: number) => request<{ customer: CustomerDetail }>("POST", `/api/customers/${id}/rate`, { requestId, cents }).then((r) => r.customer),
 };
 
 export type Priority = "highest" | "high" | "medium" | "low";
@@ -144,6 +155,8 @@ export interface TimeEntry {
   id: string; userId: string; userName: string; workDate: string; minutes: number;
   partyId: string | null; companyName: string | null; workItemId: string | null; workItemNumber: number | null; workItemTitle: string | null;
   ticketId: string | null; ticketNumber: number | null; description: string | null; costMinor: number; currency: string;
+  /** B1: when it was logged, and the client rate then in force with the value at it (null for internal time). */
+  costRateCents: number; loggedAt: string; clientRateCents: number | null; valueMinor: number | null;
 }
 export type SheetStatus = "open" | "submitted" | "approved" | "rejected";
 export interface Week {
@@ -156,10 +169,19 @@ export interface Timer {
 }
 export interface PendingSheet { userId: string; userName: string; weekStart: string; submittedAt: string; minutes: number; costMinor: number; currency: string }
 export interface ReportRow { key: string; label: string; minutes: number; approvedMinutes: number; costMinor: number; entries: number }
-export interface TimeReport { from: string; to: string; groupBy: string; rows: ReportRow[]; minutes: number; approvedMinutes: number; costMinor: number; currency: string; everyone: boolean }
+export interface ClientHours {
+  rows: { key: string; label: string; minutes: number; rates: number[]; valueMinor: number; isDefault: boolean }[];
+  minutes: number; valueMinor: number; costMinor: number; costRateCents: number; aboveCostMinor: number;
+}
+export interface TimeReport {
+  from: string; to: string; groupBy: string; rows: ReportRow[]; minutes: number; approvedMinutes: number; costMinor: number; currency: string; everyone: boolean;
+  clientHours: ClientHours;
+}
+export interface RateFrom { at: string; cents: number }
 export interface TimeChoices {
-  customers: { id: string; name: string }[]; workItems: { id: string; number: number; title: string }[];
-  tickets: { id: string; number: number; subject: string; companyName: string }[];
+  customers: { id: string; name: string; rates: RateFrom[] }[]; workItems: { id: string; number: number; title: string }[];
+  tickets: { id: string; number: number; subject: string; companyName: string; partyId: string }[];
+  defaultRates: RateFrom[]; baseRateCents: number; costRateCents: number; currency: string;
 }
 export interface TimeTarget { partyId?: string | null; workItemId?: string | null; ticketId?: string | null; description?: string | null }
 
@@ -502,6 +524,7 @@ export const overview = { get: () => request<Overview>("GET", "/api/overview") }
 
 export interface Settings {
   timeZone: string; today: string; costRateCents: number; currency: string; canChange: boolean;
+  defaultClientRate: RateInForce;
   mileageRates: { from: string; perMile: string; inForce: boolean }[] | null;
   holidays: { day: string; name: string; byName: string | null }[];
   closedThrough: string | null; monthEnds: string[];
@@ -511,6 +534,7 @@ export const settings = {
   reopenBooks: (through: string | null) => request<Settings>("POST", "/api/settings/reopen", { through }),
   get: () => request<Settings>("GET", "/api/settings"),
   setCostRate: (cents: number) => request<Settings>("POST", "/api/settings/cost-rate", { cents }),
+  setDefaultClientRate: (requestId: string, cents: number) => request<Settings>("POST", "/api/settings/client-rate", { requestId, cents }),
   addHoliday: (day: string, name: string) => request<Settings>("POST", "/api/settings/holidays", { day, name }),
   removeHoliday: (day: string) => request<Settings>("POST", "/api/settings/holidays/remove", { day }),
   addMileageRate: (id: string, perMile: string, from: string) => request<Settings>("POST", "/api/settings/mileage-rates", { id, perMile, from }),

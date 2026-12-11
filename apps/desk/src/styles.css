@@ -1,7 +1,9 @@
 :root { --indigo: #4f46e5; --ink: #111827; --muted: #6b7280; --line: #e5e7eb; --bg: #f9fafb; font-family: Inter, system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--ink); }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); }
-h1 { font-size: 1.4rem; margin: 0 0 .75rem; }
+h1 { font-size: 1.4rem; margin: 0 0 .75rem; overflow-wrap: anywhere; }
+/* A long unbroken name (a customer, a project) wraps instead of widening a phone page. */
+h2 { overflow-wrap: anywhere; }
 .muted { color: var(--muted); }
 .logo { display: flex; align-items: center; gap: .5rem; color: var(--indigo); font-family: "Barlow Condensed", "Arial Narrow", sans-serif; font-weight: 700; font-size: 1.4rem; letter-spacing: .06em; }
 .center { min-height: 100vh; display: grid; place-items: center; padding: 1rem; }
@@ -239,3 +241,17 @@ li.panel.row > * { min-width: 0; }
 .wtitle { text-align: left; overflow-wrap: break-word; }
 .pick-project { flex: 1 1 14rem; max-width: 28rem; }
 .pick-project select { width: 100%; }
+
+/* B1: hourly rates */
+.rate-card { max-width: 32rem; }
+.rate-big { font-size: 1.5rem; margin: .5rem 0; }
+.rate-big .muted { font-size: .9rem; }
+.side-card { align-self: start; }
+.value-strong { font-weight: 600; }
+.entry-split { display: grid; grid-template-columns: minmax(0, 1fr) 17rem; gap: 1rem; align-items: start; }
+@media (max-width: 760px) { .entry-split { grid-template-columns: minmax(0, 1fr); } }
+.counts-as { border: 0; padding: 0; margin: 0; display: flex; flex-wrap: wrap; gap: .25rem 1rem; align-items: center; min-width: 0; }
+.counts-as legend { font-size: .85rem; padding: 0; margin-bottom: .25rem; }
+.grid4 label.check input { width: auto; }
+th.num, td.num { text-align: right; }
+.nowrap { white-space: nowrap; }

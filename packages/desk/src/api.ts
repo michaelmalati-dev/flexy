@@ -374,6 +374,7 @@ export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServ
       if (settings && req.path.startsWith("/api/settings")) {
         if (method === "GET" && req.path === "/api/settings") return json(200, await settings.get(user));
         if (method === "POST" && req.path === "/api/settings/cost-rate") return json(200, await settings.setCostRate(user, body.cents));
+        if (method === "POST" && req.path === "/api/settings/client-rate") return json(200, await settings.setDefaultClientRate(user, { cents: body.cents, requestId: body.requestId }));
         if (method === "POST" && req.path === "/api/settings/holidays") return json(200, await settings.addHoliday(user, { day: body.day, name: body.name }));
         if (method === "POST" && req.path === "/api/settings/holidays/remove") return json(200, await settings.removeHoliday(user, body.day));
         if (method === "POST" && req.path === "/api/settings/close") return json(200, await settings.closeBooks(user, { through: body.through }));
@@ -403,6 +404,8 @@ export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServ
       if (customers && method === "POST" && req.path === "/api/customers") {
         return json(201, { customer: await customers.create(user, { id: body.id, name: body.name, email: body.email, taxId: body.taxId, termsDays: body.termsDays, contacts: body.contacts, billingAddress: body.billingAddress, shippingAddress: body.shippingAddress }) });
       }
+      const cr = /^\/api\/customers\/([0-9a-f-]{36})\/rate$/.exec(req.path);
+      if (customers && method === "POST" && cr) return json(200, { customer: await customers.setRate(user, cr[1]!, { cents: body.cents, requestId: body.requestId }) });
       const cw = /^\/api\/customers\/([0-9a-f-]{36})(\/archive)?$/.exec(req.path);
       if (customers && method === "POST" && cw) {
         if (cw[2]) { await customers.archive(user, cw[1]!, { requestId: body.requestId, expectedVersion: body.expectedVersion }); return json(200, { ok: true }); }

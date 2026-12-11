@@ -6,13 +6,15 @@ export type { Action, Actor, ClientRole, DeskRole, Scope, StaffRole } from "./pe
 export { createApi } from "./api";
 export type { ApiOptions, ApiRequest, ApiResponse, ApiServices } from "./api";
 export { DeskCustomers } from "./customers";
-export type { CustomerDetail, CustomerSummary } from "./customers";
+export type { CustomerDetail, CustomerRate, CustomerSummary } from "./customers";
+export { CLIENT_RATE_DEFAULT_CENTS, MAX_CLIENT_RATE_CENTS, clientRates, valueOf } from "./rates";
+export type { RateChange, RateInForce } from "./rates";
 export { CLIENT_MESSAGES_PER_WINDOW, CLIENT_TICKETS_PER_HOUR, CLIENT_WINDOW_MS, DeskTickets, PRIORITIES, STATUSES, TARGETS } from "./tickets";
 export type { ClientTicket, Priority, StaffTicket, TargetRow, TicketDetail, TicketEvent, TicketFilter, TicketMessage, TicketStatus, Visibility } from "./tickets";
 export { DeskWork, WORK_KINDS, WORK_PRIORITIES, WORK_STATUSES } from "./work";
 export type { Sprint, WorkDetail, WorkEvent, WorkFilter, WorkItem, WorkKind, WorkPriority, WorkStatus } from "./work";
 export { DeskTime, weekStartOf } from "./time";
-export type { PendingSheet, ReportRow, SheetStatus, TimeEntry, TimeReport, TimerState, Week } from "./time";
+export type { ClientHours, PendingSheet, RateFrom, ReportRow, SheetStatus, TimeChoices, TimeEntry, TimeReport, TimerState, Week } from "./time";
 export { DESK_APP_NAME, ensureDeskApp, ensurePerson, ledgerRolesFor, syncAllPeople, syncPersonRoles } from "./ledger-link";
 export type { LedgerLink, LedgerPersonOf } from "./ledger-link";
 export { DeskProjects, PROJECT_STATUSES, healthOf } from "./projects";
