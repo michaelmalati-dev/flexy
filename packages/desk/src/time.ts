@@ -291,19 +291,21 @@ export class DeskTime {
     const minutes = minutesOf(input.minutes);
     if (workDate > this.today()) fail("BAD_INPUT", "You can't log time for a day that hasn't happened yet.");
     return this.tx(async (c) => {
-      const again = await c.query("select user_id from desk_time_entry where id = $1", [eid]);
-      if (again.rows[0]) {
-        if (again.rows[0].user_id !== by.id) fail("ID_TAKEN", "That entry id is already used.");
-        return entry((await c.query(`${ENTRY_SQL} where e.id = $1`, [eid])).rows[0]!);
-      }
+      // One at a time per person and day (QA round 4, M-4, M-5): the 24-hour check and the retry check
+      // below each see what the one before committed.
+      await this.lockDay(c, by.id, workDate);
+      const again = await this.existing(c, eid, by.id);
+      if (again) return again;
       await this.requireOpenWeek(c, by.id, workDate);
       await this.checkDayRoom(c, by.id, workDate, minutes, null);
       const t = await this.target(c, input);
       const r = await this.rate(c);
-      await c.query(
+      const added = await c.query(
         `insert into desk_time_entry (id, org_id, user_id, work_date, minutes, party_id, work_item_id, ticket_id, description, cost_minor, currency, created_at, updated_at, rate_minor_per_hour)
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $12, $13)`,
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $12, $13) on conflict (id) do nothing returning id`,
         [eid, this.orgId, by.id, workDate, minutes, t.partyId, t.workItemId, t.ticketId, t.description, this.cost(minutes, r.perHour), r.currency, this.now(), r.perHour]);
+      // The id was taken meanwhile on another day, or by another organization: the key decides, never a 500.
+      if (!added.rows.length) return (await this.existing(c, eid, by.id)) ?? fail("ID_TAKEN", "That entry id is already used.");
       return entry((await c.query(`${ENTRY_SQL} where e.id = $1`, [eid])).rows[0]!);
     });
   }
@@ -320,6 +322,7 @@ export class DeskTime {
       if (workDate > this.today()) fail("BAD_INPUT", "You can't log time for a day that hasn't happened yet.");
       await this.requireOpenWeek(c, by.id, date(cur!.work_date));
       await this.requireOpenWeek(c, by.id, workDate);
+      await this.lockDay(c, by.id, workDate);
       await this.checkDayRoom(c, by.id, workDate, minutes, eid);
       const touched = ["partyId", "workItemId", "ticketId", "description"].some((k) => k in patch);
       const t = touched
@@ -357,6 +360,22 @@ export class DeskTime {
     const { rows } = await c.query("select status from desk_timesheet where user_id = $1 and week_start = $2", [userId, weekStartOf(workDate)]);
     const st = rows[0]?.status as string | undefined;
     if (st === "submitted" || st === "approved") fail("TIMESHEET_LOCKED", `The week of ${weekStartOf(workDate)} is ${st}. It takes no changes.`);
+  }
+
+  /**
+   * Holds this person's day until the transaction ends, so two entries for the
+   * same day are checked and saved one after the other (QA round 4, M-4).
+   */
+  private async lockDay(c: SqlClient, userId: string, workDate: string): Promise<void> {
+    await c.query("select pg_advisory_xact_lock(hashtext('desk_time_day:' || $1::text), hashtext($2::text))", [userId, workDate]);
+  }
+
+  /** The caller's own entry with this id, as a retry finds it; another person's id is taken (409). */
+  private async existing(c: SqlClient, eid: string, userId: string): Promise<TimeEntry | null> {
+    const again = await c.query("select user_id from desk_time_entry where id = $1", [eid]);
+    if (!again.rows[0]) return null;
+    if (again.rows[0].user_id !== userId) fail("ID_TAKEN", "That entry id is already used.");
+    return entry((await c.query(`${ENTRY_SQL} where e.id = $1`, [eid])).rows[0]!);
   }
 
   private async checkDayRoom(c: SqlClient, userId: string, workDate: string, minutes: number, except: string | null): Promise<void> {
@@ -412,7 +431,9 @@ export class DeskTime {
       if (st === "rejected") {
         await c.query("update desk_timesheet set status = 'submitted', submitted_at = $3, decided_by = null, decided_at = null, decision_note = null, version = version + 1 where user_id = $1 and week_start = $2", [by.id, ws, now]);
       } else {
-        await c.query("insert into desk_timesheet (org_id, user_id, week_start, status, submitted_at) values ($1, $2, $3, 'submitted', $4)", [this.orgId, by.id, ws, now]);
+        // Two submits at once both found no timesheet; the second is refused as already submitted (QA round 4, M-5).
+        const added = await c.query("insert into desk_timesheet (org_id, user_id, week_start, status, submitted_at) values ($1, $2, $3, 'submitted', $4) on conflict do nothing returning week_start", [this.orgId, by.id, ws, now]);
+        if (!added.rows.length) fail("TIMESHEET_LOCKED", "That week is already submitted.");
       }
       await c.query("insert into desk_timesheet_event (org_id, user_id, week_start, actor_id, event, minutes, created_at) values ($1, $2, $3, $2, 'submitted', $4, $5)", [this.orgId, by.id, ws, minutes, now]);
     });
@@ -494,17 +515,21 @@ export class DeskTime {
         fail("TIMER_RUNNING", "A timer is already running. Stop it first.");
       }
       const t = await this.target(c, input);
-      await c.query(
-        "insert into desk_timer (user_id, org_id, started_at, party_id, work_item_id, ticket_id, description) values ($1, $2, $3, $4, $5, $6, $7)",
+      // Two starts at once both found no timer; the second is refused as running (QA round 4, M-5).
+      const added = await c.query(
+        "insert into desk_timer (user_id, org_id, started_at, party_id, work_item_id, ticket_id, description) values ($1, $2, $3, $4, $5, $6, $7) on conflict do nothing returning user_id",
         [by.id, this.orgId, this.now(), t.partyId, t.workItemId, t.ticketId, t.description]);
+      if (!added.rows.length) fail("TIMER_RUNNING", "A timer is already running. Stop it first.");
       return (await this.loadTimer(c, by.id))!;
     });
   }
 
   /**
    * Stop the timer and log it as an entry, rounded up to the next minute. The
-   * day is the caller's local date (the server doesn't know the time zone);
-   * it can't be in the future or more than a day before the timer started.
+   * day is the company's day it started on unless the caller picks one; it
+   * can't be after today in the company's time zone (QA round 4, M-6: it used
+   * to allow tomorrow, from before Desk knew its time zone), nor more than a
+   * day before the timer started.
    */
   async stopTimer(by: DeskUser, input: { id: unknown; workDate?: unknown }): Promise<TimeEntry> {
     this.track(by);
@@ -523,8 +548,10 @@ export class DeskTime {
       const minutes = Math.max(1, Math.ceil((now.getTime() - started.getTime()) / 60_000));
       if (minutes > 1440) fail("BAD_INPUT", "That timer has run for more than 24 hours. Discard it and enter the time by hand.");
       const workDate = input.workDate === undefined ? localDay(started) : day(input.workDate, "date");
-      if (workDate > addDays(this.today(), 1) || workDate < addDays(localDay(started), -1)) fail("BAD_INPUT", "That date doesn't fit when the timer ran.");
+      if (workDate > this.today()) fail("BAD_INPUT", "You can't log time for a day that hasn't happened yet.");
+      if (workDate < addDays(localDay(started), -1)) fail("BAD_INPUT", "That date doesn't fit when the timer ran.");
       await this.requireOpenWeek(c, by.id, workDate);
+      await this.lockDay(c, by.id, workDate);
       await this.checkDayRoom(c, by.id, workDate, minutes, null);
       const r = await this.rate(c);
       await c.query(

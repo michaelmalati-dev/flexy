@@ -234,6 +234,29 @@ export function textOf(v: unknown, what: string, max: number): string | undefine
   if (t.length > max) fail("BAD_INPUT", `The ${what} can be at most ${max} characters.`);
   return t === "" ? undefined : t;
 }
+/**
+ * The version Desk shows for a document (QA round 4, M-1): the ledger's saved
+ * version plus its posting events. The ledger's own version moves only when
+ * the content is saved again, so approving, undoing an approval, creating and
+ * voiding left it where it was, and a version read before any of them still
+ * matched afterwards: a replayed undo reversed a later approval, and a void
+ * could use the draft's version. Each of those posts, so each now moves this.
+ */
+export const revisionOf = (doc: { currentVersion: number; eventCount: number }): number => doc.currentVersion + doc.eventCount;
+
+/**
+ * The ledger version to act on, once the version the caller started from is
+ * the document's revision. With `retryTo`, a request whose action already
+ * landed (the document is in that state, one posting on) is passed through,
+ * so the ledger answers the retry with the first result. Anything else is
+ * stale (409).
+ */
+export function ledgerVersionFor(doc: { currentVersion: number; eventCount: number; status: string }, expected: number, retryTo?: string): number {
+  const rev = revisionOf(doc);
+  if (rev === expected || (retryTo && doc.status === retryTo && rev === expected + 1)) return doc.currentVersion;
+  return fail("VERSION_STALE", "This changed since you opened it. Open it again to see the latest.");
+}
+
 export function versionOf(v: unknown): number {
   if (typeof v !== "number" || !Number.isInteger(v) || v < 1) fail("BAD_INPUT", "Say which version you started from.");
   return v as number;
@@ -370,7 +393,7 @@ export class BooksCore {
   /** Documents of one kind and direction with what is still open on the items they opened on `controlAccountId`. */
   async rows(c: SqlClient, q: { kind: string; direction: "sales" | "purchase"; controlAccountId: string; entityId: string; onlyId?: string | undefined; expenses?: "only" | "exclude" | undefined }): Promise<DocRow[]> {
     const { rows } = await c.query(
-      `select d.id, d.status, d.number, d.current_version, d.created_by, v.header::text as header, v.subtotal::text as subtotal,
+      `select d.id, d.status, d.number, d.current_version + d.event_count as revision, d.created_by, v.header::text as header, v.subtotal::text as subtotal,
               p.name as party_name, u.name as created_by_name, coalesce(to_json(d.journal_ids)::text, '[]') as journal_ids,
               coalesce((select array_agg(distinct l.subledger_record_id::text) from journal_line l
                          where l.org_id = d.org_id and l.journal_id = any(d.journal_ids) and l.subledger_record_id is not null
@@ -400,7 +423,7 @@ export class BooksCore {
       const ids = r.item_ids as string[];
       const openSigned = ids.reduce((t, id) => t + num(open.get(id)), 0);
       return {
-        id: String(r.id), docStatus: String(r.status), number: (r.number as string | null) ?? null, version: Number(r.current_version),
+        id: String(r.id), docStatus: String(r.status), number: (r.number as string | null) ?? null, version: Number(r.revision),
         createdBy: String(r.created_by), createdByName: (r.created_by_name as string | null) ?? null,
         partyId: (header.partyId as string | undefined) ?? null, partyName: (r.party_name as string | null) ?? null, header,
         totalCents: num(String(r.subtotal)), openCents: Math.abs(openSigned), itemIds: ids,
@@ -726,9 +749,11 @@ export class DeskBooks {
   async updateDraft(by: DeskUser, invoiceId: string, input: InvoiceInput & { expectedVersion?: unknown }): Promise<InvoiceDetail> {
     this.core.need(by, "books:draft", "edit invoices");
     const id = uuidOf(invoiceId, "invoice");
-    const expectedVersion = versionOf(input.expectedVersion);
+    const asked = versionOf(input.expectedVersion);
     const s = await this.core.settings();
-    await this.loadInvoice(id, s);
+    const doc = await this.loadInvoice(id, s);
+    if (doc.status !== "draft") fail("DOCUMENT_STATE", "Only a draft invoice can be changed.");
+    const expectedVersion = ledgerVersionFor(doc, asked);
     const req = await this.invoiceRequest(s, input);
     saved(await this.core.documents.saveDraft({
       documentId: id, expectedVersion, kind: "invoice", direction: "sales", principalId: await this.core.person(by), header: req.header, lines: req.lines,
@@ -740,8 +765,9 @@ export class DeskBooks {
   async deleteDraft(by: DeskUser, invoiceId: string, input: { expectedVersion?: unknown }): Promise<void> {
     this.core.need(by, "books:draft", "delete draft invoices");
     const id = uuidOf(invoiceId, "invoice");
-    const version = versionOf(input.expectedVersion);
-    await this.loadInvoice(id, await this.core.settings());
+    const doc = await this.loadInvoice(id, await this.core.settings());
+    if (doc.status !== "draft") fail("DOCUMENT_STATE", "Only a draft invoice can be deleted.");
+    const version = ledgerVersionFor(doc, versionOf(input.expectedVersion));
     saved(await this.core.documents.deleteDraft(id, version));
   }
 
@@ -753,8 +779,8 @@ export class DeskBooks {
   async create(by: DeskUser, invoiceId: string, input: { expectedVersion?: unknown }): Promise<InvoiceDetail> {
     this.core.need(by, "books:post", "create invoices");
     const id = uuidOf(invoiceId, "invoice");
-    const version = versionOf(input.expectedVersion);
     const doc = await this.loadInvoice(id, await this.core.settings());
+    const version = ledgerVersionFor(doc, versionOf(input.expectedVersion), "approved");
     if (doc.status === "draft" || doc.status === "submitted") {
       // An archived customer takes no new invoices, not even from a draft made before it was archived (QA M7).
       const v = await this.core.docs.loadVersion(id, version);
@@ -816,7 +842,7 @@ export class DeskBooks {
   async void(by: DeskUser, invoiceId: string, input: { expectedVersion?: unknown }): Promise<InvoiceDetail> {
     this.core.need(by, "books:post", "void invoices");
     const id = uuidOf(invoiceId, "invoice");
-    const version = versionOf(input.expectedVersion);
+    const asked = versionOf(input.expectedVersion);
     const s = await this.core.settings();
     const principalId = await this.core.person(by);
     await this.core.whileBusy([id], async () => {
@@ -825,6 +851,7 @@ export class DeskBooks {
         const row = (await this.core.tx(async (c) => this.invoiceRows(c, s, id), true))[0]!;
         if (row.openCents < row.totalCents) fail("DOCUMENT_STATE", "This invoice has a payment against it, so it can't be voided.");
       }
+      const version = ledgerVersionFor(record, asked, "voided");
       saved(await this.core.documents.void(id, version, principalId));
     }, { waitMs: INVOICE_WAIT_MS });
     return this.getInvoice(by, id);

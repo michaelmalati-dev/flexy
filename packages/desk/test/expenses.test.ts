@@ -111,8 +111,11 @@ describe.skipIf(!DATABASE_URL)("Taper Desk books: expenses", () => {
     const e = await expenses.add(sam, exp({ paidWith: "own", description: "Taxi", amountCents: 1000 }));
     const back = await expenses.sendBack(owner, e.id, { expectedVersion: e.version, note: "Check the amount" });
     const changed = await expenses.update(owner, e.id, { ...exp({ paidWith: "own", description: "Taxi", amountCents: 45000 }), expectedVersion: back.version });
-    expect(await code(expenses.approve(owner, e.id, { expectedVersion: changed.version }))).toBe("ROLE_NOT_ALLOWED");
-    expect((await expenses.approve(priya, e.id, { expectedVersion: changed.version })).status).toBe("to_pay_back");
+    // The owner's fix stays with Sam to send again (QA round 4, M-2).
+    expect(changed.status).toBe("sent_back");
+    const resent = await expenses.resubmit(sam, e.id, { expectedVersion: changed.version });
+    expect(await code(expenses.approve(owner, e.id, { expectedVersion: resent.version }))).toBe("ROLE_NOT_ALLOWED");
+    expect((await expenses.approve(priya, e.id, { expectedVersion: resent.version })).status).toBe("to_pay_back");
   });
 
   it("adds a receipt later: the spender or a partner", async () => {

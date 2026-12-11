@@ -22,7 +22,7 @@ export function OutboxScreen() {
     setError(""); setNotice("");
     try {
       const r = await api.send();
-      setNotice(!r.configured ? "Nothing sent: email isn't set up on this site yet." : `Sent ${r.sent}.${r.retrying ? ` ${r.retrying === 1 ? "One didn't" : `${r.retrying} didn't`} go through and will be tried again after a wait.` : ""}${r.failed ? ` ${r.failed} failed for good.` : ""}`);
+      setNotice(!r.configured ? "Nothing sent: email isn't set up on this site yet." : r.stopped ? `Sent ${r.sent}. ${r.stopped} The rest are still queued; fix the setting and send again.` : `Sent ${r.sent}.${r.retrying ? ` ${r.retrying === 1 ? "One didn't" : `${r.retrying} didn't`} go through and will be tried again after a wait.` : ""}${r.failed ? ` ${r.failed} failed for good.` : ""}`);
       await load();
     } catch (e) { setError(message(e)); }
   }

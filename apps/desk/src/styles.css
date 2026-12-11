@@ -114,7 +114,10 @@ select { font: inherit; padding: .35rem .5rem; border: 1px solid #d1d5db; border
 .badge { display: inline-block; font-size: .72rem; padding: .1rem .5rem; border-radius: 999px; background: #e5e7eb; margin-right: .3rem; }
 .badge.active { background: #dcfce7; color: #166534; }
 .badge.disabled, .badge.locked { background: #fee2e2; color: #991b1b; }
-.chip { display: inline-block; font-size: .72rem; background: #eef2ff; color: #3730a3; border-radius: 6px; padding: .1rem .4rem; margin: .1rem .2rem .1rem 0; }
+/* A chip wraps inside its cell (QA round 4, M-11): a long project name drew over the next five columns. */
+.chip { display: inline-block; font-size: .72rem; background: #eef2ff; color: #3730a3; border-radius: 6px; padding: .1rem .4rem; margin: .1rem .2rem .1rem 0; max-width: 100%; overflow-wrap: break-word; }
+/* Capped at its cell, a long word breaks to fit; short ones like "Documents" stay whole (QA round 3, M-5). */
+.content td .chip { overflow-wrap: break-word; }
 .primary { font: inherit; font-weight: 600; background: var(--indigo); color: #fff; border: 0; border-radius: 8px; padding: .5rem .9rem; cursor: pointer; }
 .primary:disabled { opacity: .6; cursor: default; }
 .notice { background: #eef2ff; color: #3730a3; border-radius: 8px; padding: .5rem .7rem; margin: 0; font-size: .85rem; word-break: break-word; }
@@ -268,3 +271,4 @@ li.panel.row > * { min-width: 0; }
 .grid4 label.check input { width: auto; }
 th.num, td.num { text-align: right; }
 .nowrap { white-space: nowrap; }
+.cash-ahead { overflow-x: auto; overscroll-behavior-x: contain; }

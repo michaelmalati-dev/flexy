@@ -186,7 +186,7 @@ describe.skipIf(!DATABASE_URL)("Taper Desk client rates (B1)", () => {
     await setRate(owner, initech, 13100, key);
     const d = await setRate(owner, initech, 13100, key);
     expect(d.rate.history.filter((h) => h.cents === 13100)).toHaveLength(1);
-    expect(await code(setRate(owner, initech, 13200, key))).toBe("BAD_INPUT");
+    expect(await code(setRate(owner, initech, 13200, key))).toBe("ID_TAKEN");
   });
 
   it("never lets a rate change once set", async () => {

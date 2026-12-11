@@ -28,9 +28,14 @@ export interface Mail { kind: MailKind; to: { email: string; name?: string | nul
 export const MAX_ATTEMPTS = 8;
 /** Minutes to wait after the nth failed try: 1, 2, 4 ... capped at 60. */
 export const retryDelayMinutes = (attempts: number) => Math.min(60, 2 ** Math.max(0, attempts - 1));
-/** Why a send failed, and whether trying again could help. */
+/**
+ * Why a send failed, and whether trying again could help. `setup` marks a
+ * refusal of the site's own sending setup (a wrong or revoked key, a sender
+ * the key may not use): no email will go out until someone fixes it, so the
+ * run stops and keeps every email queued (QA round 4, M-10).
+ */
 export class SendError extends Error {
-  constructor(message: string, readonly retryable: boolean) { super(message); this.name = "SendError"; }
+  constructor(message: string, readonly retryable: boolean, readonly setup = false) { super(message); this.name = "SendError"; }
 }
 const EMAIL = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
 
@@ -164,12 +169,18 @@ export interface OutboxRow {
   nextAttemptAt: string | null;
 }
 export interface Outbox { configured: boolean; from: string | null; queued: number; failed: number; rows: OutboxRow[] }
-export interface SendResult { sent: number; failed: number; retrying: number; configured: boolean }
+export interface SendResult {
+  sent: number; failed: number; retrying: number; configured: boolean;
+  /** Why the run stopped early with emails still queued: the sending setup was refused. */
+  stopped?: string;
+}
 
 /**
  * Sends one email through Resend. Returns the provider's id, or throws a
- * SendError: retryable for a timeout, no connection, 429 or a 5xx; not for any
- * other refusal (a bad address, a bad key), which trying again won't fix.
+ * SendError: retryable for a timeout, no connection, 429 or a 5xx; a setup
+ * problem for 401 or 403 (the key is wrong, revoked or not allowed to send
+ * from that address); and not retryable for any other refusal (a bad
+ * address), which trying again won't fix.
  */
 export type Sender = (m: { from: string; to: string; subject: string; text: string }) => Promise<string>;
 export function resendSender(apiKey: string, fetchFn: typeof fetch = fetch, timeoutMs = 10_000): Sender {
@@ -187,7 +198,8 @@ export function resendSender(apiKey: string, fetchFn: typeof fetch = fetch, time
     }
     const data = (await res.json().catch(() => ({}))) as { id?: string; message?: string; name?: string };
     if (!res.ok || !data.id) {
-      throw new SendError(`Resend answered ${res.status}: ${data.message ?? data.name ?? "no reason given"}`, res.ok || res.status === 429 || res.status >= 500);
+      throw new SendError(`Resend answered ${res.status}: ${data.message ?? data.name ?? "no reason given"}`, res.ok || res.status === 429 || res.status >= 500,
+        res.status === 401 || res.status === 403);
     }
     return data.id;
   };
@@ -262,6 +274,7 @@ export class DeskOutbox {
     const { sender, from } = this.mail;
     if (!sender || !from) return { sent: 0, failed: 0, retrying: 0, configured: false };
     let sent = 0, failed = 0, retrying = 0;
+    let stopped: string | undefined;
     // An address that failed in this run isn't tried again in it (QA round 3, L-5): fifty fresh emails to a
     // dead mailbox then use one try between them, not the whole run, and newer mail to others goes out now.
     // Its other emails wait, still due, for the next run.
@@ -279,20 +292,27 @@ export class DeskOutbox {
           await c.query("update desk_outbox set status = 'sent', sent_at = $2, attempts = attempts + 1, provider_id = $3, last_error = null where id = $1", [r.id, now, providerId.slice(0, 200)]);
           return "sent" as const;
         } catch (e) {
-          const attempts = Number(r.attempts) + 1;
           const message = (e instanceof Error ? e.message : String(e)).slice(0, 1000);
+          if (e instanceof SendError && e.setup) {
+            // Not this email's fault: it stays queued, its tries unspent, and the run ends here.
+            await c.query("update desk_outbox set last_error = $2 where id = $1", [r.id, message]);
+            stopped = `Sending is set up wrong, so nothing more was sent: ${message}`;
+            return "stopped" as const;
+          }
+          const attempts = Number(r.attempts) + 1;
           const retryable = !(e instanceof SendError) || e.retryable;
           const gaveUp = !retryable || attempts >= MAX_ATTEMPTS;
           const next = new Date(now.getTime() + retryDelayMinutes(attempts) * 60_000);
           await c.query("update desk_outbox set status = $2, attempts = $3, last_error = $4, next_attempt_at = $5 where id = $1",
             [r.id, gaveUp ? "failed" : "queued", attempts, message, next]);
-          if (retryable) failedTo.push(String(r.to_email).toLowerCase());
+          // Any failure skips that address for the rest of the run: a refused address refuses its next email too.
+          failedTo.push(String(r.to_email).toLowerCase());
           return gaveUp ? "failed" as const : "retrying" as const;
         }
       });
-      if (done === null) break;
+      if (done === null || done === "stopped") break;
       if (done === "sent") sent++; else if (done === "failed") failed++; else retrying++;
     }
-    return { sent, failed, retrying, configured: true };
+    return { sent, failed, retrying, configured: true, ...(stopped ? { stopped } : {}) };
   }
 }

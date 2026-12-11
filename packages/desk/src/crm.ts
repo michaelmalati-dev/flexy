@@ -8,6 +8,7 @@
 // last 90 days. A deal is quiet when nobody has been in touch for a week.
 
 import { createHash } from "node:crypto";
+import { oneLine } from "./one-line";
 import { deskTimeZone, localDay, realDay } from "./clock";
 import { appTransaction, type SqlClient, type SqlPool } from "@flexy/db";
 import { DeskAuthError, type DeskUser } from "./auth";
@@ -68,7 +69,7 @@ function parse(i: Partial<Record<keyof DealInput, unknown>>) {
   const email = text(i.contactEmail, "email", 320);
   if (email !== null && !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) fail("BAD_INPUT", "That email address doesn't look right.");
   return {
-    company: text(i.company, "company name", 200, true)!, contactName: text(i.contactName, "contact name", 200), contactEmail: email,
+    company: oneLine(text(i.company, "company name", 200, true)!, "company name"), contactName: text(i.contactName, "contact name", 200), contactEmail: email,
     source: text(i.source, "source", 100), industry: text(i.industry, "industry", 100), users: wholeNumber(i.users, "number of users", 1, 100000),
     plan: text(i.plan, "plan", 60), monthlyCents: wholeNumber(i.monthlyCents, "monthly price", 0, 100_000_000) ?? 0,
     score: wholeNumber(i.score, "score", 0, 100), scoreNote: text(i.scoreNote, "score note", 300),

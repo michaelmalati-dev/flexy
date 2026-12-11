@@ -7,19 +7,30 @@ const short = (iso: string) => new Date(`${iso}T12:00:00`).toLocaleDateString([]
 const signed = (c: number) => (c === 0 ? "No change" : `${c > 0 ? "Up" : "Down"} ${dollars(Math.abs(c))}`);
 
 /** Thirteen bars of cash at the end of each week, from money already known. */
+/** A bar's amount in few characters: "-500", "1.2K", "100M". */
+const compact = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 });
+
+/**
+ * Thirteen weeks of cash. Each week keeps at least 2.75 rem, enough for
+ * "Dec 14" and "-1.2K" (QA round 4, M-13: on a 375 px phone each label had
+ * 21 px and read "Dec Dec Dec…"); where that doesn't fit, the chart scrolls
+ * sideways inside its panel instead.
+ */
 function CashAhead({ weeks }: { weeks: BooksOverview["cashAhead"] }) {
   const top = Math.max(1, ...weeks.map((w) => Math.abs(w.endCents)));
   const H = 96; // px for the tallest bar
   return (
-    <div style={{ display: "flex", gap: ".25rem", alignItems: "flex-end", marginTop: ".5rem" }}>
+    <div className="cash-ahead" role="group" aria-label="Cash at the end of each week" tabIndex={0}>
+    <div style={{ display: "flex", gap: ".25rem", alignItems: "flex-end", marginTop: ".5rem", minWidth: `${weeks.length * 3}rem` }}>
       {weeks.map((w) => (
         <div key={w.weekOf} title={`Week of ${short(w.weekOf)}: ${dollars(w.inCents)} in, ${dollars(w.outCents)} out, ${dollars(w.endCents)} at the end`}
           style={{ flex: "1 1 0", minWidth: 0, display: "flex", flexDirection: "column", alignItems: "stretch" }}>
-          <div className="muted" style={{ fontSize: ".6rem", textAlign: "center", whiteSpace: "nowrap", overflow: "hidden" }}>{Math.round(w.endCents / 10_000) / 10}k</div>
+          <div className="muted cash-label" style={{ fontSize: ".6rem", textAlign: "center", whiteSpace: "nowrap", overflow: "hidden" }}>{compact.format(w.endCents / 100)}</div>
           <div style={{ height: `${Math.max(2, Math.round((Math.abs(w.endCents) / top) * H))}px`, background: w.endCents < 0 ? "#dc2626" : "var(--indigo)", borderRadius: "4px 4px 0 0", opacity: 0.85 }} />
-          <div className="muted" style={{ fontSize: ".6rem", textAlign: "center", whiteSpace: "nowrap", overflow: "hidden" }}>{short(w.weekOf)}</div>
+          <div className="muted cash-label" style={{ fontSize: ".6rem", textAlign: "center", whiteSpace: "nowrap", overflow: "hidden" }}>{short(w.weekOf)}</div>
         </div>
       ))}
+    </div>
     </div>
   );
 }

@@ -3,16 +3,15 @@
 // DESK_RESEND_API_KEY and DESK_MAIL_FROM. Without them it does nothing and the
 // emails wait in the outbox; partners and owners see them on the Outbox screen.
 
-import pg from "pg";
 import { DeskOutbox } from "@flexy/desk";
-import type { SqlPool } from "@flexy/db";
+import { createDeskPool } from "../../server/pool";
 
 export default async () => {
   const url = process.env.DESK_DATABASE_URL, orgId = process.env.DESK_ORG_ID;
   if (!url || !orgId) return new Response("Taper Desk isn't set up on this site yet.", { status: 200 });
-  const pool = new pg.Pool({ connectionString: url, max: 1 });
+  const pool = createDeskPool({ connectionString: url, max: 1 });
   try {
-    const result = await DeskOutbox.fromEnv(pool as unknown as SqlPool, orgId).send();
+    const result = await DeskOutbox.fromEnv(pool, orgId).send();
     console.log(`desk-mail: ${JSON.stringify(result)}`);
     return new Response(JSON.stringify(result), { status: 200, headers: { "content-type": "application/json" } });
   } finally {

@@ -348,7 +348,12 @@ export class DeskTickets {
         `select 1 from party p join party_role r on r.party_id = p.id and r.org_id = p.org_id and r.role = 'customer'
           where p.id = $1 and not p.archived`, [partyId]);
       if (!company.rows[0]) fail("UNKNOWN_COMPANY", "No such customer.");
-      if (!staff) await this.clientFlood(c, partyId);
+      if (!staff) {
+        // A new ticket's first message is a client message too (QA round 4, M-9): a login at its message
+        // limit can't keep writing (and emailing the team) by opening new tickets instead.
+        await this.clientMessageLimit(c, by, this.now());
+        await this.clientFlood(c, partyId);
+      }
       const n = await c.query(
         `insert into desk_ticket_counter (org_id, last_number) values ($1, 1)
            on conflict (org_id) do update set last_number = desk_ticket_counter.last_number + 1
@@ -401,6 +406,23 @@ export class DeskTickets {
     }
   }
 
+  /**
+   * A client login writes at most CLIENT_MESSAGES_PER_WINDOW messages in any
+   * ten minutes, counting the first message of each ticket it opens, so a
+   * stuck script can't flood the team's inboxes. Serialized per login, so
+   * parallel requests can't slip past.
+   */
+  private async clientMessageLimit(c: SqlClient, by: DeskUser, now: Date): Promise<void> {
+    await c.query("select pg_advisory_xact_lock(hashtext($1))", [`desk-client-messages:${by.id}`]);
+    const { rows: recent } = await c.query(
+      "select count(*)::int as n, min(created_at) as oldest from desk_ticket_message where author_id = $1 and created_at > $2",
+      [by.id, new Date(now.getTime() - CLIENT_WINDOW_MS)]);
+    if (Number(recent[0]!.n) >= CLIENT_MESSAGES_PER_WINDOW) {
+      const wait = Math.max(1, Math.ceil((new Date(recent[0]!.oldest as string).getTime() + CLIENT_WINDOW_MS - now.getTime()) / 1000));
+      throw new DeskAuthError("TOO_MANY", "That's a lot of messages at once. Wait a few minutes before writing again.", wait);
+    }
+  }
+
   /** The same create sent again: the ticket it made, if this login made it. */
   private async retried(c: SqlClient, by: DeskUser, tid: string): Promise<ClientTicket | StaffTicket | null> {
     const { rows } = await c.query("select created_by from desk_ticket where id = $1 and ($2::uuid is null or party_id = $2)", [tid, this.own(by)]);
@@ -449,18 +471,7 @@ export class DeskTickets {
         fail("TICKET_CLOSED", staff ? "This ticket is closed. Reopen it to write to the client." : "This ticket is closed. Open a new ticket.");
       }
       const now = this.now();
-      if (!staff) {
-        // A client login writes at most CLIENT_MESSAGES_PER_WINDOW messages in any ten minutes, so a stuck
-        // script can't flood the team's inboxes. Serialized per login, so parallel requests can't slip past.
-        await c.query("select pg_advisory_xact_lock(hashtext($1))", [`desk-client-messages:${by.id}`]);
-        const { rows: recent } = await c.query(
-          "select count(*)::int as n, min(created_at) as oldest from desk_ticket_message where author_id = $1 and created_at > $2",
-          [by.id, new Date(now.getTime() - CLIENT_WINDOW_MS)]);
-        if (Number(recent[0]!.n) >= CLIENT_MESSAGES_PER_WINDOW) {
-          const wait = Math.max(1, Math.ceil((new Date(recent[0]!.oldest as string).getTime() + CLIENT_WINDOW_MS - now.getTime()) / 1000));
-          throw new DeskAuthError("TOO_MANY", "That's a lot of messages at once. Wait a few minutes before writing again.", wait);
-        }
-      }
+      if (!staff) await this.clientMessageLimit(c, by, now);
       const inserted = await c.query(
         `insert into desk_ticket_message (id, org_id, ticket_id, party_id, author_id, visibility, body, created_at)
          values ($1, $2, $3, $4, $5, $6, $7, $8) on conflict (id) do nothing returning id`,
