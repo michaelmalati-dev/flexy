@@ -8,13 +8,16 @@ import { randomUUID } from "node:crypto";
 import { expect, test, type Page } from "@playwright/test";
 import { PHONE, api, open, overflow, qa, signIn } from "./helpers";
 
-const CUSTOMER = { phone: qa("rate_phone"), desktop: qa("rate_desktop") };
+// Long unbroken names on purpose: a customer's name must not widen a phone page.
+const CUSTOMER = { phone: qa("rate_phone_customer_with_a_long_name"), desktop: qa("rate_desktop_customer_with_a_long_name") };
 const DESKTOP = { viewport: { width: 1280, height: 900 } };
 
 test.beforeAll(async ({ browser }) => {
   const mike = await (await browser.newContext()).newPage();
   await signIn(mike, "mike@taper.example");
-  for (const name of Object.values(CUSTOMER)) await api(mike, "/api/customers", { id: randomUUID(), name }, [409]);
+  // A retry runs this again in a new worker: add each customer only once.
+  const have = (await (await mike.request.get(`${new URL(mike.url()).origin}/api/customers`)).json() as { customers: { name: string }[] }).customers.map((c) => c.name);
+  for (const name of Object.values(CUSTOMER)) if (!have.includes(name)) await api(mike, "/api/customers", { id: randomUUID(), name });
 });
 
 async function customerPage(page: Page, name: string) {
