@@ -13,6 +13,12 @@ import { whileBusy } from "./busy";
 import { ensurePerson, type LedgerLink } from "./ledger-link";
 import { can, type Actor } from "./permissions";
 import { clientRates, ownRateSql, rateSql, type RateChange, type RateInForce } from "./rates";
+import type { DeskBooks, InvoiceRow } from "./books";
+import { localDay } from "./clock";
+import {
+  customersSince, customerHealth, emptyTickets, lastMonth, monthEnds, monthlyHistory, plansNow, setPlan, subscriptionsRevenue, ticketFacts,
+  type CustomerPlan, type Health, type TicketFacts,
+} from "./customer-board";
 
 export interface CustomerSummary {
   id: string;
@@ -24,6 +30,71 @@ export interface CustomerSummary {
   activeLogins: number;
   /** The hourly rate in force today, in cents; isDefault when it is the company default (B1). */
   hourlyRate: { cents: number; isDefault: boolean };
+  /** The plan in force now (decision 41); null when it has none. */
+  plan: CustomerPlan | null;
+}
+
+/** How a customer pays, from the ledger's invoices (B4 slice 4). */
+export interface CustomerMoney {
+  /** Open on created invoices. */
+  owedCents: number;
+  /** Open on invoices past their due day. */
+  lateCents: number;
+  /** The most days any open invoice is past due; 0 when none is. */
+  maxDaysLate: number;
+  /** Paid invoices, and how late on average the last six of them were paid (0 is on time); null with none paid. */
+  paidCount: number;
+  avgDaysLate: number | null;
+}
+
+/** One row of the Customers screen (B4 slice 4). */
+export interface CustomerBoardRow extends CustomerSummary {
+  /** The company day the ledger recorded the customer being created. */
+  since: string | null;
+  openTickets: number;
+  health: Health;
+  /** Why health is not good ("3 tickets this week, invoice 12 days late"), else the latest ticket's subject. */
+  note: string | null;
+  healthNote: string | null;
+  /** Tickets opened in each of the last five weeks, oldest first. */
+  weeks: number[];
+  /** The last message from either side on its tickets. */
+  lastContact: string | null;
+}
+
+/** The Customers screen: its rows and number cards (B4 slice 4). */
+export interface CustomerBoard {
+  today: string;
+  rows: CustomerBoardRow[];
+  openTickets: number;
+  addedThisQuarter: number;
+  /** Customers at the end of each of the last six months, oldest first. */
+  countHistory: number[];
+  /** The plans in force now, a month, and at the end of each of the last six months. */
+  monthlyCents: number;
+  monthlyHistory: number[];
+  /** What the books posted to Subscriptions last month, to compare with; null when the books aren't set up. */
+  books: { month: string; subscriptionsCents: number } | null;
+  needAttention: { id: string; name: string }[];
+}
+
+/** The customer page's own facts beyond the party (B4 slice 4). */
+export interface CustomerProfile {
+  since: string | null;
+  health: Health;
+  healthNote: string | null;
+  openTickets: number;
+  last90: number;
+  last90Escalated: number;
+  avgFirstReplyMinutes: number | null;
+  /** Its newest tickets, for the Tickets card. */
+  tickets: { id: string; number: number; subject: string; status: string; createdAt: string; replyDueAt: string; fixDueAt: string; firstResponseAt: string | null; devOpen: number; devActive: number }[];
+  /** Null for someone who can't see the books. */
+  money: CustomerMoney | null;
+  /** Hours logged for it this year, in minutes. Partners and owners see everyone's time (decision 9); null for others. */
+  supportMinutesThisYear: number | null;
+  /** Partners and owners change the plan. */
+  canChangePlan: boolean;
 }
 
 /** A customer's hourly rate as its page shows it (B1). */
@@ -37,6 +108,7 @@ export interface CustomerRate extends RateInForce {
 }
 
 export interface CustomerDetail extends CustomerSummary {
+  profile: CustomerProfile;
   /** The party's version: an edit says which one it started from, so two people can't overwrite each other. */
   version: number;
   rate: CustomerRate;
@@ -50,7 +122,7 @@ type Row = Record<string, unknown>;
 const summary = (r: Row): CustomerSummary => ({
   id: r.id as string, name: r.name as string, email: (r.email as string | null) ?? null, termsDays: r.terms_days as number,
   contacts: Number(r.contacts), logins: Number(r.logins), activeLogins: Number(r.active_logins),
-  hourlyRate: { cents: Number(r.rate_cents), isDefault: !r.own_rate },
+  hourlyRate: { cents: Number(r.rate_cents), isDefault: !r.own_rate }, plan: null,
 });
 
 type Raw = Record<string, unknown>;
@@ -118,7 +190,87 @@ function refusal(errors: readonly CommandError[]): DeskAuthError {
 }
 
 export class DeskCustomers {
-  constructor(private readonly pool: SqlPool, private readonly orgId: string, private readonly ledger?: LedgerLink, private readonly now: () => Date = () => new Date()) {}
+  constructor(private readonly pool: SqlPool, private readonly orgId: string, private readonly ledger?: LedgerLink, private readonly now: () => Date = () => new Date(),
+    private readonly books?: DeskBooks) {}
+
+  /** How each customer pays, from the ledger's invoices; empty when the books aren't set up or can't be read. */
+  private async money(by: Actor): Promise<Map<string, CustomerMoney> | null> {
+    if (!this.books || by.kind !== "staff" || !can(by, "books:view")) return null;
+    let invoices: InvoiceRow[];
+    try { invoices = (await this.books.listInvoices(by as never)).invoices; } catch (e) {
+      if (e instanceof DeskAuthError && e.code === "NOT_CONFIGURED") return new Map();
+      throw e;
+    }
+    const today = localDay(this.now());
+    const by_ = new Map<string, CustomerMoney>();
+    const days = (a: string, b: string) => Math.round((Date.parse(`${b}T00:00:00Z`) - Date.parse(`${a}T00:00:00Z`)) / 86_400_000);
+    for (const i of invoices) {
+      if (!i.customerId) continue;
+      const m = by_.get(i.customerId) ?? { owedCents: 0, lateCents: 0, maxDaysLate: 0, paidCount: 0, avgDaysLate: null };
+      if (i.status === "owed" || i.status === "late" || i.status === "part_paid") {
+        m.owedCents += i.openCents;
+        const late = i.dueOn ? days(i.dueOn, today) : 0;
+        if (late > 0) { m.lateCents += i.openCents; m.maxDaysLate = Math.max(m.maxDaysLate, late); }
+      }
+      by_.set(i.customerId, m);
+    }
+    for (const [id, m] of by_) {
+      const paid = invoices.filter((i) => i.customerId === id && i.status === "paid" && i.paidOn && i.dueOn).sort((a, b) => b.paidOn!.localeCompare(a.paidOn!));
+      m.paidCount = paid.length;
+      const last = paid.slice(0, 6);
+      m.avgDaysLate = last.length ? Math.round(last.reduce((t, i) => t + Math.max(0, days(i.dueOn!, i.paidOn!)), 0) / last.length) : null;
+    }
+    return by_;
+  }
+
+  /** The Customers screen (B4 slice 4): every customer with its plan, health, tickets, and the number cards. */
+  async board(by: Actor): Promise<CustomerBoard> {
+    this.requireTeam(by);
+    const money = await this.money(by);
+    const now = this.now();
+    const today = localDay(now);
+    return this.teamTx(async (c) => {
+      const { rows } = await c.query(this.query("true"), [this.orgId, now]);
+      const plans = await plansNow(c);
+      const since = await customersSince(c);
+      const facts = await ticketFacts(c, now);
+      const out: CustomerBoardRow[] = rows.map((r) => {
+        const s = { ...summary(r), plan: plans.get(String(r.id)) ?? null };
+        const t: TicketFacts = facts.get(s.id) ?? emptyTickets();
+        const h = customerHealth({ ticketsThisWeek: t.thisWeek, maxDaysLate: money?.get(s.id)?.maxDaysLate ?? 0, repliesLate: t.repliesLate });
+        return {
+          ...s, since: since.get(s.id) ?? null, openTickets: t.open, health: h.health, healthNote: h.note,
+          note: h.note ?? (t.latestSubject ? `Last asked: ${t.latestSubject}` : null), weeks: t.weeks, lastContact: t.lastContact,
+        };
+      });
+      const quarterStart = `${today.slice(0, 5)}${String(Math.floor((Number(today.slice(5, 7)) - 1) / 3) * 3 + 1).padStart(2, "0")}-01`;
+      const ends = monthEnds(today, 6);
+      const lm = lastMonth(today);
+      const subs = await subscriptionsRevenue(c, this.orgId, lm.from, lm.to);
+      return {
+        today, rows: out,
+        openTickets: out.reduce((t, r) => t + r.openTickets, 0),
+        addedThisQuarter: out.filter((r) => r.since !== null && r.since >= quarterStart).length,
+        // The last point is today: every customer there is now.
+        countHistory: ends.map((d, i) => (i === ends.length - 1 ? out.length : out.filter((r) => r.since !== null && r.since <= d).length)),
+        monthlyCents: out.reduce((t, r) => t + (r.plan?.monthlyCents ?? 0), 0),
+        monthlyHistory: await monthlyHistory(c, today, 6),
+        books: subs === null ? null : { month: lm.label, subscriptionsCents: subs },
+        needAttention: out.filter((r) => r.health !== "good").map((r) => ({ id: r.id, name: r.name })),
+      };
+    });
+  }
+
+  /** Sets the customer's plan from now, as the person (decision 41). A null name takes it away. */
+  async setPlan(by: Actor & { id: string; name: string }, id: string, input: { name: unknown; monthlyCents: unknown; requestId: unknown }): Promise<CustomerDetail> {
+    this.requireEdit(by);
+    await this.get(id, by);
+    await this.teamTx(async (c) => {
+      const cur = (await c.query("select currency from desk_time_setting")).rows[0];
+      await setPlan(c, this.orgId, by, { partyId: id, name: input.name, monthlyCents: input.monthlyCents, requestId: input.requestId, currency: cur ? String(cur.currency).trim() : "USD", now: this.now() });
+    }, false);
+    return this.get(id, by);
+  }
 
   /** A read as the team: rates are kept from any session without the staff scope. */
   private teamTx<T>(work: (c: SqlClient) => Promise<T>, readOnly = true): Promise<T> {
@@ -141,12 +293,14 @@ export class DeskCustomers {
     this.requireTeam(by);
     return this.teamTx(async (c) => {
       const { rows } = await c.query(this.query("true"), [this.orgId, this.now()]);
-      return rows.map(summary);
+      const plans = await plansNow(c);
+      return rows.map((r) => ({ ...summary(r), plan: plans.get(String(r.id)) ?? null }));
     });
   }
 
   async get(id: string, by: Actor): Promise<CustomerDetail> {
     this.requireTeam(by);
+    const money = UUID.test(id) ? await this.money(by) : null;
     return this.teamTx(async (c) => {
       const { rows } = await c.query(this.query("p.id = $3"), [this.orgId, this.now(), id]);
       if (!rows[0]) throw new DeskAuthError("NOT_FOUND", "No such customer.");
@@ -161,8 +315,34 @@ export class DeskCustomers {
         canChange: by.kind === "staff" && can(by, "customers:edit"),
         history: await clientRates.history(c, id),
       };
+      const now = this.now();
+      const t = (await ticketFacts(c, now)).get(id) ?? emptyTickets();
+      const m = money?.get(id) ?? (money ? { owedCents: 0, lateCents: 0, maxDaysLate: 0, paidCount: 0, avgDaysLate: null } : null);
+      const h = customerHealth({ ticketsThisWeek: t.thisWeek, maxDaysLate: m?.maxDaysLate ?? 0, repliesLate: t.repliesLate });
+      const list = await c.query(
+        `select t.id, t.number, t.subject, t.status, t.created_at, t.reply_due_at, t.fix_due_at, t.first_response_at,
+                (select count(*) from desk_work_item w where w.ticket_id = t.id and w.org_id = t.org_id and w.status <> 'done') as dev_open,
+                (select count(*) from desk_work_item w where w.ticket_id = t.id and w.org_id = t.org_id and w.status in ('in_progress', 'review')) as dev_active
+           from desk_ticket t where t.party_id = $1 order by t.created_at desc, t.number desc limit 8`, [id]);
+      const everyone = by.kind === "staff" && can(by, "time:approve");
+      const year = `${localDay(now).slice(0, 4)}-01-01`;
+      const minutes = everyone
+        ? Number((await c.query("select coalesce(sum(minutes), 0)::int as m from desk_time_entry where party_id = $1 and work_date >= $2::date", [id, year])).rows[0]!.m)
+        : null;
+      const profile: CustomerProfile = {
+        since: (await customersSince(c)).get(id) ?? null, health: h.health, healthNote: h.note,
+        openTickets: t.open, last90: t.last90, last90Escalated: t.last90Escalated, avgFirstReplyMinutes: t.avgFirstReplyMinutes,
+        tickets: list.rows.map((r) => ({
+          id: r.id as string, number: r.number as number, subject: r.subject as string, status: r.status as string,
+          createdAt: new Date(r.created_at as string).toISOString(), replyDueAt: new Date(r.reply_due_at as string).toISOString(),
+          fixDueAt: new Date(r.fix_due_at as string).toISOString(), firstResponseAt: r.first_response_at ? new Date(r.first_response_at as string).toISOString() : null,
+          devOpen: Number(r.dev_open), devActive: Number(r.dev_active),
+        })),
+        money: m, supportMinutesThisYear: minutes, canChangePlan: by.kind === "staff" && can(by, "customers:edit"),
+      };
       return {
-        ...summary(rows[0]), version: rows[0].version as number, rate, taxId: (rows[0].tax_id as string | null) ?? null,
+        ...summary(rows[0]), plan: (await plansNow(c)).get(id) ?? null, profile,
+        version: rows[0].version as number, rate, taxId: (rows[0].tax_id as string | null) ?? null,
         contactList: contacts.rows.map((r) => ({ id: r.id as string, name: r.name as string, email: (r.email as string | null) ?? null, phone: (r.phone as string | null) ?? null, roles: r.roles as string[] })),
         addresses: addresses.rows.map((r) => ({
           id: r.id as string, kind: r.kind as "billing" | "shipping", label: (r.label as string | null) ?? null, lines: r.lines as string[],

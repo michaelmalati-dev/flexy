@@ -545,3 +545,59 @@ th { font-size: 13px; font-weight: 500; text-transform: none; letter-spacing: 0;
 .help-table .subject { min-width: 11rem; }
 .clock, .help-table .key { white-space: nowrap; }
 .dev-item .link { font-size: 13px; padding: 0; }
+
+/* B4 slice 4: Customers and a customer's page (canvas "Customers", "Customer"). */
+.chip-bar { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
+.chip-tabs { display: flex; gap: 6px; flex-wrap: wrap; }
+.chip-tab { font: inherit; font-size: 13px; font-weight: 500; background: #fff; color: var(--ink-2); border: 1px solid var(--line); border-radius: 99px; padding: 4px 12px; min-height: 30px; cursor: pointer; }
+.chip-tab.on { background: var(--ink); border-color: var(--ink); color: #fff; }
+.chip-search input { min-width: 0; width: 16rem; max-width: 100%; }
+.cust-table td { vertical-align: middle; }
+.cust-table .num, .cust-table th.num { text-align: right; }
+.cust-name { min-width: 10rem; }
+.cust-name .link.strong { font-weight: 600; color: var(--ink); text-align: left; padding: 0; display: block; }
+.cust-name .small { display: block; line-height: 1.35; margin-top: 2px; }
+.small-btn { padding: .3rem .75rem; font-size: 13px; }
+.cust-hero { gap: 18px; }
+.cust-hero-head { display: flex; gap: 16px; align-items: flex-start; }
+.cust-hero-head .avatar { flex: 0 0 auto; }
+.cust-hero-text { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.cust-hero-text h2 { font-size: 22px; margin: 0; overflow-wrap: anywhere; }
+.cust-hero-pills { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 2px; }
+.hero-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 12px; margin: 0; }
+.hero-stats dt { font-size: 13px; color: var(--muted); }
+.hero-stats dd { margin: 2px 0 0; font-size: 22px; font-weight: 700; }
+.cust-tickets { list-style: none; margin: 0; padding: 0; }
+.cust-tickets li { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 14px; align-items: center; padding: 10px 0; border-top: 1px solid var(--line); }
+.cust-tickets li:first-child { border-top: 0; }
+.cust-tickets .key { font-size: 13px; white-space: nowrap; letter-spacing: .02em; }
+.cust-tickets .link.ink { color: var(--ink); text-align: left; padding: 0; overflow-wrap: anywhere; }
+@media (max-width: 600px) { .cust-tickets li { grid-template-columns: auto minmax(0, 1fr); } .cust-tickets li .pill { grid-column: 2; justify-self: start; } }
+.rate-card { max-width: none; }
+.rate-card .rate-big { display: flex; justify-content: space-between; align-items: baseline; margin: 0; }
+.rate-card .rate-big strong { font-size: 30px; }
+.rate-card .rate-big .muted { font-size: 14px; }
+.wide-btn { width: 100%; display: inline-flex; justify-content: center; align-items: center; gap: 6px; }
+.rate-buttons { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.login-list { list-style: none; margin: 0; padding: 0; }
+.login-list > li { border-top: 1px solid var(--line); padding: 10px 0; }
+.login-list > li:first-child { border-top: 0; padding-top: 0; }
+.login-list > li.off .login-who strong { color: var(--muted); }
+.login-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+.login-who { display: flex; flex-direction: column; min-width: 0; }
+.login-who strong { overflow-wrap: anywhere; }
+.login-state { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.login-manage { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; padding: 10px; background: var(--bg, #F6F7F9); border-radius: 8px; }
+.logins-card .inline-form { border: 0; padding: 0; }
+.build-only { margin-top: 28px; padding-top: 20px; border-top: 1px solid var(--line); }
+.build-only h2 { font-size: 18px; margin: 0; }
+.build-only h3 { font-size: 15px; margin: 8px 0 0; }
+.cust-table th { white-space: nowrap; }
+.cust-table td.plan { white-space: nowrap; }
+.login-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; }
+.login-who .manage-link { align-self: flex-start; padding: 0; font-size: 13px; margin-top: 2px; min-height: 0; }
+.build-only .kit-card-head { margin-bottom: 4px; }
+.build-only > p.muted { margin: 0; }
+/* On a phone the plan moves under the name, so the hourly rate stays on screen next to the company (B1). */
+.cust-name .phone-plan { display: none; }
+@media (max-width: 600px) { .cust-table .plan { display: none; } .cust-name .phone-plan { display: block; } .cust-name, .cust-table th:first-child { min-width: 8rem; width: 9.5rem; max-width: 10rem; } }

@@ -83,6 +83,23 @@ export interface Customer {
   id: string; name: string; email: string | null; termsDays: number; contacts: number; logins: number; activeLogins: number;
   /** The hourly rate in force now, in cents (B1). */
   hourlyRate: { cents: number; isDefault: boolean };
+  /** The plan in force now (decision 41). */
+  plan: CustomerPlan | null;
+}
+export interface CustomerPlan { name: string; monthlyCents: number; currency: string; setByName: string | null; setAt: string }
+export type CustomerHealth = "good" | "watch" | "at_risk";
+export interface CustomerBoardRow extends Customer {
+  since: string | null; openTickets: number; health: CustomerHealth; healthNote: string | null; note: string | null; weeks: number[]; lastContact: string | null;
+}
+export interface CustomerBoard {
+  today: string; rows: CustomerBoardRow[]; openTickets: number; addedThisQuarter: number; countHistory: number[];
+  monthlyCents: number; monthlyHistory: number[]; books: { month: string; subscriptionsCents: number } | null; needAttention: { id: string; name: string }[];
+}
+export interface CustomerMoney { owedCents: number; lateCents: number; maxDaysLate: number; paidCount: number; avgDaysLate: number | null }
+export interface CustomerProfile {
+  since: string | null; health: CustomerHealth; healthNote: string | null; openTickets: number; last90: number; last90Escalated: number; avgFirstReplyMinutes: number | null;
+  tickets: { id: string; number: number; subject: string; status: TicketStatus; createdAt: string; replyDueAt: string; fixDueAt: string; firstResponseAt: string | null; devOpen: number; devActive: number }[];
+  money: CustomerMoney | null; supportMinutesThisYear: number | null; canChangePlan: boolean;
 }
 export interface RateInForce { cents: number; currency: string; isDefault: boolean; from: string | null; setByName: string | null; setAt: string | null }
 export interface CustomerRate extends RateInForce {
@@ -90,6 +107,7 @@ export interface CustomerRate extends RateInForce {
   history: { cents: number; from: string; setByName: string | null; setAt: string }[];
 }
 export interface CustomerDetail extends Customer {
+  profile: CustomerProfile;
   version: number;
   rate: CustomerRate;
   taxId: string | null;
@@ -104,6 +122,9 @@ export interface CustomerFields {
 }
 export const customers = {
   list: () => request<{ customers: Customer[] }>("GET", "/api/customers").then((r) => r.customers),
+  board: () => request<{ board: CustomerBoard }>("GET", "/api/customers/board").then((r) => r.board),
+  setPlan: (id: string, requestId: string, name: string | null, monthlyCents: number) =>
+    request<{ customer: CustomerDetail }>("POST", `/api/customers/${id}/plan`, { requestId, name, monthlyCents }).then((r) => r.customer),
   get: (id: string) => request<{ customer: CustomerDetail }>("GET", `/api/customers/${id}`).then((r) => r.customer),
   create: (id: string, f: CustomerFields) => request<{ customer: CustomerDetail }>("POST", "/api/customers", { id, ...f }).then((r) => r.customer),
   update: (id: string, requestId: string, expectedVersion: number, f: CustomerFields) =>
@@ -130,7 +151,7 @@ export interface TicketEvent { kind: "status" | "priority" | "assignee"; actorNa
 /** A work item linked to a ticket by "Escalate to dev" (B4 slice 3). */
 export interface LinkedWork { id: string; number: number; title: string; kind: string; status: string }
 /** The company behind a ticket: its open tickets, and those of the last 90 days with how many went to dev. */
-export interface TicketCustomer { id: string; name: string; openTickets: number; last90: number; last90Escalated: number }
+export interface TicketCustomer { id: string; name: string; openTickets: number; last90: number; last90Escalated: number; plan: CustomerPlan | null; since: string | null }
 export interface TicketDetail {
   kind: "client" | "staff"; ticket: Ticket; messages: TicketMessage[]; events?: TicketEvent[]; team?: { id: string; name: string }[];
   work?: LinkedWork[]; customer?: TicketCustomer;

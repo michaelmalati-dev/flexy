@@ -9,7 +9,8 @@ export function createServices(pool: SqlPool, orgId: string): { auth: DeskAuth; 
   deskTimeZone(); // a wrong DESK_TIME_ZONE stops the server here, not on the first request
   const store = new PgLedgerStore(pool, orgId);
   const link = { store, commands: new CommandEngine(store) };
-  const customers = new DeskCustomers(pool, orgId, link);
+  const books = new DeskBooks(pool, orgId, link);
+  const customers = new DeskCustomers(pool, orgId, link, undefined, books);
   const tickets = new DeskTickets(pool, orgId);
   const work = new DeskWork(pool, orgId);
   const workload = new DeskWorkload(pool, orgId);
@@ -25,7 +26,6 @@ export function createServices(pool: SqlPool, orgId: string): { auth: DeskAuth; 
   const cards = new DeskCards(pool, orgId);
   const time = new DeskTime(pool, orgId);
   const schedule = new DeskSchedule(pool, orgId);
-  const books = new DeskBooks(pool, orgId, link);
   return {
     auth,
     services: {

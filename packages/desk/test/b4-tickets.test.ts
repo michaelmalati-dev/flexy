@@ -75,7 +75,7 @@ describe.skipIf(!DATABASE_URL)("Help tickets and the ticket page, B4 slice 3", (
     const b = await open(bob, "Export to Excel");
     await work.create(sam, { id: randomUUID(), title: "Export", ticketNumber: b.number });
     const d = staff(await tickets.get(a.id, sam));
-    expect(d.customer).toEqual({ id: globex, name: "Globex", openTickets: 2, last90: 2, last90Escalated: 1 });
+    expect(d.customer).toMatchObject({ id: globex, name: "Globex", openTickets: 2, last90: 2, last90Escalated: 1 });
   });
 
   it("Escalate to dev's Undo unlinks the work item, keeps it, and records who did it", async () => {

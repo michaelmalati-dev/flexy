@@ -434,6 +434,8 @@ export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServ
       if (customers && method === "POST" && req.path === "/api/customers") {
         return json(201, { customer: await customers.create(user, { id: body.id, name: body.name, email: body.email, taxId: body.taxId, termsDays: body.termsDays, contacts: body.contacts, billingAddress: body.billingAddress, shippingAddress: body.shippingAddress }) });
       }
+      const cpl = /^\/api\/customers\/([0-9a-f-]{36})\/plan$/.exec(req.path);
+      if (customers && method === "POST" && cpl) return json(200, { customer: await customers.setPlan(user, cpl[1]!, { name: body.name, monthlyCents: body.monthlyCents, requestId: body.requestId }) });
       const cr = /^\/api\/customers\/([0-9a-f-]{36})\/rate$/.exec(req.path);
       if (customers && method === "POST" && cr) return json(200, { customer: await customers.setRate(user, cr[1]!, { cents: body.cents, requestId: body.requestId }) });
       const cw = /^\/api\/customers\/([0-9a-f-]{36})(\/archive)?$/.exec(req.path);
@@ -444,6 +446,7 @@ export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServ
         return json(200, { customer: await customers.update(user, cw[1]!, patch as Parameters<typeof customers.update>[2]) });
       }
       if (customers && method === "GET" && req.path === "/api/customers") return json(200, { customers: await customers.list(user) });
+      if (customers && method === "GET" && req.path === "/api/customers/board") return json(200, { board: await customers.board(user) });
       const cm = /^\/api\/customers\/([0-9a-f-]{36})$/.exec(req.path);
       if (customers && method === "GET" && cm) return json(200, { customer: await customers.get(cm[1]!, user) });
       if (method === "GET" && req.path === "/api/access/users") return json(200, { users: await auth.listUsers(user) });

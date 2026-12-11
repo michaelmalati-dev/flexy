@@ -13,6 +13,7 @@
 // Ticket and message ids come from the caller, so sending the same request
 // twice (a double click, a retry after a lost answer) adds nothing new.
 
+import { customersSince, plansNow, type CustomerPlan } from "./customer-board";
 import { deskTimeZone } from "./clock";
 import { appTransaction, type SqlClient, type SqlPool } from "@flexy/db";
 import { DeskAuthError, type DeskUser } from "./auth";
@@ -80,7 +81,11 @@ export interface StaffTicket extends ClientTicket {
 export interface LinkedWork { id: string; number: number; title: string; kind: string; status: string }
 
 /** The company behind a ticket, for the ticket page's customer card. */
-export interface TicketCustomer { id: string; name: string; openTickets: number; last90: number; last90Escalated: number }
+export interface TicketCustomer {
+  id: string; name: string; openTickets: number; last90: number; last90Escalated: number;
+  /** The plan in force (decision 41) and when the ledger recorded the customer (B4 slice 4). */
+  plan: CustomerPlan | null; since: string | null;
+}
 
 export interface TicketMessage {
   id: string;
@@ -317,7 +322,10 @@ export class DeskTickets {
       return {
         kind: "staff", ticket, messages,
         work: w.rows.map((r) => ({ id: r.id as string, number: r.number as number, title: r.title as string, kind: r.kind as string, status: r.status as string })),
-        customer: { id: ticket.partyId, name: ticket.companyName, openTickets: Number(k.rows[0]!.open), last90: Number(k.rows[0]!.last90), last90Escalated: Number(k.rows[0]!.escalated) },
+        customer: {
+          id: ticket.partyId, name: ticket.companyName, openTickets: Number(k.rows[0]!.open), last90: Number(k.rows[0]!.last90), last90Escalated: Number(k.rows[0]!.escalated),
+          plan: (await plansNow(c)).get(ticket.partyId) ?? null, since: (await customersSince(c)).get(ticket.partyId) ?? null,
+        },
         events: e.rows.map((r) => ({
           kind: r.kind as TicketEvent["kind"], actorName: r.actor_name as string,
           from: (r.from_value as string | null) ?? null, to: (r.to_value as string | null) ?? null, createdAt: iso(r.created_at),

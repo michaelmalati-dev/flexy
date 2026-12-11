@@ -6,7 +6,8 @@ export type { Action, Actor, ClientRole, DeskRole, Scope, StaffRole } from "./pe
 export { createApi } from "./api";
 export type { ApiOptions, ApiRequest, ApiResponse, ApiServices } from "./api";
 export { DeskCustomers } from "./customers";
-export type { CustomerDetail, CustomerRate, CustomerSummary } from "./customers";
+export { AT_RISK_DAYS_LATE, MAX_PLAN_CENTS, SURGE_TICKETS, customerHealth, lastMonth, monthEnds, type CustomerPlan, type Health } from "./customer-board";
+export type { CustomerBoard, CustomerBoardRow, CustomerDetail, CustomerMoney, CustomerProfile, CustomerRate, CustomerSummary } from "./customers";
 export { CLIENT_RATE_DEFAULT_CENTS, MAX_CLIENT_RATE_CENTS, clientRates, valueOf } from "./rates";
 export type { RateChange, RateInForce } from "./rates";
 export { CLIENT_MESSAGES_PER_WINDOW, CLIENT_TICKETS_PER_HOUR, CLIENT_WINDOW_MS, DeskTickets, PRIORITIES, STATUSES, TARGETS } from "./tickets";

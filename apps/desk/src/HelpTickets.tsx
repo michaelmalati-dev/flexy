@@ -10,6 +10,7 @@ import { Avatar, BarChart, Card, PageHead, Pill, type Tone } from "./kit";
 import { Suggestions } from "./Suggestions";
 import { companyDay } from "./today";
 import { Composer, NewTicket } from "./TicketsScreen";
+import { wholeMoney } from "./clientRate";
 
 const message = (e: unknown) => (e instanceof ApiError ? e.message : "Can't reach the server. Try again.");
 const PRIORITIES: Priority[] = ["highest", "high", "medium", "low"];
@@ -299,8 +300,10 @@ export function HelpTicketPage({ me, id, onBack }: { me: Me; id: string; onBack:
         <aside className="stack">
           {cust && (
             <Card className="cust-card">
-              <div className="cust-head"><Avatar name={cust.name} size={40} max={1} /><div><strong>{cust.name}</strong></div></div>
+              <div className="cust-head"><Avatar name={cust.name} size={40} max={1} /><div><strong>{cust.name}</strong>
+                {cust.plan && <div className="muted small">{cust.plan.name} plan, {wholeMoney(cust.plan.monthlyCents)} a month</div>}</div></div>
               <dl className="facts">
+                {cust.since && <><dt>Customer since</dt><dd>{new Date(`${cust.since}T12:00:00Z`).toLocaleDateString("en-US", { month: "long", year: "numeric", timeZone: "UTC" })}</dd></>}
                 <dt>Open tickets</dt><dd>{cust.openTickets}</dd>
                 <dt>Last 90 days</dt><dd>{cust.last90} {cust.last90 === 1 ? "ticket" : "tickets"}{cust.last90Escalated ? `, ${cust.last90Escalated} escalated` : ""}</dd>
               </dl>
