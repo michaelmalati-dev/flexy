@@ -159,7 +159,7 @@ export class DeskIdeas {
   private async link(c: SqlClient, iid: string, by: DeskUser, nums: number[]): Promise<void> {
     for (const n of nums) {
       const t = (await c.query("select id from desk_ticket where number = $1", [n])).rows[0];
-      if (!t) fail("NOT_FOUND", `No ticket #${n}.`);
+      if (!t) fail("NOT_FOUND", `No ticket HELP-${n}.`);
       await c.query("insert into desk_idea_ticket (idea_id, ticket_id, org_id, added_by, added_at) values ($1, $2, $3, $4, $5) on conflict do nothing", [iid, t!.id, this.orgId, by.id, this.now()]);
     }
   }

@@ -60,7 +60,7 @@ describe.skipIf(!DATABASE_URL)("Taper Desk email", () => {
     const m = await mails();
     expect(m.map((x) => x.to_email)).toEqual(["mike@taper.example", "priya@taper.example", "sam@taper.example"]);
     expect(m[0]).toMatchObject({ kind: "ticket_new", ref_id: t.id });
-    expect(m[0]!.subject).toMatch(/^New ticket #\d+ from Acme Corp: Export is broken$/);
+    expect(m[0]!.subject).toMatch(/^New ticket HELP-\d+ from Acme Corp: Export is broken$/);
     expect(m[0]!.body).toContain("> The CSV export is empty.");
     // A ticket the team opens for a client sends nothing.
     await clear();

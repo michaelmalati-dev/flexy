@@ -70,7 +70,17 @@ export interface StaffTicket extends ClientTicket {
   firstResponseAt: string | null;
   replyOverdue: boolean;
   fixOverdue: boolean;
+  /** Work items linked to it by "Escalate to dev" (B4 slice 3): not done, and of those in progress or in review; done. */
+  devOpen: number;
+  devActive: number;
+  devDone: number;
 }
+
+/** A work item linked to a ticket, for the ticket page's Dev work card. */
+export interface LinkedWork { id: string; number: number; title: string; kind: string; status: string }
+
+/** The company behind a ticket, for the ticket page's customer card. */
+export interface TicketCustomer { id: string; name: string; openTickets: number; last90: number; last90Escalated: number }
 
 export interface TicketMessage {
   id: string;
@@ -93,7 +103,7 @@ export interface TicketEvent {
 
 export type TicketDetail =
   | { kind: "client"; ticket: ClientTicket; messages: TicketMessage[] }
-  | { kind: "staff"; ticket: StaffTicket; messages: TicketMessage[]; events: TicketEvent[]; team: { id: string; name: string }[] };
+  | { kind: "staff"; ticket: StaffTicket; messages: TicketMessage[]; events: TicketEvent[]; team: { id: string; name: string }[]; work: LinkedWork[]; customer: TicketCustomer };
 
 export interface TicketFilter {
   view?: "open" | "done" | "all";
@@ -134,11 +144,16 @@ function priority(v: unknown): Priority {
 }
 
 const TICKET_SQL = `
-  select t.*, p.name as company_name, c.name as opened_by, a.name as assignee_name
+  select t.*, p.name as company_name, c.name as opened_by, a.name as assignee_name, dv.dev_open, dv.dev_active, dv.dev_done
     from desk_ticket t
     join party p on p.id = t.party_id and p.org_id = t.org_id
     join desk_user c on c.id = t.created_by and c.org_id = t.org_id
-    left join desk_user a on a.id = t.assignee_id and a.org_id = t.org_id`;
+    left join desk_user a on a.id = t.assignee_id and a.org_id = t.org_id
+    left join lateral (
+      select count(*) filter (where w.status <> 'done') as dev_open,
+             count(*) filter (where w.status in ('in_progress', 'review')) as dev_active,
+             count(*) filter (where w.status = 'done') as dev_done
+        from desk_work_item w where w.ticket_id = t.id and w.org_id = t.org_id) dv on true`;
 
 export class DeskTickets {
   constructor(private readonly pool: SqlPool, private readonly orgId: string, private readonly now: () => Date = () => new Date()) {}
@@ -240,6 +255,7 @@ export class DeskTickets {
       firstResponseAt: isoOrNull(r.first_response_at),
       replyOverdue: (firstResponse ?? now) > replyDue,
       fixOverdue: (resolved ?? now) > fixDue,
+      devOpen: Number(r.dev_open ?? 0), devActive: Number(r.dev_active ?? 0), devDone: Number(r.dev_done ?? 0),
     };
   }
 
@@ -290,8 +306,18 @@ export class DeskTickets {
            from desk_ticket_event e join desk_user u on u.id = e.actor_id and u.org_id = e.org_id
           where e.ticket_id = $1 order by e.id`, [tid]);
       const team = await c.query("select id, name from desk_user where kind = 'staff' and status = 'active' and role <> 'viewer' order by lower(name)");
+      const w = await c.query("select id, number, title, kind, status from desk_work_item where ticket_id = $1 order by number", [tid]);
+      const ticket = this.staffTicket(rows[0]!);
+      // The company's tickets: open now, and opened in the last 90 days with how many of those went to dev.
+      const k = await c.query(
+        `select count(*) filter (where t.status = any($2)) as open,
+                count(*) filter (where t.created_at > $3) as last90,
+                count(*) filter (where t.created_at > $3 and exists (select 1 from desk_work_item w where w.ticket_id = t.id and w.org_id = t.org_id)) as escalated
+           from desk_ticket t where t.party_id = $1`, [ticket.partyId, OPEN, new Date(this.now().getTime() - 90 * 86_400_000)]);
       return {
-        kind: "staff", ticket: this.staffTicket(rows[0]!), messages,
+        kind: "staff", ticket, messages,
+        work: w.rows.map((r) => ({ id: r.id as string, number: r.number as number, title: r.title as string, kind: r.kind as string, status: r.status as string })),
+        customer: { id: ticket.partyId, name: ticket.companyName, openTickets: Number(k.rows[0]!.open), last90: Number(k.rows[0]!.last90), last90Escalated: Number(k.rows[0]!.escalated) },
         events: e.rows.map((r) => ({
           kind: r.kind as TicketEvent["kind"], actorName: r.actor_name as string,
           from: (r.from_value as string | null) ?? null, to: (r.to_value as string | null) ?? null, createdAt: iso(r.created_at),

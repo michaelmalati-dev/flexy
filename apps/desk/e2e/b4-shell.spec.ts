@@ -45,7 +45,7 @@ test.describe("at 1280 px", () => {
     await expect(billItem.locator(".nav-count")).toHaveText(String(bills.needsApprovalCount));
     // A count never changes an item's name, so the menu is still found by its words.
     await open(page, "Tickets");
-    await expect(page.getByRole("heading", { level: 1 })).toHaveText("Tickets");
+    await expect(page.getByRole("heading", { level: 1 })).toHaveText("Help tickets");
   });
 
   test("the top bar names the screen, and + New opens a screen's own create form", async ({ page }) => {

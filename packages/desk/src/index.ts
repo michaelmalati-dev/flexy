@@ -10,7 +10,7 @@ export type { CustomerDetail, CustomerRate, CustomerSummary } from "./customers"
 export { CLIENT_RATE_DEFAULT_CENTS, MAX_CLIENT_RATE_CENTS, clientRates, valueOf } from "./rates";
 export type { RateChange, RateInForce } from "./rates";
 export { CLIENT_MESSAGES_PER_WINDOW, CLIENT_TICKETS_PER_HOUR, CLIENT_WINDOW_MS, DeskTickets, PRIORITIES, STATUSES, TARGETS } from "./tickets";
-export type { ClientTicket, Priority, StaffTicket, TargetRow, TicketDetail, TicketEvent, TicketFilter, TicketMessage, TicketStatus, Visibility } from "./tickets";
+export type { ClientTicket, LinkedWork, Priority, StaffTicket, TicketCustomer, TargetRow, TicketDetail, TicketEvent, TicketFilter, TicketMessage, TicketStatus, Visibility } from "./tickets";
 export { DeskWork, WORK_KINDS, WORK_PRIORITIES, WORK_STATUSES } from "./work";
 export type { Sprint, WorkDetail, WorkEvent, WorkFilter, WorkItem, WorkKind, WorkPriority, WorkStatus } from "./work";
 export { DeskTime, INTERNAL_KINDS, REPORT_GROUPS, weekStartOf } from "./time";

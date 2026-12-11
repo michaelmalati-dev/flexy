@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { ApiError, customers, ticketsApi, work, type Me, type Priority, type TargetRow, type Ticket, type TicketDetail, type TicketStatus } from "./api";
+import { HelpTicketList, HelpTicketPage } from "./HelpTickets";
 import { Suggestions } from "./Suggestions";
 
 const message = (e: unknown) => (e instanceof ApiError ? e.message : "Can't reach the server. Try again.");
@@ -28,6 +29,11 @@ function due(iso: string, met: boolean): { text: string; late: boolean } {
 
 export function TicketsScreen({ me, openFirst = null, startNew = false }: { me: Me; openFirst?: string | null; startNew?: boolean }) {
   const [openId, setOpenId] = useState<string | null>(openFirst);
+  // The team's Help tickets and ticket page follow the canvas (B4 slice 3); a client's stay here until slice 11.
+  if (me.user.kind === "staff") {
+    if (openId) return <HelpTicketPage me={me} id={openId} onBack={() => setOpenId(null)} />;
+    return <HelpTicketList me={me} onOpen={setOpenId} startNew={startNew} />;
+  }
   if (openId) return <TicketPage me={me} id={openId} onBack={() => setOpenId(null)} />;
   return <TicketList me={me} onOpen={setOpenId} startNew={startNew} />;
 }
@@ -55,7 +61,6 @@ function TicketList({ me, onOpen, startNew = false }: { me: Me; onOpen: (id: str
       <h1>{client ? "My tickets" : "Tickets"}</h1>
       <p className="muted">{client ? `Your requests to the Taper team, for ${me.user.name.split(" ")[0]} and everyone at your company.` : "Every customer's help tickets, newest activity first."}</p>
       {error && <p role="alert" className="error">{error}</p>}
-      {!client && <Suggestions screen="tickets" />}
       <div className="stack">
         <div className="toolbar">
           <div className="tabs" role="tablist">
@@ -103,7 +108,7 @@ function TicketList({ me, onOpen, startNew = false }: { me: Me; onOpen: (id: str
   );
 }
 
-function NewTicket({ me, onCreated }: { me: Me; onCreated: (t: Ticket) => void }) {
+export function NewTicket({ me, onCreated }: { me: Me; onCreated: (t: Ticket) => void }) {
   const client = me.user.kind === "client";
   // One id per ticket being written, so a retried send can't make two.
   const [id] = useState(() => crypto.randomUUID());
@@ -278,7 +283,7 @@ function Due({ iso }: { iso: string }) {
   return <span className={d.late ? "late" : ""}>{d.text} <span className="muted">({when(iso)})</span></span>;
 }
 
-function Composer({ me, ticket, onSent }: { me: Me; ticket: Ticket; onSent: () => void }) {
+export function Composer({ me, ticket, onSent }: { me: Me; ticket: Ticket; onSent: () => void }) {
   const client = me.user.kind === "client";
   const canReply = me.can.includes(client ? "portal:reply" : "tickets:reply");
   const canNote = !client && me.can.includes("tickets:internal_notes");
@@ -319,12 +324,12 @@ function Composer({ me, ticket, onSent }: { me: Me; ticket: Ticket; onSent: () =
             <label>
               <span className="sr">{internal ? "Internal note" : "Message"}</span>
               <textarea rows={4} value={body} maxLength={10000} onChange={(e) => setBody(e.target.value)} required
-                placeholder={internal ? "Only the Taper team sees this." : client ? "Write to the Taper team" : `${ticket.companyName} will see this.`} />
+                placeholder={internal ? "Write a note for the team" : client ? "Write to the Taper team" : `Write to ${ticket.companyName}`} />
             </label>
             <div className="row-end">
-              <span className="muted small">{internal ? "Only the team sees internal notes." : client ? "" : `Visible to ${ticket.companyName}.`}</span>
+              <span className="muted small">{internal ? "Only your team sees notes. Nothing is emailed." : client ? "" : `Visible to ${ticket.companyName}.`}</span>
               <button type="submit" className="primary" disabled={busy || body.trim() === ""}>
-                {busy ? "Sending…" : internal ? "Save internal note" : client ? "Send" : `Send to ${ticket.companyName}`}
+                {busy ? "Sending…" : internal ? "Save note for the team" : client ? "Send" : `Send to ${ticket.companyName}`}
               </button>
             </div>
           </>

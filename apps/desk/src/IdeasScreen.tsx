@@ -33,8 +33,8 @@ function Form({ existing, onCancel, onSaved }: { existing: Idea | null; onCancel
     try {
       if (existing) onSaved(await ideas.update(id, { ...fields, expectedVersion: existing.version }));
       else {
-        const nums = tickets.split(/[\s,#]+/).filter(Boolean).map(Number);
-        if (nums.some((n) => !Number.isInteger(n) || n < 1)) { setError("Ticket numbers are whole numbers, like 12 or #12."); return; }
+        const nums = tickets.replace(/help-/gi, "").split(/[\s,#]+/).filter(Boolean).map(Number);
+        if (nums.some((n) => !Number.isInteger(n) || n < 1)) { setError("Ticket numbers are whole numbers, like 12 or HELP-12."); return; }
         onSaved(await ideas.create({ id, ...fields, ticketNumbers: nums }));
       }
     } catch (err) { setError(message(err)); }
@@ -74,8 +74,8 @@ function Detail({ idea, me, onChanged, onEdit }: { idea: Idea; me: Me; onChanged
       {idea.build && <><h3>What we would build</h3><p>{idea.build}</p></>}
       {idea.doneWhen && <><h3>It is done when</h3><p>{idea.doneWhen}</p></>}
       <h3>What clients said</h3>
-      {idea.tickets.length === 0 ? <p className="muted">No tickets linked yet.</p> : <ul>{idea.tickets.map((t) => <li key={t.number}>#{t.number} {t.subject} <span className="muted">({t.company})</span>{canEdit && <>{" "}<button className="link" onClick={() => run(() => ideas.setTickets(idea.id, { remove: [t.number] }))}>Remove</button></>}</li>)}</ul>}
-      {canEdit && <form className="inline-form" onSubmit={(e) => { e.preventDefault(); const n = Number(add.replace("#", "")); if (!Number.isInteger(n) || n < 1) { setError("Enter a ticket number."); return; } void run(() => ideas.setTickets(idea.id, { add: [n] })).then(() => setAdd("")); }}>
+      {idea.tickets.length === 0 ? <p className="muted">No tickets linked yet.</p> : <ul>{idea.tickets.map((t) => <li key={t.number}>HELP-{t.number} {t.subject} <span className="muted">({t.company})</span>{canEdit && <>{" "}<button className="link" onClick={() => run(() => ideas.setTickets(idea.id, { remove: [t.number] }))}>Remove</button></>}</li>)}</ul>}
+      {canEdit && <form className="inline-form" onSubmit={(e) => { e.preventDefault(); const n = Number(add.trim().replace(/^(#|help-)/i, "")); if (!Number.isInteger(n) || n < 1) { setError("Enter a ticket number."); return; } void run(() => ideas.setTickets(idea.id, { add: [n] })).then(() => setAdd("")); }}>
         <input value={add} placeholder="Ticket number" onChange={(e) => setAdd(e.target.value)} style={{ width: "8rem" }} /> <button className="secondary">Link ticket</button>
       </form>}
       <h3>Score</h3>
