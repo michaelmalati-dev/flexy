@@ -12,6 +12,7 @@ import { deskTimeZone, localDay, realDay } from "./clock";
 import { appTransaction, type SqlClient, type SqlPool } from "@flexy/db";
 import { DeskAuthError, type DeskUser } from "./auth";
 import { can } from "./permissions";
+import { rateSql } from "./rates";
 
 export const PROJECT_STATUSES = ["planned", "active", "done"] as const;
 export type ProjectStatus = (typeof PROJECT_STATUSES)[number];
@@ -20,6 +21,8 @@ export type ProjectHealth = "on_track" | "at_risk" | "late" | "planned" | "done"
 export interface Project {
   id: string;
   name: string;
+  /** The short code the canvas shows under the name, such as "M2" (decision 41); null when none is set. */
+  code: string | null;
   description: string | null;
   status: ProjectStatus;
   health: ProjectHealth;
@@ -35,6 +38,12 @@ export interface Project {
   progress: number; // whole percent
   hoursUsed: number; // one decimal
   version: number;
+  /** The people its work is assigned to (B4 slice 5's Team column). */
+  team: { id: string; name: string }[];
+  /** Hours logged on its work in each of the last six weeks, oldest first (the Trend sparkline). */
+  weeklyHours: number[];
+  /** Open work in a milestone whose date has passed. */
+  overdueItems: number;
 }
 
 export interface ProjectItem {
@@ -47,9 +56,35 @@ export interface ProjectItem {
   points: number | null;
 }
 
+/** One of the project's own work items, as its page groups them (B4 slice 5). */
+export interface ProjectTask extends ProjectItem {
+  assigneeId: string | null;
+  milestoneId: string | null;
+  estimateHours: number | null;
+  doneOn: string | null;
+}
+
+/** What the project's hours cost and are worth (B1), for those who see everyone's time (decision 9). */
+export interface ProjectMoney {
+  minutes: number;
+  costCents: number;
+  /** At the client's rate when the time was logged; null for an internal project. */
+  valueCents: number | null;
+  /** The budget at today's cost of an hour; null with no budget. */
+  budgetCostCents: number | null;
+  costPerHourCents: number;
+}
+
+/** A change to one of the project's work items, newest first. */
+export interface ProjectActivity { at: string; actorName: string; itemNumber: number; itemTitle: string; kind: string; from: string | null; to: string | null }
+
 export interface ProjectDetail {
   project: Project;
-  items: ProjectItem[];
+  /** Its work, with what the page needs to group it by milestone. */
+  items: ProjectTask[];
+  /** Null for someone who sees only their own time. */
+  money: ProjectMoney | null;
+  activity: ProjectActivity[];
   /** Work items in no project, for adding. */
   available: ProjectItem[];
   team: { id: string; name: string }[];
@@ -57,7 +92,7 @@ export interface ProjectDetail {
 }
 
 export interface NewProject {
-  id: unknown; name: unknown; description?: unknown; ownerId?: unknown; partyId?: unknown;
+  id: unknown; name: unknown; code?: unknown; description?: unknown; ownerId?: unknown; partyId?: unknown;
   startsOn?: unknown; targetOn?: unknown; budgetHours?: unknown; status?: unknown;
 }
 export type ProjectPatch = Partial<Omit<NewProject, "id">> & { expectedVersion?: unknown };
@@ -90,6 +125,11 @@ function description(v: unknown): string | null {
   if (typeof v !== "string" || v.trim().length > 2000) fail("BAD_INPUT", "The description can be at most 2000 characters.");
   return (v as string).trim();
 }
+function code(v: unknown): string | null {
+  if (v == null || (typeof v === "string" && v.trim() === "")) return null;
+  if (typeof v !== "string" || !/^[A-Za-z0-9][A-Za-z0-9-]{0,11}$/.test(v.trim())) fail("BAD_INPUT", "A project code is up to 12 letters, digits or dashes, like M2.");
+  return (v as string).trim();
+}
 function hours(v: unknown): number | null {
   if (v == null || v === "") return null;
   if (typeof v !== "number" || !Number.isInteger(v) || v < 1 || v > 100000) fail("BAD_INPUT", "Budget hours must be a whole number of at least 1.");
@@ -112,7 +152,11 @@ const PROJECT_SQL = `
          coalesce(sum(i.points) filter (where i.status = 'done'), 0) as done_pts,
          count(i.id) filter (where i.points is null) as unpointed,
          coalesce((select sum(e.minutes) from desk_time_entry e join desk_work_item w on w.id = e.work_item_id and w.org_id = e.org_id
-                    where w.project_id = p.id and w.org_id = p.org_id), 0) as minutes
+                    where w.project_id = p.id and w.org_id = p.org_id), 0) as minutes,
+         coalesce((select json_agg(json_build_object('id', a.id, 'name', a.name) order by lower(a.name))
+                     from desk_user a where a.org_id = p.org_id and a.id in (select w.assignee_id from desk_work_item w where w.project_id = p.id and w.org_id = p.org_id)), '[]') as team,
+         (select count(*) from desk_work_item w join desk_milestone m on m.id = w.milestone_id and m.org_id = w.org_id
+           where w.project_id = p.id and w.org_id = p.org_id and w.status <> 'done' and m.due_on < (now() at time zone current_setting('TimeZone'))::date) as overdue
     from desk_project p
     left join desk_user o on o.id = p.owner_id and o.org_id = p.org_id
     left join party c on c.id = p.party_id and c.org_id = p.org_id
@@ -152,7 +196,28 @@ export class DeskProjects {
       partyId: (r.party_id as string | null) ?? null, companyName: (r.company_name as string | null) ?? null,
       startsOn: dateOut(r.starts_on), targetOn: base.targetOn, budgetHours: base.budgetHours,
       items, doneItems: done, progress, hoursUsed, version: r.version as number,
+      code: (r.code as string | null) ?? null,
+      team: (typeof r.team === "string" ? JSON.parse(r.team) : r.team) as { id: string; name: string }[],
+      weeklyHours: [], overdueItems: Number(r.overdue ?? 0),
     };
+  }
+
+  /** Hours logged on each project's work in each of the last six weeks, oldest first. */
+  private async weekly(c: SqlClient, ids: string[]): Promise<Map<string, number[]>> {
+    const out = new Map(ids.map((i) => [i, [0, 0, 0, 0, 0, 0]]));
+    if (!ids.length) return out;
+    const today = localDay(this.now());
+    const { rows } = await c.query(
+      `select w.project_id, (($2::date - e.work_date) / 7)::int as back, sum(e.minutes)::int as m
+         from desk_time_entry e join desk_work_item w on w.id = e.work_item_id and w.org_id = e.org_id
+        where w.project_id = any($1::uuid[]) and e.work_date > $2::date - 42 and e.work_date <= $2::date
+        group by 1, 2`, [ids, today]);
+    for (const r of rows) {
+      const arr = out.get(String(r.project_id));
+      const back = Number(r.back);
+      if (arr && back >= 0 && back < 6) arr[5 - back] = Math.round((Number(r.m) / 60) * 10) / 10;
+    }
+    return out;
   }
 
   async list(by: DeskUser, filter: { status?: string } = {}): Promise<Project[]> {
@@ -162,7 +227,9 @@ export class DeskProjects {
       const { rows } = await c.query(
         `${PROJECT_SQL} where ($1::text is null or p.status = $1) ${GROUP}
           order by case p.status when 'active' then 0 when 'planned' then 1 else 2 end, p.target_on nulls last, p.name`, [status]);
-      return rows.map((r) => this.project(r));
+      const list = rows.map((r) => this.project(r));
+      const weeks = await this.weekly(c, list.map((p) => p.id));
+      return list.map((p) => ({ ...p, weeklyHours: weeks.get(p.id)! }));
     }, true);
   }
 
@@ -172,7 +239,7 @@ export class DeskProjects {
     return this.tx(async (c) => {
       const { rows } = await c.query(`${PROJECT_SQL} where p.id = $1 ${GROUP}`, [pid]);
       if (!rows[0]) fail("NOT_FOUND", "No such project.");
-      const sel = `select i.id, i.number, i.title, i.status, i.priority, i.points, a.name as assignee_name
+      const sel = `select i.id, i.number, i.title, i.status, i.priority, i.points, i.assignee_id, i.milestone_id, i.estimate_hours, i.done_at, a.name as assignee_name
                      from desk_work_item i left join desk_user a on a.id = i.assignee_id and a.org_id = i.org_id`;
       const mine = await c.query(`${sel} where i.project_id = $1 order by i.number`, [pid]);
       const free = await c.query(`${sel} where i.project_id is null and i.status <> 'done' order by i.number desc limit 200`);
@@ -184,12 +251,46 @@ export class DeskProjects {
         id: r.id as string, number: r.number as number, title: r.title as string, status: r.status as string,
         priority: r.priority as string, assigneeName: (r.assignee_name as string | null) ?? null, points: (r.points as number | null) ?? null,
       });
+      const task = (r: Row): ProjectTask => ({
+        ...item(r), assigneeId: (r.assignee_id as string | null) ?? null, milestoneId: (r.milestone_id as string | null) ?? null,
+        estimateHours: (r.estimate_hours as number | null) ?? null, doneOn: r.done_at ? localDay(new Date(r.done_at as string)) : null,
+      });
+      const project = this.project(rows[0]!);
+      project.weeklyHours = (await this.weekly(c, [pid])).get(pid)!;
+      let money: ProjectMoney | null = null;
+      if (can(by, "time:approve")) {
+        const m = (await c.query(
+          `select coalesce(sum(e.minutes), 0)::bigint as minutes, coalesce(sum(e.cost_minor), 0)::bigint as cost,
+                  sum(floor((e.minutes * ${rateSql("e.party_id", "e.created_at")} + 30) / 60)) filter (where e.party_id is not null)::bigint as value
+             from desk_time_entry e join desk_work_item w on w.id = e.work_item_id and w.org_id = e.org_id where w.project_id = $1`, [pid])).rows[0]!;
+        const rate = (await c.query("select loaded_cost_minor_per_hour from desk_time_setting")).rows[0];
+        const perHour = rate ? Number(rate.loaded_cost_minor_per_hour) : 9000;
+        money = {
+          minutes: Number(m.minutes), costCents: Number(m.cost), valueCents: project.partyId ? Number(m.value ?? 0) : null,
+          budgetCostCents: project.budgetHours ? project.budgetHours * perHour : null, costPerHourCents: perHour,
+        };
+      }
+      const act = await c.query(
+        `select e.created_at, u.name as actor_name, i.number, i.title, e.kind, e.from_value, e.to_value
+           from desk_work_event e join desk_work_item i on i.id = e.item_id and i.org_id = e.org_id
+           join desk_user u on u.id = e.actor_id and u.org_id = e.org_id
+          where i.project_id = $1 order by e.created_at desc, e.id desc limit 30`, [pid]);
       return {
-        project: this.project(rows[0]!), items: mine.rows.map(item), available: free.rows.map(item),
+        project, items: mine.rows.map(task), available: free.rows.map(item), money,
+        activity: act.rows.map((r) => ({
+          at: new Date(r.created_at as string).toISOString(), actorName: r.actor_name as string, itemNumber: r.number as number, itemTitle: r.title as string,
+          kind: r.kind as string, from: (r.from_value as string | null) ?? null, to: (r.to_value as string | null) ?? null,
+        })),
         team: team.rows.map((r) => ({ id: r.id as string, name: r.name as string })),
         customers: cust.rows.map((r) => ({ id: r.id as string, name: r.name as string })),
       };
     }, true);
+  }
+
+  /** A code names one project: refused when another already has it, whatever the letter case. */
+  private async codeFree(c: SqlClient, cd: string, self: string): Promise<void> {
+    const taken = await c.query("select name from desk_project where upper(code) = upper($1) and id <> $2", [cd, self]);
+    if (taken.rows[0]) fail("BAD_INPUT", `${taken.rows[0].name} already uses the code ${cd}.`);
   }
 
   private async checkRefs(c: SqlClient, ownerId: string | null, partyId: string | null): Promise<void> {
@@ -213,7 +314,9 @@ export class DeskProjects {
     if (startsOn && targetOn && targetOn < startsOn) fail("BAD_INPUT", "The target date can't be before the start date.");
     const status = input.status === undefined ? "planned" : (PROJECT_STATUSES as readonly unknown[]).includes(input.status) ? (input.status as ProjectStatus) : fail("BAD_INPUT", "Status must be planned, active or done.");
     const budget = hours(input.budgetHours);
+    const cd = code(input.code);
     return this.tx(async (c) => {
+      if (cd) await this.codeFree(c, cd, pid);
       const again = await c.query("select created_by from desk_project where id = $1", [pid]);
       if (again.rows[0]) {
         if (again.rows[0].created_by !== by.id) fail("ID_TAKEN", "That project id is already used.");
@@ -221,9 +324,9 @@ export class DeskProjects {
         await this.checkRefs(c, ownerId, partyId);
         const now = this.now();
         const ins = await c.query(
-          `insert into desk_project (id, org_id, name, description, status, owner_id, party_id, starts_on, target_on, budget_hours, created_by, created_at, updated_at)
-           values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $12) on conflict (id) do nothing returning id`,
-          [pid, this.orgId, nm, desc, status, ownerId, partyId, startsOn, targetOn, budget, by.id, now]);
+          `insert into desk_project (id, org_id, name, description, status, owner_id, party_id, starts_on, target_on, budget_hours, created_by, created_at, updated_at, code)
+           values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $12, $13) on conflict (id) do nothing returning id`,
+          [pid, this.orgId, nm, desc, status, ownerId, partyId, startsOn, targetOn, budget, by.id, now, cd]);
         if (!ins.rows[0]) fail("ID_TAKEN", "That project id is already used.");
       }
       return this.project((await c.query(`${PROJECT_SQL} where p.id = $1 ${GROUP}`, [pid])).rows[0]!);
@@ -250,13 +353,15 @@ export class DeskProjects {
         startsOn: patch.startsOn === undefined ? dateOut(cur!.starts_on) : optDay(patch.startsOn, "start date"),
         targetOn: patch.targetOn === undefined ? dateOut(cur!.target_on) : optDay(patch.targetOn, "target date"),
         budget: patch.budgetHours === undefined ? (cur!.budget_hours as number | null) : hours(patch.budgetHours),
+        code: patch.code === undefined ? (cur!.code as string | null) : code(patch.code),
       };
+      if (next.code && next.code.toUpperCase() !== String(cur!.code ?? "").toUpperCase()) await this.codeFree(c, next.code, pid);
       if (next.startsOn && next.targetOn && next.targetOn < next.startsOn) fail("BAD_INPUT", "The target date can't be before the start date.");
       if (next.ownerId !== cur!.owner_id || next.partyId !== cur!.party_id) await this.checkRefs(c, next.ownerId !== cur!.owner_id ? next.ownerId : null, next.partyId !== cur!.party_id ? next.partyId : null);
       await c.query(
         `update desk_project set name = $2, description = $3, status = $4, owner_id = $5, party_id = $6, starts_on = $7, target_on = $8,
-                budget_hours = $9, updated_at = $10, version = version + 1 where id = $1`,
-        [pid, next.name, next.description, next.status, next.ownerId, next.partyId, next.startsOn, next.targetOn, next.budget, this.now()]);
+                budget_hours = $9, updated_at = $10, version = version + 1, code = $11 where id = $1`,
+        [pid, next.name, next.description, next.status, next.ownerId, next.partyId, next.startsOn, next.targetOn, next.budget, this.now(), next.code]);
       return this.project((await c.query(`${PROJECT_SQL} where p.id = $1 ${GROUP}`, [pid])).rows[0]!);
     });
   }

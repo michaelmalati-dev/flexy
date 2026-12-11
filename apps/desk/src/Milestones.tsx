@@ -1,12 +1,15 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { ApiError, milestones as api, type Milestone, type MilestoneState } from "./api";
+import { Icon } from "./icons";
+import { Pill, type Tone } from "./kit";
 
 const message = (e: unknown) => (e instanceof ApiError ? e.message : "Can't reach the server. Try again.");
 const day = (iso: string | null) => (iso ? new Date(`${iso}T12:00:00`).toLocaleDateString([], { month: "short", day: "numeric", year: "numeric" }) : "–");
 export const MILESTONE_STATE: Record<MilestoneState, string> = { reached: "Reached", on_track: "On track", late: "Forecast late", missed: "Missed" };
 
+const STATE_TONE: Record<MilestoneState, Tone> = { reached: "indigo", on_track: "green", late: "amber", missed: "red" };
 export function MilestoneBadge({ m }: { m: { state: MilestoneState; daysLate: number | null } }) {
-  return <span className={`mstate ${m.state}`}>{MILESTONE_STATE[m.state]}{m.daysLate ? `, ${m.daysLate} days` : ""}</span>;
+  return <Pill tone={STATE_TONE[m.state]}>{MILESTONE_STATE[m.state]}{m.daysLate ? `, ${m.daysLate} days` : ""}</Pill>;
 }
 
 /** What a milestone's date line says: reached when, or forecast when. */
@@ -74,14 +77,11 @@ export function MilestonesPanel({ projectId, items, canEdit, onChanged }: { proj
     try { await fn(); setAdding(false); setEditing(null); await load(); onChanged?.(); } catch (e) { setError(message(e)); }
   }
 
+  // B4 slice 5: the canvas's Milestones card under the project's tasks.
   return (
-    <>
-      <div className="row" style={{ marginTop: "1.5rem" }}>
-        <h2 style={{ margin: 0 }}>Milestones</h2><span className="grow" />
-        {canEdit && !adding && <button className="secondary" onClick={() => { setAdding(true); setEditing(null); }}>Add milestone</button>}
-      </div>
+    <section className="kit-card milestones-card">
+      <div><h3 id="ms-h">Milestones</h3><p className="kit-sub">Named, dated goals inside this project</p></div>
       {error && <p role="alert" className="error">{error}</p>}
-      {adding && list && <MilestoneForm items={items} all={list} onCancel={() => setAdding(false)} onSave={(v) => run(() => api.create(projectId, v))} />}
       {list === null ? <p className="muted">Loading…</p> : list.length === 0 ? (
         !adding && <p className="muted">No milestones. A milestone is a dated goal inside the project, such as a beta or a handover, and shows on the Roadmap.</p>
       ) : (
@@ -114,6 +114,9 @@ export function MilestonesPanel({ projectId, items, canEdit, onChanged }: { proj
           </tbody>
         </table></div>
       )}
-    </>
+      {adding && list && <MilestoneForm items={items} all={list} onCancel={() => setAdding(false)} onSave={(v) => run(() => api.create(projectId, v))} />}
+      {canEdit && !adding && <button className="secondary wide-btn" onClick={() => { setAdding(true); setEditing(null); }}><Icon name="plus" size={16} />Add milestone</button>}
+      <p className="muted small" style={{ margin: 0 }}>A milestone with work items is reached when they are all done. With none, someone marks it reached.</p>
+    </section>
   );
 }

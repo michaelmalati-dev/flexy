@@ -132,9 +132,9 @@ void w4;
 // Example projects: one running, one planned, one finished.
 const projects = new DeskProjects(pool, created.orgId);
 const pDocs = randomUUID(), pBank = randomUUID();
-await projects.create(priya, { id: pDocs, name: "Documents and payments", ownerId: sam.id, status: "active", startsOn: day(-60), targetOn: day(55), budgetHours: 200 });
-await projects.create(priya, { id: pBank, name: "Banking", ownerId: priya.id, status: "planned", startsOn: day(20), targetOn: day(100), budgetHours: 120 });
-await projects.create(priya, { id: randomUUID(), name: "Partner pilot setup", ownerId: mike.id, partyId: ids[0], status: "done", startsOn: day(-90), targetOn: day(-30), budgetHours: 30 });
+await projects.create(priya, { id: pDocs, name: "Documents and payments", code: "M2", ownerId: sam.id, status: "active", startsOn: day(-60), targetOn: day(55), budgetHours: 200 });
+await projects.create(priya, { id: pBank, name: "Banking", code: "M4", ownerId: priya.id, status: "planned", startsOn: day(20), targetOn: day(100), budgetHours: 120 });
+await projects.create(priya, { id: randomUUID(), name: "Partner pilot setup", code: "Pilot", ownerId: mike.id, partyId: ids[0], status: "done", startsOn: day(-90), targetOn: day(-30), budgetHours: 30 });
 for (const w of [w1, w2, w3, w4]) await projects.addItem(priya, pDocs, w.id);
 const schedule = new DeskSchedule(pool, created.orgId);
 for (const [w, h] of [[w1, 24], [w2, 40], [w3, 16], [w4, 8]] as const) await schedule.setEstimate(priya, w.id, h);
