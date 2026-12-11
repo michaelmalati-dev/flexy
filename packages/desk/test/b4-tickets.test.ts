@@ -136,4 +136,37 @@ describe.skipIf(!DATABASE_URL)("Help tickets and the ticket page, B4 slice 3", (
     expect(r.status).toBe(200);
     expect((r.body as { item: { ticketId: string | null } }).item.ticketId).toBeNull();
   });
+  // B4 midpoint QA (Low): a ticket could be escalated twice, from a second tab or by a second person.
+  it("refuses a second escalation while an open work item is linked, over the API with 409", async () => {
+    const t = await open(jo, "Escalate twice");
+    const api = createApi(auth, { secureCookies: false }, { tickets, work });
+    const login = await api({ method: "POST", path: "/api/sign-in", body: { email: "sam@taper.example", password: PW }, headers: { host: "x", "content-type": "application/json" } });
+    const cookie = (login.headers["set-cookie"] ?? "").split(";")[0]!;
+    const post = (body: unknown) => api({ method: "POST", path: "/api/work/items", body, headers: { host: "x", cookie, "content-type": "application/json" } });
+
+    const first = await post({ id: randomUUID(), title: t.subject, kind: "bug", ticketNumber: t.number });
+    expect(first.status).toBe(201);
+    const firstItem = (first.body as { item: { id: string; number: number } }).item;
+    // A retry of the same request is still the same item, not a conflict.
+    expect((await post({ id: firstItem.id, title: t.subject, kind: "bug", ticketNumber: t.number })).status).toBe(201);
+    const again = await post({ id: randomUUID(), title: t.subject, kind: "bug", ticketNumber: t.number });
+    expect(again.status).toBe(409);
+    expect((again.body as { message: string }).message).toBe(`HELP-${t.number} is already escalated to TD-${firstItem.number}.`);
+    // Another team member is refused too, and the ticket still has one linked item.
+    expect(await code(work.create(owner, { id: randomUUID(), title: "x", ticketNumber: t.number }))).toBe("TICKET_ESCALATED");
+    expect(staff(await tickets.get(t.id, sam)).work).toHaveLength(1);
+
+    // Two at once: exactly one wins.
+    const t2 = await open(jo, "Escalate twice at once");
+    const both = await Promise.all([1, 2].map(() => code(work.create(sam, { id: randomUUID(), title: t2.subject, ticketNumber: t2.number }))));
+    expect(both.sort()).toEqual(["TICKET_ESCALATED", "resolved"]);
+
+    // Once the linked work is done, or after Undo, the ticket can be escalated again.
+    await work.update(sam, firstItem.id, { status: "done" });
+    expect((await post({ id: randomUUID(), title: t.subject, kind: "bug", ticketNumber: t.number })).status).toBe(201);
+    const t3 = await open(jo, "Undo then escalate");
+    const linked = await work.create(sam, { id: randomUUID(), title: t3.subject, ticketNumber: t3.number });
+    await work.unlinkTicket(sam, linked.id, t3.id);
+    expect(await code(work.create(sam, { id: randomUUID(), title: t3.subject, ticketNumber: t3.number }))).toBe("resolved");
+  });
 });
