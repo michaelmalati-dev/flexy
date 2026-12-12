@@ -43,6 +43,32 @@ export interface SecurityPolicy {
   clientSessionHours: number;
 }
 
+/** One line of the Client access screen's "Recent sign-ins" feed (B4 slice 10). */
+export interface SignInEvent {
+  kind: "signed_in" | "failed" | "login_made";
+  /** The person, or the address a failed attempt used. */
+  who: string;
+  email: string;
+  companyName: string | null;
+  /** For "failed": how many attempts that day. */
+  count: number;
+  at: string;
+}
+/** What the Client access screen's number cards and feed show: client logins only, worked out on read from the logins and the sign-in log. */
+export interface AccessOverview {
+  clientLogins: number;
+  /** Logins that have never signed in. */
+  neverSignedIn: number;
+  /** Logins that signed in during the last 30 days, and eight weekly counts (oldest first) of those who signed in that week. */
+  activeIn30: number;
+  activeByWeek: number[];
+  /** Failed client sign-ins in the last 30 days, and the company of the latest. */
+  failed30: number;
+  lastFailedCompany: string | null;
+  companiesWithLogins: number;
+  recent: SignInEvent[];
+}
+
 /** A login as the Access screens list it. */
 export interface DeskUserRow extends DeskUser {
   companyName: string | null;
@@ -432,6 +458,65 @@ export class DeskAuth {
         [staffWide ? null : by.partyId]);
       const iso = (v: unknown) => (v ? new Date(v as string).toISOString() : null);
       return rows.map((r) => ({ ...toUser(r), companyName: (r.company_name as string | null) ?? null, lockedUntil: iso(r.locked_until), lastSignIn: iso(r.last_sign_in), createdAt: iso(r.created_at) }));
+    }, { readOnly: true });
+  }
+
+  /** The Client access screen's overview. Only people who manage access see it. */
+  async accessOverview(by: Actor): Promise<AccessOverview> {
+    if (!can(by, "access:manage")) throw new DeskAuthError("ROLE_NOT_ALLOWED", "You can't see logins.");
+    const nowMs = this.now().getTime();
+    const DAY = 86_400_000;
+    return appTransaction(this.pool, this.orgId, async (c) => {
+      const users = (await c.query(
+        `select u.id, u.name, u.email, u.status, u.created_at, p.name as company_name, u.party_id
+           from desk_user u left join party p on p.id = u.party_id and p.org_id = u.org_id where u.kind = 'client'`)).rows;
+      const since = new Date(nowMs - 56 * DAY).toISOString();
+      const log = (await c.query(
+        `select l.user_id, l.email, l.event, l.created_at from desk_sign_in_log l
+          where l.created_at >= $1 and l.event in ('sign_in', 'sign_in_failed')
+            and (l.user_id in (select id from desk_user where kind = 'client')
+                 or (l.user_id is null and lower(l.email) in (select lower(email) from desk_user where kind = 'client')))
+          order by l.created_at desc`, [since])).rows;
+      const lastIn = new Map<string, number>();
+      for (const r of (await c.query(
+        `select user_id, max(created_at) as at from desk_sign_in_log where event = 'sign_in' and user_id is not null group by user_id`)).rows) lastIn.set(String(r.user_id), new Date(r.at as string).getTime());
+      const byId = new Map(users.map((u) => [String(u.id), u]));
+      const byEmail = new Map(users.map((u) => [String(u.email).toLowerCase(), u]));
+      const ms = (v: unknown) => new Date(v as string).getTime();
+      const signIns = log.filter((r) => r.event === "sign_in");
+      const failedAll = log.filter((r) => r.event === "sign_in_failed");
+      const failed30 = failedAll.filter((r) => ms(r.created_at) >= nowMs - 30 * DAY);
+      const activeByWeek = [7, 6, 5, 4, 3, 2, 1, 0].map((i) =>
+        new Set(signIns.filter((r) => ms(r.created_at) > nowMs - (i + 1) * 7 * DAY && (i === 0 || ms(r.created_at) <= nowMs - i * 7 * DAY)).map((r) => String(r.user_id))).size);
+      const owner = (r: Record<string, unknown>) => (r.user_id ? byId.get(String(r.user_id)) : byEmail.get(String(r.email).toLowerCase()));
+      const day = (v: number) => new Date(v).toISOString().slice(0, 10);
+      const events: SignInEvent[] = [];
+      for (const r of signIns.slice(0, 12)) {
+        const u = owner(r);
+        if (u) events.push({ kind: "signed_in", who: String(u.name), email: String(u.email), companyName: (u.company_name as string | null) ?? null, count: 1, at: new Date(ms(r.created_at)).toISOString() });
+      }
+      const groups = new Map<string, { email: string; n: number; at: number }>();
+      for (const r of failedAll) {
+        const key = `${String(r.email).toLowerCase()}|${day(ms(r.created_at))}`;
+        const g = groups.get(key);
+        if (g) { g.n += 1; g.at = Math.max(g.at, ms(r.created_at)); } else groups.set(key, { email: String(r.email), n: 1, at: ms(r.created_at) });
+      }
+      for (const g of groups.values()) {
+        const u = byEmail.get(g.email.toLowerCase());
+        events.push({ kind: "failed", who: g.email, email: g.email, companyName: (u?.company_name as string | null) ?? null, count: g.n, at: new Date(g.at).toISOString() });
+      }
+      for (const u of users.filter((x) => ms(x.created_at) >= nowMs - 30 * DAY)) {
+        events.push({ kind: "login_made", who: String(u.name), email: String(u.email), companyName: (u.company_name as string | null) ?? null, count: 1, at: new Date(ms(u.created_at)).toISOString() });
+      }
+      events.sort((a, b) => b.at.localeCompare(a.at));
+      const latestFailed = failed30[0] ? owner(failed30[0]) : undefined;
+      return {
+        clientLogins: users.length,
+        neverSignedIn: users.filter((u) => u.status !== "disabled" && !lastIn.has(String(u.id))).length,
+        activeIn30: users.filter((u) => (lastIn.get(String(u.id)) ?? 0) >= nowMs - 30 * DAY).length,
+        activeByWeek, failed30: failed30.length, lastFailedCompany: (latestFailed?.company_name as string | undefined) ?? null,
+        companiesWithLogins: new Set(users.map((u) => String(u.party_id))).size, recent: events.slice(0, 6),
+      };
     }, { readOnly: true });
   }
 

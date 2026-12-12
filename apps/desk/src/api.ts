@@ -59,7 +59,12 @@ export interface ScreenCard {
 
 export interface AccessUser extends DeskUser {
   status: "invited" | "active" | "disabled";
-  companyName: string | null; lockedUntil: string | null; lastSignIn: string | null;
+  companyName: string | null; lockedUntil: string | null; lastSignIn: string | null; createdAt: string | null;
+}
+export interface SignInEvent { kind: "signed_in" | "failed" | "login_made"; who: string; email: string; companyName: string | null; count: number; at: string }
+export interface AccessOverview {
+  clientLogins: number; neverSignedIn: number; activeIn30: number; activeByWeek: number[];
+  failed30: number; lastFailedCompany: string | null; companiesWithLogins: number; recent: SignInEvent[];
 }
 export interface RoleInfo { role: string; kind: "staff" | "client"; actions: string[] }
 export interface Policy {
@@ -69,6 +74,7 @@ export interface NewLogin { name: string; email: string; role: string; password:
 
 export const access = {
   users: () => request<{ users: AccessUser[] }>("GET", "/api/access/users").then((r) => r.users),
+  overview: () => request<{ overview: AccessOverview }>("GET", "/api/access/overview").then((r) => r.overview),
   companies: () => request<{ companies: { id: string; name: string }[] }>("GET", "/api/access/companies").then((r) => r.companies),
   roles: () => request<{ roles: RoleInfo[]; policy: Policy | null }>("GET", "/api/access/roles"),
   create: (login: NewLogin) => request<{ user: AccessUser }>("POST", "/api/access/users", login),
@@ -156,6 +162,12 @@ export interface TicketDetail {
   kind: "client" | "staff"; ticket: Ticket; messages: TicketMessage[]; events?: TicketEvent[]; team?: { id: string; name: string }[];
   work?: LinkedWork[]; customer?: TicketCustomer;
 }
+export interface TargetPriorityRow { priority: Priority; replyHours: number; fixHours: number; tickets: number; replyOnTime: number | null; fixOnTime: number | null }
+export interface TargetsSummary {
+  windowDays: number; replyOnTime: number | null; fixOnTime: number | null; avgFirstReplyMinutes: number | null; priorAvgFirstReplyMinutes: number | null;
+  replyByWeek: (number | null)[]; fixByWeek: (number | null)[]; avgReplyByWeek: (number | null)[];
+  weeks: { label: string; replyOnTime: number | null }[]; byPriority: TargetPriorityRow[];
+}
 export interface TargetRow { priority: Priority; replyHours: number; fixHours: number; open: number; awaitingReply: number; replyOverdue: number; fixOverdue: number }
 
 const qs = (q: Record<string, string | undefined>) => {
@@ -172,6 +184,7 @@ export const ticketsApi = {
   send: (ticketId: string, m: { id: string; body: string; visibility: "client" | "internal" }) => request<{ message: TicketMessage }>("POST", `/api/tickets/${ticketId}/messages`, m).then((r) => r.message),
   update: (ticketId: string, patch: { status?: TicketStatus; priority?: Priority; assigneeId?: string | null }) => request<{ ticket: Ticket }>("POST", `/api/tickets/${ticketId}`, patch).then((r) => r.ticket),
   targets: () => request<{ targets: TargetRow[] }>("GET", "/api/tickets/targets").then((r) => r.targets),
+  targetsSummary: () => request<{ summary: TargetsSummary }>("GET", "/api/tickets/targets/summary").then((r) => r.summary),
 };
 
 export type WorkStatus = "todo" | "in_progress" | "review" | "done";
@@ -659,7 +672,7 @@ export interface OutboxRow {
   status: "queued" | "sent" | "failed"; attempts: number; lastError: string | null; createdAt: string; sentAt: string | null;
   nextAttemptAt: string | null;
 }
-export interface Outbox { configured: boolean; from: string | null; queued: number; failed: number; rows: OutboxRow[]; stopped: { reason: string; at: string } | null }
+export interface Outbox { configured: boolean; from: string | null; queued: number; failed: number; sentThisWeek: number; retrying: number; waiting: number; rows: OutboxRow[]; stopped: { reason: string; at: string } | null }
 export const outbox = {
   list: (status?: string) => request<Outbox>("GET", `/api/outbox${status ? `?status=${encodeURIComponent(status)}` : ""}`),
   send: () => request<{ sent: number; failed: number; retrying: number; configured: boolean; stopped?: string }>("POST", "/api/outbox/send"),

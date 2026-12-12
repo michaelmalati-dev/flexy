@@ -1,0 +1,9 @@
+Horizontal overflow in px (scrollWidth minus viewport width; 0 or less is none)
+Targets 1280: 0
+Client access 1280: 0
+Roles and security 1280: 0
+Outbox 1280: 0
+Targets 375: 0
+Client access 375: 0
+Roles and security 375: 0
+Outbox 375: 0

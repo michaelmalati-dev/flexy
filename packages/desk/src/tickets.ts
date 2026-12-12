@@ -116,6 +116,33 @@ export interface TicketFilter {
   mine?: boolean;
 }
 
+/** One priority's last 30 days on the Targets screen (B4 slice 10). `null` where nothing was counted. */
+export interface TargetPriorityRow {
+  priority: Priority;
+  replyHours: number;
+  fixHours: number;
+  tickets: number;
+  replyOnTime: number | null;
+  fixOnTime: number | null;
+}
+/** The Targets screen's four number cards and chart: the last 30 days, worked out on read from the tickets. */
+export interface TargetsSummary {
+  windowDays: number;
+  /** Share of first replies on time and of fixes on time, whole percent; null with nothing counted. */
+  replyOnTime: number | null;
+  fixOnTime: number | null;
+  /** Minutes from opening to the first reply, averaged; null with no replied ticket. */
+  avgFirstReplyMinutes: number | null;
+  priorAvgFirstReplyMinutes: number | null;
+  /** Six weekly points, oldest first, each null with nothing counted that week. */
+  replyByWeek: (number | null)[];
+  fixByWeek: (number | null)[];
+  avgReplyByWeek: (number | null)[];
+  /** The last four weeks for the bar chart: the label is the Monday-style start day of the week, as "Nov 9". */
+  weeks: { label: string; replyOnTime: number | null }[];
+  byPriority: TargetPriorityRow[];
+}
+
 export interface TargetRow {
   priority: Priority;
   replyHours: number;
@@ -354,6 +381,51 @@ export class DeskTickets {
           replyOverdue: Number(r?.reply_overdue ?? 0), fixOverdue: Number(r?.fix_overdue ?? 0),
         };
       });
+    }, true);
+  }
+
+  /**
+   * The last 30 days of response targets (B4 slice 10): a reply counts as on time
+   * when it came by its due time, and a ticket still unanswered past its due time
+   * counts as missed; fixes the same. Clocks and due times are the ticket's own
+   * (decision 34), so nothing is re-derived here. Team only.
+   */
+  async targetsSummary(by: DeskUser): Promise<TargetsSummary> {
+    if (by.kind !== "staff" || !can(by, "tickets:view_all")) fail("ROLE_NOT_ALLOWED", "You can't see the targets.");
+    const nowMs = this.now().getTime();
+    const DAY = 86_400_000;
+    return this.tx(by, async (c) => {
+      const { rows } = await c.query(
+        `select priority, created_at, first_response_at, reply_due_at, resolved_at, fix_due_at
+           from desk_ticket where created_at >= $1 and created_at <= $2`, [new Date(nowMs - 42 * DAY).toISOString(), new Date(nowMs).toISOString()]);
+      const t = (v: unknown) => (v == null ? null : new Date(v as string).getTime());
+      type Row = { priority: Priority; made: number; reply: number | null; replyDue: number; fixed: number | null; fixDue: number };
+      const all: Row[] = rows.map((r) => ({ priority: r.priority as Priority, made: t(r.created_at)!, reply: t(r.first_response_at), replyDue: t(r.reply_due_at)!, fixed: t(r.resolved_at), fixDue: t(r.fix_due_at)! }));
+      const replyCount = (r: Row): 0 | 1 | null => (r.reply !== null ? (r.reply <= r.replyDue ? 1 : 0) : nowMs > r.replyDue ? 0 : null);
+      const fixCount = (r: Row): 0 | 1 | null => (r.fixed !== null ? (r.fixed <= r.fixDue ? 1 : 0) : nowMs > r.fixDue ? 0 : null);
+      const pct = (list: Row[], f: (r: Row) => 0 | 1 | null): number | null => {
+        const counted = list.map(f).filter((x): x is 0 | 1 => x !== null);
+        return counted.length ? Math.round((100 * counted.reduce<number>((a, b) => a + b, 0)) / counted.length) : null;
+      };
+      const avgMin = (list: Row[]): number | null => {
+        const m = list.filter((r) => r.reply !== null).map((r) => Math.max(0, r.reply! - r.made) / 60_000);
+        return m.length ? Math.round(m.reduce((a, b) => a + b, 0) / m.length) : null;
+      };
+      const inWindow = (from: number, to: number) => all.filter((r) => r.made > from && r.made <= to);
+      const last30 = inWindow(nowMs - 30 * DAY, nowMs), prior30 = inWindow(nowMs - 60 * DAY, nowMs - 30 * DAY);
+      const week = (i: number) => inWindow(nowMs - (i + 1) * 7 * DAY, nowMs - i * 7 * DAY); // i = 0 is the latest seven days
+      const six = [5, 4, 3, 2, 1, 0].map(week);
+      const fmt = (ms: number) => new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", timeZone: deskTimeZone() }).format(new Date(ms));
+      return {
+        windowDays: 30, replyOnTime: pct(last30, replyCount), fixOnTime: pct(last30, fixCount),
+        avgFirstReplyMinutes: avgMin(last30), priorAvgFirstReplyMinutes: avgMin(prior30),
+        replyByWeek: six.map((w) => pct(w, replyCount)), fixByWeek: six.map((w) => pct(w, fixCount)), avgReplyByWeek: six.map(avgMin),
+        weeks: [3, 2, 1, 0].map((i) => ({ label: fmt(nowMs - (i + 1) * 7 * DAY), replyOnTime: pct(week(i), replyCount) })),
+        byPriority: PRIORITIES.map((p) => {
+          const mine = last30.filter((r) => r.priority === p);
+          return { priority: p, ...TARGETS[p], tickets: mine.length, replyOnTime: pct(mine, replyCount), fixOnTime: pct(mine, fixCount) };
+        }),
+      };
     }, true);
   }
 

@@ -1,47 +1,32 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { useModal } from "./modal";
-import { ApiError, access, type AccessUser, type Me, type Policy, type RoleInfo } from "./api";
-import { Suggestions } from "./Suggestions";
+import { ApiError, access, type AccessUser, type Me, type RoleInfo } from "./api";
 import { Icon } from "./icons";
 import { Pill } from "./kit";
 import { roleLabel } from "./kit-math";
+import { ClientAccessScreen } from "./ClientAccessScreen";
+import { generatePassword } from "./access-math";
 
 export type AccessMode = "client" | "staff" | "own";
 
 const label = (role: string) => role.replace("_", " ");
 const message = (e: unknown) => (e instanceof ApiError ? e.message : "Can't reach the server. Try again.");
 
-// 16 characters from an alphabet without look-alikes, from the browser's secure random source.
-function generatePassword(): string {
-  const alphabet = "abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-  const bytes = crypto.getRandomValues(new Uint8Array(16));
-  return Array.from(bytes, (b) => alphabet[b % alphabet.length]).join("");
-}
-
 function when(iso: string | null): string {
   return iso ? new Date(iso).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) : "Never";
 }
 
 export function AccessScreen({ me, mode }: { me: Me; mode: AccessMode }) {
-  const [tab, setTab] = useState<"people" | "security">("people");
-  const title = mode === "client" ? "Client access" : mode === "staff" ? "Access" : "People";
-  const canPolicy = me.can.includes("access:manage") && mode === "client";
+  if (mode === "client") return <ClientAccessScreen me={me} />;
+  const title = mode === "staff" ? "Access" : "People";
   return (
     <>
       <h1>{title}</h1>
       <p className="muted">
-        {mode === "client" && "Logins for the people at your customers. A client sees only their own company's tickets."}
         {mode === "staff" && "Logins for the team and what each role may do."}
         {mode === "own" && "The people at your company who can use the support portal."}
       </p>
-      {mode === "client" && <Suggestions screen="client-access" />}
-      {canPolicy && (
-        <div className="tabs" role="tablist">
-          <button role="tab" aria-selected={tab === "people"} className={tab === "people" ? "tab on" : "tab"} onClick={() => setTab("people")}>People</button>
-          <button role="tab" aria-selected={tab === "security"} className={tab === "security" ? "tab on" : "tab"} onClick={() => setTab("security")}>Roles and security</button>
-        </div>
-      )}
-      {tab === "people" || !canPolicy ? <People me={me} mode={mode} /> : <Security />}
+      <People me={me} mode={mode} />
     </>
   );
 }
@@ -262,61 +247,6 @@ function AddLogin({ mode, companyId, roles, companies, minLength, onCreated, onE
       </label>
       <button type="submit" className="primary" disabled={busy}>{busy ? "Creating…" : "Create login"}</button>
     </form>
-  );
-}
-
-const FIELDS: { key: keyof Policy; label: string; min: number; max: number; unit: string }[] = [
-  { key: "minPasswordLength", label: "Shortest password", min: 8, max: 128, unit: "characters" },
-  { key: "maxFailedAttempts", label: "Wrong passwords before a lockout", min: 3, max: 20, unit: "attempts" },
-  { key: "lockoutMinutes", label: "Lockout lasts", min: 1, max: 1440, unit: "minutes" },
-  { key: "sessionHours", label: "Team sessions last", min: 1, max: 720, unit: "hours" },
-  { key: "clientSessionHours", label: "Client sessions last", min: 1, max: 720, unit: "hours" },
-];
-
-function Security() {
-  const [policy, setPolicy] = useState<Policy | null>(null);
-  const [roles, setRoles] = useState<RoleInfo[]>([]);
-  const [error, setError] = useState("");
-  const [notice, setNotice] = useState("");
-
-  useEffect(() => {
-    access.roles().then((r) => { setPolicy(r.policy); setRoles(r.roles); }, (e) => setError(message(e)));
-  }, []);
-
-  async function save(e: FormEvent) {
-    e.preventDefault();
-    if (!policy) return;
-    setError(""); setNotice("");
-    try { setPolicy(await access.savePolicy(policy)); setNotice("Security rules saved. They apply from the next sign-in."); } catch (err) { setError(message(err)); }
-  }
-
-  if (!policy) return error ? <p role="alert" className="error">{error}</p> : <p className="muted">Loading…</p>;
-  return (
-    <div className="stack">
-      {error && <p role="alert" className="error">{error}</p>}
-      {notice && <p role="status" className="notice">{notice}</p>}
-      <form className="inline-form" onSubmit={save}>
-        {FIELDS.map((f) => (
-          <label key={f.key}>{f.label} ({f.unit})
-            <input type="number" required min={f.min} max={f.max} step={1} value={policy[f.key]}
-              onChange={(e) => setPolicy({ ...policy, [f.key]: Number(e.target.value) })} />
-          </label>
-        ))}
-        <button type="submit" className="primary">Save rules</button>
-      </form>
-      <h2 className="h2">What each role may do</h2>
-      <div className="table-scroll"><table>
-        <thead><tr><th>Role</th><th>Can</th></tr></thead>
-        <tbody>
-          {roles.map((r) => (
-            <tr key={r.role}>
-              <td>{label(r.role)} <span className="muted">({r.kind})</span></td>
-              <td>{r.actions.map((a) => <span key={a} className="chip">{a}</span>)}</td>
-            </tr>
-          ))}
-        </tbody>
-      </table></div>
-    </div>
   );
 }
 
