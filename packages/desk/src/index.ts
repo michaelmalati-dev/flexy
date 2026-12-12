@@ -24,9 +24,9 @@ export { DeskProjects, PROJECT_STATUSES, healthOf } from "./projects";
 export type { NewProject, Project, ProjectActivity, ProjectDetail, ProjectHealth, ProjectItem, ProjectMoney, ProjectPatch, ProjectStatus, ProjectTask } from "./projects";
 export { DeskSchedule, HOURS_PER_DAY, computeSchedule, workdayDate, workdayIndex } from "./schedule";
 export type { ProjectSchedule, ScheduleInput, ScheduleResult, ScheduleTask, ScheduledTask } from "./schedule";
-export { DeskWorkload, DEFAULT_WEEKLY_HOURS, WEEKS_SHOWN, bandOf, personWeeks } from "./workload";
+export { DeskWorkload, DEFAULT_WEEKLY_HOURS, MAX_SKILLS, WEEKS_SHOWN, bandOf, parseSkills, personWeeks, skillMatches } from "./workload";
 export type { LoadBand, LoadCell, LoadOff, LoadPerson, LoadTask, Workload, WorkloadPerson } from "./workload";
-export { DeskUpdates, UPDATE_HEALTHS, mondayOf } from "./updates";
+export { DeskUpdates, UPDATE_HEALTHS, decisionLine, mondayOf } from "./updates";
 export type { UpdateContent, UpdateDraft, UpdateHealth, UpdateStats, WeeklyUpdate } from "./updates";
 export { DeskIdeas, ideaScore } from "./ideas";
 export type { Idea, IdeaInput, IdeaStatus, IdeaDemand } from "./ideas";
@@ -68,4 +68,4 @@ export {
   latePayerCards, latePayers, lateRepliesCards, listOf, money, noSlackCards, overHoursCards, overloadedCards, periodWord, reviewSlowCards, shortDate,
   spendingUpCards, startWithCards, targetMissedCards, ticketSurgeCards, usualDayCards,
 } from "./suggestions";
-export type { LatePayer, ScreenQuery, Suggestion, SuggestionAction, SuggestionKind, SuggestionServices } from "./suggestions";
+export type { FixOption, LatePayer, OverloadFix, ScreenQuery, Suggestion, SuggestionAction, SuggestionKind, SuggestionServices } from "./suggestions";

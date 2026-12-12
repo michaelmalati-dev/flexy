@@ -269,6 +269,7 @@ export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServ
         const q = req.query ?? {};
         if (method === "GET" && req.path === "/api/workload") return json(200, await workload.get(user, q.from ? { from: q.from } : {}));
         if (method === "POST" && req.path === "/api/workload/points") { await workload.setPointsCapacity(user, body.userId, body.points); return json(200, { ok: true }); }
+        if (method === "POST" && req.path === "/api/workload/skills") return json(200, { skills: await workload.setSkills(user, body.userId, body.skills) });
         if (method === "POST" && req.path === "/api/workload/hours") { await workload.setWeeklyHours(user, body.userId, body.weeklyHours); return json(200, { ok: true }); }
         if (method === "POST" && req.path === "/api/workload/time-off") {
           await workload.addTimeOff(user, { id: body.id, userId: body.userId, startsOn: body.startsOn, endsOn: body.endsOn, note: body.note });
@@ -300,7 +301,8 @@ export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServ
       }
       if (updates && req.path.startsWith("/api/updates")) {
         const q = req.query ?? {};
-        if (method === "GET" && req.path === "/api/updates") return json(200, { updates: await updates.list(user) });
+        if (method === "GET" && req.path === "/api/updates") return json(200, { updates: await updates.list(user), recipients: await updates.recipients(user) });
+        if (method === "GET" && req.path === "/api/updates/stats") return json(200, await updates.stats(user, q.week ? { weekStart: q.week } : {}));
         if (method === "GET" && req.path === "/api/updates/draft") return json(200, await updates.draft(user, q.week ? { weekStart: q.week } : {}));
         if (method === "POST" && req.path === "/api/updates") {
           return json(200, { update: await updates.save(user, { id: body.id, weekStart: body.weekStart, expectedVersion: body.expectedVersion, health: body.health, summary: body.summary, done: body.done, next: body.next, risks: body.risks, decisions: body.decisions }) });

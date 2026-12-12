@@ -19,7 +19,7 @@ import { HOURS_PER_DAY, companyHolidays, computeSchedule, workdayDate, workdayIn
 export const DEFAULT_WEEKLY_HOURS = 40;
 export const WEEKS_SHOWN = 4;
 
-export interface LoadTask { id: string; number: number; title: string; assigneeId: string; hours: number; startIdx: number; endIdx: number }
+export interface LoadTask { id: string; number: number; title: string; assigneeId: string; hours: number; startIdx: number; endIdx: number; project?: string | null }
 export interface LoadPerson { id: string; name: string; weeklyHours: number }
 export interface LoadOff { userId: string; startsOn: string; endsOn: string }
 
@@ -31,7 +31,8 @@ export interface LoadCell {
   /** Whole percent; null when there are no available hours. */
   percent: number | null;
   band: LoadBand;
-  items: { id: string; number: number; title: string; hours: number }[];
+  /** The work behind the hours, with its project's name (the "Ways to fix" card matches skills against both). */
+  items: { id: string; number: number; title: string; hours: number; project: string | null }[];
 }
 
 const r1 = (n: number) => Math.round(n * 10) / 10;
@@ -63,7 +64,7 @@ export function personWeeks(p: LoadPerson, tasks: LoadTask[], off: LoadOff[], we
       if (overlap <= 0) continue;
       const h = (t.hours * overlap) / days;
       assigned += h;
-      items.push({ id: t.id, number: t.number, title: t.title, hours: r1(h) });
+      items.push({ id: t.id, number: t.number, title: t.title, hours: r1(h), project: t.project ?? null });
     }
     assigned = r1(assigned);
     const percent = capacity > 0 ? Math.round((assigned / capacity) * 100) : null;
@@ -78,6 +79,10 @@ function lastWorkdayIdx(d: string): number {
 }
 
 export interface WorkloadPerson extends LoadPerson {
+  /** The build's role name (decision 39), shown under the name when no skills are set. */
+  role: string;
+  /** Skills a partner or owner typed (decision 41, migration 0079), in order; empty when none. */
+  skills: string[];
   cells: LoadCell[];
   /** Open assigned work with no dates, and how many hours it adds up to. */
   unscheduledItems: number;
@@ -98,6 +103,31 @@ const dateIn = (v: unknown, field: string): string => {
   return v as string;
 };
 const dateOut = (v: unknown): string => (typeof v === "string" ? v.slice(0, 10) : (v as Date).toISOString().slice(0, 10));
+
+export const MAX_SKILLS = 6;
+/** Skills from a comma list or an array: trimmed, 1 to 30 characters, at most six, repeats dropped ignoring case. */
+export function parseSkills(v: unknown): string[] {
+  if (v === null || v === undefined) return [];
+  const raw = typeof v === "string" ? v.split(",") : Array.isArray(v) ? v : fail("BAD_INPUT", "Skills must be a list.");
+  if ((raw as unknown[]).length > 50) fail("BAD_INPUT", `At most ${MAX_SKILLS} skills.`);
+  const out: string[] = [];
+  for (const x of raw as unknown[]) {
+    if (typeof x !== "string") fail("BAD_INPUT", "Each skill must be text.");
+    const s = (x as string).trim().replace(/\s+/g, " ");
+    if (s === "") continue;
+    if (s.length > 30) fail("BAD_INPUT", "A skill can be at most 30 characters.");
+    if (!out.some((o) => o.toLowerCase() === s.toLowerCase())) out.push(s);
+  }
+  if (out.length > MAX_SKILLS) fail("BAD_INPUT", `At most ${MAX_SKILLS} skills.`);
+  return out;
+}
+
+/** Whether a skill names this work: its title or its project's name contains the skill as a word start, ignoring case. */
+export function skillMatches(skill: string, item: { title: string; project: string | null }): boolean {
+  const esc = skill.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const re = new RegExp(`(^|[^a-z0-9])${esc}`, "i");
+  return re.test(item.title) || (item.project !== null && re.test(item.project));
+}
 
 export class DeskWorkload {
   constructor(private readonly pool: SqlPool, private readonly orgId: string, private readonly now: () => Date = () => new Date()) {}
@@ -122,15 +152,18 @@ export class DeskWorkload {
 
     return this.tx(async (c) => {
       const team = (await c.query(
-        `select u.id, u.name, coalesce(k.weekly_hours, $1) as weekly_hours
+        `select u.id, u.name, u.role, coalesce(k.weekly_hours, $1) as weekly_hours, coalesce(sk.skills, '{}') as skills
            from desk_user u left join desk_capacity k on k.user_id = u.id and k.org_id = u.org_id
+           left join desk_person_skills sk on sk.user_id = u.id and sk.org_id = u.org_id
           where u.kind = 'staff' and u.status = 'active' order by lower(u.name)`, [DEFAULT_WEEKLY_HOURS])).rows;
       const offRows = (await c.query("select id, user_id, starts_on, ends_on, note from desk_time_off where ends_on >= $1 and starts_on <= $2 order by starts_on", [workdayDate(first), lastDay])).rows;
       // A company holiday is a day off for everyone.
       const holidays = await companyHolidays(c);
       const items = (await c.query(
-        `select i.id, i.number, i.title, i.status, i.assignee_id, i.estimate_hours, i.project_id, i.done_at, s.starts_on as sprint_start, s.ends_on as sprint_end
+        `select i.id, i.number, i.title, i.status, i.assignee_id, i.estimate_hours, i.project_id, i.done_at, s.starts_on as sprint_start, s.ends_on as sprint_end,
+                pr.name as project_name
            from desk_work_item i left join desk_sprint s on s.id = i.sprint_id and s.org_id = i.org_id
+           left join desk_project pr on pr.id = i.project_id and pr.org_id = i.org_id
           where (i.status <> 'done' and i.assignee_id is not null)
              or i.project_id is not null`)).rows;
       const projectIds = [...new Set(items.filter((r) => r.project_id).map((r) => r.project_id as string))];
@@ -168,7 +201,7 @@ export class DeskWorkload {
           loose.set(r.assignee_id as string, { n: cur.n + 1, h: cur.h + hours });
           continue;
         }
-        tasks.push({ id: r.id as string, number: r.number as number, title: r.title as string, assigneeId: r.assignee_id as string, hours, ...span });
+        tasks.push({ id: r.id as string, number: r.number as number, title: r.title as string, assigneeId: r.assignee_id as string, hours, ...span, project: (r.project_name as string | null) ?? null });
       }
 
       const people = team.map((u): WorkloadPerson => {
@@ -176,7 +209,7 @@ export class DeskWorkload {
         const mine = offRows.filter((o) => o.user_id === p.id);
         const l = loose.get(p.id);
         return {
-          ...p,
+          ...p, role: u.role as string, skills: (u.skills as string[] | null) ?? [],
           cells: personWeeks(p, tasks, [...mine.map((o) => ({ userId: p.id, startsOn: dateOut(o.starts_on), endsOn: dateOut(o.ends_on) })), ...holidays.map((d) => ({ userId: p.id, startsOn: d, endsOn: d }))], weekIdx),
           unscheduledItems: l?.n ?? 0, unscheduledHours: l?.h ?? 0,
           timeOff: mine.map((o) => ({ id: o.id as string, startsOn: dateOut(o.starts_on), endsOn: dateOut(o.ends_on), note: (o.note as string | null) ?? null })),
@@ -234,6 +267,27 @@ export class DeskWorkload {
            on conflict (org_id, user_id) do update set points = excluded.points, set_by = excluded.set_by, updated_at = excluded.updated_at`,
         [this.orgId, uid, points, by.id, this.now()]);
     });
+  }
+
+  /**
+   * Set a team login's skills (decision 41). Partners and owners only. A comma
+   * list or an array; each skill is trimmed, 1 to 30 characters, at most six,
+   * repeats dropped ignoring case. An empty list takes them away.
+   */
+  async setSkills(by: DeskUser, userId: unknown, skills: unknown): Promise<string[]> {
+    if (!this.manager(by)) fail("ROLE_NOT_ALLOWED", "Only partners and owners set skills.");
+    const uid = id(userId, "user");
+    const list = parseSkills(skills);
+    await this.tx(async (c) => {
+      const u = await c.query("select 1 from desk_user where id = $1 and kind = 'staff'", [uid]);
+      if (!u.rows[0]) fail("NOT_FOUND", "No such team login.");
+      if (list.length === 0) { await c.query("delete from desk_person_skills where user_id = $1", [uid]); return; }
+      await c.query(
+        `insert into desk_person_skills (org_id, user_id, skills, set_by, updated_at) values ($1, $2, $3, $4, $5)
+           on conflict (org_id, user_id) do update set skills = excluded.skills, set_by = excluded.set_by, updated_at = excluded.updated_at`,
+        [this.orgId, uid, list, by.id, this.now()]);
+    });
+    return list;
   }
 
   /** Add time off. You may add your own; partners and owners add anyone's. A retry adds nothing. */
