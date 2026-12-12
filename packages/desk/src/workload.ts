@@ -201,6 +201,41 @@ export class DeskWorkload {
     });
   }
 
+  /** Time off that overlaps a stretch of days, for "Away Dec 24 to 27" on the Backlog (B4 slice 8). */
+  async awayBetween(by: DeskUser, from: string, to: string): Promise<LoadOff[]> {
+    this.view(by);
+    return this.tx(async (c) => {
+      const { rows } = await c.query(
+        "select user_id, starts_on, ends_on from desk_time_off where starts_on <= $2 and ends_on >= $1 order by starts_on", [from, to]);
+      return rows.map((r) => ({ userId: r.user_id as string, startsOn: dateOut(r.starts_on), endsOn: dateOut(r.ends_on) }));
+    }, true);
+  }
+
+  /** Sprint points each team login can take (B4 slice 8, decision 41); a login with none set is missing from the map. */
+  async pointsCapacity(by: DeskUser): Promise<Map<string, number>> {
+    if (by.kind !== "staff" || !can(by, "work:view")) fail("ROLE_NOT_ALLOWED", "You can't see sprint capacity.");
+    return this.tx(async (c) => {
+      const { rows } = await c.query("select user_id, points from desk_points_capacity");
+      return new Map(rows.map((r) => [r.user_id as string, r.points as number]));
+    }, true);
+  }
+
+  /** Set the points a team login can take in a sprint. Partners and owners only; null takes the figure away. */
+  async setPointsCapacity(by: DeskUser, userId: unknown, points: unknown): Promise<void> {
+    if (!this.manager(by)) fail("ROLE_NOT_ALLOWED", "Only partners and owners set sprint capacity.");
+    const uid = id(userId, "user");
+    if (points !== null && (typeof points !== "number" || !Number.isInteger(points) || points < 0 || points > 500)) fail("BAD_INPUT", "Points must be a whole number from 0 to 500.");
+    await this.tx(async (c) => {
+      const u = await c.query("select 1 from desk_user where id = $1 and kind = 'staff'", [uid]);
+      if (!u.rows[0]) fail("NOT_FOUND", "No such team login.");
+      if (points === null) { await c.query("delete from desk_points_capacity where user_id = $1", [uid]); return; }
+      await c.query(
+        `insert into desk_points_capacity (org_id, user_id, points, set_by, updated_at) values ($1, $2, $3, $4, $5)
+           on conflict (org_id, user_id) do update set points = excluded.points, set_by = excluded.set_by, updated_at = excluded.updated_at`,
+        [this.orgId, uid, points, by.id, this.now()]);
+    });
+  }
+
   /** Add time off. You may add your own; partners and owners add anyone's. A retry adds nothing. */
   async addTimeOff(by: DeskUser, input: { id: unknown; userId?: unknown; startsOn: unknown; endsOn: unknown; note?: unknown }): Promise<void> {
     if (by.kind !== "staff" || !can(by, "plan:view")) fail("ROLE_NOT_ALLOWED", "You can't add time off.");

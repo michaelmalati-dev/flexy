@@ -40,12 +40,12 @@ for (const [label, size] of SIZES) {
   test.describe(`at ${label}`, () => {
     test.use(size);
 
-    test("M-11: a long project chip stays inside its Title cell on Backlog", async ({ page }) => {
+    test("M-11: a long project name stays inside its Epic cell on Backlog", async ({ page }) => {
       await signIn(page, "mike@taper.example");
       await open(page, "Backlog");
       const row = page.getByRole("row").filter({ hasText: ITEM }).first();
       await expect(row).toBeVisible();
-      const chip = row.locator(".chip", { hasText: qa("m11") });
+      const chip = row.locator(".epic-tag", { hasText: qa("m11") });
       await chip.scrollIntoViewIfNeeded();
       const m = await chip.evaluate((el) => {
         const cell = el.closest("td")!, next = cell.nextElementSibling as HTMLElement;

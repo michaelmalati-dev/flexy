@@ -197,8 +197,30 @@ export interface NewWorkItem {
   assigneeId?: string | null; sprintId?: string | null; ticketNumber?: number;
 }
 
+/** Worked out on read from the project schedule (decision 13), never stored (B4 slice 8). */
+export interface ItemPlan { dueOn: string | null; hoursLeft: number | null; blocks: number; blocked: boolean }
+export interface BoardItem extends WorkItem, ItemPlan { waitingDays: number | null; likelyCarryOver: boolean }
+export interface SprintFacts {
+  id: string; name: string; startsOn: string; endsOn: string; goal: string | null; day: number; length: number;
+  points: number; donePoints: number; items: number; doneItems: number; paceLine: number;
+  expected: number | null; carryOver: string[]; burndown: number[];
+}
+export interface BoardView { sprint: SprintFacts | null; items: BoardItem[]; team: { id: string; name: string }[] }
+export type Readiness = { state: "ready" } | { state: "needs_estimate" } | { state: "away"; from: string; to: string };
+export interface BacklogRowData extends WorkItem { ready: Readiness }
+export interface Epic { key: string; projectId: string | null; name: string; total: number; done: number; left: number; percent: number }
+export interface CapacityRow { userId: string; name: string; assigned: number; capacity: number | null }
+export interface BacklogView {
+  epics: Epic[]; capacitySprint: Sprint | null; capacity: CapacityRow[]; capacityTotal: number | null;
+  sprints: { sprint: Sprint; items: BacklogRowData[] }[]; backlog: BacklogRowData[]; completed: Sprint[];
+  team: { id: string; name: string }[]; canSetCapacity: boolean;
+}
+
 export const work = {
-  board: (mine: boolean) => request<{ sprint: Sprint | null; items: WorkItem[]; team: { id: string; name: string }[] }>("GET", `/api/work/board${qs({ mine: mine ? "1" : undefined })}`),
+  board: () => request<BoardView>("GET", "/api/work/board"),
+  backlog: () => request<BacklogView>("GET", "/api/work/backlog"),
+  mine: () => request<{ items: (WorkItem & ItemPlan)[] }>("GET", "/api/work/mine").then((r) => r.items),
+  setPoints: (userId: string, points: number | null) => request<{ ok: true }>("POST", "/api/workload/points", { userId, points }),
   list: (sprint: string) => request<{ items: WorkItem[] }>("GET", `/api/work/items${qs({ sprint })}`).then((r) => r.items),
   get: (id: string) => request<WorkDetail>("GET", `/api/work/items/${id}`),
   create: (i: NewWorkItem) => request<{ item: WorkItem }>("POST", "/api/work/items", i).then((r) => r.item),

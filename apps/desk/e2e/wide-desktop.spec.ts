@@ -61,15 +61,15 @@ for (const width of [1280, 1440]) {
       await fits(page, width, "ticket page");
     });
 
-    test("My tasks keeps Start and Done on screen next to a long title (H-2)", async ({ page }) => {
+    test("My tasks keeps a long title and its row on screen (H-2, B4 slice 8)", async ({ page }) => {
       await signIn(page, "sam@taper.example");
       await open(page, "My tasks");
       await fits(page, width, "My tasks");
       const row = page.locator(".my-task", { hasText: qa("work_item") }).first();
       await expect(row).toBeVisible();
-      const done = row.getByRole("button", { name: "Done" });
-      await expect.poll(() => tappable(page, done)).toBe(true);
-      const box = (await done.boundingBox())!;
+      const title = row.getByRole("button").first();
+      await expect.poll(() => tappable(page, title)).toBe(true);
+      const box = (await title.boundingBox())!;
       expect(box.x + box.width).toBeLessThanOrEqual(width);
     });
 

@@ -13,6 +13,7 @@ import type { DeskTickets } from "./tickets";
 import type { DeskTime } from "./time";
 import type { DeskProjects } from "./projects";
 import type { DeskSchedule } from "./schedule";
+import type { DeskBoard } from "./board";
 import type { DeskUpdates } from "./updates";
 import type { DeskIdeas } from "./ideas";
 import type { DeskRoadmap } from "./roadmap";
@@ -80,6 +81,8 @@ export interface ApiServices {
   customers?: DeskCustomers;
   tickets?: DeskTickets;
   work?: DeskWork;
+  /** The Board, Backlog and My tasks views: work with its schedule, capacity and readiness (B4 slice 8). */
+  board?: DeskBoard;
   time?: DeskTime;
   projects?: DeskProjects;
   schedule?: DeskSchedule;
@@ -109,7 +112,7 @@ export interface ApiServices {
 }
 
 export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServices = {}) {
-  const { customers, tickets, work, time, projects, schedule, workload, updates, ideas, roadmap, milestones, crm, books, bills, expenses, collections, statements, reports, overview, settings, outbox, ledger, cards, suggestions, menu } = services;
+  const { customers, tickets, work, board, time, projects, schedule, workload, updates, ideas, roadmap, milestones, crm, books, bills, expenses, collections, statements, reports, overview, settings, outbox, ledger, cards, suggestions, menu } = services;
   const setCookie = (token: string, maxAgeSeconds: number) =>
     `${COOKIE}=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAgeSeconds}${options.secureCookies ? "; Secure" : ""}`;
 
@@ -193,7 +196,9 @@ export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServ
       }
       if (work && req.path.startsWith("/api/work/")) {
         const q = req.query ?? {};
-        if (method === "GET" && req.path === "/api/work/board") return json(200, await work.board(user, { mine: q.mine === "1" }));
+        if (method === "GET" && req.path === "/api/work/board") return json(200, board ? await board.board(user) : await work.board(user, { mine: q.mine === "1" }));
+        if (board && method === "GET" && req.path === "/api/work/backlog") return json(200, await board.backlog(user));
+        if (board && method === "GET" && req.path === "/api/work/mine") return json(200, { items: await board.mine(user) });
         if (method === "GET" && req.path === "/api/work/items") {
           return json(200, { items: await work.list(user, { ...(q.sprint ? { sprint: q.sprint } : {}), mine: q.mine === "1" }) });
         }
@@ -262,6 +267,7 @@ export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServ
       if (workload && req.path.startsWith("/api/workload")) {
         const q = req.query ?? {};
         if (method === "GET" && req.path === "/api/workload") return json(200, await workload.get(user, q.from ? { from: q.from } : {}));
+        if (method === "POST" && req.path === "/api/workload/points") { await workload.setPointsCapacity(user, body.userId, body.points); return json(200, { ok: true }); }
         if (method === "POST" && req.path === "/api/workload/hours") { await workload.setWeeklyHours(user, body.userId, body.weeklyHours); return json(200, { ok: true }); }
         if (method === "POST" && req.path === "/api/workload/time-off") {
           await workload.addTimeOff(user, { id: body.id, userId: body.userId, startsOn: body.startsOn, endsOn: body.endsOn, note: body.note });
