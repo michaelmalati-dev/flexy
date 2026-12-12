@@ -7,7 +7,7 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { DATABASE_URL, newOrg, scratchDatabase, type Org, type ScratchDatabase } from "../../db/test/support";
-import { DeskAuth, DeskAuthError, DeskBooks, DeskReports, createApi, daysIn, ensureBooks, ensureDeskApp, median, windowOf, type DeskUser } from "../src";
+import { DeskAuth, DeskAuthError, DeskBooks, DeskReports, createApi, daysIn, ensureBooks, ensureDeskApp, median, sparkWeeks, windowOf, type DeskUser } from "../src";
 
 const PW = "correct horse battery";
 async function code(p: Promise<unknown>): Promise<string> {
@@ -24,6 +24,12 @@ describe("report arithmetic", () => {
     expect(daysIn("review", changes, t("2026-12-06"))).toBe(2);
     expect(daysIn("review", [], t("2026-12-06"))).toBe(0);
     expect(windowOf(30, "2026-12-09")).toEqual({ days: 30, from: "2026-11-10", to: "2026-12-09", priorFrom: "2026-10-11", priorTo: "2026-11-09" });
+  });
+  it("takes eight seven-day weeks ending today for the sparklines (B4 slice 13)", () => {
+    const w = sparkWeeks("2026-12-09");
+    expect(w).toHaveLength(8);
+    expect(w.at(-1)).toEqual({ from: "2026-12-03", to: "2026-12-09" });
+    expect(w[0]).toEqual({ from: "2026-10-15", to: "2026-10-21" });
   });
 });
 
@@ -125,6 +131,12 @@ describe.skipIf(!DATABASE_URL)("Taper Desk reports", () => {
     expect(d.burndown!.days.map((x) => x.left)).toEqual([13, 13, 13, 13, 13, 8, 8, 8, 8]);
     expect(d.burndown!.days[0]).toEqual({ date: "2026-12-01", left: 13, ideal: 13 });
     expect(d.burndown!.days.at(-1)).toEqual({ date: "2026-12-09", left: 8, ideal: 5 });
+    // Taper's forecast is the Board's plain pace: 5 points in 9 days carried over the 5 left of 14 (B4 slice 13).
+    expect(d.burndown!.expected).toBe(7);
+    expect(d.weekly).toHaveLength(8);
+    expect(d.weekly.at(-1)!.weekOf).toBe("2026-12-03");
+    expect(d.weekly.every((w) => w.cycleDays === null || w.cycleDays >= 0)).toBe(true);
+    expect(d.weekly.some((w) => w.cycleDays !== null)).toBe(true);
   });
 
   it("reports support: opened, solved and the targets met, counting a waiting ticket only once its target passes", async () => {
@@ -135,6 +147,8 @@ describe.skipIf(!DATABASE_URL)("Taper Desk reports", () => {
     expect(by.high).toMatchObject({ tickets: 2, replyMet: 1, replyCounted: 1, fixMet: 0, fixCounted: 1 });
     expect(by.low).toMatchObject({ tickets: 1, replyMet: 0, replyCounted: 1, fixMet: 0, fixCounted: 1 });
     expect(by.medium).toMatchObject({ tickets: 0, replyCounted: 0 });
+    expect(s.solvedWeekly).toHaveLength(8);
+    expect(s.solvedWeekly.reduce((a, w) => a + w.solved, 0)).toBeGreaterThanOrEqual(s.solved);
   });
 
   it("shows revenue against time cost by customer to partners and owners only", async () => {

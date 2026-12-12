@@ -54,6 +54,14 @@ export interface SignInEvent {
   count: number;
   at: string;
 }
+/** One change to a team login, for Access's "Recent changes" (B4 slice 13, migration 0080). */
+export interface AccessChange {
+  at: string; userId: string; userName: string; byId: string | null; byName: string | null;
+  event: "created" | "role" | "disabled" | "enabled" | "password_set"; fromRole: string | null; toRole: string | null;
+}
+/** One of the separation-of-duties checks on Access's "Checks Taper ran today": how many in the last 90 days broke it (0 is a pass). */
+export interface TeamCheck { kind: "bills" | "expenses" | "timesheets" | "ideas"; found: number; label: string; screen: string }
+
 /** What the Client access screen's number cards and feed show: client logins only, worked out on read from the logins and the sign-in log. */
 export interface AccessOverview {
   clientLogins: number;
@@ -255,6 +263,7 @@ export class DeskAuth {
         `insert into desk_user (org_id, kind, email, name, role, party_id, status, password_hash, created_by, created_at)
          values ($1, $2, $3, $4, $5, $6, 'active', $7, $8, $9) returning *`,
         [this.orgId, isClient ? "client" : "staff", email, name, input.role, input.partyId ?? null, hash, byLogin?.id ?? null, this.now()]);
+      await this.logChange(c, { id: String(rows[0]!.id), kind: isClient ? "client" : "staff" }, byLogin?.id ?? null, "created", null, input.role);
       if (input.notify) {
         // The outbox is the team's: the email is queued in a team scope, in the same transaction (decision 35).
         const company = input.partyId ? String((await c.query("select name from party where id = $1", [input.partyId])).rows[0]?.name ?? "") || null : null;
@@ -552,6 +561,7 @@ export class DeskAuth {
       if (target.role === "owner" && role !== "owner") await this.requireOtherOwner(c, userId);
       if (target.role === role) return;
       await c.query("update desk_user set role = $2, version = version + 1 where id = $1", [userId, role]);
+      await this.logChange(c, target, byId, "role", target.role, role);
       // A new role starts a new session (QA round 4, L-6), as disabling and a new password do: an open
       // browser would otherwise keep the old role's menu until it reloads.
       await c.query("update desk_session set revoked_at = $2 where user_id = $1 and revoked_at is null", [userId, this.now()]);
@@ -577,13 +587,16 @@ export class DeskAuth {
         if (target.role === "owner" && target.status === "active") await this.requireOtherOwner(c, userId);
         await c.query("update desk_user set status = 'disabled', disabled_by = $2, version = version + 1 where id = $1", [userId, byId]);
         await c.query("update desk_session set revoked_at = $2 where user_id = $1 and revoked_at is null", [userId, this.now()]);
+        if (target.status !== "disabled") await this.logChange(c, target, byId, "disabled");
       } else {
         if (target.partyId) {
           // A login whose company is archived stays off until the customer is restored (QA round 1).
           const p = await c.query("select archived from party where id = $1", [target.partyId]);
           if (p.rows[0]?.archived) throw new DeskAuthError("BAD_INPUT", "That login's company is archived. Restore the customer first.");
         }
+        const wasOff = target.status !== "active";
         await c.query("update desk_user set status = 'active', disabled_by = null, failed_attempts = 0, locked_until = null, version = version + 1 where id = $1", [userId]);
+        if (wasOff) await this.logChange(c, target, byId, "enabled");
       }
     });
   }
@@ -598,6 +611,7 @@ export class DeskAuth {
     await this.manage(userId, by, byId, async (c, target) => {
       await c.query("update desk_user set password_hash = $2, failed_attempts = 0, locked_until = null, version = version + 1 where id = $1", [userId, hash]);
       await c.query("update desk_session set revoked_at = $2 where user_id = $1 and revoked_at is null", [userId, this.now()]);
+      await this.logChange(c, target, byId, "password_set");
       await c.query("insert into desk_sign_in_log (org_id, user_id, email, event, reason) values ($1, $2, $3, 'password_changed', $4)",
         [this.orgId, userId, target.email, `reset by ${byId}`]);
       // Tell the person, so a reset they didn't ask for doesn't go unnoticed. Never the password.
@@ -669,6 +683,68 @@ export class DeskAuth {
       if (by.kind === "client" && disabledByTeam) throw new DeskAuthError("ROLE_NOT_ALLOWED", "Taper turned this login off. Ask Taper to turn it back on.");
       await work(c, target);
     });
+  }
+
+  /** Writes one change to a team login, in the change's own transaction (migration 0080). Client logins aren't listed. */
+  private async logChange(c: Parameters<Parameters<typeof appTransaction>[2]>[0], target: { id: string; kind: string }, byId: string | null, event: AccessChange["event"], fromRole: string | null = null, toRole: string | null = null): Promise<void> {
+    if (target.kind !== "staff") return;
+    await c.query("select set_config('app.desk_scope', 'staff', true)");
+    // The person acting, when they are a login here (a script acting for setup is not).
+    await c.query(
+      `insert into desk_access_change (org_id, user_id, by_id, event, from_role, to_role, created_at)
+       values ($1, $2, (select id from desk_user where id = $3::uuid), $4, $5, $6, $7)`,
+      [this.orgId, target.id, byId, event, fromRole, toRole, this.now()]);
+  }
+
+  /** The latest changes to team logins, newest first. Only people who manage access see them. */
+  async accessChanges(by: Actor, limit = 10): Promise<AccessChange[]> {
+    if (by.kind !== "staff" || !can(by, "access:manage")) throw new DeskAuthError("ROLE_NOT_ALLOWED", "You can't see changes to logins.");
+    return appTransaction(this.pool, this.orgId, async (c) => {
+      await c.query("select set_config('app.desk_scope', 'staff', true)");
+      const { rows } = await c.query(
+        `select a.created_at, a.user_id, u.name as user_name, a.by_id, b.name as by_name, a.event, a.from_role, a.to_role
+           from desk_access_change a join desk_user u on u.id = a.user_id and u.org_id = a.org_id
+           left join desk_user b on b.id = a.by_id and b.org_id = a.org_id
+          order by a.created_at desc, a.id desc limit $1`, [Math.max(1, Math.min(50, limit))]);
+      return rows.map((r) => ({
+        at: new Date(r.created_at as string).toISOString(), userId: String(r.user_id), userName: String(r.user_name),
+        byId: (r.by_id as string | null) ?? null, byName: (r.by_name as string | null) ?? null, event: r.event as AccessChange["event"],
+        fromRole: (r.from_role as string | null) ?? null, toRole: (r.to_role as string | null) ?? null,
+      }));
+    }, { readOnly: true });
+  }
+
+  /**
+   * Separation of duties over the last 90 days, read from what Desk and the
+   * ledger hold: bills approved by whoever entered them, expenses approved by
+   * whoever entered them or spent the money, timesheets approved by their own
+   * person, and ideas decided by whoever submitted them. The rules refuse all
+   * four (decisions 9, 16, 21, 22), so each should find 0.
+   */
+  async teamChecks(by: Actor): Promise<TeamCheck[]> {
+    if (by.kind !== "staff" || !can(by, "access:manage")) throw new DeskAuthError("ROLE_NOT_ALLOWED", "You can't see the access checks.");
+    const since = new Date(this.now().getTime() - 90 * 86_400_000);
+    return appTransaction(this.pool, this.orgId, async (c) => {
+      await c.query("select set_config('app.desk_scope', 'staff', true)");
+      const own = (await c.query(
+        `select coalesce(sum(case when e.document_id is null then 1 else 0 end), 0)::int as bills,
+                coalesce(sum(case when e.document_id is not null then 1 else 0 end), 0)::int as expenses
+           from document d
+           join journal j on j.org_id = d.org_id and j.id = d.journal_ids[1]
+           join posting p on p.org_id = j.org_id and p.id = j.posting_id
+           left join desk_expense e on e.org_id = d.org_id and e.document_id = d.id
+          where d.org_id = $1 and d.direction = 'purchase' and p.committed_at >= $2
+            and (p.principal_id = d.created_by or p.principal_id = e.spender_id)`, [this.orgId, since])).rows[0]!;
+      const sheets = (await c.query("select count(*)::int as n from desk_timesheet where decided_by = user_id and status = 'approved' and decided_at >= $1", [since])).rows[0]!;
+      const ideas = (await c.query("select count(*)::int as n from desk_idea where decided_by = submitted_by and decided_at >= $1", [since])).rows[0]!;
+      const n = (v: unknown) => Number(v ?? 0);
+      return [
+        { kind: "bills", found: n(own.bills), screen: "bills", label: n(own.bills) ? `${n(own.bills)} bill${n(own.bills) === 1 ? " was" : "s were"} approved by whoever entered ${n(own.bills) === 1 ? "it" : "them"} in the last 90 days` : "Nobody approved their own bill in the last 90 days" },
+        { kind: "expenses", found: n(own.expenses), screen: "expenses", label: n(own.expenses) ? `${n(own.expenses)} expense${n(own.expenses) === 1 ? " was" : "s were"} approved by whoever entered or spent ${n(own.expenses) === 1 ? "it" : "them"} in the last 90 days` : "Nobody approved their own expense in the last 90 days" },
+        { kind: "timesheets", found: n(sheets.n), screen: "timesheets", label: n(sheets.n) ? `${n(sheets.n)} timesheet${n(sheets.n) === 1 ? " was" : "s were"} approved by ${n(sheets.n) === 1 ? "its own person" : "their own people"} in the last 90 days` : "Nobody approved their own timesheet in the last 90 days" },
+        { kind: "ideas", found: n(ideas.n), screen: "ideas", label: n(ideas.n) ? `${n(ideas.n)} idea${n(ideas.n) === 1 ? " was" : "s were"} decided by whoever submitted ${n(ideas.n) === 1 ? "it" : "them"} in the last 90 days` : "Nobody decided their own idea in the last 90 days" },
+      ];
+    }, { readOnly: true });
   }
 
   private async requireOtherOwner(c: Parameters<Parameters<typeof appTransaction>[2]>[0], userId: string): Promise<void> {

@@ -61,6 +61,12 @@ export interface ScreenCard {
 export interface FixOption { kind: "move" | "details"; toId: string; toName: string; hours: number; skill: string | null; title: string; body: string }
 export interface OverloadFix { week: string; weekLabel: string; personId: string; personName: string; itemId: string; itemNumber: number; itemTitle: string; options: FixOption[] }
 
+export interface AccessChange {
+  at: string; userId: string; userName: string; byId: string | null; byName: string | null;
+  event: "created" | "role" | "disabled" | "enabled" | "password_set"; fromRole: string | null; toRole: string | null;
+}
+export interface TeamCheck { kind: "bills" | "expenses" | "timesheets" | "ideas"; found: number; label: string; screen: string }
+
 export interface AccessUser extends DeskUser {
   status: "invited" | "active" | "disabled";
   companyName: string | null; lockedUntil: string | null; lastSignIn: string | null; createdAt: string | null;
@@ -79,6 +85,10 @@ export interface NewLogin { name: string; email: string; role: string; password:
 export const access = {
   users: () => request<{ users: AccessUser[] }>("GET", "/api/access/users").then((r) => r.users),
   overview: () => request<{ overview: AccessOverview }>("GET", "/api/access/overview").then((r) => r.overview),
+  /** Recent changes to team logins (B4 slice 13). */
+  changes: () => request<{ changes: AccessChange[] }>("GET", "/api/access/changes").then((r) => r.changes),
+  /** Separation-of-duties checks over the last 90 days (B4 slice 13). */
+  checks: () => request<{ checks: TeamCheck[] }>("GET", "/api/access/checks").then((r) => r.checks),
   companies: () => request<{ companies: { id: string; name: string }[] }>("GET", "/api/access/companies").then((r) => r.companies),
   roles: () => request<{ roles: RoleInfo[]; policy: Policy | null }>("GET", "/api/access/roles"),
   create: (login: NewLogin) => request<{ user: AccessUser }>("POST", "/api/access/users", login),
@@ -638,11 +648,13 @@ export interface Reports {
     itemsDone: number; priorItemsDone: number; pointsDone: number; priorPointsDone: number;
     cycleDays: number | null; priorCycleDays: number | null; reviewDays: number | null; priorReviewDays: number | null;
     sprints: { id: string; name: string; status: "active" | "completed"; points: number; items: number }[];
-    burndown: { sprintName: string; startsOn: string; endsOn: string; totalPoints: number; days: { date: string; left: number; ideal: number }[] } | null;
+    burndown: { sprintName: string; startsOn: string; endsOn: string; totalPoints: number; days: { date: string; left: number; ideal: number }[]; expected: number | null } | null;
+    weekly: { weekOf: string; cycleDays: number | null; reviewDays: number | null }[];
   };
   support: {
     opened: number; priorOpened: number; solved: number; priorSolved: number;
     perWeek: { weekOf: string; opened: number; solved: number }[];
+    solvedWeekly: { weekOf: string; solved: number }[];
     targets: { priority: string; replyHours: number; fixHours: number; tickets: number; replyMet: number; replyCounted: number; fixMet: number; fixCounted: number }[];
   };
   money: {

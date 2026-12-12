@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { useModal } from "./modal";
-import { ApiError, access, type AccessUser, type Me, type RoleInfo } from "./api";
+import { ApiError, access, type AccessChange, type AccessUser, type Me, type RoleInfo, type TeamCheck } from "./api";
 import { Icon } from "./icons";
-import { Pill } from "./kit";
+import { Avatar, Card, PageHead, Pill } from "./kit";
 import { roleLabel } from "./kit-math";
 import { ClientAccessScreen } from "./ClientAccessScreen";
-import { generatePassword } from "./access-math";
+import { MATRIX_COLUMNS, PERMISSION_ROWS, changeText, changeWhen, columnHas, generatePassword } from "./access-math";
+import { useGo } from "./go";
 
 export type AccessMode = "client" | "staff" | "own";
 
@@ -16,22 +17,126 @@ function when(iso: string | null): string {
   return iso ? new Date(iso).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) : "Never";
 }
 
-export function AccessScreen({ me, mode, onGo }: { me: Me; mode: AccessMode; onGo?: (page: string) => void }) {
-  if (mode === "client") return <ClientAccessScreen me={me} {...(onGo ? { onPreview: () => onGo("client-view") } : {})} />;
-  const title = mode === "staff" ? "Access" : "People";
+/**
+ * The approval rules the build enforces (decisions 9, 16, 21, 22, 24 and the
+ * period close), shown as always on: none of them can be switched off. The
+ * canvas's "Bills over $5,000: two approvals" and "Only an owner can lock or
+ * reopen a month" are not rules here.
+ */
+export const APPROVAL_RULES: readonly { name: string; rule: string }[] = [
+  { name: "Ideas", rule: "One owner or partner approves. Nobody approves their own idea." },
+  { name: "Bills over $500", rule: "One owner or partner approves. The person who entered it cannot." },
+  { name: "Expenses over $500", rule: "One owner or partner approves. Nobody approves their own expense or one they entered." },
+  { name: "Timesheets", rule: "A partner or owner approves. Nobody approves their own hours." },
+  { name: "Posted journals", rule: "Cannot be edited or deleted. Mistakes are reversed with a new journal." },
+  { name: "Month locks", rule: "Partners and owners close months, in order. Whoever closed a month can reopen it." },
+];
+
+/** Access for the team (B4 slice 13): "Who can do what" as the canvas draws it, with the team's logins below (decision 46). */
+function TeamAccess({ me }: { me: Me }) {
+  const go = useGo();
+  const [roles, setRoles] = useState<RoleInfo[]>([]);
+  const [changes, setChanges] = useState<AccessChange[] | null>(null);
+  const [checks, setChecks] = useState<TeamCheck[] | null>(null);
+  const [invite, setInvite] = useState(0);
+  const [error, setError] = useState("");
+  const loadSide = useCallback(async () => {
+    try {
+      const [r, c, k] = await Promise.all([access.roles(), access.changes(), access.checks()]);
+      setRoles(r.roles); setChanges(c); setChecks(k);
+    } catch (e) { setError(message(e)); }
+  }, []);
+  useEffect(() => { void loadSide(); }, [loadSide]);
   return (
     <>
-      <h1>{title}</h1>
-      <p className="muted">
-        {mode === "staff" && "Logins for the team and what each role may do."}
-        {mode === "own" && "The people at your company who can use the support portal."}
-      </p>
+      <PageHead title="Who can do what" subtitle="Roles, approval rules and a check on who can approve their own work"
+        actions={<button className="primary" onClick={() => { setInvite((n) => n + 1); setTimeout(() => document.getElementById("team-logins")?.scrollIntoView({ block: "start" }), 50); }}>
+          <Icon name="plus" size={16} color="#fff" />Invite someone</button>} />
+      {error && <p role="alert" className="error">{error}</p>}
+      <div className="split-main access-split">
+        <div className="main-stack">
+          <section aria-labelledby="roles-h" className="access-section">
+            <h2 id="roles-h" className="section-h">Roles</h2>
+            <div className="kit-card flush"><div className="table-scroll"><table className="matrix team-matrix">
+              <thead><tr><th>Permission</th>{MATRIX_COLUMNS.map((c) => <th key={c.label}>{c.label}</th>)}</tr></thead>
+              <tbody>
+                {PERMISSION_ROWS.map((row) => (
+                  <tr key={row.label}>
+                    <td>{row.label}</td>
+                    {MATRIX_COLUMNS.map((c) => (
+                      <td key={c.label}>{columnHas(roles, c, row.action)
+                        ? <span className="yes" role="img" aria-label={`${c.label}: yes`}><Icon name="check" size={16} /></span>
+                        : <span className="none-word">None</span>}</td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table></div></div>
+            <p className="muted small">Read from what each role can really do. The build's roles are owner, partner, member and viewer for the team, and client admin, client user and client viewer for clients.</p>
+          </section>
+          <section aria-labelledby="changes-h" className="access-section">
+            <h2 id="changes-h" className="section-h">Recent changes</h2>
+            {changes && changes.length === 0 ? <p className="muted">No changes to team logins yet.</p> : (
+              <div className="kit-card flush"><div className="table-scroll"><table className="changes-table">
+                <thead><tr><th>When</th><th>Who</th><th>What</th></tr></thead>
+                <tbody>{(changes ?? []).map((c, i) => (
+                  <tr key={`${c.at}-${i}`}>
+                    <td className="nowrap">{changeWhen(c.at)}</td>
+                    <td>{c.byName ? <span className="who-cell"><Avatar name={c.byName} seed={c.byId ?? c.byName} size={24} /><span className="sr-only">{c.byName}</span></span> : <span className="muted">Setup</span>}</td>
+                    <td>{changeText(c)}</td>
+                  </tr>
+                ))}</tbody>
+              </table></div></div>
+            )}
+          </section>
+        </div>
+        <div className="side-stack">
+          <Card title="Approval rules" className="set-card">
+            {APPROVAL_RULES.map((r) => (
+              <div key={r.name} className="set-row">
+                <div className="set-text"><b className="set-label">{r.name}</b><span className="set-help">{r.rule}</span></div>
+                <Pill tone="green">On</Pill>
+              </div>
+            ))}
+          </Card>
+          <Card title="Checks Taper ran today" subtitle="Separation of duties and access" className="set-card">
+            {(checks ?? []).map((k) => (
+              <div key={k.kind} className="check-row">
+                <span className={k.found ? "check-icon warn" : "check-icon ok"} aria-hidden="true"><Icon name={k.found ? "alert" : "check"} size={16} /></span>
+                <span className="check-text">{k.label}</span>
+                {k.found > 0 && go && <button type="button" className="secondary small-btn" onClick={() => go(k.screen)}>Open</button>}
+              </div>
+            ))}
+            {checks === null && <p className="muted">Checking…</p>}
+          </Card>
+        </div>
+      </div>
+      <div id="team-logins" className="below-mock">
+        <Card title="Team logins" subtitle="Each person signs in with their own email. Role, Disable and Set password are here.">
+          <People me={me} mode="staff" openAdd={invite} hideAddButton onChanged={() => void loadSide()} />
+        </Card>
+      </div>
+    </>
+  );
+}
+
+export function AccessScreen({ me, mode, onGo }: { me: Me; mode: AccessMode; onGo?: (page: string) => void }) {
+  if (mode === "client") return <ClientAccessScreen me={me} {...(onGo ? { onPreview: () => onGo("client-view") } : {})} />;
+  if (mode === "staff") return <TeamAccess me={me} />;
+  return (
+    <>
+      <h1>People</h1>
+      <p className="muted">The people at your company who can use the support portal.</p>
       <People me={me} mode={mode} />
     </>
   );
 }
 
-export function People({ me, mode, companyId }: { me: Me; mode: AccessMode; companyId?: string | undefined }) {
+export function People({ me, mode, companyId, openAdd = 0, hideAddButton = false, onChanged }: {
+  me: Me; mode: AccessMode; companyId?: string | undefined;
+  /** Opens the add form each time it goes up (Access's "Invite someone" in the page header, B4 slice 13). */
+  openAdd?: number; hideAddButton?: boolean; onChanged?: () => void;
+}) {
   const [users, setUsers] = useState<AccessUser[] | null>(null);
   const [roles, setRoles] = useState<RoleInfo[]>([]);
   const [companies, setCompanies] = useState<{ id: string; name: string }[]>([]);
@@ -48,6 +153,7 @@ export function People({ me, mode, companyId }: { me: Me; mode: AccessMode; comp
     } catch (e) { setError(message(e)); }
   }, []);
   useEffect(() => { void reload(); }, [reload]);
+  useEffect(() => { if (openAdd > 0) setAdding(true); }, [openAdd]);
 
   const wantKind = mode === "staff" ? "staff" : "client";
   const shown = (users ?? []).filter((u) => (mode === "own" || u.kind === wantKind) && (!companyId || u.partyId === companyId));
@@ -55,7 +161,7 @@ export function People({ me, mode, companyId }: { me: Me; mode: AccessMode; comp
 
   async function act(work: () => Promise<unknown>, done: string) {
     setError(""); setNotice("");
-    try { await work(); setNotice(done); await reload(); } catch (e) { setError(message(e)); }
+    try { await work(); setNotice(done); await reload(); onChanged?.(); } catch (e) { setError(message(e)); }
   }
 
   async function reset(u: AccessUser) {
@@ -69,10 +175,10 @@ export function People({ me, mode, companyId }: { me: Me; mode: AccessMode; comp
     <div className="stack">
       {error && <p role="alert" className="error">{error}</p>}
       {notice && <p role="status" className="notice">{notice}</p>}
-      <div><button className="primary" onClick={() => setAdding(!adding)}>{adding ? "Cancel" : "Add login"}</button></div>
+      {(!hideAddButton || adding) && <div><button className={hideAddButton ? "secondary" : "primary"} onClick={() => setAdding(!adding)}>{adding ? "Cancel" : "Add login"}</button></div>}
       {adding && (
         <AddLogin mode={mode} companyId={companyId} roles={myRoles} companies={companies} minLength={minLength}
-          onCreated={(name, password) => { setAdding(false); setNotice(`Login for ${name} created. Password: ${password} — share it securely; they should change it after signing in.`); void reload(); }}
+          onCreated={(name, password) => { setAdding(false); setNotice(`Login for ${name} created. Password: ${password} — share it securely; they should change it after signing in.`); void reload(); onChanged?.(); }}
           onError={setError} />
       )}
       <div className="table-scroll"><table>

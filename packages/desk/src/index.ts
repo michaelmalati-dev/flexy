@@ -1,5 +1,5 @@
 export { CLIENT_NEW_LOGINS, DeskAuth, DeskAuthError, personName } from "./auth";
-export type { AccessOverview, AuthErrorCode, DeskUser, DeskUserRow, NewDeskUser, SecurityPolicy, Session, SignInEvent } from "./auth";
+export type { AccessChange, AccessOverview, TeamCheck, AuthErrorCode, DeskUser, DeskUserRow, NewDeskUser, SecurityPolicy, Session, SignInEvent } from "./auth";
 export { hashPassword, verifyPassword } from "./password";
 export { CLIENT_ROLES, STAFF_ROLES, actionsOf, can, canSeeParty, grantableRoles, roleMatrix, scopeOf } from "./permissions";
 export type { Action, Actor, ClientRole, DeskRole, Scope, StaffRole } from "./permissions";
@@ -46,7 +46,7 @@ export { DeskCollections, AGING_BUCKETS, REMINDER_SCHEDULE, bucketOf, nextStep }
 export type { AgingBucket, CollectionRow, Collections, NextStep, ReminderStep } from "./collections";
 export { DeskStatements, cashGroupOf, priorRange } from "./statements";
 export type { AccountLine, AccountLines, BalanceSheet, BooksOverview, CashFlow, CashWeek, ProfitAndLoss, StatementLine, Statements } from "./statements";
-export { DeskReports, WINDOWS, daysIn, median, windowOf } from "./reports";
+export { DeskReports, SPARK_WEEKS, WINDOWS, daysIn, median, sparkWeeks, windowOf } from "./reports";
 export type { Delivery, Money, MoneyRow, Reports, Support, Window } from "./reports";
 export { DeskOverview, sprintPace } from "./overview";
 export type { Overview, OverviewServices, TodayItem, TodayKind } from "./overview";

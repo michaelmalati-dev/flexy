@@ -74,3 +74,55 @@ export const CLIENT_ABILITIES: readonly { action: string; label: string }[] = [
   { action: "portal:reply", label: "Reply to tickets" },
   { action: "portal:manage_users", label: "Manage their company's logins" },
 ];
+
+// ---- B4 slice 13: Access, "Who can do what" ----
+
+/**
+ * The canvas's permission rows, each read from a real action of the build's
+ * roles (decision 39): a role has the permission exactly when it holds the
+ * action. "Approve bills over $500", "Create and send invoices" and "Reverse a
+ * posted journal" are partners' and owners' ledger actions (decisions 20, 21);
+ * "Lock a month" is closing the books, which Settings gives to partners and
+ * owners. The canvas's Contractor column and its two-approval and owner-only
+ * rows are not rules here.
+ */
+export const PERMISSION_ROWS: readonly { label: string; action: string }[] = [
+  { label: "See projects and the board", action: "work:view" },
+  { label: "Reply to client tickets", action: "tickets:reply" },
+  { label: "Move work on the board", action: "work:edit" },
+  { label: "Approve ideas into development", action: "ideas:decide" },
+  { label: "Approve bills over $500", action: "books:approve_bill" },
+  { label: "Create and send invoices", action: "books:post" },
+  { label: "Reverse a posted journal", action: "books:post" },
+  { label: "Lock a month", action: "time:approve" },
+  { label: "Invite or remove people", action: "access:manage" },
+  { label: "See their own tickets only", action: "portal:view_own" },
+];
+export const MATRIX_COLUMNS: readonly { label: string; roles: readonly string[] }[] = [
+  { label: "Owner", roles: ["owner"] }, { label: "Partner", roles: ["partner"] }, { label: "Member", roles: ["member"] },
+  { label: "Viewer", roles: ["viewer"] }, { label: "Client", roles: ["client_admin", "client_user", "client_viewer"] },
+];
+
+/** Whether a column (one role, or every client role) holds an action. Client: any client role. */
+export function columnHas(roles: readonly { role: string; actions: readonly string[] }[], column: { roles: readonly string[] }, action: string): boolean {
+  return roles.some((r) => column.roles.includes(r.role) && r.actions.includes(action));
+}
+
+const roleWord = (r: string | null) => (r ? r.replace("_", " ") : "?");
+/** "Changed Sam Member from member to partner", "Added Val Viewer as viewer", … */
+export function changeText(c: { event: string; userName: string; fromRole: string | null; toRole: string | null }): string {
+  switch (c.event) {
+    case "created": return `Added ${c.userName} as ${roleWord(c.toRole)}`;
+    case "role": return `Changed ${c.userName} from ${roleWord(c.fromRole)} to ${roleWord(c.toRole)}`;
+    case "disabled": return `Turned off ${c.userName}'s login`;
+    case "enabled": return `Turned ${c.userName}'s login back on`;
+    case "password_set": return `Set a new password for ${c.userName}`;
+    default: return c.userName;
+  }
+}
+
+/** "Dec 4, 3:12 pm" as the canvas writes when. */
+export function changeWhen(iso: string): string {
+  const d = new Date(iso);
+  return `${d.toLocaleDateString("en-US", { month: "short", day: "numeric" })}, ${d.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" }).toLowerCase()}`;
+}

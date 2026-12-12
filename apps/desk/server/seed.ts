@@ -271,6 +271,17 @@ const license = await spend(sam, sam, "own", 4, "Software and other", "Software 
 await expensesDesk.approve(priya, license.id, { expectedVersion: license.version });
 // A mileage rate for the year, then a trip priced by the ledger at it: 64 miles at $0.70 is $44.80.
 await new DeskSettings(pool, created.orgId, undefined, link).addMileageRate(mike, { id: randomUUID(), perMile: "0.70", from: `${on(0).slice(0, 4)}-01-01` });
+// Company holidays (decision 29, B4 slice 13): Thanksgiving and the day after, Christmas Day, New Year's Day.
+{
+  const settings = new DeskSettings(pool, created.orgId, undefined, link);
+  const year = Number(on(0).slice(0, 4));
+  const nov1 = new Date(Date.UTC(year, 10, 1)).getUTCDay();
+  const thanksgiving = 1 + ((4 - nov1 + 7) % 7) + 21; // the fourth Thursday of November
+  const iso = (y: number, m: number, d: number) => `${y}-${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+  for (const [d, name] of [[iso(year, 11, thanksgiving), "Thanksgiving"], [iso(year, 11, thanksgiving + 1), "Day after Thanksgiving"], [iso(year, 12, 25), "Christmas Day"], [iso(year + 1, 1, 1), "New Year's Day"]] as const) {
+    await settings.addHoliday(mike, { day: d, name });
+  }
+}
 await expensesDesk.add(priya, { id: randomUUID(), spenderId: sam.id, paidWith: "own", date: on(-3), description: "Initech site visit, 64 miles there and back", miles: "64", receipt: "trip-log.txt" });
 const domain = await spend(mike, mike, "card", 2, "Software and other", "Domain renewal", 3800, "domain.pdf");
 await expensesDesk.approve(priya, domain.id, { expectedVersion: domain.version });
