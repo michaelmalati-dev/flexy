@@ -9,6 +9,7 @@ import { ApiError, customers, type CustomerBoard, type CustomerBoardRow, type Cu
 import { PortalLoginsCard } from "./AccessScreen";
 import { parseRate, rateText, wholeMoney } from "./clientRate";
 import { download } from "./csv";
+import { customersCsvRows } from "./export-rows";
 import { useGo } from "./go";
 import { clockOf, helpKey, statusOf } from "./HelpTickets";
 import { Icon } from "./icons";
@@ -184,11 +185,7 @@ export function CustomersScreen({ me, startNew = false, openFirst = null }: { me
   const rows = board?.rows ?? [];
   const q = search.trim().toLowerCase();
   const shown = rows.filter((c) => (filter === "all" || c.health === filter) && (!q || c.name.toLowerCase().includes(q)));
-  const exportCsv = () => download("customers.csv", [
-    ["Customer", "Plan", "Monthly", "Hourly rate", "Since", "Open tickets", "Health", "Last contact"],
-    ...rows.map((c) => [c.name, c.plan?.name ?? "", c.plan ? (c.plan.monthlyCents / 100).toFixed(2) : "", (c.hourlyRate.cents / 100).toFixed(2) + (c.hourlyRate.isDefault ? " default" : ""),
-      c.since ?? "", c.openTickets, HEALTH[c.health].label, c.lastContact ? c.lastContact.slice(0, 10) : ""]),
-  ]);
+  const exportCsv = () => download("customers.csv", customersCsvRows(rows, (h) => HEALTH[h].label));
   const b = board;
   const books = b?.books;
   return (

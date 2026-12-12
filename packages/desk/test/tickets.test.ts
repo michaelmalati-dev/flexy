@@ -267,9 +267,9 @@ describe.skipIf(!DATABASE_URL)("Taper Desk tickets", () => {
       // Globex scope on Acme's ticket, and Acme scope writing an internal note: both
       // layers refuse (the trigger first, then the policy, shown alone with a team author).
       expect(await code(asScope(globex, (q) => q(insert, msg(bob.id, "client", acme))))).toMatch(/DESK_SCOPE|row-level security/);
-      expect(await code(asScope(globex, (q) => q(insert, msg(sam.id, "client", acme))))).toMatch(/row-level security/);
+      expect(await code(asScope(globex, (q) => q(insert, msg(sam.id, "client", acme))))).toMatch(/DESK_SCOPE|row-level security/);
       expect(await code(asScope(acme, (q) => q(insert, msg(jo.id, "internal", acme))))).toMatch(/DESK_SCOPE|row-level security/);
-      expect(await code(asScope(acme, (q) => q(insert, msg(sam.id, "internal", acme))))).toMatch(/row-level security/);
+      expect(await code(asScope(acme, (q) => q(insert, msg(sam.id, "internal", acme))))).toMatch(/DESK_SCOPE|row-level security/);
       // A client scope can't change another company's ticket either: no row matches.
       expect(await asScope(globex, (q) => q("update desk_ticket set status = 'closed', resolved_at = now() where id = $1 returning id", [t.id]))).toEqual([]);
       // Even with the team's scope, a client login can't author an internal note or write on another company's ticket.

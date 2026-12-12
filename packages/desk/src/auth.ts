@@ -689,18 +689,22 @@ export class DeskAuth {
   private async logChange(c: Parameters<Parameters<typeof appTransaction>[2]>[0], target: { id: string; kind: string }, byId: string | null, event: AccessChange["event"], fromRole: string | null = null, toRole: string | null = null): Promise<void> {
     if (target.kind !== "staff") return;
     await c.query("select set_config('app.desk_scope', 'staff', true)");
-    // The person acting, when they are a login here (a script acting for setup is not).
+    // The person acting, when they are a login here (a script acting for setup is not). The row's actor
+    // must be the login the transaction acts for (migration 0081, QA round 6 open question 1).
+    await c.query("select set_config('app.desk_user', coalesce((select id::text from desk_user where id = $1::uuid), ''), true)", [byId]);
     await c.query(
       `insert into desk_access_change (org_id, user_id, by_id, event, from_role, to_role, created_at)
-       values ($1, $2, (select id from desk_user where id = $3::uuid), $4, $5, $6, $7)`,
-      [this.orgId, target.id, byId, event, fromRole, toRole, this.now()]);
+       values ($1, $2, nullif(current_setting('app.desk_user', true), '')::uuid, $3, $4, $5, $6)`,
+      [this.orgId, target.id, event, fromRole, toRole, this.now()]);
   }
 
   /** The latest changes to team logins, newest first. Only people who manage access see them. */
-  async accessChanges(by: Actor, limit = 10): Promise<AccessChange[]> {
+  async accessChanges(by: Actor & { id: string }, limit = 10): Promise<AccessChange[]> {
     if (by.kind !== "staff" || !can(by, "access:manage")) throw new DeskAuthError("ROLE_NOT_ALLOWED", "You can't see changes to logins.");
     return appTransaction(this.pool, this.orgId, async (c) => {
       await c.query("select set_config('app.desk_scope', 'staff', true)");
+      // Owners only, in the database too (migration 0081): the log is read as this login.
+      await c.query("select set_config('app.desk_user', $1, true)", [by.id]);
       const { rows } = await c.query(
         `select a.created_at, a.user_id, u.name as user_name, a.by_id, b.name as by_name, a.event, a.from_role, a.to_role
            from desk_access_change a join desk_user u on u.id = a.user_id and u.org_id = a.org_id

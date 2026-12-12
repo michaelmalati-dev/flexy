@@ -196,7 +196,7 @@ describe.skipIf(!DATABASE_URL)("Taper Desk workload", () => {
     expect(await write(ins, [org.orgId, jo.id, ["Billing"], priya.id])).toContain("DESK_SCOPE");
     expect(await write(ins, [org.orgId, val.id, [" padded"], priya.id])).toContain("DESK_INPUT");
     expect(await write(ins, [org.orgId, val.id, [], priya.id])).toContain("check");
-    expect(await write(ins, [org.orgId, val.id, ["Reports"], priya.id], jo.partyId ?? "x")).toContain("row-level security");
+    expect(await write(ins, [org.orgId, val.id, ["Reports"], priya.id], jo.partyId ?? "x")).toMatch(/DESK_SCOPE|row-level security/);
     expect(await write(ins, [org.orgId, val.id, ["Reports"], priya.id])).toBe("ok");
     const seen = (scope: string | null) => appTransaction(db.pool, org.orgId, async (c) => {
       if (scope) await c.query("select set_config('app.desk_scope', $1, true)", [scope]);

@@ -296,7 +296,7 @@ export class DeskTime {
       await c.query("select set_config('app.desk_scope', 'staff', true)");
       await c.query("select set_config('TimeZone', $1, true)", [deskTimeZone()]);
       return work(c);
-    }, { readOnly });
+    }, { readOnly }).catch(lockedWeek);
   }
 
   private track(by: DeskUser): void {
@@ -378,8 +378,10 @@ export class DeskTime {
     const minutes = minutesOf(input.minutes);
     if (workDate > this.today()) fail("BAD_INPUT", "You can't log time for a day that hasn't happened yet.");
     return this.tx(async (c) => {
-      // One at a time per person and day (QA round 4, M-4, M-5): the 24-hour check and the retry check
-      // below each see what the one before committed.
+      // One at a time per person and week, then day (QA round 4, M-4, M-5; QA round 6, R6-02): a submit
+      // of the week waits for this entry or this entry sees the submit, and the 24-hour check and the
+      // retry check below each see what the one before committed.
+      await this.lockWeeks(c, by.id, [workDate]);
       await this.lockDay(c, by.id, workDate);
       const again = await this.existing(c, eid, by.id);
       if (again) return again;
@@ -407,6 +409,7 @@ export class DeskTime {
       const workDate = patch.workDate === undefined ? date(cur!.work_date) : day(patch.workDate, "date");
       const minutes = patch.minutes === undefined ? (cur!.minutes as number) : minutesOf(patch.minutes);
       if (workDate > this.today()) fail("BAD_INPUT", "You can't log time for a day that hasn't happened yet.");
+      await this.lockWeeks(c, by.id, [date(cur!.work_date), workDate]);
       await this.requireOpenWeek(c, by.id, date(cur!.work_date));
       await this.requireOpenWeek(c, by.id, workDate);
       await this.lockDay(c, by.id, workDate);
@@ -447,6 +450,7 @@ export class DeskTime {
       if (!rows[0]) return; // already gone: deleting twice is fine
       // Someone else's entry: not found, as editing it answers (QA round 4, L-8), not a quiet "ok".
       if (rows[0].user_id !== by.id) fail("NOT_FOUND", "No such time entry.");
+      await this.lockWeeks(c, by.id, [date(rows[0].work_date)]);
       await this.requireOpenWeek(c, by.id, date(rows[0].work_date));
       await c.query("delete from desk_time_entry where id = $1", [eid]);
     });
@@ -461,7 +465,20 @@ export class DeskTime {
   private async requireOpenWeek(c: SqlClient, userId: string, workDate: string): Promise<void> {
     const { rows } = await c.query("select status from desk_timesheet where user_id = $1 and week_start = $2", [userId, weekStartOf(workDate)]);
     const st = rows[0]?.status as string | undefined;
-    if (st === "submitted" || st === "approved") fail("TIMESHEET_LOCKED", `The week of ${weekStartOf(workDate)} is ${st}. It takes no changes.`);
+    if (st === "submitted" || st === "approved") fail("TIMESHEET_LOCKED", `The week of ${weekLabel(weekStartOf(workDate))} is ${st}. It takes no changes.`);
+  }
+
+  /**
+   * Holds this person's weeks until the transaction ends (QA round 6, R6-02).
+   * Submitting and deciding a week take the same lock, so time is never added
+   * to a week while it is being submitted: one waits for the other, and the
+   * later one sees what the earlier committed. Weeks are locked in date order,
+   * always before the day lock, so two requests can't wait on each other.
+   */
+  private async lockWeeks(c: SqlClient, userId: string, days: readonly string[]): Promise<void> {
+    for (const ws of [...new Set(days.map(weekStartOf))].sort()) {
+      await c.query("select pg_advisory_xact_lock(hashtext('desk_time_week:' || $1::text), hashtext($2::text))", [userId, ws]);
+    }
   }
 
   /**
@@ -525,6 +542,8 @@ export class DeskTime {
     const ws = weekStartOf(day(weekStart, "week"));
     if (ws > weekStartOf(this.today())) fail("BAD_INPUT", "That week hasn't started yet.");
     await this.tx(async (c) => {
+      // Waits for time being added to this week, and makes later adds wait for this submit (R6-02).
+      await this.lockWeeks(c, by.id, [ws]);
       const { rows } = await c.query("select status from desk_timesheet where user_id = $1 and week_start = $2 for update", [by.id, ws]);
       const st = rows[0]?.status as string | undefined;
       if (st === "submitted" || st === "approved") fail("TIMESHEET_LOCKED", `That week is already ${st}.`);
@@ -622,6 +641,7 @@ export class DeskTime {
     if (decision === "reject" && !text) fail("BAD_INPUT", "Say why you're sending it back.");
     if (uid === by.id) fail("SELF_CHANGE", "You can't approve or reject your own timesheet.");
     await this.tx(async (c) => {
+      await this.lockWeeks(c, uid, [ws]);
       const { rows } = await c.query("select status from desk_timesheet where user_id = $1 and week_start = $2 for update", [uid, ws]);
       if (!rows[0]) fail("NOT_FOUND", "No such timesheet.");
       // Decided already, by a quicker approver or this one twice: a conflict (409), not bad input (QA round 4, L-10).
@@ -670,6 +690,9 @@ export class DeskTime {
       if ((await c.query("select 1 from desk_timer where user_id = $1 for update", [by.id])).rows[0]) {
         fail("TIMER_RUNNING", "A timer is already running. Stop it first.");
       }
+      // A submitted or approved week takes no time (decision 9; QA round 6, R6-09): refused now, not
+      // after the time has run and "Stop and save" can only throw it away.
+      await this.requireOpenWeek(c, by.id, this.today());
       const t = await this.target(c, input);
       // Two starts at once both found no timer; the second is refused as running (QA round 4, M-5).
       const added = await c.query(
@@ -706,6 +729,7 @@ export class DeskTime {
       const workDate = input.workDate === undefined ? localDay(started) : day(input.workDate, "date");
       if (workDate > this.today()) fail("BAD_INPUT", "You can't log time for a day that hasn't happened yet.");
       if (workDate < addDays(localDay(started), -1)) fail("BAD_INPUT", "That date doesn't fit when the timer ran.");
+      await this.lockWeeks(c, by.id, [workDate]);
       await this.requireOpenWeek(c, by.id, workDate);
       await this.lockDay(c, by.id, workDate);
       await this.checkDayRoom(c, by.id, workDate, minutes, null);
@@ -867,4 +891,24 @@ export class DeskTime {
     out.sort((a, b) => (a.isDefault === b.isDefault ? b.valueMinor - a.valueMinor || a.label.localeCompare(b.label) : a.isDefault ? 1 : -1));
     return { rows: out, minutes, valueMinor, costMinor, costRateCents, costRates: [...costRates].sort((a, b) => a - b), aboveCostMinor: valueMinor - costMinor };
   }
+}
+
+/** A week's Monday for a message, as people read it: "Dec 7" (QA round 6, R6-09). */
+export function weekLabel(weekStart: string): string {
+  const [y, m, d] = weekStart.split("-").map(Number) as [number, number, number];
+  return new Date(Date.UTC(y, m - 1, d)).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
+}
+
+/**
+ * The database's own lock on submitted weeks (desk_time_entry_check) raises
+ * P0001 "TIMESHEET_LOCKED: …". Should a write ever reach it, it is the same
+ * conflict the code reports (409), not a server error (QA round 6, R6-02).
+ */
+export function lockedWeek(e: unknown): never {
+  const err = e as { code?: unknown; message?: unknown } | null;
+  if (err && err.code === "P0001" && typeof err.message === "string" && err.message.startsWith("TIMESHEET_LOCKED")) {
+    const m = /week of (\d{4}-\d{2}-\d{2}) is (\w+)/.exec(err.message);
+    fail("TIMESHEET_LOCKED", m ? `The week of ${weekLabel(m[1]!)} is ${m[2]!}. It takes no changes.` : "That week is locked. It takes no changes.");
+  }
+  throw e;
 }

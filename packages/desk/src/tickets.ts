@@ -65,6 +65,8 @@ export interface ClientTicket {
 export interface StaffTicket extends ClientTicket {
   /** The number the client sees: its company's own count. `number` is the team's number across all companies. */
   clientNumber: number;
+  /** When the client last saw the ticket change (client_activity_at): what "Updated …" says in the client's portal. Team-only activity (internal notes) doesn't move it. */
+  clientUpdatedAt: string;
   partyId: string;
   assigneeId: string | null;
   assigneeName: string | null;
@@ -116,6 +118,8 @@ export interface TicketFilter {
   view?: "open" | "done" | "all";
   partyId?: string;
   mine?: boolean;
+  /** In the client's order (client_activity_at), as the staff Client view shows it (decision 42; QA round 6, R6-12). */
+  clientOrder?: boolean;
 }
 
 /** One priority's last 30 days on the Targets screen (B4 slice 10). `null` where nothing was counted. */
@@ -181,8 +185,8 @@ const TICKET_SQL = `
   select t.*, p.name as company_name, c.name as opened_by, a.name as assignee_name, dv.dev_open, dv.dev_active, dv.dev_done
     from desk_ticket t
     join party p on p.id = t.party_id and p.org_id = t.org_id
-    join desk_user c on c.id = t.created_by and c.org_id = t.org_id
-    left join desk_user a on a.id = t.assignee_id and a.org_id = t.org_id
+    join desk_person c on c.id = t.created_by and c.org_id = t.org_id
+    left join desk_person a on a.id = t.assignee_id and a.org_id = t.org_id
     left join lateral (
       select count(*) filter (where w.status <> 'done') as dev_open,
              count(*) filter (where w.status in ('in_progress', 'review')) as dev_active,
@@ -283,6 +287,7 @@ export class DeskTickets {
       number: r.number as number,
       clientNumber: r.client_number as number,
       updatedAt: iso(r.last_activity_at),
+      clientUpdatedAt: iso(r.client_activity_at),
       partyId: r.party_id as string,
       assigneeId: (r.assignee_id as string | null) ?? null,
       assigneeName: (r.assignee_name as string | null) ?? null,
@@ -311,7 +316,7 @@ export class DeskTickets {
       const { rows } = await c.query(
         `${TICKET_SQL}
           where t.status = any($1) and ($2::uuid is null or t.party_id = $2) and ($3::uuid is null or t.assignee_id = $3)
-          order by ${staff ? "t.last_activity_at" : "t.client_activity_at"} desc, t.number desc
+          order by ${staff && !filter.clientOrder ? "t.last_activity_at" : "t.client_activity_at"} desc, t.number desc
           limit 500`,
         [statuses, party, mine]);
       return rows.map((r) => this.shape(by, r));
@@ -349,7 +354,7 @@ export class DeskTickets {
       if (!rows[0]) fail("NOT_FOUND", "No such ticket.");
       const m = await c.query(
         `select m.id, m.author_id, m.visibility, m.body, m.created_at, u.name as author_name, u.kind as author_kind
-           from desk_ticket_message m join desk_user u on u.id = m.author_id and u.org_id = m.org_id
+           from desk_ticket_message m join desk_person u on u.id = m.author_id and u.org_id = m.org_id
           where m.ticket_id = $1 ${by.kind === "staff" ? "" : "and m.visibility = 'client' and m.party_id = $2"}
           order by m.seq`, by.kind === "staff" ? [tid] : [tid, this.own(by)]);
       const messages: TicketMessage[] = m.rows.map((r) => ({
@@ -681,7 +686,7 @@ export class DeskTickets {
 
   private async nameOf(c: SqlClient, userId: unknown): Promise<string | null> {
     if (!userId) return null;
-    const { rows } = await c.query("select name from desk_user where id = $1", [userId]);
+    const { rows } = await c.query("select name from desk_person where id = $1", [userId]);
     return (rows[0]?.name as string | undefined) ?? null;
   }
 

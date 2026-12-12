@@ -330,6 +330,8 @@ export class DeskWork {
     this.edit(by);
     const sid = id(sprintId, "sprint");
     return this.tx(async (c) => {
+      // One start at a time (QA round 6, R6-10): the next start sees the sprint this one made active.
+      await c.query("select pg_advisory_xact_lock(hashtext('desk_sprint_start:' || $1::text))", [this.orgId]);
       const { rows } = await c.query("select * from desk_sprint where id = $1 for update", [sid]);
       const s = rows[0];
       if (!s) fail("NOT_FOUND", "No such sprint.");
@@ -339,6 +341,10 @@ export class DeskWork {
       if (other.rows[0]) fail("SPRINT_ACTIVE", `Complete "${other.rows[0].name as string}" before starting another sprint.`);
       await c.query("update desk_sprint set status = 'active', started_at = $2, version = version + 1 where id = $1", [sid, this.now()]);
       return sprint((await c.query(`${SPRINT_SQL} where s.id = $1 group by s.id`, [sid])).rows[0]!);
+    }).catch((e: unknown) => {
+      // The database's one-active-sprint rule, should a start ever slip past the lock: a conflict, not a 500.
+      if (isUniqueViolation(e, "desk_sprint_one_active")) fail("SPRINT_ACTIVE", "Another sprint was started just now. Complete it before starting another.");
+      throw e;
     });
   }
 
@@ -445,7 +451,7 @@ export class DeskWork {
       const { rows } = await c.query("select * from desk_work_item where id = $1 for update", [iid]);
       const cur = rows[0];
       if (!cur) fail("NOT_FOUND", "No such work item.");
-      await this.checkAssignee(c, p.assignee ?? null, p.assignee !== undefined);
+      await this.checkAssignee(c, p.assignee ?? null, p.assignee !== undefined && p.assignee !== cur!.assignee_id);
       if (p.sprint !== undefined && p.sprint !== cur!.sprint_id) await this.checkSprint(c, p.sprint);
 
       const next = {
@@ -460,6 +466,15 @@ export class DeskWork {
       };
       // A backlog item that isn't finished is never in progress or in review.
       if (next.sprint === null && next.status !== "done") next.status = "todo";
+      // Reopening a finished escalation (QA round 6, R6-13): one open work item per ticket (#196), so not
+      // while the ticket has been escalated again. The ticket's row is locked as escalating locks it.
+      if (cur!.status === "done" && next.status !== "done" && cur!.ticket_id) {
+        const t = await c.query("select number from desk_ticket where id = $1 for update", [cur!.ticket_id]);
+        const open = await c.query("select number from desk_work_item where ticket_id = $1 and status <> 'done' and id <> $2 order by number limit 1", [cur!.ticket_id, iid]);
+        if (open.rows[0]) {
+          fail("TICKET_ESCALATED", `HELP-${t.rows[0]?.number as number} is escalated to TD-${open.rows[0].number as number} now. Reopen that item instead, or unlink this one from the ticket first.`);
+        }
+      }
 
       const now = this.now();
       await c.query(
@@ -502,8 +517,10 @@ export class DeskWork {
 
   private async checkAssignee(c: SqlClient, assignee: string | null, changed = true): Promise<void> {
     if (!changed || !assignee) return;
-    const a = await c.query("select 1 from desk_user where id = $1 and kind = 'staff' and status = 'active'", [assignee]);
+    const a = await c.query("select role from desk_user where id = $1 and kind = 'staff' and status = 'active'", [assignee]);
     if (!a.rows[0]) fail("BAD_INPUT", "Assign the work to an active team login.");
+    // A viewer reads but does no work (QA round 6, open question 3); "Move it" never offers one either.
+    if (a.rows[0]!.role === "viewer") fail("BAD_INPUT", "A viewer can't be assigned work. Pick a member, partner or owner.");
   }
 
   private async checkSprint(c: SqlClient, sprintId: string | null): Promise<void> {
@@ -518,4 +535,10 @@ export class DeskWork {
       "insert into desk_work_event (org_id, item_id, actor_id, kind, from_value, to_value, created_at) values ($1, $2, $3, $4, $5, $6, $7)",
       [this.orgId, itemId, by.id, kind, from, to, at]);
   }
+}
+
+/** Whether `e` is Postgres refusing a duplicate under the named unique index or constraint. */
+function isUniqueViolation(e: unknown, constraint: string): boolean {
+  const err = e as { code?: unknown; constraint?: unknown } | null;
+  return !!err && err.code === "23505" && err.constraint === constraint;
 }

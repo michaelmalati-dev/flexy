@@ -163,6 +163,8 @@ export interface Ticket {
   // The team's view only.
   /** The number the client sees (its company's own count); `number` is the team's. */
   clientNumber?: number;
+  /** When the client last saw it change; the staff Client view shows this, not the team's updatedAt. */
+  clientUpdatedAt?: string;
   partyId?: string; assigneeId?: string | null; assigneeName?: string | null;
   replyDueAt?: string; fixDueAt?: string; firstResponseAt?: string | null; replyOverdue?: boolean; fixOverdue?: boolean;
   /** Linked work items (Escalate to dev): not done; in progress or review; done. */
@@ -194,7 +196,7 @@ const qs = (q: Record<string, string | undefined>) => {
 };
 
 export const ticketsApi = {
-  list: (q: { view?: string | undefined; company?: string | undefined; mine?: string | undefined }) => request<{ tickets: Ticket[] }>("GET", `/api/tickets${qs(q)}`).then((r) => r.tickets),
+  list: (q: { view?: string | undefined; company?: string | undefined; mine?: string | undefined; order?: "client" | undefined }) => request<{ tickets: Ticket[] }>("GET", `/api/tickets${qs(q)}`).then((r) => r.tickets),
   get: (id: string) => request<TicketDetail>("GET", `/api/tickets/${id}`),
   create: (t: { id: string; subject: string; body: string; priority: Priority; partyId?: string }) => request<{ ticket: Ticket }>("POST", "/api/tickets", t).then((r) => r.ticket),
   send: (ticketId: string, m: { id: string; body: string; visibility: "client" | "internal" }) => request<{ message: TicketMessage }>("POST", `/api/tickets/${ticketId}/messages`, m).then((r) => r.message),

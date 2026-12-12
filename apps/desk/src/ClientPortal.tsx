@@ -17,7 +17,7 @@ import { ApiError, customers, ticketsApi, type Me, type Priority, type Ticket, t
 import { AccessScreen, AccountDialog } from "./AccessScreen";
 import { LogoMark } from "./icons";
 import { Avatar, Pill, Stepper } from "./kit";
-import { STEPS, URGENCY, headerName, messageTime, portalHint, portalStatus, stamp, stepOf, updatedText, urgencyLabel } from "./portal-math";
+import { STEPS, URGENCY, asClientSees, headerName, messageTime, portalHint, portalStatus, stamp, stepOf, updatedText, urgencyLabel } from "./portal-math";
 
 const message = (e: unknown) => (e instanceof ApiError ? e.message : "Can't reach the server. Try again.");
 
@@ -39,10 +39,11 @@ export const liveData: PortalData = {
 
 /** The team's preview: the company's tickets in the numbers and words a client sees, internal notes dropped. */
 export const previewData = (companyId: string): PortalData => ({
-  list: async () => (await ticketsApi.list({ view: "all", company: companyId })).map((t) => ({ ...t, number: t.clientNumber ?? t.number })),
+  // In the client's order and with the client's "Updated" time (QA round 6, R6-12): team-only activity never shows.
+  list: async () => (await ticketsApi.list({ view: "all", company: companyId, order: "client" })).map(asClientSees),
   get: async (id) => {
     const d = await ticketsApi.get(id);
-    return { ...d, ticket: { ...d.ticket, number: d.ticket.clientNumber ?? d.ticket.number }, messages: d.messages.filter((m) => m.visibility !== "internal").map((m) => ({ ...m, mine: false })) };
+    return { ...d, ticket: asClientSees(d.ticket), messages: d.messages.filter((m) => m.visibility !== "internal").map((m) => ({ ...m, mine: false })) };
   },
 });
 
