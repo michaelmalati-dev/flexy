@@ -277,8 +277,10 @@ export interface BaseSource {
  *     in the entry's currency among its posting's journals: the reversal
  *     journals' originals for an entry that undoes others, the other
  *     journals for one that doesn't. A row from before base groups (0017)
- *     doesn't say which it is; its base has the sign of its own journal's
- *     lines in its code, so that journal is tried first.
+ *     doesn't say which it is; its base has the sign of the sum of its own
+ *     journal's lines in its code and currency, so that journal is tried
+ *     first. The sum, not any one line: a document can have negative lines,
+ *     and then a reversal and its replacement both have lines of each sign.
  * Undefined when no rate can be found.
  */
 export async function functionalBaseOf(src: BaseSource, s: LedgerSetup, e: TaxEntry): Promise<bigint | undefined> {
@@ -305,10 +307,11 @@ export async function functionalBaseOf(src: BaseSource, s: LedgerSetup, e: TaxEn
   const journals = (await src.postingJournals(e.postingId)).filter((j) => j.entityId === e.entityId);
   // Reversal entries carry a group named "<event>><code>:<direction>" (`reversingEntries`).
   // A row from before base groups (migration 0017) has none: its own journal
-  // is the one whose lines in its code and currency have its base's sign.
+  // is the one whose lines in its code and currency sum to its base's sign (#102).
+  const sumIn = (j: PostedJournal) => j.lines.filter((l) => l.txCurrency === e.currency && l.taxCode === e.taxCode).reduce((t, l) => t + l.txAmount, 0n);
   const own = e.baseGroup !== undefined
     ? (j: PostedJournal) => (j.reversesJournalId !== undefined) === e.baseGroup!.includes(">")
-    : (j: PostedJournal) => j.lines.some((l) => l.txCurrency === e.currency && l.taxCode === e.taxCode && l.txAmount !== 0n && (l.txAmount > 0n) === (e.base > 0n));
+    : (j: PostedJournal) => { const sum = sumIn(j); return sum !== 0n && (sum > 0n) === (e.base > 0n); };
   for (const j of [...journals.filter(own), ...journals]) {
     for (const l of j.lines) {
       if (l.txCurrency !== e.currency) continue;

@@ -130,8 +130,18 @@ export class TaxReturnService {
     // return that didn't cover all of this return's authorities doesn't count: the others never
     // saw that base (#63).
     const covers = (r: TaxReturn) => req.authorities.every((a) => r.authorities.includes(a));
-    const onInvoice = new Set(entries.filter((e) => e.componentId && e.authority && req.authorities.includes(e.authority)
-      && !e.notYetDue && !groupOf(e)?.startsWith("due:") && (!filedIn.has(e.id) || covers(filedIn.get(e.id)!))).map(docCodeOf));
+    const invoiced = entries.filter((e) => e.componentId && e.authority && req.authorities.includes(e.authority)
+      && !e.notYetDue && !groupOf(e)?.startsWith("due:") && (!filedIn.has(e.id) || covers(filedIn.get(e.id)!)));
+    const onInvoice = new Set(invoiced.map(docCodeOf));
+    // The same for each base box (#102): those entries put the base in their boxes, so tax that
+    // falls due on payment doesn't put it in the same box again. Nor does it go in a box that its own
+    // authority filled on the invoice, in an entry that authority has had or will have, whoever else saw
+    // it (review of #111): a State-only return gave State the base in its box, though City never saw it.
+    const boxedOnInvoice = new Set(invoiced.flatMap((e) => (e.boxes?.base ? [boxKeyOf(e, e.boxes.base)] : [])));
+    for (const e of entries) {
+      if (!e.componentId || !e.authority || !req.authorities.includes(e.authority) || !e.boxes?.base || e.notYetDue || groupOf(e)?.startsWith("due:")) continue;
+      if (!filedIn.has(e.id) || filedIn.get(e.id)!.authorities.includes(e.authority)) boxedOnInvoice.add(`${e.authority}#${boxKeyOf(e, e.boxes.base)}`);
+    }
     // The same for each authority on its own (#63): an authority's tax due on payment reports the base to
     // it unless that authority itself taxes the document's code on the invoice, in an entry it has had or
     // will have (not filed yet, or filed in a return it was on).
@@ -176,7 +186,7 @@ export class TaxReturnService {
       .map((r) => ({ returnId: r.id, credit: -r.amountDue }));
     const credit = carried.reduce((t, c) => t + c.credit, 0n);
     const amountDue = -lines.reduce((t, l) => t + l.functional, 0n) - credit;
-    const figures = figuresOf([...lines, ...reported], onInvoice, groupOf, req.authorities.length > 1 ? onInvoiceBy : undefined);
+    const figures = figuresOf([...lines, ...reported], onInvoice, boxedOnInvoice, groupOf, req.authorities.length > 1 ? onInvoiceBy : undefined);
     if (carried.length) figures["credit.carried"] = String(credit);
     issues.unshift(...(await this.tieOut(s, req.entityId)).map((message) => ({ code: "TAX_TIE_OUT", message })), ...baseProblems.map((message) => ({ code: "TAX_RATE_MISSING", message })));
     return {
@@ -435,7 +445,7 @@ function baseGroups(entries: readonly TaxEntry[]): (e: TaxEntry) => string | und
  * combined return (`onInvoiceBy` given) also each authority's own bases.
  */
 function figuresOf(
-  lines: readonly ReturnLine[], onInvoice: ReadonlySet<string>, groupOf: (e: TaxEntry) => string | undefined,
+  lines: readonly ReturnLine[], onInvoice: ReadonlySet<string>, boxedOnInvoice: ReadonlySet<string>, groupOf: (e: TaxEntry) => string | undefined,
   onInvoiceBy: ReadonlyMap<string, ReadonlySet<string>> | undefined,
 ): Record<string, string> {
   const f = new Map<string, bigint>();
@@ -446,8 +456,11 @@ function figuresOf(
   // base box once too. Tax that fell due on payment is a group per payment,
   // unless one of the return's authorities taxes the document's code on the
   // invoice (`onInvoice`: an entry not yet filed, or filed in a return that
-  // covered all of this one's authorities): that entry reports the base. Entries written before groups
-  // were stored get the group they would have had (`baseGroups`).
+  // covered all of this one's authorities): that entry reports the base. A base
+  // box follows the same rule box by box (`boxedOnInvoice`, #102): a payment's
+  // share stays out of a box those entries fill, and out of one its own
+  // authority filled on the invoice, and goes in any other.
+  // Entries written before groups were stored get the group they would have had (`baseGroups`).
   const counted = new Set<string>();
   const boxed = new Set<string>();
   const reportsBase = (e: TaxEntry) => {
@@ -488,8 +501,11 @@ function figuresOf(
     if (e.componentId) add(`${side}.tax.${e.authority}.${e.componentId}`, -functional);
     if (adjustmentFor) add("adjustments", -functional);
     if (e.boxes?.base && e.direction !== "self_assessed_input") {
-      const k = `${e.boxes.base}|${groupOf(e) ?? e.id}`;
-      if (!boxed.has(k)) { boxed.add(k); add(`box.${e.boxes.base}`, base); }
+      const group = groupOf(e);
+      const k = `${e.boxes.base}|${group ?? e.id}`;
+      const already = group?.startsWith("due:") === true
+        && (boxedOnInvoice.has(boxKeyOf(e, e.boxes.base)) || boxedOnInvoice.has(`${e.authority}#${boxKeyOf(e, e.boxes.base)}`));
+      if (!already && !boxed.has(k)) { boxed.add(k); add(`box.${e.boxes.base}`, base); }
     }
     if (e.boxes?.tax) add(`box.${e.boxes.tax}`, -functional);
   }
@@ -499,6 +515,11 @@ function figuresOf(
 /** A document's tax code and direction, the scope in which a component due on the invoice reports the base. */
 function docCodeOf(e: TaxEntry): string {
   return `${e.documentId ?? ""}|${e.taxCode}|${e.direction}`;
+}
+
+/** A document's tax code and direction in one base box. */
+function boxKeyOf(e: TaxEntry, box: string): string {
+  return `${docCodeOf(e)}|${box}`;
 }
 
 /** What a person checks on a prepared return: its entries, what it reports, the credit it carries, the amount due and the figures. */

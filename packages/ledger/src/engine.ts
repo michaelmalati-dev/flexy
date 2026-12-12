@@ -1559,9 +1559,9 @@ function withReportedAuthorities(r: TaxReturn): TaxReturn {
  * Refusals that mean a proposed tax-return filing can never be approved as it stands, not that
  * something can be fixed and approved: it is out of date, or it names what can't come back (a
  * carried credit refunded or carried by another return since, a return filed since, a malformed
- * return). Each frees the key, so the return can be prepared and filed again.
+ * return, an entry that doesn't exist). Each frees the key, so the return can be prepared and filed again.
  */
-const RETURNS_A_FILING: readonly ErrorCode[] = ["TAX_RETURN_STALE", "TAX_ENTRY_FILED", "TAX_ENTRY_REPORTED", "TAX_RETURN_INVALID"];
+const RETURNS_A_FILING: readonly ErrorCode[] = ["TAX_RETURN_STALE", "TAX_ENTRY_FILED", "TAX_ENTRY_REPORTED", "TAX_ENTRY_UNKNOWN", "TAX_RETURN_INVALID"];
 
 /** The entries a return is built from (`TaxEntryScope`). */
 function entryScopeOf(r: TaxReturn): TaxEntryScope {
