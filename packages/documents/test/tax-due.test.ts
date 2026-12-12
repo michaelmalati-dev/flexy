@@ -1,14 +1,15 @@
-// Tax due on payment (LED-15; review finding 12). Approval posts the tax to
-// tax-not-yet-due; each payment, netting or deposit moves its share to tax
-// payable, dated on the payment; a write-off reverses the unpaid share, so
-// it never falls due; releasing a payment moves the tax back. Every tax
-// account equals its tax entries after each step.
+// Tax due on payment (LED-15; review finding 12). Where the registration
+// says so, approval posts the tax to tax-not-yet-due; each payment, netting
+// or deposit moves its share to tax payable, dated on the payment; a
+// write-off reverses the unpaid share, so it never falls due; releasing a
+// payment moves the tax back. Every tax account equals its tax entries after
+// each step.
 
 import { describe, expect, it } from "vitest";
 import { checkInvariants, trialBalance, type SetupCommand } from "@flexy/ledger";
 import { TaxReturnService, type DocumentResult, type MoneyResult } from "../src";
 import { A, MICHAEL, US } from "../../ledger/test/fixtures";
-import { ACME, BADDEBT, world } from "./world";
+import { ACME, BADDEBT, dueOnPayment, world } from "./world";
 
 type World = Awaited<ReturnType<typeof world>>;
 const show = (x: unknown) => JSON.stringify(x, (_, v) => (typeof v === "bigint" ? String(v) : v));
@@ -23,7 +24,9 @@ async function setup() {
     await run({ type: "account.create", account: { id, code, name, type: "liability", statistical: false, activeFrom: "2020-01-01", dimensionRules: {} } });
   }
   await run({ type: "taxCode.create", code: "VAT_CASH", name: "VAT 20%, cash accounting", kind: "taxable", components: [
-    { id: "vat", name: "VAT", authority: "HMRC", accountId: VAT, dueOn: "payment", notYetDueAccountId: PENDING, rates: [{ from: "2026-01-01", rate: "0.2" }] }] });
+    { id: "vat", name: "VAT", authority: "HMRC", accountId: VAT, rates: [{ from: "2026-01-01", rate: "0.2" }] }] });
+  // Cash accounting: the registration says tax falls due on payment, and waits in VAT not yet due till then.
+  await dueOnPayment(w, "HMRC", PENDING);
   const inv = saved(await w.draft("invoice", "sales", { header: { entityId: US, partyId: ACME, documentDate: "2026-12-02" }, lines: [{ accountId: A.software, description: "Work", quantity: "1", unitPrice: "1000.00", taxCode: "VAT_CASH" }] }));
   saved(await w.service.approve(inv.documentId, 1, MICHAEL));
   const item = (await w.docs.openItemsFor(inv.documentId))[0]!.item.id;
@@ -117,10 +120,14 @@ describe("tax due on payment", () => {
     tiesOut(w);
   });
 
-  it("refuses a due-on-payment component without its own not-yet-due account", async () => {
+  it("refuses a component whose tax would wait in the account it falls due to", async () => {
     const w = await setup();
     const r = await w.cmd({ type: "taxCode.create", code: "BAD", name: "Bad", kind: "taxable", components: [
-      { id: "v", name: "VAT", authority: "HMRC", accountId: VAT, dueOn: "payment", notYetDueAccountId: VAT, rates: [{ from: "2026-01-01", rate: "0.2" }] }] });
+      { id: "v", name: "VAT", authority: "HMRC", accountId: VAT, notYetDueAccountId: VAT, rates: [{ from: "2026-01-01", rate: "0.2" }] }] });
     expect(r.status === "refused" && r.errors.map((e) => e.code)).toEqual(["TAX_CODE_INVALID"]);
+    // Nor may its tax post to where the registration keeps tax not yet due.
+    const r2 = await w.cmd({ type: "taxCode.create", code: "BAD2", name: "Bad", kind: "taxable", components: [
+      { id: "v", name: "VAT", authority: "HMRC", accountId: PENDING, rates: [{ from: "2026-01-01", rate: "0.2" }] }] });
+    expect(r2.status === "refused" && r2.errors.map((e) => e.code)).toEqual(["TAX_CODE_INVALID"]);
   });
 });

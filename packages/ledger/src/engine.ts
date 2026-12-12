@@ -9,13 +9,14 @@ import { paymentHoldProblems } from "./bank-details";
 import { canonicalJson, hashOf, randomSalt, sha256Hex, uuidv7 } from "./canonical";
 import { auditHash } from "./commands";
 import type {
-  AuditEntry, DraftJournal, DraftLine, Id, ItemBalance, JournalType, LedgerError, ErrorCode, OpenItem, SettlementDraft, TaxEntryDraft, TaxReturn, PostedJournal, PostedLine, PostingRequest,
+  AuditEntry, DraftJournal, DraftLine, Id, IsoDate, ItemBalance, JournalType, LedgerError, ErrorCode, OpenItem, SettlementDraft, TaxEntry, TaxEntryDraft, TaxReturn, PostedJournal, PostedLine, PostingRequest,
   PostingResult, Principal, Proposal, Rate, Snapshot, SnapshotJournal, SnapshotLine, TaxReturnEvent,
 } from "./model";
 import { EMPLOYEE_CLAIMS_SUBLEDGER } from "./model";
 import { AMOUNT_MAX, QUANTITY_MAX_SCALE, RATE_MAX_SCALE, abs, convert, isFraction, normalizeDecimal, parseDecimal, pow10, rateProblem, ratio, roundDiv, sum, withinAmountCap } from "./money";
 import { checkRevaluation, mayRevalue, revaluationJournalProblems, revaluationRequestProblems, revaluationScope, REVALUATION_JOBS, REVALUATION_ROLES } from "./revaluation";
 import { dimensionSetId, isActiveOn, isIsoDate } from "./setup";
+import { authoritiesFiledBy, needsRegistration, registrationFor, unregisteredTaxEntries, waitingTaxMoves } from "./tax-setup";
 import { isStorableText } from "./text";
 import type { CommitPlan, CommitTx, LedgerSetup, LedgerStore, TaxEntryScope } from "./store";
 
@@ -56,6 +57,8 @@ interface RequestFacts {
   /** The request's settlements: each settlement journal belongs to exactly one. */
   settlements: readonly SettlementDraft[];
   taxEntries: readonly TaxEntryDraft[];
+  /** Tax entries that move tax their document's stored entries left waiting (waitingTaxMoves). */
+  moves: ReadonlySet<Id>;
   taxReturn?: TaxReturnEvent | undefined;
   revaluation?: PostingRequest["revaluation"];
   /** What else the request carries, by field name, which a revaluation posting may not. */
@@ -127,13 +130,14 @@ export class PostingEngine {
 
     // ---- 2. Derive (manual journals: the drafts are the journals) ---------
     // ---- 3. Enrich and 4. Balance ----------------------------------------
-    const built = buildSnapshot(setup, request);
+    const moves = await this.movesOf(setup, request.taxEntries ?? []);
+    const built = buildSnapshot(setup, request, moves);
     const snapshot = built.snapshot;
     const token = hashOf(snapshot);
 
     // ---- 5. Validate ------------------------------------------------------
     const reversals = await this.reversalFacts(snapshot);
-    const errors = [...built.errors, ...validate(setup, snapshot, principal, reversals, factsOf(request))];
+    const errors = [...built.errors, ...validate(setup, snapshot, principal, reversals, factsOf(request, moves))];
 
     // ---- 6. Authorize ----------------------------------------------------
     errors.push(...authorize(principal));
@@ -174,7 +178,7 @@ export class PostingEngine {
     }
 
     // ---- 8. Commit --------------------------------------------------------
-    return this.commit(request, snapshot, token, keyScope, requestHash, principal.id, []);
+    return this.commit(request, snapshot, token, keyScope, requestHash, principal.id, [], undefined, undefined, moves);
     // ---- 9. Publish: change feed, webhooks and outbox arrive with M5/M7. ---
   }
 
@@ -209,17 +213,18 @@ export class PostingEngine {
 
     // Release reruns validation and authorization; it never re-enriches into
     // something different. If the snapshot no longer matches, it goes back.
-    const built = buildSnapshot(setup, proposal.request);
+    const moves = await this.movesOf(setup, proposal.request.taxEntries ?? []);
+    const built = buildSnapshot(setup, proposal.request, moves);
     const token = hashOf(built.snapshot);
     const reversals = await this.reversalFacts(built.snapshot);
-    const errors = [...built.errors, ...validate(setup, built.snapshot, proposer ?? approver, reversals, factsOf(proposal.request))];
+    const errors = [...built.errors, ...validate(setup, built.snapshot, proposer ?? approver, reversals, factsOf(proposal.request, moves))];
     if (errors.length > 0) return { status: "refused", errors };
     if (token !== proposal.snapshotHash) {
       return refused({ code: "SNAPSHOT_STALE", message: "The proposal no longer posts what was proposed; it returns to its proposer" });
     }
     return this.commit(
       proposal.request, built.snapshot, token, proposal.keyScope, proposal.requestHash,
-      proposal.proposedBy, [approver.id], proposal,
+      proposal.proposedBy, [approver.id], proposal, undefined, moves,
     );
   }
 
@@ -320,6 +325,21 @@ export class PostingEngine {
   }
 
   /**
+   * The request's tax entries that move tax stored entries of their document
+   * left waiting (waitingTaxMoves), read only for documents with an entry the
+   * backstop would otherwise refuse. Stored entries never change, so what is
+   * read here holds at commit; another move landing first only lowers what
+   * waits, and the commit's ledger balances still hold.
+   */
+  private async movesOf(s: LedgerSetup, entries: readonly TaxEntryDraft[]): Promise<ReadonlySet<Id>> {
+    const docs = [...new Set(entries.flatMap((e) => (e.documentId !== undefined && needsRegistration(e) && unregisteredTaxEntries(s, [e]).length ? [e.documentId] : [])))];
+    if (!docs.length) return new Set();
+    const stored: TaxEntry[] = [];
+    for (const id of docs) stored.push(...(await this.store.loadTaxEntriesFor(id)));
+    return waitingTaxMoves(entries.filter((e) => e.documentId !== undefined && docs.includes(e.documentId)), stored);
+  }
+
+  /**
    * Step 8: the only code that writes journals. One transaction.
    *
    * A posting that may return an AI agent's proposal (`returnAgentProposal`)
@@ -329,7 +349,7 @@ export class PostingEngine {
    */
   private async commit(
     request: PostingRequest, snapshot: Snapshot, token: string, keyScope: string, requestHash: string,
-    postedBy: Id, approvedBy: Id[], proposal?: Proposal, logReturn?: boolean,
+    postedBy: Id, approvedBy: Id[], proposal?: Proposal, logReturn?: boolean, moves: ReadonlySet<Id> = new Set(),
   ): Promise<PostingResult> {
     const mayReturn = !proposal && request.returnAgentProposal === true;
     const lockAudit = mayReturn && (logReturn ?? (await this.store.loadProposalByKey(keyScope, request.key)) !== undefined);
@@ -438,12 +458,22 @@ export class PostingEngine {
         recheck.push(...checkDifferenceAccounts(tx, snapshot, settlements, opened, ev));
         recheck.push(...checkItemsPastZero(tx, snapshot, settlements, opened));
         recheck.push(...checkTaxEntries(snapshot, request.taxEntries ?? []));
+        // Each charge needs a registration in force on its tax date as the commit sees it, whatever was read before (LED-15).
+        recheck.push(...unregisteredTaxEntries(tx, request.taxEntries ?? [], moves));
         const functionalBases = functionalBasesOf(tx, snapshot, request.taxEntries ?? [], recheck);
         const tr = request.taxReturn;
         if (tr?.action === "file") {
           if (tx.taxReturn(tr.taxReturn.id)) recheck.push({ code: "TAX_RETURN_INVALID", message: "That return is already filed" });
           if (new Set(tr.taxReturn.authorities).size !== tr.taxReturn.authorities.length) {
             recheck.push({ code: "TAX_RETURN_INVALID", message: "A return names each authority once" });
+          }
+          // A return filed for a registration is its entity's, for authorities it files for (LED-16).
+          const reg = tr.taxReturn.registrationId === undefined ? undefined : tx.taxRegistration(tr.taxReturn.registrationId);
+          if (tr.taxReturn.registrationId !== undefined && (!reg || reg.entityId !== tr.taxReturn.entityId || !tr.taxReturn.authorities.includes(reg.authority)
+            || !tr.taxReturn.authorities.every((a) => authoritiesFiledBy(tx, reg, tr.taxReturn.from, tr.taxReturn.to).includes(a)))) {
+            recheck.push({ code: "TAX_RETURN_INVALID", message: "A return is filed for a registration of its own entity, for authorities that registration files for" });
+          } else if (reg && (tr.taxReturn.from < reg.validFrom || (reg.validTo !== undefined && tr.taxReturn.to > reg.validTo))) {
+            recheck.push({ code: "TAX_RETURN_INVALID", message: `A return filed for a registration covers its days: ${reg.validFrom} to ${reg.validTo ?? "now"}` });
           }
           for (const id of tr.taxReturn.entryIds) {
             if (!tx.taxEntryExists(id)) recheck.push({ code: "TAX_RETURN_INVALID", message: `Tax entry ${id} doesn't exist` });
@@ -580,7 +610,7 @@ export class PostingEngine {
       });
     } catch (e) {
       if (e instanceof ReturnNotLogged && !lockAudit) {
-        return this.commit(request, snapshot, token, keyScope, requestHash, postedBy, approvedBy, proposal, true);
+        return this.commit(request, snapshot, token, keyScope, requestHash, postedBy, approvedBy, proposal, true, moves);
       }
       const answer = await this.afterUniqueViolation(e, keyScope, request.key, requestHash);
       if (answer) return answer;
@@ -616,7 +646,7 @@ export class PostingEngine {
 // ---------------------------------------------------------------------------
 
 /** Fill periods, rates, amounts, tax codes and dimension sets; add engine lines. */
-function buildSnapshot(s: LedgerSetup, request: PostingRequest): { snapshot: Snapshot; errors: LedgerError[] } {
+function buildSnapshot(s: LedgerSetup, request: PostingRequest, moves: ReadonlySet<Id> = new Set()): { snapshot: Snapshot; errors: LedgerError[] } {
   const errors: LedgerError[] = requestShapeErrors(request);
   const org = s.organization();
   const module = request.module ?? "gl";
@@ -784,6 +814,15 @@ function buildSnapshot(s: LedgerSetup, request: PostingRequest): { snapshot: Sna
     }
     return journal;
   });
+
+  // The registration each charge relies on, by entity, authority and tax date, read again under the commit's locks (LED-15).
+  // A move of tax a document left waiting relies on the charge it continues (waitingTaxMoves).
+  for (const e of (Array.isArray(request.taxEntries) ? request.taxEntries : []) as unknown[]) {
+    if (!isRecord(e) || typeof e.entityId !== "string" || typeof e.taxDate !== "string" || typeof e.authority !== "string") continue;
+    if (!needsRegistration(e as unknown as TaxEntryDraft) || (typeof e.id === "string" && moves.has(e.id))) continue;
+    const r = registrationFor(s, e.entityId, e.authority, e.taxDate);
+    setupVersions[registrationKey(e.entityId, e.authority, e.taxDate, r?.id)] = r?.version ?? 0;
+  }
 
   // A revaluation run's scope, read again under the commit's locks (LED-9).
   const scoped = request.revaluation ? revaluationScope(s, request.revaluation) : undefined;
@@ -1136,6 +1175,8 @@ function validate(s: LedgerSetup, snapshot: Snapshot, principal: Principal, reve
       errors.push({ code: "RATE_INVALID", message: `A tax entry's rate is a decimal fraction with at most ${RATE_MAX_SCALE} decimals, such as 0.0625`, field: `taxEntries.${i}` });
     }
   });
+  // A code charges only an authority the entity is registered with, unless it is self-assessed (LED-15).
+  errors.push(...unregisteredTaxEntries(s, request.taxEntries, request.moves));
   if (request.taxReturn?.action === "file" && !withinAmountCap(request.taxReturn.taxReturn.amountDue)) {
     errors.push({ code: "AMOUNT_TOO_LARGE", message: `A return's amount due can't be more than ${AMOUNT_MAX} minor units`, field: "taxReturn.amountDue" });
   }
@@ -1335,6 +1376,12 @@ function partiesMoved(
 }
 
 /** Step 8's repeat of every check that depends on the state of the ledger. */
+/** A snapshot's record of the registration a charge relied on (setupVersions): its entity, authority, tax date and the registration's ID, if any. */
+const REGISTRATION_KEY = "taxRegistration:";
+function registrationKey(entityId: Id, authority: string, date: IsoDate, id: Id | undefined): string {
+  return `${REGISTRATION_KEY}${JSON.stringify([entityId, authority, date, id ?? null])}`;
+}
+
 function recheckUnderLock(tx: CommitTx, snapshot: Snapshot, principalId: Id): LedgerError[] {
   const errors: LedgerError[] = [];
   // The poster as of now: roles can change between validation and commit.
@@ -1342,6 +1389,16 @@ function recheckUnderLock(tx: CommitTx, snapshot: Snapshot, principalId: Id): Le
   if (!principal) errors.push({ code: "PRINCIPAL_UNKNOWN", message: "The poster no longer exists" });
   else errors.push(...authorize(principal));
   for (const [key, version] of Object.entries(snapshot.setupVersions)) {
+    if (key.startsWith(REGISTRATION_KEY)) {
+      // The same registration still covers the charge, unchanged: a change could change its basis. One that no
+      // longer covers it at all is the commit's own check of each charge (unregisteredTaxEntries) to report.
+      const [entityId, authority, date, id] = JSON.parse(key.slice(REGISTRATION_KEY.length)) as [Id, string, IsoDate, Id | null];
+      const now = registrationFor(tx, entityId, authority, date);
+      if (now !== undefined && (now.id !== id || now.version !== version)) {
+        errors.push({ code: "SNAPSHOT_STALE", message: `Setup changed while posting (the registration covering ${authority} for ${tx.entity(entityId)?.name ?? entityId} on ${date}); validate again` });
+      }
+      continue;
+    }
     const [kind, id] = key.split(":") as [string, string];
     const now = kind === "account" ? tx.account(id)?.version : tx.dimensionValue(id)?.version;
     if (now !== version) {
@@ -1906,10 +1963,10 @@ function depositBehind(tx: CommitTx, snapshot: Snapshot, opened: ReadonlyMap<Id,
   return undefined;
 }
 
-function factsOf(request: PostingRequest): RequestFacts {
+function factsOf(request: PostingRequest, moves: ReadonlySet<Id>): RequestFacts {
   const carries = ([["openItems", request.openItems?.length], ["settlements", request.settlements?.length], ["taxEntries", request.taxEntries?.length],
     ["documentEvent", request.documentEvent ? 1 : 0], ["taxReturn", request.taxReturn ? 1 : 0]] as const).flatMap(([k, n]) => (n ? [k] : []));
-  return { settlements: request.settlements ?? [], taxEntries: request.taxEntries ?? [], taxReturn: request.taxReturn, revaluation: request.revaluation, carries };
+  return { settlements: request.settlements ?? [], taxEntries: request.taxEntries ?? [], moves, taxReturn: request.taxReturn, revaluation: request.revaluation, carries };
 }
 
 function refused(error: LedgerError): PostingResult {

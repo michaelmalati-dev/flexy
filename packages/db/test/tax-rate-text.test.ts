@@ -4,7 +4,7 @@
 
 import { afterAll, describe, expect, it } from "vitest";
 import type { SetupCommand } from "@flexy/ledger";
-import { DATABASE_URL, newOrg, scratchDatabase } from "./support";
+import { DATABASE_URL, newOrg, scratchDatabase, taxSetup } from "./support";
 
 if (!DATABASE_URL) {
   describe("Postgres tax-code rate text", () => {
@@ -17,6 +17,7 @@ if (!DATABASE_URL) {
   describe("Postgres tax-code rate text (#55)", () => {
     it("normalizes rates and recoverable shares stored in an older form when setup is loaded", async () => {
       const o = await newOrg(db.pool);
+      await taxSetup(o);
       const create: SetupCommand = { type: "taxCode.create", code: "OLD", name: "Old", kind: "taxable", components: [
         { id: "c", name: "C", authority: "State", accountId: o.ids.software!, recoverable: "0.5", rates: [{ from: "2026-01-01", rate: "0.0625" }, { from: "2027-01-01", rate: "0.07" }] }] };
       expect((await o.commands.execute({ key: "t", principalId: o.ids.michael!, command: create })).status).toBe("done");

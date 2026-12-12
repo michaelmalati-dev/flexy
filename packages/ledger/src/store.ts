@@ -1,6 +1,6 @@
 import type { BankDetailsRequest, PartyBankDetails } from "./bank-details";
 import type {
-  Account, AuditEntry, Book, DocumentState, ItemBalance, ItemDueDate, OpenItem, Settlement, TaxCode, TaxEntry, TaxReturn, BookLayer, Currency, Dimension, DimensionValue, Entity, FiscalCalendar, FiscalPeriod, Id, IsoDate,
+  Account, AuditEntry, Book, DocumentState, ItemBalance, ItemDueDate, OpenItem, Settlement, TaxAuthority, TaxCode, TaxEntry, TaxRegistration, TaxReturn, BookLayer, Currency, Dimension, DimensionValue, Entity, FiscalCalendar, FiscalPeriod, Id, IsoDate,
   Item, MileageRate, Organization, Party, PeriodStatus, PostedJournal, PostingRecord, Principal, Proposal, Rate, ReopenRequest, RevaluationJob, RevaluationRun, RevaluationScope, SetupChange,
 } from "./model";
 
@@ -54,6 +54,14 @@ export interface LedgerSetup {
   taxCode(code: string): TaxCode | undefined;
   /** Every tax code. */
   allTaxCodes(): readonly TaxCode[];
+  /** A tax authority by its code (LED-15). */
+  taxAuthority(code: string): TaxAuthority | undefined;
+  /** Every tax authority, by code. */
+  taxAuthorities(): readonly TaxAuthority[];
+  /** A tax registration by its ID (LED-15). */
+  taxRegistration(id: Id): TaxRegistration | undefined;
+  /** An entity's tax registrations, or every entity's, by authority and start. */
+  taxRegistrations(entityId?: Id): readonly TaxRegistration[];
   /** The account that holds or ever held this code (LED-13); codes are never reused. */
   codeOwner(code: string): Id | undefined;
   /** Every module status recorded for one entity, period and layer. */
@@ -304,6 +312,8 @@ export interface LedgerStore {
   loadProposal(id: Id): Promise<Proposal | undefined>;
   loadJournal(id: Id): Promise<PostedJournal | undefined>;
   loadIsReversed(journalId: Id): Promise<boolean>;
+  /** A document's stored tax entries. Stored entries are never changed or removed, so what one read finds still holds at commit. */
+  loadTaxEntriesFor(documentId: Id): Promise<TaxEntry[]>;
   loadCommand(keyScope: string, key: string): Promise<AuditEntry | undefined>;
   /** A job's revaluation runs for an entity and period, oldest first. */
   loadRevaluationRuns(job: RevaluationJob, entityId: Id, periodId: Id): Promise<RevaluationRun[]>;

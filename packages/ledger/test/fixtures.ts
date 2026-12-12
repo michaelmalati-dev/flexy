@@ -75,6 +75,12 @@ export function setup(options: { withFunds?: boolean } = {}) {
     .addPeriods(buildMonthlyCalendar(CAL, 2027))
     .addTaxCode("OUT_OF_SCOPE")
     .addTaxCode("EXEMPT")
+    // The authorities the tests' tax codes name (LED-15). Registrations are each test's own.
+    .addTaxAuthority({ code: "State", name: "State", level: "state", currency: "USD", version: 1 })
+    .addTaxAuthority({ code: "City", name: "City", level: "city", currency: "USD", version: 1 })
+    .addTaxAuthority({ code: "County", name: "County", level: "county", currency: "USD", version: 1 })
+    .addTaxAuthority({ code: "District", name: "District", level: "district", currency: "USD", version: 1 })
+    .addTaxAuthority({ code: "HMRC", name: "HMRC", level: "country", currency: "GBP", version: 1 })
     .addRate({ from: "EUR", to: "GBP", date: "2026-12-01", type: "daily", rate: "0.8350", source: "test" })
     .addRate({ from: "EUR", to: "GBP", date: "2026-12-15", type: "daily", rate: "0.8333", source: "test" })
     .addRate({ from: "EUR", to: "USD", date: "2026-12-01", type: "daily", rate: "1.0599", source: "test" })

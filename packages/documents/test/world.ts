@@ -1,10 +1,10 @@
 // Shared setup for the documents tests: the ledger fixture company plus
-// payables and employee claims accounts, four parties and two items, all made
-// by audited commands.
+// payables and employee claims accounts, four parties, two items, and tax
+// registrations with the fixture's authorities, all made by audited commands.
 
-import { CommandEngine, PostingEngine, type SetupCommand } from "@flexy/ledger";
+import { CommandEngine, PostingEngine, type CommandResult, type Id, type IsoDate, type SetupCommand } from "@flexy/ledger";
 import { DocumentService, InMemoryDocumentStore, PaymentService, type Direction, type DocumentKind, type SaveDraftRequest } from "../src";
-import { A, DEPT, MICHAEL, SALES_DEPT, US, setup } from "../../ledger/test/fixtures";
+import { A, DEPT, MICHAEL, SALES_DEPT, UK, US, setup } from "../../ledger/test/fixtures";
 
 export const AP = "acct-2000";
 /** What the business owes its employees for their expense claims (DOC-15). */
@@ -51,6 +51,10 @@ export async function world() {
   await must({ type: "party.create", party: { id: ANN, name: "Ann Lee", roles: [{ role: "employee", controlAccountId: CLAIMS, termsDays: 0, noSignIn: true }] } });
   await must({ type: "item.create", item: { id: CONSULT, code: "CONSULT", name: "Consulting hour", unit: "hour", salePrice: "125.00", currency: "USD", incomeAccountId: A.software, salesTaxCode: "OUT_OF_SCOPE", tracked: false } });
   await must({ type: "item.create", item: { id: WIDGET, code: "WIDGET", name: "Widget", unit: "each", salePrice: "0.125", purchasePrice: "0.08", currency: "USD", incomeAccountId: A.software, expenseAccountId: A.supplies, tracked: true } });
+  // A code charges only an authority the entity is registered with (LED-15): US with each fixture authority, UK with HMRC.
+  for (const [entityId, authority] of REGISTERED) {
+    await must({ type: "taxRegistration.create", registration: { id: registrationId(entityId, authority), entityId, authority, validFrom: "2020-01-01", filingFrequency: "monthly", dueOn: "invoice" } });
+  }
 
   const docs = new InMemoryDocumentStore(store);
   const engine = new PostingEngine(store);
@@ -66,3 +70,46 @@ export async function world() {
   return { store, cmd, docs, service, draft, engine, payments };
 }
 
+
+/** Whom the fixture entities are registered with, from 2020, with tax due on the invoice. */
+export const REGISTERED: readonly (readonly [Id, string])[] = [[US, "State"], [US, "City"], [US, "County"], [US, "District"], [US, "HMRC"], [UK, "HMRC"], [UK, "State"]];
+export const registrationId = (entityId: Id, authority: string) => `reg-${entityId}-${authority}`;
+
+/** One registration's dates and basis: due on the invoice, or on payment with the account its tax waits in. */
+export interface Basis {
+  from: IsoDate;
+  to?: IsoDate | undefined;
+  dueOn: "invoice" | "payment";
+  notYetDueAccountId?: Id | undefined;
+}
+
+/**
+ * Puts an entity's registration with an authority on the bases given, each
+ * from its own day (LED-15): the fixture's registration is withdrawn, as one
+ * made in error is, and each basis is a registration of its own.
+ */
+export async function registerBases(w: { cmd: (c: SetupCommand) => Promise<CommandResult> }, authority: string, bases: readonly Basis[], entityId: Id = US) {
+  const must = async (command: SetupCommand) => {
+    const r = await w.cmd(command);
+    if (r.status !== "done") throw new Error(`${command.type}: ${JSON.stringify(r)}`);
+  };
+  await must({ type: "taxRegistration.update", registrationId: registrationId(entityId, authority), changes: { validTo: "2019-12-31" } });
+  for (const b of bases) {
+    await must({ type: "taxRegistration.create", registration: {
+      id: `${registrationId(entityId, authority)}-${b.from}`, entityId, authority, validFrom: b.from, validTo: b.to, filingFrequency: "monthly",
+      dueOn: b.dueOn, notYetDueAccountId: b.notYetDueAccountId,
+    } });
+  }
+}
+
+/** An entity's tax for an authority falls due on payment from a day (on the invoice before it), waiting in `notYetDueAccountId`. */
+export function dueOnPayment(w: { cmd: (c: SetupCommand) => Promise<CommandResult> }, authority: string, notYetDueAccountId: Id, from: IsoDate = "2020-01-01", entityId: Id = US) {
+  const before: Basis[] = from > "2020-01-01" ? [{ from: "2020-01-01", to: dayBefore(from), dueOn: "invoice" }] : [];
+  return registerBases(w, authority, [...before, { from, dueOn: "payment", notYetDueAccountId }], entityId);
+}
+
+function dayBefore(date: IsoDate): IsoDate {
+  const d = new Date(`${date}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() - 1);
+  return d.toISOString().slice(0, 10);
+}

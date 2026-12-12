@@ -188,9 +188,10 @@ export async function prepareCorrection(
   const reapply: { st: Settlement; amount: bigint }[] = [];
   if (kind === "party") {
     toRelease = active;
-  } else if (kind === "date" || ((kind === "amount" || kind === "coding") && priorEntries.some((e) => e.notYetDue))
+  } else if (kind === "date" || ((kind === "amount" || kind === "coding") && [...priorEntries, ...plan.taxEntries].some((e) => e.notYetDue))
     || (oldItem.currency !== entity.functionalCurrency && (kind === "amount" || (kind === "coding" && controlFunctional !== oldFunctional)))) {
-    // A date change re-applies at the new rate; with tax due on payment, any change re-applies so the tax moves follow the new document.
+    // A date change re-applies at the new rate; with tax due on payment, before or after (as when a registration was made
+    // again on the other basis), any change re-applies so the tax moves follow the new document (LED-15).
     // A foreign amount change re-applies too: each currency difference was a share of the old amount's value, and
     // kept as it was it could leave rounding on an item the new amount closes (#64, CLS-11). So does a foreign
     // coding change whose replacement converts to another value, as when a rate was added for an earlier day.

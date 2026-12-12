@@ -451,7 +451,7 @@ export type TaxCodeKind = "taxable" | "zero_rated" | "exempt" | "out_of_scope" |
 export interface TaxComponent {
   id: Id;
   name: string;
-  /** The government that taxes, such as "Texas" or "HMRC". */
+  /** The code of the authority that taxes (TaxAuthority), such as "TX" or "HMRC". */
   authority: string;
   /** Where the tax posts: tax payable, or tax recoverable on purchases. */
   accountId: Id;
@@ -462,11 +462,12 @@ export interface TaxComponent {
   /** The return boxes its base and tax go to. */
   boxes?: { base?: string | undefined; tax?: string | undefined } | undefined;
   /**
-   * Whether tax falls due on the invoice (the default) or on payment, from
-   * the registration. Due on payment, approval posts to `notYetDueAccountId`
-   * and each settlement by money moves its share to `accountId`.
+   * Where this component's tax waits when its registration says tax falls
+   * due on payment: approval posts it here and each settlement by money moves
+   * its share to `accountId`. Left out, it waits in the registration's own
+   * not-yet-due account. Whether tax falls due on payment is the
+   * registration's to say, never the component's (LED-15).
    */
-  dueOn?: "invoice" | "payment" | undefined;
   notYetDueAccountId?: Id | undefined;
 }
 
@@ -475,6 +476,62 @@ export interface TaxCode {
   name: string;
   kind: TaxCodeKind;
   components: readonly TaxComponent[];
+  version: number;
+}
+
+export type TaxAuthorityLevel = "country" | "state" | "county" | "city" | "district";
+
+/**
+ * A government that taxes (documents design, "Tax codes"): a country, state,
+ * county, city or district, with the authority above it and the currency its
+ * tax is owed in. Components name it by its code. The authority above it
+ * (`parent`) is the one whose registration files for it: a state's
+ * registration covers its counties, cities and districts, unless the entity
+ * holds a registration of their own.
+ */
+export interface TaxAuthority {
+  code: string;
+  name: string;
+  /** Unknown only for an authority carried over from a component's name (migration 0060). */
+  level?: TaxAuthorityLevel | undefined;
+  /** The code of the authority above it. */
+  parent?: string | undefined;
+  /**
+   * The currency its tax is owed in, fixed once set. Unknown only for an
+   * authority carried over (migration 0060): its tax is in each registered
+   * entity's own currency, as all tax was before.
+   */
+  currency?: string | undefined;
+  version: number;
+}
+
+export type FilingFrequency = "monthly" | "quarterly" | "semiannual" | "annual";
+
+/**
+ * One entity's registration with one authority (documents design, "Tax
+ * codes"): its number, the dates it is in force, how often it files, and
+ * whether its tax falls due on the invoice or on payment. An entity holds at
+ * most one registration with an authority on any day. A code charges only an
+ * authority the entity is registered with on the tax date, unless it is
+ * self-assessed (LED-15). A posted document keeps the treatment it used.
+ */
+export interface TaxRegistration {
+  id: Id;
+  entityId: Id;
+  /** The authority's code. */
+  authority: string;
+  /** The number the authority gave, such as a VAT number or a sales tax permit. */
+  number?: string | undefined;
+  /** The first day it is in force. */
+  validFrom: IsoDate;
+  /** Its last day; none while it lasts. The day before `validFrom` withdraws it: it was never in force. */
+  validTo?: IsoDate | undefined;
+  /** How often it files. Unknown only for a registration carried over (migration 0060) until someone records it. */
+  filingFrequency?: FilingFrequency | undefined;
+  /** Whether its tax falls due on the invoice or on payment. Fixed: a change of basis is a new registration from that day. */
+  dueOn: "invoice" | "payment";
+  /** Due on payment: where its tax waits until it is paid, unless the component names its own. */
+  notYetDueAccountId?: Id | undefined;
   version: number;
 }
 
@@ -555,6 +612,11 @@ export interface TaxEntry extends Omit<TaxEntryDraft, "journal" | "reverses"> {
 export interface TaxReturn {
   id: Id;
   entityId: Id;
+  /**
+   * The registration it was filed for (LED-16): its entity's, covering its
+   * authorities. Returns filed before registrations (migration 0060) name none.
+   */
+  registrationId?: Id | undefined;
   authorities: readonly string[];
   from: IsoDate;
   to: IsoDate;
@@ -927,7 +989,7 @@ export type ErrorCode =
   | "SUBLEDGER_RECORD_MISSING" | "SUBLEDGER_RECORD_UNEXPECTED" | "SUBLEDGER_MISMATCH" | "DOCUMENT_STALE"
   | "SETTLEMENT_INVALID" | "SETTLEMENT_EXCEEDS_OPEN" | "SETTLEMENT_UNBALANCED" | "SETTLEMENT_RELEASE_INVALID" | "TAX_ENTRY_MISMATCH" | "SETTLEMENT_VALUE_MISMATCH" | "SETTLEMENT_DIFFERENCE_INVALID"
   | "TAX_ENTRY_FILED" | "TAX_ENTRY_REPORTED" | "TAX_ENTRY_UNKNOWN" | "TAX_RETURN_INVALID" | "TAX_RETURN_STALE" | "OPEN_ITEM_PAST_ZERO" | "DUPLICATE_RECORD"
-  | "JOURNAL_OWNED_BY_SETTLEMENT" | "REALIZED_FX_ACCOUNT_MISSING" | "EMPLOYEE_SIGN_IN_UNKNOWN"
+  | "JOURNAL_OWNED_BY_SETTLEMENT" | "REALIZED_FX_ACCOUNT_MISSING" | "EMPLOYEE_SIGN_IN_UNKNOWN" | "TAX_NOT_REGISTERED"
   | "REVALUATION_ACCOUNT_MISSING" | "REVALUATION_ACCOUNT_INVALID" | "REVALUATION_INVALID" | "REVALUATION_STALE"
   | "REVALUATION_SUPERSEDED" | "REVALUATION_OVERLAP" | "REVALUATION_POSITION_SPLIT" | "REVALUATION_OUT_OF_ORDER" | "REVALUATION_BUSY"
   | "PAYMENT_HOLD";
@@ -986,6 +1048,32 @@ export type SetupCommand =
   }
   /** Rates are dated and never edited: a change adds a rate from a later date (LED-15). */
   | { type: "taxCode.addRate"; code: string; componentId: Id; from: IsoDate; rate: string }
+  /** A government that taxes (LED-15). Its level and currency are required here. */
+  | { type: "taxAuthority.create"; authority: Omit<TaxAuthority, "version"> }
+  /**
+   * Its name, level or parent; and its currency, only while it has none (an
+   * authority carried over from before authorities were records). A parent
+   * left undefined or null is removed.
+   */
+  | {
+    type: "taxAuthority.update"; code: string;
+    changes: { name?: string | undefined; level?: TaxAuthorityLevel | undefined; parent?: string | null | undefined; currency?: string | undefined };
+  }
+  /** An entity's registration with an authority (LED-15). Its filing frequency is required here. */
+  | { type: "taxRegistration.create"; registration: Omit<TaxRegistration, "version"> }
+  /**
+   * Its number, dates, filing frequency or not-yet-due account. Its entity,
+   * authority and basis (due on the invoice or on payment) are fixed: end it
+   * and register again from the day the basis changes. A `validTo` left
+   * undefined or null means it lasts.
+   */
+  | {
+    type: "taxRegistration.update"; registrationId: Id;
+    changes: {
+      number?: string | null | undefined; validFrom?: IsoDate | undefined; validTo?: IsoDate | null | undefined;
+      filingFrequency?: FilingFrequency | undefined; notYetDueAccountId?: Id | null | undefined;
+    };
+  }
   /**
    * An entity's mileage rate from a date (DOC-15). It is dated after every rate
    * of its unit and currency in force on the day it is added. On the date of
@@ -1045,6 +1133,8 @@ export type SetupChange =
   | { kind: "rate"; rate: Rate }
   | { kind: "mileageRate"; rate: MileageRate }
   | { kind: "taxCode"; code: string; name: string; taxCode?: TaxCode | undefined }
+  | { kind: "taxAuthority"; authority: TaxAuthority }
+  | { kind: "taxRegistration"; registration: TaxRegistration }
   | { kind: "calendar"; calendar: FiscalCalendar }
   | { kind: "period"; period: FiscalPeriod }
   | { kind: "entity"; entity: Entity }
@@ -1085,6 +1175,8 @@ export type CommandErrorCode =
   | "DIMENSION_VALUE_EXISTS" | "BALANCING_ACCOUNTS_MISSING" | "ENTITY_UNKNOWN" | "LAYER_UNKNOWN"
   | "PERIOD_NOT_FOUND" | "GL_CLOSES_LAST" | "MODULE_UNDER_CLOSED_GL" | "RATE_EXISTS" | "RATE_INVALID" | "TAX_CODE_UNKNOWN" | "TAX_COMPONENT_UNKNOWN" | "TAX_RATE_DATE" | "TAX_RATE_INVALID" | "TAX_CODE_INVALID"
   | "TAX_CODE_EXISTS" | "CALENDAR_EXISTS" | "CALENDAR_UNKNOWN" | "PERIODS_EXIST" | "ENTITY_EXISTS"
+  | "TAX_AUTHORITY_UNKNOWN" | "TAX_AUTHORITY_EXISTS" | "TAX_AUTHORITY_INVALID"
+  | "TAX_REGISTRATION_UNKNOWN" | "TAX_REGISTRATION_EXISTS" | "TAX_REGISTRATION_INVALID" | "TAX_REGISTRATION_OVERLAP"
   | "LAYER_EXISTS" | "LAYER_KIND_UNSUPPORTED" | "BOOK_EXISTS" | "PRINCIPAL_EXISTS" | "PRINCIPAL_UNKNOWN_OWNER" | "LAST_ADMIN"
   | "LOCK_HOLDER_APPROVAL_REQUIRED" | "NOT_LOCK_HOLDER" | "REOPEN_REQUEST_STALE" | "PERIOD_NOT_CLOSED" | "REOPEN_REQUEST_EXISTS"
   | "REOPEN_REQUEST_UNKNOWN" | "REOPEN_NOT_WAITING" | "SELF_APPROVAL" | "CALENDAR_INVALID"

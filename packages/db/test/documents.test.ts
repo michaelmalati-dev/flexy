@@ -6,7 +6,7 @@ import { afterAll, describe, expect, it } from "vitest";
 import { checkInvariants, verifyChains, type PostingRequest, type SetupCommand } from "@flexy/ledger";
 import { DocumentService, PaymentService, TaxReturnService } from "@flexy/documents";
 import { PgDocumentStore, allocateNumber } from "../src";
-import { DATABASE_URL, newOrg, scratchDatabase, type Org } from "./support";
+import { DATABASE_URL, newOrg, scratchDatabase, taxSetup, type Org } from "./support";
 
 let ids: Record<"ap" | "acme" | "paperco" | "consult" | "widget", string>;
 
@@ -433,6 +433,7 @@ if (!DATABASE_URL) {
         if (r.status !== "done") throw new Error(JSON.stringify(r));
       };
       await run("acct-tax", { type: "account.create", account: { id: tax, code: "2200", name: "Sales tax payable", type: "liability", statistical: false, activeFrom: "2020-01-01", dimensionRules: {} } });
+      await taxSetup(o, {}, ["State", "City"]);
       await run("tc", { type: "taxCode.create", code: "SALES", name: "State and city", kind: "taxable", components: [
         { id: "state", name: "State", authority: "State", accountId: tax, rates: [{ from: "2026-01-01", rate: "0.0625" }] },
         { id: "city", name: "City", authority: "City", accountId: tax, rates: [{ from: "2026-01-01", rate: "0.02" }] }] });
@@ -466,6 +467,7 @@ if (!DATABASE_URL) {
         if (r.status !== "done") throw new Error(JSON.stringify(r));
       };
       await run("acct-tax", { type: "account.create", account: { id: tax, code: "2200", name: "Sales tax payable", type: "liability", statistical: false, activeFrom: "2020-01-01", dimensionRules: {} } });
+      await taxSetup(o);
       await run("tc", { type: "taxCode.create", code: "SALES", name: "State and city", kind: "taxable", components: [
         { id: "state", name: "State", authority: "State", accountId: tax, rates: [{ from: "2026-01-01", rate: "0.0625" }] },
         { id: "city", name: "City", authority: "City", accountId: tax, rates: [{ from: "2026-01-01", rate: "0.02" }] }] });
@@ -505,6 +507,7 @@ if (!DATABASE_URL) {
         if (r.status !== "done") throw new Error(JSON.stringify(r));
       };
       await run("acct-vat", { type: "account.create", account: { id: vat, code: "2210", name: "VAT payable", type: "liability", statistical: false, activeFrom: "2020-01-01", dimensionRules: {} } });
+      await taxSetup(o);
       await run("vat", { type: "taxCode.create", code: "VAT20", name: "VAT 20%", kind: "taxable", components: [
         { id: "vat", name: "VAT", authority: "HMRC", accountId: vat, rates: [{ from: "2026-01-01", rate: "0.2" }], boxes: { base: "6", tax: "1" } }] });
       await run("zero", { type: "taxCode.create", code: "ZERO", name: "Zero-rated", kind: "zero_rated" });
@@ -552,6 +555,7 @@ if (!DATABASE_URL) {
         if (r.status !== "done") throw new Error(JSON.stringify(r));
       };
       await run("acct-vat", { type: "account.create", account: { id: vat, code: "2210", name: "VAT payable", type: "liability", statistical: false, activeFrom: "2020-01-01", dimensionRules: {} } });
+      await taxSetup(o);
       await run("vat", { type: "taxCode.create", code: "VAT20", name: "VAT 20%", kind: "taxable", components: [
         { id: "vat", name: "VAT", authority: "HMRC", accountId: vat, rates: [{ from: "2026-01-01", rate: "0.2" }], boxes: { base: "6", tax: "1" } }] });
       await run("zero", { type: "taxCode.create", code: "ZERO", name: "Zero-rated", kind: "zero_rated" });
@@ -618,6 +622,7 @@ if (!DATABASE_URL) {
         if (r.status !== "done") throw new Error(JSON.stringify(r));
       };
       await run("acct-tax", { type: "account.create", account: { id: tax, code: "2200", name: "Sales tax payable", type: "liability", statistical: false, activeFrom: "2020-01-01", dimensionRules: {} } });
+      await taxSetup(o);
       await run("tc", { type: "taxCode.create", code: "STATE", name: "State", kind: "taxable", components: [
         { id: "state", name: "State", authority: "State", accountId: tax, rates: [{ from: "2026-01-01", rate: "0.0825" }] }] });
       const docs = new PgDocumentStore(db.pool, o.orgId);
@@ -679,6 +684,8 @@ if (!DATABASE_URL) {
     it("reports a zero-rated sale once to each authority on Postgres when a combined return and a single one are filed at the same moment (#63)", async () => {
       const o = await newOrg(db.pool);
       await withParties(o);
+      // A return names only authorities the entity holds a registration covering (LED-16).
+      await taxSetup(o);
       const run = async (key: string, command: SetupCommand) => {
         const r = await o.commands.execute({ key, principalId: o.ids.michael!, command });
         if (r.status !== "done") throw new Error(JSON.stringify(r));
@@ -732,6 +739,7 @@ if (!DATABASE_URL) {
         if (r.status !== "done") throw new Error(JSON.stringify(r));
       };
       await run("acct-tax", { type: "account.create", account: { id: tax, code: "2200", name: "Sales tax payable", type: "liability", statistical: false, activeFrom: "2020-01-01", dimensionRules: {} } });
+      await taxSetup(o);
       await run("tc", { type: "taxCode.create", code: "STATE", name: "State", kind: "taxable", components: [
         { id: "state", name: "State", authority: "State", accountId: tax, rates: [{ from: "2026-01-01", rate: "0.0825" }] }] });
       const docs = new PgDocumentStore(db.pool, o.orgId);
@@ -786,6 +794,7 @@ if (!DATABASE_URL) {
         if (r.status !== "done") throw new Error(JSON.stringify(r));
       };
       await run("acct-tax", { type: "account.create", account: { id: tax, code: "2200", name: "Sales tax payable", type: "liability", statistical: false, activeFrom: "2020-01-01", dimensionRules: {} } });
+      await taxSetup(o);
       await run("tc", { type: "taxCode.create", code: "SALES", name: "State and city", kind: "taxable", components: [
         { id: "state", name: "State", authority: "State", accountId: tax, rates: [{ from: "2026-01-01", rate: "0.0625" }] },
         { id: "city", name: "City", authority: "City", accountId: tax, rates: [{ from: "2026-01-01", rate: "0.02" }] }] });
@@ -852,6 +861,7 @@ if (!DATABASE_URL) {
         if (r.status !== "done") throw new Error(JSON.stringify(r));
       };
       await run("acct-tax", { type: "account.create", account: { id: tax, code: "2200", name: "Sales tax payable", type: "liability", statistical: false, activeFrom: "2020-01-01", dimensionRules: {} } });
+      await taxSetup(o);
       await run("tc", { type: "taxCode.create", code: "STATE", name: "State", kind: "taxable", components: [
         { id: "state", name: "State", authority: "State", accountId: tax, rates: [{ from: "2026-01-01", rate: "0.0625" }] }] });
       const docs = new PgDocumentStore(db.pool, o.orgId);
@@ -891,12 +901,15 @@ if (!DATABASE_URL) {
       };
       await run("acct-tax", { type: "account.create", account: { id: tax, code: "2200", name: "Sales tax payable", type: "liability", statistical: false, activeFrom: "2020-01-01", dimensionRules: {} } });
       await run("acct-pending", { type: "account.create", account: { id: pending, code: "2201", name: "Sales tax not yet due", type: "liability", statistical: false, activeFrom: "2020-01-01", dimensionRules: {} } });
+      // State's tax falls due on payment on Dec 5 alone, and on the invoice either side of it (LED-15).
+      await taxSetup(o, { State: [{ from: "2020-01-01", to: "2026-12-04", dueOn: "invoice" }, { from: "2026-12-05", to: "2026-12-05", dueOn: "payment", notYetDueAccountId: pending },
+        { from: "2026-12-06", dueOn: "invoice" }] });
       await run("tc-state", { type: "taxCode.create", code: "STATE", name: "State", kind: "taxable", components: [
         { id: "state", name: "State", authority: "State", accountId: tax, rates: [{ from: "2026-01-01", rate: "0.0625" }] }] });
       await run("tc-city", { type: "taxCode.create", code: "CITY", name: "City", kind: "taxable", components: [
         { id: "city", name: "City", authority: "City", accountId: tax, rates: [{ from: "2026-01-01", rate: "0.02" }] }] });
       await run("tc-later", { type: "taxCode.create", code: "LATER", name: "State, due on payment", kind: "taxable", components: [
-        { id: "state", name: "State", authority: "State", accountId: tax, dueOn: "payment", notYetDueAccountId: pending, rates: [{ from: "2026-01-01", rate: "0.0625" }] }] });
+        { id: "state", name: "State", authority: "State", accountId: tax, rates: [{ from: "2026-01-01", rate: "0.0625" }] }] });
       const docs = new PgDocumentStore(db.pool, o.orgId);
       const service = new DocumentService(docs, o.engine);
       const returns = new TaxReturnService(docs, o.engine);
@@ -943,8 +956,10 @@ if (!DATABASE_URL) {
       for (const [id, code] of [[vat, "2200"], [pending, "2201"]] as const) {
         await run(`acct-${code}`, { type: "account.create", account: { id, code, name: `Tax ${code}`, type: "liability", statistical: false, activeFrom: "2020-01-01", dimensionRules: {} } });
       }
+      // Cash accounting: VAT falls due on payment, by the registration (LED-15).
+      await taxSetup(o, { HMRC: [{ from: "2020-01-01", dueOn: "payment", notYetDueAccountId: pending }] });
       await run("tc", { type: "taxCode.create", code: "VAT_CASH", name: "VAT, cash accounting", kind: "taxable", components: [
-        { id: "vat", name: "VAT", authority: "HMRC", accountId: vat, dueOn: "payment", notYetDueAccountId: pending, rates: [{ from: "2026-01-01", rate: "0.2" }] }] });
+        { id: "vat", name: "VAT", authority: "HMRC", accountId: vat, rates: [{ from: "2026-01-01", rate: "0.2" }] }] });
       const docs = new PgDocumentStore(db.pool, o.orgId);
       const service = new DocumentService(docs, o.engine);
       const payments = new PaymentService(docs, o.engine);
