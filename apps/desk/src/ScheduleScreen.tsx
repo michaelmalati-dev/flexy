@@ -66,7 +66,7 @@ export function ScheduleScreen({ me, openFirst = null }: { me: Me; openFirst?: s
             </select>
           </label>
           {slip ? <button className="secondary" onClick={() => setSlip(null)}><Icon name="undo" size={16} />Undo the what-if</button>
-            : lead && <button className="secondary" onClick={() => setSlip({ itemId: lead.id, days: 3 })}><Icon name="sparkle" size={16} />What if {lead.title} slips 3 days?</button>}
+            : lead && <button className="secondary named" onClick={() => setSlip({ itemId: lead.id, days: 3 })}><Icon name="sparkle" size={16} />What if {lead.title} slips 3 days?</button>}
           <button className="secondary" onClick={() => go?.("updates")}><Icon name="mail" size={16} />Share</button>
         </>} />
       <ProjectTabs current="schedule" onPick={(t) => { if (t !== "schedule") go?.("projects", `${pid}:${t}`); }} />
