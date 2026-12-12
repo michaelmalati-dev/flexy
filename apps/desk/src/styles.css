@@ -82,10 +82,8 @@ button[type=submit]:disabled { opacity: .6; cursor: default; }
   .row { flex-wrap: wrap; }
   input, select, textarea { max-width: 100%; }
 }
-.my-task { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .5rem; align-items: center; padding: .6rem 0; border-bottom: 1px solid var(--line); }
-/* QA round 3, H-2: a long work item title wraps in its column, so Start and Done stay beside it. */
-.my-task > :first-child { min-width: 0; overflow-wrap: anywhere; }
-.my-task:last-child { border-bottom: 0; }
+/* B4 slice 14: My tasks is a table on a desktop (slice 8); its rows are plain table rows, so the old list's grid no longer applies. */
+.my-task .wtitle { overflow-wrap: anywhere; }
 h1 + .muted { margin-top: -.5rem; }
 .stack { display: grid; gap: 1rem; grid-template-columns: minmax(0, 1fr); }
 .h2 { font-size: 1rem; margin: .5rem 0 0; }
