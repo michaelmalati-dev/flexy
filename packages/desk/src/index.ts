@@ -1,5 +1,5 @@
 export { CLIENT_NEW_LOGINS, DeskAuth, DeskAuthError, personName } from "./auth";
-export type { AuthErrorCode, DeskUser, DeskUserRow, NewDeskUser, SecurityPolicy, Session } from "./auth";
+export type { AccessOverview, AuthErrorCode, DeskUser, DeskUserRow, NewDeskUser, SecurityPolicy, Session, SignInEvent } from "./auth";
 export { hashPassword, verifyPassword } from "./password";
 export { CLIENT_ROLES, STAFF_ROLES, actionsOf, can, canSeeParty, grantableRoles, roleMatrix, scopeOf } from "./permissions";
 export type { Action, Actor, ClientRole, DeskRole, Scope, StaffRole } from "./permissions";
@@ -11,7 +11,7 @@ export type { CustomerBoard, CustomerBoardRow, CustomerDetail, CustomerMoney, Cu
 export { CLIENT_RATE_DEFAULT_CENTS, MAX_CLIENT_RATE_CENTS, clientRates, valueOf } from "./rates";
 export type { RateChange, RateInForce } from "./rates";
 export { CLIENT_MESSAGES_PER_WINDOW, CLIENT_TICKETS_PER_HOUR, CLIENT_WINDOW_MS, DeskTickets, PRIORITIES, STATUSES, TARGETS } from "./tickets";
-export type { ClientTicket, LinkedWork, Priority, StaffTicket, TicketCustomer, TargetRow, TicketDetail, TicketEvent, TicketFilter, TicketMessage, TicketStatus, Visibility } from "./tickets";
+export type { ClientTicket, LinkedWork, Priority, StaffTicket, TicketCustomer, TargetRow, TargetPriorityRow, TargetsSummary, TicketDetail, TicketEvent, TicketFilter, TicketMessage, TicketStatus, Visibility } from "./tickets";
 export { DeskBoard, FORECAST_FROM_DAY, byRank, capacityRows, carryOver, epicsOf, expectedPoints, paceLine, planOf, readiness, sprintDay, sprintFacts, sprintLength } from "./board";
 export type { Backlog, BacklogRow, BacklogSprint, BoardItem, CapacityRow, Epic, ItemPlan, Readiness, SprintFacts } from "./board";
 export { DeskWork, WORK_KINDS, WORK_PRIORITIES, WORK_STATUSES } from "./work";

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
-import { ApiError, customers, ticketsApi, work, type Me, type Priority, type TargetRow, type Ticket, type TicketDetail, type TicketStatus } from "./api";
+import { ApiError, customers, ticketsApi, work, type Me, type Priority, type Ticket, type TicketDetail, type TicketStatus } from "./api";
 import { HelpTicketList, HelpTicketPage } from "./HelpTickets";
 import { Suggestions } from "./Suggestions";
 
@@ -341,34 +341,3 @@ export function Composer({ me, ticket, onSent }: { me: Me; ticket: Ticket; onSen
 
 // ---- targets ------------------------------------------------------------------------
 
-export function TargetsScreen() {
-  const [rows, setRows] = useState<TargetRow[] | null>(null);
-  const [error, setError] = useState("");
-  useEffect(() => { ticketsApi.targets().then(setRows).catch((e) => setError(message(e))); }, []);
-  const hours = (h: number) => `${h} business hour${h === 1 ? "" : "s"}`;
-  return (
-    <>
-      <h1>Targets</h1>
-      <p className="muted">Response targets by priority, in business hours (8 am to 5 pm, Monday to Friday, skipping company holidays) from when a ticket is opened, and the open tickets against them now.</p>
-      {error && <p role="alert" className="error">{error}</p>}
-      <Suggestions screen="targets" />
-      {!rows && !error && <p className="muted">Loading…</p>}
-      {rows && (
-        <div className="table-scroll"><table>
-          <thead><tr><th>Priority</th><th>First reply within</th><th>Fix within</th><th>Open</th><th>Awaiting first reply</th><th>Reply overdue</th><th>Fix overdue</th></tr></thead>
-          <tbody>
-            {rows.map((r) => (
-              <tr key={r.priority}>
-                <td><span className={`prio ${r.priority}`}>{cap(r.priority)}</span></td>
-                <td>{hours(r.replyHours)}</td><td>{hours(r.fixHours)}</td>
-                <td>{r.open}</td><td>{r.awaitingReply}</td>
-                <td className={r.replyOverdue ? "late" : ""}>{r.replyOverdue}</td>
-                <td className={r.fixOverdue ? "late" : ""}>{r.fixOverdue}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table></div>
-      )}
-    </>
-  );
-}

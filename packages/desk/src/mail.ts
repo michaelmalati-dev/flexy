@@ -170,6 +170,8 @@ export interface OutboxRow {
 }
 export interface Outbox {
   configured: boolean; from: string | null; queued: number; failed: number; rows: OutboxRow[];
+  /** The Outbox's number cards (B4 slice 10): emails sent in the last 7 days, queued ones already tried and waiting to retry, and queued ones not yet tried. */
+  sentThisWeek: number; retrying: number; waiting: number;
   /** Why sending last stopped, until an email goes out again (QA round 5, R5-L-5). */
   stopped: { reason: string; at: string } | null;
 }
@@ -240,8 +242,14 @@ export class DeskOutbox {
       const counts = (await c.query("select status, count(*)::int as n from desk_outbox where status <> 'sent' group by status")).rows;
       const n = (s: string) => Number(counts.find((r) => r.status === s)?.n ?? 0);
       const halt = (await c.query("select stopped, stopped_at from desk_mail_status where stopped is not null")).rows[0];
+      const week = (await c.query(
+        `select (select count(*) from desk_outbox where status = 'sent' and sent_at >= $1)::int as sent,
+                (select count(*) from desk_outbox where status = 'queued' and attempts > 0)::int as retrying,
+                (select count(*) from desk_outbox where status = 'queued' and attempts = 0)::int as waiting`,
+        [new Date(this.now().getTime() - 7 * 86_400_000).toISOString()])).rows[0]!;
       return {
         configured: !!this.mail.sender && !!this.mail.from, from: this.mail.from ?? null, queued: n("queued"), failed: n("failed"),
+        sentThisWeek: Number(week.sent), retrying: Number(week.retrying), waiting: Number(week.waiting),
         stopped: halt ? { reason: String(halt.stopped), at: new Date(halt.stopped_at as string).toISOString() } : null,
         rows: rows.map((r) => ({
           id: String(r.id), kind: r.kind as MailKind, toEmail: String(r.to_email), toName: (r.to_name as string | null) ?? null,

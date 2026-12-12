@@ -181,6 +181,7 @@ export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServ
           return json(201, { ticket: await tickets.create(user, { id: body.id, partyId: body.partyId, subject: body.subject, priority: body.priority, body: body.body }) });
         }
         if (method === "GET" && req.path === "/api/tickets/targets") return json(200, { targets: await tickets.targets(user) });
+        if (method === "GET" && req.path === "/api/tickets/targets/summary") return json(200, { summary: await tickets.targetsSummary(user) });
         const tm = /^\/api\/tickets\/([^/]+)(\/messages)?$/.exec(req.path);
         if (tm && method === "GET" && !tm[2]) return json(200, await tickets.get(tm[1]!, user));
         if (tm && method === "POST" && tm[2]) {
@@ -456,6 +457,7 @@ export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServ
       const cm = /^\/api\/customers\/([0-9a-f-]{36})$/.exec(req.path);
       if (customers && method === "GET" && cm) return json(200, { customer: await customers.get(cm[1]!, user) });
       if (method === "GET" && req.path === "/api/access/users") return json(200, { users: await auth.listUsers(user) });
+      if (method === "GET" && req.path === "/api/access/overview") return json(200, { overview: await auth.accessOverview(user) });
       if (method === "GET" && req.path === "/api/access/companies") return json(200, { companies: await auth.listCompanies(user) });
       if (method === "GET" && req.path === "/api/access/roles") {
         if (!can(user, "access:manage") && !can(user, "portal:manage_users")) return json(403, { error: "ROLE_NOT_ALLOWED", message: "You can't see roles." });

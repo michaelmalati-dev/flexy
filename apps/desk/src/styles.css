@@ -901,3 +901,31 @@ td.grip { width: 1.4rem; color: var(--muted); cursor: grab; padding-right: 0; us
 .deal-top { flex-wrap: wrap; }
 .deal-top .deal-title { flex: 1 1 7rem; overflow-wrap: break-word; }
 @media (max-width: 600px) { .pipe-board { grid-template-columns: repeat(5, 230px); } }
+
+/* B4 slice 10: Targets, Client access, Client roles and security, Outbox */
+.meter { display: flex; align-items: center; gap: 10px; min-width: 150px; }
+.meter .bar-track { flex: 1 1 80px; }
+.meter b { min-width: 3.2rem; text-align: right; font-weight: 600; }
+.targets-table td, .targets-table th { white-space: nowrap; }
+.person { display: inline-flex; align-items: center; gap: 10px; }
+.block { display: block; }
+.small-btn { padding: 4px 12px; font-size: 13px; min-height: 30px; }
+.logins-table td { vertical-align: top; }
+.logins-table .login-manage { margin-top: 10px; display: flex; flex-wrap: wrap; gap: 10px; align-items: flex-end; }
+.feed { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
+.feed li { display: flex; gap: 10px; padding: 10px 0; border-top: 1px solid var(--line); font-size: 14px; }
+.feed li:first-child { border-top: 0; padding-top: 2px; }
+.feed li svg { flex: 0 0 auto; margin-top: 2px; color: var(--muted); }
+.stack-form { display: flex; flex-direction: column; gap: 12px; }
+.stack-form label { display: flex; flex-direction: column; gap: 4px; font-size: 13px; font-weight: 600; }
+.stack-form .row input { flex: 1 1 auto; min-width: 0; }
+.matrix { width: 100%; }
+.matrix th:not(:first-child), .matrix td:not(:first-child) { text-align: center; width: 90px; }
+.matrix .yes { color: #16a34a; display: inline-flex; }
+.matrix .no { color: #cbd5e1; }
+.rules { display: flex; flex-direction: column; gap: 0; }
+.rule-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 12px 0; border-top: 1px solid var(--line); font-size: 14px; }
+.rule-row:first-child { border-top: 0; }
+.rule-input { display: inline-flex; align-items: center; gap: 6px; flex: 0 0 auto; }
+.rule-input input { width: 5.5rem; min-width: 0; }
+.rules button[type=submit] { margin-top: 8px; align-self: flex-start; }
