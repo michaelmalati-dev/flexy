@@ -19,7 +19,7 @@ create function pg_temp.capped_journal(j uuid, seq int, tx bigint[], fn bigint[]
   select gen_random_uuid(), j, n, '00000000-0000-0000-0000-000000000002', '00000000-0000-0000-0000-0000000002e1',
          '00000000-0000-0000-0000-0000000002b1', '00000000-0000-0000-0000-0000000002f1', '2026-12-03',
          case n % 2 when 1 then '00000000-0000-0000-0000-000000000301'::uuid else '00000000-0000-0000-0000-000000000302'::uuid end,
-         encode(sha256('org2'::bytea), 'hex'), 'USD', 2, tx[n], 2, fn[n], 2, rp[n], 'OUT_OF_SCOPE',
+         encode(sha256(''::bytea), 'hex'), 'USD', 2, tx[n], 2, fn[n], 2, rp[n], 'OUT_OF_SCOPE',
          qty[n], case when qty[n] is null then null else 0 end, case when qty[n] is null then null else 'bbl' end
     from generate_series(1, cardinality(tx)) as n;
 $$;

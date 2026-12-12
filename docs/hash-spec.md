@@ -55,7 +55,12 @@ The content is one JSON object. A member whose value is undefined is left out.
 
 Not hashed in version 1: the journal's `postingId` and each line's `id`.
 
-A dimension set's ID is the SHA-256, in lowercase hex, of its `dimensionId=valueId` pairs sorted by dimension ID and joined with `;` (`dimensionSetId()` in `packages/ledger/src/setup.ts`). The set with no pairs is the hash of the empty string. The journal hash covers the set's ID, not the pairs stored under it: nothing yet checks that a set's stored pairs still give its ID.
+A dimension set's ID is the SHA-256, in lowercase hex, of its `dimensionId=valueId` pairs sorted by dimension ID and joined with `;` (`dimensionSetId()` in `packages/ledger/src/setup.ts`). The set with no pairs is the hash of the empty string. The journal hash covers the set's ID, not the pairs stored under it, so the pairs are held to the ID in two other ways (#116):
+
+- the database refuses a commit that leaves a set whose ID isn't the hash of its stored pairs (migration `0070`). A set and all its pairs are written in one transaction, and no pair is added later;
+- the chain verifier recomputes each line's set ID from the dimensions it reads back, and `checkInvariants` recomputes every stored set's ID from its stored pairs. A mismatch is reported as `line N carries dimensions that do not give its dimension set ID` and `dimension set … does not match its stored members`.
+
+In SQL the ID is `encode(sha256(convert_to(string_agg(dimension_id::text || '=' || value_id::text, ';' order by dimension_id::text collate "C"), 'UTF8')), 'hex')`, with the empty string for a set with no pairs. A UUID is written in lowercase with hyphens, as Postgres prints it.
 
 The engine refuses a posting whose source, dates or units aren't in forms the database keeps exactly, so a journal always reads back as it was hashed:
 

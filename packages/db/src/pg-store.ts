@@ -157,7 +157,10 @@ export class PgLedgerStore implements LedgerStore {
         reportingDebit: big(r.reporting_debit), reportingCredit: big(r.reporting_credit),
         quantity: big(r.quantity), lineCount: Number(r.line_count),
       }));
-      const sets = await loadDimensionSets(c, this.orgId, cache.map((r) => r.dimensionSetId));
+      // Every set the organization stores, used or not, so the checker can
+      // hold each one's ID against its members (#116).
+      const { rows: setRows } = await c.query("select id from dimension_set where org_id = $1", [this.orgId]);
+      const sets = await loadDimensionSets(c, this.orgId, setRows.map((r) => str(r.id)));
       const settlements = await loadSettlements(c, this.orgId, "", []);
       // The heads the verifier checks each chain against (LED-2), in the same snapshot as the journals.
       const { rows: headRows } = await c.query(
@@ -171,6 +174,7 @@ export class PgLedgerStore implements LedgerStore {
         chainHeads: () => heads,
         balanceRows: () => cache,
         dimensionSet: (id: string) => sets.get(id),
+        allDimensionSets: () => sets,
       };
     });
   }

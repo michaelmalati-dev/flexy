@@ -6,6 +6,7 @@ import { auditHash } from "./commands";
 import { journalHash, reversalMismatches } from "./engine";
 import type { AuditEntry, Id, PostedJournal, Settlement } from "./model";
 import { convert, sum } from "./money";
+import { dimensionSetId } from "./setup";
 import type { AuditChainHead, BalanceRow, ChainHead, EntityChainHead, LedgerSetup } from "./store";
 
 export interface LedgerReader {
@@ -14,6 +15,12 @@ export interface LedgerReader {
   chainHeads(): readonly EntityChainHead[];
   balanceRows(): readonly BalanceRow[];
   dimensionSet(id: string): Readonly<Record<Id, Id>> | undefined;
+  /**
+   * Every stored dimension set with its stored members, by set ID (#116). A
+   * reader without them skips the check of the sets themselves; each line's
+   * own dimensions are still checked against its set ID.
+   */
+  allDimensionSets?(): ReadonlyMap<string, Readonly<Record<Id, Id>>>;
   /** Every settlement and release. A reader without them skips the open-item checks. */
   allSettlements?(): readonly Settlement[];
 }
@@ -108,6 +115,17 @@ export function verifyChains(journals: readonly PostedJournal[], heads: readonly
   for (const entityId of new Set([...byEntity.keys(), ...headOf.keys()])) {
     checkChain(byEntity.get(entityId) ?? [], headOf.get(entityId), ({ hash: _hash, ...rest }) => journalHash(rest), "journal",
       (sequenceNo, problem) => problems.push({ entityId, sequenceNo, problem }));
+  }
+  // The hash covers each line's dimension set ID, not the dimensions read
+  // back under it. The ID is the hash of those dimensions (docs/hash-spec.md),
+  // so recompute it: a member added to, changed in or taken from a stored set
+  // shows here (#116).
+  for (const j of journals) {
+    for (const l of j.lines) {
+      if (dimensionSetId(l.dimensions) !== l.dimensionSetId) {
+        problems.push({ entityId: j.entityId, sequenceNo: j.sequenceNo, problem: `line ${l.lineNo} carries dimensions that do not give its dimension set ID` });
+      }
+    }
   }
   return { ok: problems.length === 0, journalsChecked: journals.length, problems };
 }
@@ -207,6 +225,19 @@ export function checkInvariants(
 
   const chain = verifyChains(journals, reader.chainHeads());
   for (const p of chain.problems) failures.push(`chain ${p.entityId} #${p.sequenceNo}: ${p.problem}`);
+
+  // Every stored dimension set's ID is the hash of its stored members, and
+  // every set a line or a cache row uses is stored (#116; LED-2, DIM-1).
+  const sets = reader.allDimensionSets?.();
+  if (sets) {
+    for (const [id, members] of sets) {
+      if (dimensionSetId(members) !== id) failures.push(`dimension set ${id} does not match its stored members`);
+    }
+    const used = new Set<string>();
+    for (const j of journals) for (const l of j.lines) used.add(l.dimensionSetId);
+    for (const r of reader.balanceRows()) used.add(r.dimensionSetId);
+    for (const id of used) if (!sets.has(id)) failures.push(`dimension set ${id} is used but not stored`);
+  }
 
   // Cache equals the sum of lines: every total a row holds, debits and
   // credits apart, and the quantity at the row's own scale (LED-14).
