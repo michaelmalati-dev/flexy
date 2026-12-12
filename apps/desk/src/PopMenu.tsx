@@ -1,7 +1,10 @@
 // A button that opens a small menu (the account menu, "+ New", Overview's
 // Create): arrow keys move between items, Escape closes it and gives focus back.
 
-import { useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
+
+/** The gap a menu keeps from the screen's edges. */
+const EDGE = 8;
 
 export function PopMenu({ label, button, className, align, children }: {
   label: string; button: ReactNode; className: string; align: "up" | "down"; children: (close: (refocus?: boolean) => void) => ReactNode;
@@ -10,6 +13,23 @@ export function PopMenu({ label, button, className, align, children }: {
   const trigger = useRef<HTMLButtonElement>(null);
   const box = useRef<HTMLDivElement>(null);
   const close = useCallback((refocus = true) => { setOpen(false); if (refocus) trigger.current?.focus(); }, []);
+  // Kept inside the screen (QA round 6, R6-06): a menu anchored to a button's right edge opened off the
+  // left of a phone when the button sat at the left. Measured as drawn, then nudged back by what spills.
+  useLayoutEffect(() => {
+    if (!open) return undefined;
+    const place = () => {
+      const el = box.current;
+      if (!el) return;
+      el.style.translate = "";
+      const r = el.getBoundingClientRect();
+      const vw = document.documentElement.clientWidth;
+      const dx = r.left < EDGE ? EDGE - r.left : r.right > vw - EDGE ? Math.max(EDGE - r.left, vw - EDGE - r.right) : 0;
+      el.style.translate = dx ? `${Math.round(dx)}px 0` : "";
+    };
+    place();
+    window.addEventListener("resize", place);
+    return () => window.removeEventListener("resize", place);
+  }, [open]);
   useEffect(() => {
     if (!open) return undefined;
     box.current?.querySelector<HTMLElement>("[role=menuitem]")?.focus();

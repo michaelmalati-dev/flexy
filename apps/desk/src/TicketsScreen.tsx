@@ -110,7 +110,7 @@ export function Composer({ me, ticket, onSent }: { me: Me; ticket: Ticket; onSen
             </label>
             <div className="row-end">
               <span className="muted small">{internal ? "Only your team sees notes. Nothing is emailed." : client ? "" : `Visible to ${ticket.companyName}.`}</span>
-              <button type="submit" className="primary" disabled={busy || body.trim() === ""}>
+              <button type="submit" className="primary named" disabled={busy || body.trim() === ""}>
                 {busy ? "Sending…" : internal ? "Save note for the team" : client ? "Send" : `Send to ${ticket.companyName}`}
               </button>
             </div>

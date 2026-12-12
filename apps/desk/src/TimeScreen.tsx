@@ -294,7 +294,7 @@ function TimerCard({ timer, rows, choices, busy, run, onError, phone = false, to
       )}
       {rows.length === 0 && !saying && <button type="button" className="link" onClick={() => setSaying(true)}>Say what it’s for</button>}
       {showFields && <div className="stack"><TargetFields choices={choices} v={other} set={(p) => setOther((t) => ({ ...t, ...p }))} idp={phone ? "ptimer" : "timer"} /></div>}
-      <button className={phone ? "primary wide" : "primary"} disabled={busy} onClick={() => void start()}><Icon name="clock" size={16} />{startLabel}</button>
+      <button className={phone ? "primary wide named" : "primary named"} disabled={busy} onClick={() => void start()}><Icon name="clock" size={16} />{startLabel}</button>
     </>
   );
   if (!phone) return <Card title="Timer" className="timer-card">{body}</Card>;

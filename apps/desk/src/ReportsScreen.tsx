@@ -159,7 +159,10 @@ export function ReportsScreen() {
           <div className="report-charts">
             <Card title={d.burndown ? `${d.burndown.sprintName} burndown` : "Sprint burndown"}
               subtitle={d.burndown ? (d.burndown.expected === null ? "Points left each day. Taper's forecast shows from day 3." : "Points left each day, with Taper's forecast") : undefined}>
-              {d.burndown ? <Burndown b={d.burndown} today={r.today} /> : <p className="muted">No sprint is running.</p>}
+              {d.burndown
+                // On a phone the chart keeps a readable size and scrolls sideways inside its card, as the Books cash chart does (QA round 6, R6-16).
+                ? <div className="burndown-scroll" role="group" aria-label="Burndown chart, scrolls sideways" tabIndex={0}><Burndown b={d.burndown} today={r.today} /></div>
+                : <p className="muted">No sprint is running.</p>}
             </Card>
             <Card title="Points finished per sprint" subtitle={active && forecast !== null ? `${active.name} is the forecast` : "Points finished in each sprint"}>
               {d.sprints.length ? (

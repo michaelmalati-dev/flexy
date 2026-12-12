@@ -277,8 +277,9 @@ function TasksCard({ d, ms, s, canWork, canEdit, run, adder }: {
               return (
                 <li key={i.id} className={done ? "done" : ""}>
                   {canWork
-                    ? <input type="checkbox" checked={done} aria-label={`${done ? "Reopen" : "Mark done"}: TD-${i.number} ${i.title}`}
-                        onChange={() => void run(() => work.update(i.id, { status: done ? "todo" : "done" }))} />
+                    // A 40 px tap area around the 18 px box (QA round 6, R6-15).
+                    ? <label className="tap task-check"><input type="checkbox" checked={done} aria-label={`${done ? "Reopen" : "Mark done"}: TD-${i.number} ${i.title}`}
+                        onChange={() => void run(() => work.update(i.id, { status: done ? "todo" : "done" }))} /></label>
                     : <span className={done ? "task-tick on" : "task-tick"} aria-hidden="true">{done ? "✓" : ""}</span>}
                   <span className="task-title"><span className="muted small">TD-{i.number}</span> {i.title}</span>
                   <span className="muted small task-hours">{i.estimateHours ? `${i.estimateHours}h` : "–"}</span>

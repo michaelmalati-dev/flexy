@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { leadsFromCsv, type LeadRow } from "./csv";
 import { STAGE_ODDS } from "./crm-odds";
 import { ApiError, customers as customerApi, deals, type Customer, type Deal, type DealEvent, type DealStage, type Me, type Pipeline } from "./api";
@@ -100,13 +100,16 @@ function WinPanel({ deal, me, note, onCancel, onWon }: { deal: Deal; me: Me; not
   );
 }
 
-function Detail({ id: dealId, me, onChanged, onEdit }: { id: string; me: Me; onChanged: () => void; onEdit: (d: Deal) => void }) {
+function Detail({ id: dealId, me, onChanged, onEdit, onShown }: { id: string; me: Me; onChanged: () => void; onEdit: (d: Deal) => void; onShown?: () => void }) {
   const [data, setData] = useState<{ deal: Deal; events: DealEvent[] } | null>(null);
   const [note, setNote] = useState("");
   const [error, setError] = useState("");
   const [winning, setWinning] = useState(false);
   const load = useCallback(async () => { try { setData(await deals.get(dealId)); } catch (e) { setError(message(e)); } }, [dealId]);
   useEffect(() => { void load(); }, [load]);
+  // Once, when the deal first shows: the screen brings it into view (R6-07).
+  const shown = data !== null;
+  useEffect(() => { if (shown) onShown?.(); }, [shown]);
   if (!data) return error ? <p role="alert" className="error">{error}</p> : <p className="muted">Loading…</p>;
   const { deal: d, events } = data;
   const open = d.stage !== "won" && d.stage !== "lost";
@@ -160,6 +163,18 @@ function Shell({ me, title, intro, children, p, error, load, open, setOpen, star
   extra?: React.ReactNode;
 }) {
   const [form, setForm] = useState<{ existing: Deal | null } | null>(startNew && me.can.includes("plan:edit") ? { existing: null } : null);
+  // The panel opens under the board or the table: when its top is off screen (always so on a phone), it
+  // scrolls into view, as Supplier edit and the invoice page do (QA round 6, R6-07).
+  const detail = useRef<HTMLDivElement>(null);
+  const bringIntoView = useCallback(() => {
+    const el = detail.current;
+    if (!el) return;
+    const top = el.getBoundingClientRect().top;
+    if (top >= 0 && top < window.innerHeight - 120) return;
+    // Scrolled once the deal has loaded: a smooth scroll begun on "Loading…" stopped when the panel replaced it.
+    const still = typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    el.scrollIntoView({ behavior: still ? "auto" : "smooth", block: "start" });
+  }, []);
   return (
     <>
       <PageHead title={title} subtitle={intro} actions={<>
@@ -169,7 +184,7 @@ function Shell({ me, title, intro, children, p, error, load, open, setOpen, star
       {error && <p role="alert" className="error">{error}</p>}
       {form && <DealForm existing={form.existing} team={p?.team ?? []} onCancel={() => setForm(null)} onSaved={(d) => { setForm(null); setOpen(d.id); void load(); }} />}
       {p === null ? <p className="muted">Loading…</p> : children}
-      {open && !form && <Detail key={open} id={open} me={me} onChanged={() => void load()} onEdit={(d) => setForm({ existing: d })} />}
+      {open && !form && <div ref={detail} className="deal-detail"><Detail key={open} id={open} me={me} onChanged={() => void load()} onEdit={(d) => setForm({ existing: d })} onShown={bringIntoView} /></div>}
     </>
   );
 }

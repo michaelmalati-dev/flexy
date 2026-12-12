@@ -49,6 +49,18 @@ button[type=submit]:disabled { opacity: .6; cursor: default; }
 .content div[style*="grid"] > *, .content form[style*="grid"] > * { min-width: 0; }
 /* A button holding a name (the "← name" back link) wraps like text. */
 .content :is(.link, button):not(td *, th *) { max-width: 100%; overflow-wrap: anywhere; }
+/* QA round 6, R6-08: "anywhere" above is what keeps one long unbroken name
+   from widening a page (QA round 4, H-2), so it stays the default. But it
+   also let boxes holding Desk's own words shrink below a word and break it
+   ("Complet/e sprint", "$540./00", "Nam/e", "40./0"). Those boxes wrap only
+   between words now and are never narrower than their longest word: action
+   buttons, column headers, figures and the value of a facts list's total. Boxes holding what people type keep "anywhere". */
+/* .named marks the few action buttons whose label carries a name (Send to
+   <company>, Start on <target>, What if <item> slips): those keep "anywhere". */
+.content button:is(.primary, .secondary, .ghost, .danger, .small-btn):not(.link, .named) { min-width: min-content; overflow-wrap: normal; }
+.content th, .portal th { overflow-wrap: normal; }
+.content :is(th.num, td.num, .score-sum b, .idea-score) { white-space: nowrap; }
+.facts dd.strong { overflow-wrap: normal; min-width: min-content; }
 .menu-btn { display: none; }
 .menu-close { display: none; }
 /* QA round 1, P3: phones held sideways (844 px and below) get the phone layout too. */
@@ -252,8 +264,10 @@ button.load small { font-weight: 400; font-size: .72rem; opacity: .8; }
 .mstate.late { background: #fef3c7; color: #92400e; } .mstate.missed { background: #fee2e2; color: #991b1b; }
 .mdot { position: absolute; width: .7rem; height: .7rem; margin-left: -.35rem; border-radius: 50%; border: 2px solid #fff; box-shadow: 0 0 0 1px #6b7280; }
 .mdot.reached { background: #fff; box-shadow: 0 0 0 2px #4338ca; } .mdot.on_track { background: #22c55e; } .mdot.late { background: #f59e0b; } .mdot.missed { background: #dc2626; }
-.pick { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: .25rem .75rem; max-height: 14rem; overflow: auto; padding: .25rem 0; }
-.pick label { display: flex; gap: .4rem; align-items: baseline; font-weight: 400; }
+/* The milestone picker's list of choices. Only the list: the Help tickets table's
+   pick column (th.pick, td.pick) is a plain 44 px cell (QA round 6, R6-05). */
+div.pick { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: .25rem .75rem; max-height: 14rem; overflow: auto; padding: .25rem 0; }
+div.pick label { display: flex; gap: .4rem; align-items: baseline; font-weight: 400; }
 
 /* QA round 2, High: one long unbroken string (a URL subject, a long name)
    widened the page on a phone. These wrap it instead. */
@@ -276,7 +290,11 @@ li.panel.row > * { min-width: 0; }
 .grid4 label.check input { width: auto; }
 th.num, td.num { text-align: right; }
 .nowrap { white-space: nowrap; }
-.cash-ahead { overflow-x: auto; overscroll-behavior-x: contain; }
+.cash-ahead, .burndown-scroll { overflow-x: auto; overscroll-behavior-x: contain; }
+/* 480 px keeps the 11 px labels at 9.4 px or more (QA round 6, R6-16). */
+.burndown-scroll .burndown { display: block; min-width: 480px; }
+/* A sticky top bar covers the top of anything scrolled to (QA round 6, R6-07). */
+.deal-detail { scroll-margin-top: 72px; }
 /* QA round 4, L-13: a checkbox alone in a cell gets a 40 px target around it. */
 label.tap { display: inline-flex; align-items: center; justify-content: center; min-width: 2.5rem; min-height: 2.5rem; margin: -.4rem 0; cursor: pointer; }
 /* QA round 4, L-15: a long name is cut short with "…", so Password and Sign out keep their words and the bar stays one line. */
@@ -1178,3 +1196,13 @@ td.grip { width: 1.4rem; color: var(--muted); cursor: grab; padding-right: 0; us
 .set-card > p.set-note { padding-top: 0; }
 .report-charts .bar-chart, .report-card .bar-chart { max-height: 230px; }
 .met-table td.num, .met-table th.num { white-space: nowrap; }
+
+/* QA round 6, R6-15: phone tap targets of at least 40 px. */
+@media (max-width: 900px) {
+  .chip-tab, .chip-select select, .content select { min-height: 40px; }
+  .portal-nav button, .portal-link { min-height: 40px; }
+  .cell { min-height: 40px; }
+  .content button.ghost { min-height: 40px; }
+  .login-who .manage-link { display: inline-flex; align-items: center; min-height: 40px; min-width: 40px; margin-top: 0; }
+  .ptask-check { display: inline-flex; align-items: center; justify-content: center; min-width: 40px; min-height: 40px; }
+}
