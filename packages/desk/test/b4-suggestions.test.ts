@@ -10,7 +10,7 @@ import { DATABASE_URL, newOrg, scratchDatabase, type Org, type ScratchDatabase }
 import {
   CARD_NEEDS, CARDS_PER_SCREEN, DeskAuth, DeskAuthError, DeskBills, DeskCards, DeskCrm, DeskExpenses, DeskSuggestions, SCREEN_CARDS,
   billCodingCards, can, cardReceiptCards, clientQuietCards, clientsAskingCards, collectionsCallCards, createApi, dealQuietCards, duplicateBillCards,
-  ensureBooks, ensureDeskApp, hourOf, hourSpan, latePayerCards, lateRepliesCards, listOf, money, noSlackCards, overHoursCards, overloadedCards,
+  ensureBooks, ensureDeskApp, hourOf, hourSpan, latePayerCards, lateRepliesCards, listOf, money, noSlackCards, overHoursCards, overloadedCards, parseSkills, skillMatches,
   reviewSlowCards, spendingUpCards, startWithCards, targetMissedCards, ticketSurgeCards, usualDayCards,
   type ApprovalRow, type BillDetail, type BillRow, type CollectionRow, type Deal, type Delivery, type DeskRole, type DeskUser, type DeskUserRow,
   type Expense, type Idea, type InvoiceRow, type ProfitAndLoss, type ProjectSchedule, type RoadmapProject, type StaffTicket, type Suggestion,
@@ -59,14 +59,14 @@ const deal = (o: Partial<Deal> = {}): Deal => ({
 const workload = (devHours = 38): Workload => ({
   today: TODAY, weeks: ["2026-12-07", "2026-12-14"],
   people: [
-    { id: "u-d1", name: "Developer 1", weeklyHours: 32, unscheduledItems: 0, unscheduledHours: 0, timeOff: [], cells: [
+    { id: "u-d1", name: "Developer 1", role: "member", skills: ["Billing", "ledger"], weeklyHours: 32, unscheduledItems: 0, unscheduledHours: 0, timeOff: [], cells: [
       { weekStart: "2026-12-07", capacityHours: 32, assignedHours: 22, percent: 69, band: "under", items: [] },
       { weekStart: "2026-12-14", capacityHours: 32, assignedHours: 30, percent: 94, band: "full", items: [] }] },
-    { id: "u-d2", name: "Developer 2", weeklyHours: 32, unscheduledItems: 0, unscheduledHours: 0, timeOff: [], cells: [
+    { id: "u-d2", name: "Developer 2", role: "member", skills: ["Banking"], weeklyHours: 32, unscheduledItems: 0, unscheduledHours: 0, timeOff: [], cells: [
       { weekStart: "2026-12-07", capacityHours: 32, assignedHours: devHours, percent: Math.round((devHours / 32) * 100), band: devHours > 32 ? "over" : "full",
-        items: [{ id: "w-pay", number: 30, title: "Pay bills in a batch", hours: 8 }, { id: "w-print", number: 32, title: "Print remittance advice", hours: devHours - 8 }] },
+        items: [{ id: "w-pay", number: 30, title: "Pay bills in a batch", hours: 8, project: "Banking ledger" }, { id: "w-print", number: 32, title: "Print remittance advice", hours: devHours - 8, project: null }] },
       { weekStart: "2026-12-14", capacityHours: 32, assignedHours: 12, percent: 38, band: "under", items: [] }] },
-    { id: "u-d3", name: "Developer 3", weeklyHours: 24, unscheduledItems: 0, unscheduledHours: 0, timeOff: [], cells: [
+    { id: "u-d3", name: "Developer 3", role: "member", skills: ["Roles", "reports"], weeklyHours: 24, unscheduledItems: 0, unscheduledHours: 0, timeOff: [], cells: [
       { weekStart: "2026-12-07", capacityHours: 24, assignedHours: 20, percent: 83, band: "ok", items: [] },
       { weekStart: "2026-12-14", capacityHours: 24, assignedHours: 22, percent: 92, band: "full", items: [] }] },
   ],
@@ -257,14 +257,51 @@ describe("B3 card 8: a deal has gone quiet (Pipeline)", () => {
   });
 });
 
+/** Sets a person's hours in the first week shown, with the percent to match. */
+const setWeek = (w: Workload, person: number, assigned: number) => {
+  const c = w.people[person]!.cells[0]!;
+  c.assignedHours = assigned; c.percent = Math.round((assigned / c.capacityHours) * 100);
+  return w;
+};
+
 describe("B3 card 11: someone is overloaded (Workload)", () => {
   it("moves the largest item that fits from the first over-capacity week to whoever has the most free hours", () => {
     const c = one(overloadedCards(workload()));
     expect(c.title).toBe("Move Pay bills in a batch to Developer 1");
-    expect(c.body).toBe("8 hours the week of Dec 7. Developer 1 has 10 free that week; Developer 2 is at 119%.");
+    expect(c.body).toBe("8 hours the week of Dec 7. Developer 1 has 10 free that week and lists ledger in their skills; Developer 2 is at 119%.");
     expect(c.because).toBe("the workload bands: Developer 2 has 38 of 32 hours assigned the week of Dec 7.");
     expect(c.actions[0]).toEqual({ label: "Move it", post: "/api/work/items/w-pay", body: { assigneeId: "u-d1" }, done: "Moved. TD-30 is with Developer 1 now." });
     expect(c.actions[1]).toEqual({ label: "Open the board", go: "board" });
+  });
+  it("draws two ways to fix the week (B4 slice 12): move it to the skilled person, or look at the next", () => {
+    const fix = one(overloadedCards(setWeek(workload(), 2, 16))).fix!;
+    expect(fix).toMatchObject({ week: "2026-12-07", weekLabel: "Dec 7", personId: "u-d2", personName: "Developer 2", itemId: "w-pay", itemNumber: 30 });
+    expect(fix.options).toEqual([
+      { kind: "move", toId: "u-d1", toName: "Developer 1", hours: 8, skill: "ledger", title: "Move Pay bills in a batch to Developer 1", body: "8 hours. Developer 1 has 10 free and lists ledger in their skills." },
+      { kind: "details", toId: "u-d3", toName: "Developer 3", hours: 8, skill: null, title: "Give 8 hours to Developer 3", body: "Developer 3 is at 67% but doesn't list ledger in their skills." },
+    ]);
+  });
+  it("prefers a matching skill over more free hours (decision 41)", () => {
+    const w = setWeek(setWeek(workload(), 2, 14), 0, 20); // Developer 3 has 10 free, Developer 1 has 12
+    w.people[0]!.skills = [];
+    w.people[2]!.skills = ["Ledger"];
+    const c = one(overloadedCards(w));
+    expect(c.title).toBe("Move Pay bills in a batch to Developer 3");
+    expect(c.fix!.options[1]).toMatchObject({ toName: "Developer 1", body: "Developer 1 is at 63% but doesn't list ledger in their skills." });
+  });
+  it("without skills set, words it by free hours alone", () => {
+    const w = setWeek(workload(), 2, 16);
+    for (const p of w.people) p.skills = [];
+    const c = one(overloadedCards(w));
+    expect(c.body).toBe("8 hours the week of Dec 7. Developer 1 has 10 free that week; Developer 2 is at 119%.");
+    expect(c.fix!.options.map((o) => o.body)).toEqual(["8 hours. Developer 1 has 10 free that week.", "Developer 3 is at 67%, with 8 free that week."]);
+  });
+  it("never gives work to a viewer", () => {
+    const w = setWeek(workload(), 2, 16);
+    w.people[0]!.role = "viewer";
+    const c = one(overloadedCards(w));
+    expect(c.title).toBe("Move Pay bills in a batch to Developer 3");
+    expect(c.fix!.options).toHaveLength(1);
   });
   it("shows nothing when nobody is over, or nobody has the room", () => {
     expect(overloadedCards(workload(30))).toEqual([]);
@@ -273,8 +310,29 @@ describe("B3 card 11: someone is overloaded (Workload)", () => {
     full.people[2]!.cells[0]!.assignedHours = 24;
     expect(overloadedCards(full)).toEqual([]);
   });
-  it("changes when the hours change", () => {
+  it("changes when the hours or the skills change", () => {
     expect(fp(overloadedCards(workload(38)))).not.toBe(fp(overloadedCards(workload(39))));
+    const w = workload();
+    w.people[0]!.skills = [];
+    expect(fp(overloadedCards(workload()))).not.toBe(fp(overloadedCards(w)));
+  });
+});
+
+describe("skills (decision 41)", () => {
+  it("reads a comma list or an array: trimmed, repeats dropped ignoring case, at most six", () => {
+    expect(parseSkills(" Billing,  ledger ,billing,, ")).toEqual(["Billing", "ledger"]);
+    expect(parseSkills(["Roles", "  reports  "])).toEqual(["Roles", "reports"]);
+    expect(parseSkills(null)).toEqual([]);
+    expect(() => parseSkills("a,b,c,d,e,f,g")).toThrow(/At most 6 skills/);
+    expect(() => parseSkills("x".repeat(31))).toThrow(/30 characters/);
+    expect(() => parseSkills([1])).toThrow(/text/);
+    expect(() => parseSkills(5)).toThrow(/list/);
+  });
+  it("matches a skill at the start of a word in the title or the project's name", () => {
+    expect(skillMatches("ledger", { title: "Ledger posting", project: null })).toBe(true);
+    expect(skillMatches("bank", { title: "Statement import", project: "Banking" })).toBe(true);
+    expect(skillMatches("ledger", { title: "Subledger totals", project: "Docs" })).toBe(false);
+    expect(skillMatches("c++", { title: "Port the c++ parser", project: null })).toBe(true);
   });
 });
 

@@ -137,7 +137,7 @@ for (const [label, size] of SIZES) {
     test("Updates with a 2,000-character summary fit", async ({ page }) => {
       await signIn(page, "mike@taper.example");
       await open(page, "Updates");
-      await page.locator(".panel.side").getByRole("button").last().click();
+      await page.locator(".all-updates").getByRole("button").last().click();
       await expect(page.getByText(/^U{50}/).first()).toBeVisible();
       await fits(page, "Updates");
     });

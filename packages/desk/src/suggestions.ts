@@ -28,7 +28,7 @@ import type { DeskExpenses, Expense } from "./expenses";
 import type { CollectionRow, DeskCollections } from "./collections";
 import type { DeskStatements, ProfitAndLoss } from "./statements";
 import type { DeskBooks, InvoiceRow } from "./books";
-import type { DeskWorkload, Workload } from "./workload";
+import { skillMatches, type DeskWorkload, type Workload } from "./workload";
 import type { DeskRoadmap, RoadmapProject } from "./roadmap";
 import type { DeskSchedule, ProjectSchedule } from "./schedule";
 import type { DeskTickets, StaffTicket } from "./tickets";
@@ -59,6 +59,15 @@ export interface Suggestion extends CardBase {
   actions: SuggestionAction[];
   /** The canvas draws it on the phone screen only (Phone timer, Phone tasks). */
   phoneOnly?: boolean;
+  /** Workload's "Ways to fix" (B4 slice 12): the over-capacity week, the item and up to two people to give it to. */
+  fix?: OverloadFix;
+}
+
+/** One way to fix an over-capacity week: move the item to someone (Move it), or look at giving it to them (See details). */
+export interface FixOption { kind: "move" | "details"; toId: string; toName: string; hours: number; skill: string | null; title: string; body: string }
+export interface OverloadFix {
+  week: string; weekLabel: string; personId: string; personName: string;
+  itemId: string; itemNumber: number; itemTitle: string; options: FixOption[];
 }
 
 /** What a login needs to see each card: the action its buttons lead to (B3 rule 5). */
@@ -263,33 +272,62 @@ export function dealQuietCards(deals: readonly Deal[]): Suggestion[] {
 
 // ---------------------------------------------------------------- B3 card 11: someone is overloaded
 
-/** The first week someone is over capacity, and the largest item that week moved to whoever has the most free hours. */
+/** Roles that take work: a viewer reads the plan but is never given work. */
+const TAKES_WORK = new Set(["owner", "partner", "member"]);
+
+/**
+ * The first week someone is over capacity, and the largest item that week
+ * someone else has the free hours for. Whoever has a skill (decision 41) the
+ * item's title or project names comes first, then whoever has the most free
+ * hours. The card carries up to two ways to fix it, as the canvas's "Ways to
+ * fix Dec 20" draws them: move it to the first person (Move it, sent under the
+ * person's own login), or look at giving it to the second (See details).
+ */
 export function overloadedCards(w: Workload): Suggestion[] {
   for (let i = 0; i < w.weeks.length; i++) {
     const over = w.people.map((p) => ({ p, cell: p.cells[i]! })).filter((x) => x.cell && x.cell.band === "over")
       .sort((a, b) => (b.cell.assignedHours - b.cell.capacityHours) - (a.cell.assignedHours - a.cell.capacityHours) || a.p.name.localeCompare(b.p.name));
     for (const { p, cell } of over) {
-      // The largest item that someone else has the free hours for that week.
-      const others = w.people.filter((q) => q.id !== p.id).map((q) => ({ q, cell: q.cells[i]! }))
-        .filter((x) => x.cell && x.cell.capacityHours > 0)
-        .sort((a, b) => (b.cell.capacityHours - b.cell.assignedHours) - (a.cell.capacityHours - a.cell.assignedHours) || a.q.name.localeCompare(b.q.name));
-      const cand = others[0];
-      const item = [...cell.items].sort((a, b) => b.hours - a.hours || a.number - b.number)
-        .find((x) => cand && cand.cell.capacityHours - cand.cell.assignedHours >= x.hours);
-      if (!cand || !item) continue;
-      const free = cand.cell.capacityHours - cand.cell.assignedHours;
-      const week = w.weeks[i]!;
-      return [{
-        kind: "overloaded", key: `overloaded:${p.id}:${week}`,
-        fingerprint: fingerprintOf({ person: p.id, week, assigned: cell.assignedHours, capacity: cell.capacityHours, item: item.id, to: cand.q.id, free }),
-        title: `Move ${item.title} to ${cand.q.name}`,
-        body: `${hoursText(item.hours)} hours the week of ${shortDate(week)}. ${cand.q.name} has ${hoursText(free)} free that week; ${p.name} is at ${cell.percent ?? 0}%.`,
-        because: `the workload bands: ${p.name} has ${hoursText(cell.assignedHours)} of ${hoursText(cell.capacityHours)} hours assigned the week of ${shortDate(week)}.`,
-        actions: [
-          { label: "Move it", post: `/api/work/items/${item.id}`, body: { assigneeId: cand.q.id }, done: `Moved. ${key(item.number)} is with ${cand.q.name} now.` },
-          { label: "Open the board", go: "board" },
-        ],
-      }];
+      const others = w.people.filter((q) => q.id !== p.id && (q.role === undefined || TAKES_WORK.has(q.role)))
+        .map((q) => ({ q, cell: q.cells[i]! })).filter((x) => x.cell && x.cell.capacityHours > 0)
+        .map((x) => ({ ...x, free: Math.round((x.cell.capacityHours - x.cell.assignedHours) * 10) / 10 }));
+      for (const item of [...cell.items].sort((a, b) => b.hours - a.hours || a.number - b.number)) {
+        const fits = others.filter((x) => x.free >= item.hours)
+          .map((x) => ({ ...x, skill: (x.q.skills ?? []).find((sk) => skillMatches(sk, { title: item.title, project: item.project ?? null })) ?? null }))
+          .sort((a, b) => Number(b.skill !== null) - Number(a.skill !== null) || b.free - a.free || a.q.name.localeCompare(b.q.name));
+        const cand = fits[0];
+        if (!cand) continue;
+        const week = w.weeks[i]!;
+        const skillWord = (sk: string) => sk.toLowerCase();
+        const moveBody = `${hoursText(item.hours)} hours. ${cand.q.name} has ${hoursText(cand.free)} free${cand.skill ? ` and lists ${skillWord(cand.skill)} in their skills` : " that week"}.`;
+        const options: FixOption[] = [{
+          kind: "move", toId: cand.q.id, toName: cand.q.name, hours: item.hours, skill: cand.skill,
+          title: `Move ${item.title} to ${cand.q.name}`, body: moveBody,
+        }];
+        const second = fits[1];
+        if (second) {
+          const missing = cand.skill && !second.skill ? cand.skill : null;
+          options.push({
+            kind: "details", toId: second.q.id, toName: second.q.name, hours: item.hours, skill: second.skill,
+            title: `Give ${hoursText(item.hours)} hours to ${second.q.name}`,
+            body: missing
+              ? `${second.q.name} is at ${second.cell.percent ?? 0}% but doesn't list ${skillWord(missing)} in their skills.`
+              : `${second.q.name} is at ${second.cell.percent ?? 0}%, with ${hoursText(second.free)} free that week.`,
+          });
+        }
+        return [{
+          kind: "overloaded", key: `overloaded:${p.id}:${week}`,
+          fingerprint: fingerprintOf({ person: p.id, week, assigned: cell.assignedHours, capacity: cell.capacityHours, item: item.id, to: cand.q.id, free: cand.free, skill: cand.skill, second: second?.q.id ?? null }),
+          title: `Move ${item.title} to ${cand.q.name}`,
+          body: `${hoursText(item.hours)} hours the week of ${shortDate(week)}. ${cand.q.name} has ${hoursText(cand.free)} free that week${cand.skill ? ` and lists ${skillWord(cand.skill)} in their skills` : ""}; ${p.name} is at ${cell.percent ?? 0}%.`,
+          because: `the workload bands: ${p.name} has ${hoursText(cell.assignedHours)} of ${hoursText(cell.capacityHours)} hours assigned the week of ${shortDate(week)}.`,
+          actions: [
+            { label: "Move it", post: `/api/work/items/${item.id}`, body: { assigneeId: cand.q.id }, done: `Moved. ${key(item.number)} is with ${cand.q.name} now.` },
+            { label: "Open the board", go: "board" },
+          ],
+          fix: { week, weekLabel: shortDate(week), personId: p.id, personName: p.name, itemId: item.id, itemNumber: item.number, itemTitle: item.title, options },
+        }];
+      }
     }
   }
   return [];

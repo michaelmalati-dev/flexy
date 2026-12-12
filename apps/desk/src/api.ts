@@ -55,7 +55,11 @@ export interface ScreenCard {
   title: string; body: string; because: string;
   actions: CardAction[];
   phoneOnly?: boolean;
+  /** Workload's "Ways to fix" (B4 slice 12). */
+  fix?: OverloadFix;
 }
+export interface FixOption { kind: "move" | "details"; toId: string; toName: string; hours: number; skill: string | null; title: string; body: string }
+export interface OverloadFix { week: string; weekLabel: string; personId: string; personName: string; itemId: string; itemNumber: number; itemTitle: string; options: FixOption[] }
 
 export interface AccessUser extends DeskUser {
   status: "invited" | "active" | "disabled";
@@ -377,16 +381,18 @@ export const schedule = {
 export type LoadBand = "off" | "under" | "ok" | "full" | "over";
 export interface LoadCell {
   weekStart: string; capacityHours: number; assignedHours: number; percent: number | null; band: LoadBand;
-  items: { id: string; number: number; title: string; hours: number }[];
+  items: { id: string; number: number; title: string; hours: number; project: string | null }[];
 }
 export interface WorkloadPerson {
-  id: string; name: string; weeklyHours: number; cells: LoadCell[]; unscheduledItems: number; unscheduledHours: number;
+  id: string; name: string; role: string; skills: string[]; weeklyHours: number; cells: LoadCell[]; unscheduledItems: number; unscheduledHours: number;
   timeOff: { id: string; startsOn: string; endsOn: string; note: string | null }[];
 }
 export interface Workload { weeks: string[]; people: WorkloadPerson[]; today: string }
 export const workload = {
   get: (from?: string) => request<Workload>("GET", `/api/workload${qs({ from })}`),
   setHours: (userId: string, weeklyHours: number) => request<{ ok: true }>("POST", "/api/workload/hours", { userId, weeklyHours }),
+  /** A team login's skills (decision 41); partners and owners only. An empty list takes them away. */
+  setSkills: (userId: string, skills: string[]) => request<{ skills: string[] }>("POST", "/api/workload/skills", { userId, skills }).then((r) => r.skills),
   addTimeOff: (t: { id: string; userId?: string; startsOn: string; endsOn: string; note?: string }) => request<{ ok: true }>("POST", "/api/workload/time-off", t),
   removeTimeOff: (id: string) => request<{ ok: true }>("POST", `/api/workload/time-off/${id}/remove`, {}),
 };
@@ -397,10 +403,17 @@ export interface WeeklyUpdate extends UpdateContent {
   id: string; weekStart: string; status: "draft" | "published"; createdByName: string; publishedByName: string | null;
   publishedAt: string | null; updatedAt: string; version: number;
 }
-export interface UpdateStats { tasksFinished: number; newTickets: number; hoursLogged: number; projectsActive: number; onTrack: number; atRisk: number; late: number }
+export interface UpdateStats {
+  tasksFinished: number; newTickets: number; hoursLogged: number; projectsActive: number; onTrack: number; atRisk: number; late: number;
+  forecast: { projectName: string; forecastOn: string; targetOn: string | null; daysLate: number | null } | null;
+}
 export interface UpdateDraft { weekStart: string; content: UpdateContent; stats: UpdateStats; existingId: string | null }
 export const updates = {
   list: () => request<{ updates: WeeklyUpdate[] }>("GET", "/api/updates").then((r) => r.updates),
+  /** The updates and how many people a published one is emailed to (B4 slice 12). */
+  listAll: () => request<{ updates: WeeklyUpdate[]; recipients: number }>("GET", "/api/updates"),
+  /** A week's numbers, for anyone who can read updates. */
+  stats: (week?: string) => request<UpdateStats & { weekStart: string }>("GET", `/api/updates/stats${qs({ week })}`),
   draft: (week?: string) => request<UpdateDraft>("GET", `/api/updates/draft${qs({ week })}`),
   save: (u: UpdateContent & { id: string; weekStart: string; expectedVersion?: number }) => request<{ update: WeeklyUpdate }>("POST", "/api/updates", u).then((r) => r.update),
   publish: (id: string) => request<{ update: WeeklyUpdate }>("POST", `/api/updates/${id}/publish`, {}).then((r) => r.update),
@@ -409,7 +422,7 @@ export const updates = {
 export type IdeaStatus = "needs_decision" | "approved" | "parked" | "declined";
 export interface IdeaInput { title: string; problem: string; build: string | null; doneWhen: string | null; reach: number; impact: number; sure: number; weeks: number }
 export interface Idea extends IdeaInput {
-  id: string; status: IdeaStatus; score: number; submittedByName: string; createdAt: string; decidedByName: string | null; decidedAt: string | null;
+  id: string; status: IdeaStatus; score: number; submittedBy: string; submittedByName: string; createdAt: string; decidedByName: string | null; decidedAt: string | null;
   decisionNote: string | null; workItemNumber: number | null; demand: { tickets: number; clients: number }; version: number;
   tickets: { number: number; subject: string; company: string }[];
 }
@@ -427,7 +440,7 @@ export interface RoadmapMilestone {
   id: string; name: string; dueOn: string; state: MilestoneState; reachedOn: string | null; forecastOn: string | null; daysLate: number | null; items: number; doneItems: number;
 }
 export interface RoadmapProject {
-  id: string; name: string; status: "active" | "planned"; health: string; ownerName: string | null; companyName: string | null;
+  id: string; name: string; status: "active" | "planned"; health: string; ownerName: string | null; companyName: string | null; code: string | null;
   startsOn: string | null; targetOn: string | null; forecastOn: string | null; daysLate: number | null; because: string;
   milestones: RoadmapMilestone[];
 }

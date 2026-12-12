@@ -167,6 +167,46 @@ describe.skipIf(!DATABASE_URL)("Taper Desk workload", () => {
     expect(await count(jo.partyId ?? "x")).toBe(0);
   });
 
+  it("keeps each person's skills (decision 41, B4 slice 12): partners and owners set them, the team reads them", async () => {
+    expect((await workload.get(sam)).people.find((p) => p.name === "Sam")).toMatchObject({ role: "member", skills: [] });
+    expect(await workload.setSkills(priya, sam.id, " Banking, ledger ,banking ")).toEqual(["Banking", "ledger"]);
+    expect((await workload.get(val)).people.find((p) => p.name === "Sam")!.skills).toEqual(["Banking", "ledger"]);
+    expect(await workload.setSkills(owner, sam.id, ["Billing"])).toEqual(["Billing"]);
+    expect((await workload.get(sam)).people.find((p) => p.name === "Sam")!.skills).toEqual(["Billing"]);
+    expect(await code(workload.setSkills(sam, sam.id, ["Billing"]))).toBe("ROLE_NOT_ALLOWED");
+    expect(await code(workload.setSkills(val, sam.id, ["Billing"]))).toBe("ROLE_NOT_ALLOWED");
+    expect(await code(workload.setSkills(jo, sam.id, ["Billing"]))).toBe("ROLE_NOT_ALLOWED");
+    expect(await code(workload.setSkills(priya, jo.id, ["Billing"]))).toBe("NOT_FOUND");
+    expect(await code(workload.setSkills(priya, "nope", ["Billing"]))).toBe("BAD_INPUT");
+    expect(await code(workload.setSkills(priya, sam.id, ["a", "b", "c", "d", "e", "f", "g"]))).toBe("BAD_INPUT");
+    // An empty list takes them away.
+    expect(await workload.setSkills(priya, sam.id, [])).toEqual([]);
+    expect((await workload.get(sam)).people.find((p) => p.name === "Sam")!.skills).toEqual([]);
+    // The work behind a cell carries its project's name, for matching skills.
+    const s = (await workload.get(sam)).people.find((p) => p.name === "Sam")!;
+    expect(s.cells[0]!.items.every((i) => "project" in i)).toBe(true);
+  });
+
+  it("holds the skills rules in the database too", async () => {
+    const write = (sql: string, args: unknown[], scope = "staff") => appTransaction(db.pool, org.orgId, async (c) => {
+      await c.query("select set_config('app.desk_scope', $1, true)", [scope]);
+      await c.query(sql, args);
+    }).then(() => "ok", (e: Error) => e.message);
+    const ins = "insert into desk_person_skills (org_id, user_id, skills, set_by) values ($1, $2, $3, $4)";
+    expect(await write(ins, [org.orgId, jo.id, ["Billing"], priya.id])).toContain("DESK_SCOPE");
+    expect(await write(ins, [org.orgId, val.id, [" padded"], priya.id])).toContain("DESK_INPUT");
+    expect(await write(ins, [org.orgId, val.id, [], priya.id])).toContain("check");
+    expect(await write(ins, [org.orgId, val.id, ["Reports"], priya.id], jo.partyId ?? "x")).toContain("row-level security");
+    expect(await write(ins, [org.orgId, val.id, ["Reports"], priya.id])).toBe("ok");
+    const seen = (scope: string | null) => appTransaction(db.pool, org.orgId, async (c) => {
+      if (scope) await c.query("select set_config('app.desk_scope', $1, true)", [scope]);
+      return Number((await c.query("select count(*) as n from desk_person_skills")).rows[0]!.n);
+    }, { readOnly: true });
+    expect(await seen("staff")).toBe(1);
+    expect(await seen(null)).toBe(0);
+    expect(await seen(jo.partyId ?? "x")).toBe(0);
+  });
+
   it("lets viewers read, and keeps clients out", async () => {
     expect((await workload.get(val)).people.length).toBe(4);
     expect(await code(workload.get(jo))).toBe("ROLE_NOT_ALLOWED");
@@ -186,6 +226,10 @@ describe.skipIf(!DATABASE_URL)("Taper Desk workload", () => {
     expect((await api({ method: "POST", path: "/api/workload/time-off", headers: hc, body: { id: tid, startsOn: "2026-12-22", endsOn: "2026-12-23" } })).status).toBe(201);
     expect((await api({ method: "POST", path: `/api/workload/time-off/${tid}/remove`, headers: hc, body: {} })).status).toBe(200);
     expect((await api({ method: "POST", path: "/api/workload/hours", headers: hc, body: { userId: val.id, weeklyHours: 99 } })).status).toBe(400);
+    const sk = await api({ method: "POST", path: "/api/workload/skills", headers: hc, body: { userId: val.id, skills: ["Reports", "roles"] } });
+    expect(sk.status).toBe(200);
+    expect(sk.body).toEqual({ skills: ["Reports", "roles"] });
+    expect((await api({ method: "POST", path: "/api/workload/skills", headers: hc, body: { userId: val.id, skills: 7 } })).status).toBe(400);
     expect((await api({ method: "GET", path: "/api/workload", headers: h, body: undefined })).status).toBe(401);
   });
 });

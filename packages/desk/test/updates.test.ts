@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { appTransaction } from "@flexy/db";
 import { DATABASE_URL, newOrg, scratchDatabase, type Org, type ScratchDatabase } from "../../db/test/support";
-import { DeskAuth, DeskAuthError, DeskProjects, DeskTickets, DeskTime, DeskUpdates, DeskWork, createApi, mondayOf, type DeskUser } from "../src";
+import { DeskAuth, DeskAuthError, DeskIdeas, DeskProjects, DeskTickets, DeskTime, DeskUpdates, DeskWork, createApi, decisionLine, mondayOf, type DeskUser } from "../src";
 
 const PW = "correct horse battery";
 async function code(p: Promise<unknown>): Promise<string> {
@@ -68,7 +68,7 @@ describe.skipIf(!DATABASE_URL)("Taper Desk updates", () => {
   it("drafts the week from live data and saves nothing", async () => {
     const d = await updates.draft(sam);
     expect(d.weekStart).toBe(W);
-    expect(d.stats).toEqual({ tasksFinished: 1, newTickets: 1, hoursLogged: 2.5, projectsActive: 2, onTrack: 1, atRisk: 0, late: 1 });
+    expect(d.stats).toEqual({ tasksFinished: 1, newTickets: 1, hoursLogged: 2.5, projectsActive: 2, onTrack: 1, atRisk: 0, late: 1, forecast: null });
     expect(d.content).toMatchObject({ health: "late", done: ["TD-1 Ship bills"], next: ["TD-2 Pay in batches"], decisions: [] });
     expect(d.content.summary).toBe("1 of 2 active projects are on track and 1 late.");
     expect(d.content.risks).toEqual(["Banking is past its target date (2026-12-01)."]);
@@ -99,6 +99,31 @@ describe.skipIf(!DATABASE_URL)("Taper Desk updates", () => {
     expect(await code(updates.save(sam, { ...ok, risks: Array.from({ length: 21 }, (_, i) => `r${i}`) }))).toBe("BAD_INPUT");
     expect(await code(updates.save(sam, { ...ok, next: ["x".repeat(301)] }))).toBe("BAD_INPUT");
     expect(await code(updates.save(sam, { ...ok, id: "nope" }))).toBe("BAD_INPUT");
+  });
+
+  it("words a decision line (B4 slice 12)", () => {
+    expect(decisionLine("Approve bills from a phone", 6, 3, 2)).toBe("Approve bills from a phone: 6 tickets from 3 clients, 2 weeks of work.");
+    expect(decisionLine("Statements", 1, 1, 1)).toBe("Statements: 1 ticket from 1 client, 1 week of work.");
+    expect(decisionLine("Multi-currency", 0, 0, 2.5)).toBe("Multi-currency: no tickets yet, 2.5 weeks of work.");
+  });
+
+  it("drafts Decisions we need from ideas waiting for one, best score first, and gives the week's numbers to readers", async () => {
+    const ideas = new DeskIdeas(db.pool, org.orgId, () => now);
+    await ideas.create(sam, { id: randomUUID(), title: "Low idea", problem: "p", reach: 1, impact: 1, sure: 1, weeks: 1 });
+    await ideas.create(sam, { id: randomUUID(), title: "High idea", problem: "p", reach: 5, impact: 4, sure: 4, weeks: 2, ticketNumbers: [1] });
+    const decided = await ideas.create(sam, { id: randomUUID(), title: "Parked idea", problem: "p", reach: 5, impact: 5, sure: 5, weeks: 1 });
+    await ideas.decide(priya, decided.id, { decision: "park", note: "Later." });
+    expect((await updates.draft(sam)).content.decisions).toEqual([
+      "High idea: 1 ticket from 1 client, 2 weeks of work.", "Low idea: no tickets yet, 1 week of work.",
+    ]);
+    // Viewers can't draft but can read the week's numbers; clients can't.
+    const st = await updates.stats(val, { weekStart: "2026-12-09" });
+    expect(st).toMatchObject({ weekStart: W, tasksFinished: 1, newTickets: 1, hoursLogged: 2.5, forecast: null });
+    expect(await code(updates.stats(val, { weekStart: "nope" }))).toBe("BAD_INPUT");
+    expect(await code(updates.stats(jo))).toBe("ROLE_NOT_ALLOWED");
+    // A published update is emailed to everyone active on the team.
+    expect(await updates.recipients(val)).toBe(4);
+    expect(await code(updates.recipients(jo))).toBe("ROLE_NOT_ALLOWED");
   });
 
   it("publishes (partners and owners only), once, and then it is final", async () => {
@@ -151,7 +176,12 @@ describe.skipIf(!DATABASE_URL)("Taper Desk updates", () => {
     const uid = randomUUID();
     const body = { id: uid, weekStart: "2026-12-14", health: "on_track", summary: "Quiet week.", done: [], next: ["Plan"], risks: [], decisions: [] };
     expect((await api({ method: "POST", path: "/api/updates", headers: hc, body })).status).toBe(200);
-    expect(((await api({ method: "GET", path: "/api/updates", headers: hc, body: undefined })).body as { updates: unknown[] }).updates).toHaveLength(2);
+    const listed = (await api({ method: "GET", path: "/api/updates", headers: hc, body: undefined })).body as { updates: unknown[]; recipients: number };
+    expect(listed.updates).toHaveLength(2);
+    expect(listed.recipients).toBe(4);
+    const st = await api({ method: "GET", path: "/api/updates/stats", headers: hc, query: { week: "2026-12-14" }, body: undefined });
+    expect(st.status).toBe(200);
+    expect((st.body as { weekStart: string }).weekStart).toBe("2026-12-14");
     expect((await api({ method: "POST", path: `/api/updates/${uid}/publish`, headers: hc, body: {} })).status).toBe(200);
     expect((await api({ method: "POST", path: "/api/updates", headers: hc, body })).status).toBe(409);
     expect((await api({ method: "POST", path: "/api/updates", headers: hc, body: { ...body, id: randomUUID(), weekStart: "2026-12-21", summary: "" } })).status).toBe(400);

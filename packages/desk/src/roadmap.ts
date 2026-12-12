@@ -13,6 +13,8 @@ import { DeskSchedule, type ProjectSchedule } from "./schedule";
 
 export interface RoadmapProject {
   id: string; name: string; status: ProjectStatus; health: ProjectHealth; ownerName: string | null; companyName: string | null;
+  /** The project's short code ("M2"), shown before its name on the Roadmap (decision 41); null when none is set. */
+  code: string | null;
   startsOn: string | null; targetOn: string | null;
   /** The forecast finish from the schedule; null when nothing is left to do. */
   forecastOn: string | null;
@@ -63,7 +65,7 @@ export class DeskRoadmap {
       const forecastOn = s.releaseOn;
       const end = forecastOn ?? p.targetOn;
       rows.push({
-        id: p.id, name: p.name, status: p.status, health: p.health, ownerName: p.ownerName, companyName: p.companyName,
+        id: p.id, name: p.name, code: p.code, status: p.status, health: p.health, ownerName: p.ownerName, companyName: p.companyName,
         startsOn: p.startsOn, targetOn: p.targetOn, forecastOn, weeklyHours: p.weeklyHours,
         daysLate: forecastOn && p.targetOn ? days(p.targetOn, forecastOn) : null,
         because: forecastOn ? s.because : end ? "No open work to schedule." : "No dates and no open work yet.",

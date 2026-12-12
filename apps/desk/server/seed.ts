@@ -177,6 +177,14 @@ await logTime(sam, day(0), 90, { partyId: ids[0], workItemId: w1.id, description
 const workload = new DeskWorkload(pool, created.orgId);
 await workload.setWeeklyHours(priya, sam.id, 32);
 await workload.addTimeOff(sam, { id: randomUUID(), startsOn: day(7), endsOn: day(7), note: "Day off" });
+// Skills (decision 41, B4 slice 12): shown under each name; Ways to fix prefers a match.
+await workload.setSkills(priya, mike.id, ["Tickets", "billing"]);
+await workload.setSkills(priya, priya.id, ["Billing", "ledger"]);
+await workload.setSkills(priya, sam.id, ["Banking", "ledger"]);
+// One more piece of project work for Sam, running beside the PDF fix, puts Sam over capacity for a week.
+const w5 = await item("Ledger posting for batch payments", { kind: "story", priority: "medium", assigneeId: sam.id });
+await projects.addItem(priya, pDocs, w5.id);
+await schedule.setEstimate(priya, w5.id, 40);
 
 // Example update: last week's, published.
 const updates = new DeskUpdates(pool, created.orgId);
