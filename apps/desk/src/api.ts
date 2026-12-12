@@ -442,7 +442,7 @@ export interface Deal extends DealInput {
   customerId: string | null; customerName: string | null;
 }
 export interface DealEvent { kind: "created" | "stage" | "contact"; fromStage: DealStage | null; toStage: DealStage | null; note: string | null; actorName: string; createdAt: string }
-export interface Pipeline { today: string; deals: Deal[]; forecast: { openDeals: number; monthlyCents: number; weightedCents: number; winRatePct: number | null; closedLast90: number; avgDaysToClose: number | null }; team: { id: string; name: string }[] }
+export interface Pipeline { today: string; deals: Deal[]; forecast: { openDeals: number; monthlyCents: number; weightedCents: number; winRatePct: number | null; closedLast90: number; avgDaysToClose: number | null; avgDaysToClosePrev: number | null; history: { openDeals: number[]; weightedCents: number[] } }; team: { id: string; name: string }[] }
 export const deals = {
   pipeline: () => request<Pipeline>("GET", "/api/deals"),
   get: (id: string) => request<{ deal: Deal; events: DealEvent[] }>("GET", `/api/deals/${id}`),

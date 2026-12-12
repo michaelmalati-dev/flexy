@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { appTransaction } from "@flexy/db";
 import { DATABASE_URL, newOrg, scratchDatabase, type Org, type ScratchDatabase } from "../../db/test/support";
-import { DeskAuth, DeskAuthError, DeskCrm, DeskCustomers, STAGE_ODDS, createApi, ensureDeskApp, type DeskUser } from "../src";
+import { DeskAuth, DeskAuthError, DeskCrm, DeskCustomers, STAGE_ODDS, createApi, ensureDeskApp, pipelineHistory, type DeskUser } from "../src";
 
 const PW = "correct horse battery";
 async function code(p: Promise<unknown>): Promise<string> {
@@ -125,6 +125,11 @@ describe.skipIf(!DATABASE_URL)("Taper Desk CRM", () => {
       expect(f.closedLast90).toBe(2);
       expect(f.winRatePct).toBe(50);
       expect(f.avgDaysToClose).toBe(6);
+      expect(f.avgDaysToClosePrev).toBeNull(); // nothing won in the 90 days before
+      // The sparklines: eight weekly points ending today, last = today's open count and weighted value.
+      expect(f.history.openDeals).toHaveLength(8);
+      expect(f.history.openDeals.at(-1)).toBe(3);
+      expect(f.history.weightedCents.at(-1)).toBe(f.weightedCents);
       // Closed deals older than 90 days drop out of the rates.
       clock = new Date("2027-04-01T12:00:00Z");
       expect((await c2.pipeline(own)).forecast).toMatchObject({ closedLast90: 0, winRatePct: null, avgDaysToClose: null });
@@ -236,5 +241,22 @@ describe.skipIf(!DATABASE_URL)("Taper Desk CRM", () => {
     expect(p.deals.find((d) => d.company === "Import Two")).toMatchObject({ source: "Trade show", lastContactOn: "2026-12-01" });
     expect((await crm.get(val, one.id)).events[0]).toMatchObject({ kind: "created", note: "Imported", actorName: "Sam" });
     expect(await code(crm.importLeads(sam, { id: randomUUID(), rows: Array.from({ length: 501 }, (_, i) => ({ company: `C${i}` })) }))).toBe("BAD_INPUT");
+  });
+});
+
+
+describe("pipelineHistory", () => {
+  const D = (iso: string) => `${iso}T12:00:00.000Z`;
+  it("counts a deal from when it was added until it closed, at the odds of the stage it was in then", () => {
+    const deals = [
+      // Added Nov 20 as a lead, moved to proposal Dec 2, won Dec 9.
+      { createdAt: D("2026-11-20"), closedAt: D("2026-12-09"), monthlyCents: 10000, steps: [{ at: D("2026-11-20"), stage: "lead" as const }, { at: D("2026-12-02"), stage: "proposal" as const }, { at: D("2026-12-09"), stage: "won" as const }] },
+      // Added Dec 5, still a lead.
+      { createdAt: D("2026-12-05"), closedAt: null, monthlyCents: 20000, steps: [{ at: D("2026-12-05"), stage: "lead" as const }] },
+    ];
+    const h = pipelineHistory(deals, "2026-12-10", 4); // weeks ending Nov 19, Nov 26, Dec 3, Dec 10
+    expect(h.openDeals).toEqual([0, 1, 1, 1]);
+    // Nov 26: lead 20% of 100; Dec 3: proposal 70% of 100; Dec 10: the second deal only, 20% of 200.
+    expect(h.weightedCents).toEqual([0, 2000, 7000, 4000]);
   });
 });
