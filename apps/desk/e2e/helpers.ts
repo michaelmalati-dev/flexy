@@ -17,7 +17,8 @@ export async function signIn(page: Page, email: string, password = PASSWORD): Pr
   await page.getByLabel("Email").fill(email);
   await page.getByLabel("Password").fill(password);
   await page.getByRole("button", { name: "Sign in" }).click();
-  await expect(accountButton(page)).toBeVisible();
+  // The team has the account button; a client has Password and Sign out in the portal header.
+  await expect(accountButton(page).or(page.getByRole("button", { name: "Sign out" }))).toBeVisible();
 }
 
 /**
@@ -30,8 +31,12 @@ export function accountButton(page: Page) {
 
 /** Opens the account menu and chooses Password or Sign out. */
 export async function accountMenu(page: Page, item: "Password" | "Sign out"): Promise<void> {
-  await accountButton(page).click();
-  await page.getByRole("menuitem", { name: item }).click();
+  if (await accountButton(page).count()) {
+    await accountButton(page).click();
+    await page.getByRole("menuitem", { name: item }).click();
+  } else {
+    await page.getByRole("button", { name: item, exact: true }).click();
+  }
 }
 
 /** Opens a screen from the menu, through the Menu button on a phone. */

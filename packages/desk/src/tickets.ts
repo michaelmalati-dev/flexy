@@ -57,6 +57,8 @@ export interface ClientTicket {
   createdAt: string;
   updatedAt: string;
   resolvedAt: string | null;
+  /** True while a developer is working on it (linked work in progress or review): the client's "Fix in progress" step. Says nothing more about the work (B4 slice 11). */
+  inProgress: boolean;
 }
 
 /** What the team sees. */
@@ -266,6 +268,7 @@ export class DeskTickets {
       priority: r.priority as Priority, status: r.status as TicketStatus,
       companyName: r.company_name as string, openedBy: r.opened_by as string,
       createdAt: iso(r.created_at), updatedAt: iso(r.client_activity_at), resolvedAt: isoOrNull(r.resolved_at),
+      inProgress: Number(r.dev_active ?? 0) > 0,
     };
   }
 
@@ -312,10 +315,32 @@ export class DeskTickets {
           limit 500`,
         [statuses, party, mine]);
       return rows.map((r) => this.shape(by, r));
-    }, true);
+    }, true).then((list) => this.withProgress(by, list));
+  }
+
+  /**
+   * A client can't read the team's work items, so "a developer is on it" is
+   * looked up as the team, for the tickets the client's own company already
+   * sees, and kept to one yes or no (B4 slice 11).
+   */
+  private async withProgress<T extends ClientTicket | StaffTicket>(by: DeskUser, list: T[]): Promise<T[]> {
+    if (by.kind === "staff" || list.length === 0) return list;
+    const ids = list.map((t) => t.id);
+    const active = await appTransaction(this.pool, this.orgId, async (c) => {
+      await c.query("select set_config('app.desk_scope', 'staff', true)");
+      const { rows } = await c.query("select distinct ticket_id from desk_work_item where ticket_id = any($1::uuid[]) and status in ('in_progress', 'review')", [ids]);
+      return new Set(rows.map((r) => r.ticket_id as string));
+    }, { readOnly: true });
+    return list.map((t) => ({ ...t, inProgress: active.has(t.id) }));
   }
 
   async get(ticketId: string, by: DeskUser): Promise<TicketDetail> {
+    const d = await this.getRaw(ticketId, by);
+    if (d.kind !== "client") return d;
+    return { ...d, ticket: (await this.withProgress(by, [d.ticket]))[0]! };
+  }
+
+  private async getRaw(ticketId: string, by: DeskUser): Promise<TicketDetail> {
     this.requireView(by);
     const tid = id(ticketId, "ticket");
     return this.tx(by, async (c) => {

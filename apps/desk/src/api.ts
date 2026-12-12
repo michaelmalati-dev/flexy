@@ -2,7 +2,7 @@ export interface DeskUser {
   id: string; email: string; name: string;
   kind: "staff" | "client"; role: string; partyId: string | null;
 }
-export interface Me { user: DeskUser; can: string[]; timeZone?: string }
+export interface Me { user: DeskUser; can: string[]; timeZone?: string; /** A client's company, for the portal header; null for the team. */ company?: string | null }
 
 import type { LeadRow } from "./csv";
 
@@ -144,6 +144,8 @@ export type TicketStatus = "new" | "open" | "waiting_on_client" | "resolved" | "
 export interface Ticket {
   id: string; number: number; subject: string; priority: Priority; status: TicketStatus;
   companyName: string; openedBy: string; createdAt: string; updatedAt: string; resolvedAt: string | null;
+  /** A developer is working on it: the client's "Fix in progress" step. */
+  inProgress?: boolean;
   // The team's view only.
   /** The number the client sees (its company's own count); `number` is the team's. */
   clientNumber?: number;

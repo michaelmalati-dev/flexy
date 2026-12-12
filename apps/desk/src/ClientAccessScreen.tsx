@@ -23,10 +23,10 @@ const message = (e: unknown) => (e instanceof ApiError ? e.message : "Can't reac
 const FILTERS = [["all", "All"], ["invited", "Invited"], ["inactive", "Inactive"]] as const;
 type Filter = (typeof FILTERS)[number][0];
 
-export function ClientAccessScreen({ me }: { me: Me }) {
+export function ClientAccessScreen({ me, onPreview }: { me: Me; onPreview?: () => void }) {
   const [view, setView] = useState<"logins" | "security">("logins");
   const canPolicy = me.can.includes("access:manage");
-  return view === "security" && canPolicy ? <ClientSecurity onBack={() => setView("logins")} /> : <ClientLogins me={me} onSecurity={canPolicy ? () => setView("security") : undefined} />;
+  return view === "security" && canPolicy ? <ClientSecurity onBack={() => setView("logins")} {...(onPreview ? { onPreview } : {})} /> : <ClientLogins me={me} onSecurity={canPolicy ? () => setView("security") : undefined} />;
 }
 
 function ClientLogins({ me, onSecurity }: { me: Me; onSecurity: (() => void) | undefined }) {
@@ -205,7 +205,7 @@ const RULES: { key: keyof Policy; label: string; sub: string; min: number; max: 
   { key: "clientSessionHours", label: "Client sessions last", sub: "Signed out after this long", min: 1, max: 720, unit: "hours" },
 ];
 
-function ClientSecurity({ onBack }: { onBack: () => void }) {
+function ClientSecurity({ onBack, onPreview }: { onBack: () => void; onPreview?: () => void }) {
   const [policy, setPolicy] = useState<Policy | null>(null);
   const [roles, setRoles] = useState<RoleInfo[]>([]);
   const [error, setError] = useState("");
@@ -268,6 +268,7 @@ function ClientSecurity({ onBack }: { onBack: () => void }) {
               </form>
             </Card>
           )}
+          {onPreview && <button type="button" className="secondary wide" onClick={onPreview}><Icon name="globe" size={16} /> Preview the client view</button>}
         </div>
       </div>
     </>

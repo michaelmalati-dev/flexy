@@ -11,6 +11,7 @@ describe("Taper Desk menu", () => {
     const ids = labels("staff", "owner");
     expect(ids).toContain("access");
     expect(ids).toContain("client-access");
+    expect(ids).toContain("client-view");
     expect(ids).toContain("bills");
   });
 

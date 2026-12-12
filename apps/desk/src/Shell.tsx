@@ -40,6 +40,7 @@ import { UpdatesScreen } from "./UpdatesScreen";
 import { WorkloadScreen } from "./WorkloadScreen";
 import { TicketsScreen } from "./TicketsScreen";
 import { TargetsScreen } from "./TargetsScreen";
+import { ClientViewScreen } from "./ClientPortal";
 import { TimeReportScreen, TimeScreen, TimesheetsScreen } from "./TimeScreen";
 import { BacklogScreen, BoardScreen } from "./WorkScreen";
 import { Icon, LogoMark } from "./icons";
@@ -188,7 +189,7 @@ export function Shell({ me, onSignedOut }: { me: Me; onSignedOut: () => void }) 
           </span>
         </header>
         <section className="content"><GoContext.Provider value={goTo}>
-          {accessMode[page] ? <AccessScreen key={page} me={me} mode={accessMode[page]!} /> : page === "customers" ? <CustomersScreen key={screenKey} me={me} startNew={isNew} openFirst={focused?.id ?? null} />
+          {accessMode[page] ? <AccessScreen key={page} me={me} mode={accessMode[page]!} onGo={go} /> : page === "customers" ? <CustomersScreen key={screenKey} me={me} startNew={isNew} openFirst={focused?.id ?? null} />
             : page === "tickets" || page === "my-tickets" ? <TicketsScreen key={screenKey} me={me} startNew={isNew} openFirst={focused?.id ?? (link?.page === page ? link.id : null)} />
             : page === "my-tasks" ? <MyTasksScreen key={page} me={me} />
             : page === "board" ? <BoardScreen key={page} me={me} />
@@ -217,7 +218,7 @@ export function Shell({ me, onSignedOut }: { me: Me; onSignedOut: () => void }) 
             : page === "time" ? <TimeScreen key={page} me={me} go={goTo} />
             : page === "timesheets" ? <TimesheetsScreen key={page} me={me} go={goTo} />
             : page === "time-report" ? <TimeReportScreen key={page} me={me} go={goTo} />
-            : page === "targets" ? <TargetsScreen key={page} /> : (
+            : page === "targets" ? <TargetsScreen key={page} /> : page === "client-view" ? <ClientViewScreen key={page} /> : (
             <>
               <h1>{current?.label ?? "Welcome"}</h1>
               <p className="muted">This screen is not built yet. It arrives in a later slice of the plan.</p>

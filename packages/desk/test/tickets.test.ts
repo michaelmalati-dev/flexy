@@ -62,7 +62,7 @@ describe.skipIf(!DATABASE_URL)("Taper Desk tickets", () => {
     const t = await open(jo, "Login page is slow", { partyId: globex, priority: "high" }) as ClientTicket;
     expect(t).toMatchObject({ number: 1, status: "new", priority: "high", companyName: "Acme Corp", openedBy: "Jo" });
     // A client's answer carries no team fields.
-    expect(Object.keys(t).sort()).toEqual(["companyName", "createdAt", "id", "number", "openedBy", "priority", "resolvedAt", "status", "subject", "updatedAt"]);
+    expect(Object.keys(t).sort()).toEqual(["companyName", "createdAt", "id", "inProgress", "number", "openedBy", "priority", "resolvedAt", "status", "subject", "updatedAt"]);
     const s = staffDetail(await tickets.get(t.id, owner)).ticket;
     expect(s.partyId).toBe(acme);
     // Business hours, 8 to 5 in Tulsa (decision 34). Opened Wednesday at 9 am: a reply by 1 pm, a fix
