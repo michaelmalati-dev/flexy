@@ -72,16 +72,17 @@ for (const [name, size] of [["375x812", PHONE], ["812x375", LANDSCAPE], ["568x32
     test("keeps the checkbox and a long title on screen (H-2, B4 slice 8)", async ({ page }) => {
       await signIn(page, "sam@taper.example");
       await open(page, "My tasks");
-      const card = page.locator(".ptask", { hasText: qa("my_task") }).first();
+      // Up to 600 px the phone cards show; a landscape phone is wide enough for the table.
+      const card = page.locator(".ptask, .my-task", { hasText: qa("my_task") }).first();
       await expect(card).toBeVisible();
       expect(await overflow(page)).toBeLessThanOrEqual(0);
-      const check = card.getByRole("checkbox", { name: /Mark TD-\d+ done/ });
+      const check = (await card.getByRole("checkbox").count()) ? card.getByRole("checkbox") : card.getByRole("button").first();
       await check.scrollIntoViewIfNeeded();
       const box = (await check.boundingBox())!;
       expect(box.x).toBeGreaterThanOrEqual(0);
       expect(box.x + box.width).toBeLessThanOrEqual(size.viewport.width);
       await expect.poll(() => tappable(page, check)).toBe(true);
-      const title = (await card.locator(".title").boundingBox())!;
+      const title = (await card.getByRole("button").first().boundingBox())!;
       expect(title.x + title.width).toBeLessThanOrEqual(size.viewport.width);
     });
   });

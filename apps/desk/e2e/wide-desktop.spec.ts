@@ -68,6 +68,7 @@ for (const width of [1280, 1440]) {
       const row = page.locator(".my-task", { hasText: qa("work_item") }).first();
       await expect(row).toBeVisible();
       const title = row.getByRole("button").first();
+      await title.scrollIntoViewIfNeeded();
       await expect.poll(() => tappable(page, title)).toBe(true);
       const box = (await title.boundingBox())!;
       expect(box.x + box.width).toBeLessThanOrEqual(width);

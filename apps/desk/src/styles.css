@@ -877,3 +877,5 @@ td.grip { width: 1.4rem; color: var(--muted); cursor: grab; padding-right: 0; us
 .ptask-body .title { display: block; width: 100%; text-align: left; padding: 0; }
 .backlog-top + label select, label.small select { max-width: 18rem; }
 .wcard .title { display: block; justify-self: start; text-align: left; padding: 0; }
+.epic-cell { min-width: 6.5rem; }
+.epic-tag { display: inline-block; max-width: 100%; white-space: normal; overflow-wrap: break-word; word-break: normal; }

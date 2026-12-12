@@ -22,7 +22,7 @@ function Row({ i, canEdit, onOpen }: { i: BacklogRowData; canEdit: boolean; onOp
       <td className="grip" aria-hidden="true">{canEdit ? "⋮⋮" : ""}</td>
       <td className="muted">TD-{i.number}</td>
       <td><button className="link wtitle" onClick={() => onOpen(i.id)}>{i.title}</button>{i.kind !== "task" && <span className={`kind ${i.kind}`}>{i.kind}</span>}{i.ticketNumber != null && <span className="chip">HELP-{i.ticketNumber}</span>}</td>
-      <td>{epic ? <span className={`epic-tag${i.kind === "bug" && !i.projectName ? " bug" : ""}`}>{epic}</span> : <span className="muted">–</span>}</td>
+      <td className="epic-cell">{epic ? <span className={`epic-tag${i.kind === "bug" && !i.projectName ? " bug" : ""}`}>{epic}</span> : <span className="muted">–</span>}</td>
       <td><span className={`prio ${i.priority}`}>{cap(i.priority)}</span></td>
       <td>{pts(i.points)}</td>
       <td>{i.assigneeName ? <span className="person"><Avatar name={i.assigneeName} size={22} />{i.assigneeName}</span> : <span className="muted">Unassigned</span>}</td>
