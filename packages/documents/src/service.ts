@@ -174,12 +174,14 @@ export class DocumentService {
   }
 
   private async approveNow(documentId: Id, version: number, principalId: Id): Promise<DocumentResult> {
+    // Who asks comes first, as in every other command (CTL-6): an unknown principal isn't told about the document (review of #118).
+    const s = await this.store.setup();
+    if (!s.principal(principalId)) return refused({ code: "PRINCIPAL_UNKNOWN", message: "Unknown principal" });
     const r = await this.store.loadDocument(documentId);
     if (!r) return refused({ code: "DOCUMENT_UNKNOWN", message: "No such document" });
     if (r.status !== "draft" && r.status !== "submitted") return refused({ code: "NOT_A_DRAFT", message: `This document is already ${r.status}` });
     if (r.currentVersion !== version) return refused({ code: "VERSION_STALE", message: "The document changed since you opened it" });
     const v = (await this.store.loadVersion(documentId, version))!;
-    const s = await this.store.setup();
     const type = DOCUMENT_TYPES[r.kind][r.direction]!;
 
     // A mileage line is approved once its trip has happened, at the rate in force now on its trip date (DOC-15).

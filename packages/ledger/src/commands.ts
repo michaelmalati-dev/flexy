@@ -959,11 +959,12 @@ const LOCK_HOLDER_NOT_PERSON = "Only a person can hold a period's lock, not an a
 
 /**
  * Whether text has a character that shows: not only white space, control and
- * format characters, or others that are drawn as nothing, such as a zero-width
- * space or a Hangul filler (#98).
+ * format characters, others that are drawn as nothing (a zero-width space, a
+ * Hangul filler, a Braille blank, a musical null notehead), or marks with no
+ * letter to sit on (#98, review of #122). "e" with an accent keeps its "e".
  */
 function hasVisibleText(text: string): boolean {
-  return text.replace(/[\s\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}]/gu, "") !== "";
+  return text.replace(/[\s\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\p{M}\u2800\u{1d159}]/gu, "") !== "";
 }
 
 const RANK: Record<PeriodStatus, number> = { not_yet_open: 0, open: 1, soft_closed: 2, closed: 3 };

@@ -64,6 +64,24 @@ if (!DATABASE_URL) {
       expect([codes(r), messages(r)]).toEqual([["DOCUMENT_EMPTY"], ["The corrected total comes to zero; to cancel this sales invoice, void it instead"]]);
     });
 
+    it("tells an unknown principal correcting or approving that it is unknown, before anything about the document (review of #118)", async () => {
+      const w = await world(await newOrg(db.pool), db.pool);
+      const quote = await w.approved("quote", "sales");
+      const nobody = randomUUID();
+      const below = [quote.line("1", "100.00"), quote.line("-1", "250.00")];
+      expect(codes(await quote.correct(below))).toEqual(["TOTAL_CHANGES_SIDE"]);
+      expect(codes(await w.service.correct({ documentId: quote.id, expectedVersion: 1, kind: "quote", direction: "sales", principalId: nobody,
+        header: (await w.docs.loadVersion(quote.id, 1))!.header, lines: below }))).toEqual(["PRINCIPAL_UNKNOWN"]);
+      const negative = await w.service.saveDraft({ kind: "invoice", direction: "sales", principalId: (await w.docs.loadDocument(quote.id))!.createdBy,
+        header: { entityId: (await w.docs.loadDocument(quote.id))!.entityId, partyId: w.acme, documentDate: "2026-12-03" }, lines: [quote.line("-1", "100.00")] });
+      if (negative.status !== "saved") throw new Error(JSON.stringify(negative));
+      expect(codes(await w.service.approve(negative.documentId, 1, nobody))).toEqual(["PRINCIPAL_UNKNOWN"]);
+      // A correction with no lines is told to add one.
+      const invoice = await w.approved("invoice", "sales");
+      const r = await invoice.correct([]);
+      expect([codes(r), messages(r)]).toEqual([["DOCUMENT_EMPTY"], ["Add at least one line with an amount"]]);
+    });
+
     it("tells an unknown principal voiding or unapproving a paid invoice that it is unknown", async () => {
       const o = await newOrg(db.pool);
       const w = await world(o, db.pool);
