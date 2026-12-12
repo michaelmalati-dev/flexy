@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { leadsFromCsv, type LeadRow } from "./csv";
+import { STAGE_ODDS } from "./crm-odds";
 import { ApiError, customers as customerApi, deals, type Customer, type Deal, type DealEvent, type DealStage, type Me, type Pipeline } from "./api";
 import { Suggestions } from "./Suggestions";
+import { Avatar, Card, PageHead, Pill, StatCard } from "./kit";
+import { Icon } from "./icons";
 
 const message = (e: unknown) => (e instanceof ApiError ? e.message : "Can't reach the server. Try again.");
 const money = (cents: number) => `$${(cents / 100).toLocaleString(undefined, { maximumFractionDigits: 0 })}`;
@@ -149,15 +152,20 @@ function useDeals() {
   return { p, error, load };
 }
 
-function Shell({ me, title, intro, children, p, error, load, open, setOpen, startNew = false }: {
+function Shell({ me, title, intro, children, p, error, load, open, setOpen, startNew = false, addLabel = "Add lead", extra }: {
   me: Me; title: string; intro: string; children: React.ReactNode; p: Pipeline | null; error: string; load: () => Promise<void>; open: string | null; setOpen: (id: string | null) => void; startNew?: boolean;
+  /** The button that adds a deal: "Add deal" on Pipeline, "Add lead" on Leads (B4 slice 9). */
+  addLabel?: string;
+  /** Buttons beside it (Forecast, Import). */
+  extra?: React.ReactNode;
 }) {
   const [form, setForm] = useState<{ existing: Deal | null } | null>(startNew && me.can.includes("plan:edit") ? { existing: null } : null);
   return (
     <>
-      <div className="row"><h1 style={{ margin: 0 }}>{title}</h1><span className="grow" />
-        {me.can.includes("plan:edit") && <button className="primary" onClick={() => setForm({ existing: null })}>Add lead</button>}</div>
-      <p className="muted">{intro}</p>
+      <PageHead title={title} subtitle={intro} actions={<>
+        {extra}
+        {me.can.includes("plan:edit") && <button className="primary" onClick={() => setForm({ existing: null })}><Icon name="plus" size={16} />{addLabel}</button>}
+      </>} />
       {error && <p role="alert" className="error">{error}</p>}
       {form && <DealForm existing={form.existing} team={p?.team ?? []} onCancel={() => setForm(null)} onSaved={(d) => { setForm(null); setOpen(d.id); void load(); }} />}
       {p === null ? <p className="muted">Loading…</p> : children}
@@ -166,40 +174,82 @@ function Shell({ me, title, intro, children, p, error, load, open, setOpen, star
   );
 }
 
+const STAGE_DOT: Record<string, string> = { lead: "#94a3b8", demo: "#4f46e5", trial: "#7c3aed", proposal: "#d97706", won: "#16a34a" };
+
+function DealCard({ d, onOpen }: { d: Deal; onOpen: (id: string) => void }) {
+  return (
+    <div className="deal-card">
+      <div className="deal-top">
+        <button className="link left deal-title" onClick={() => onOpen(d.id)}>{d.company}</button>
+        <span className="deal-amount">{d.monthlyCents ? `${money(d.monthlyCents)}/mo` : "No price"}</span>
+      </div>
+      <div className="muted small">{[d.plan ? `${d.plan} plan` : null, d.users ? `${d.users} users` : null, d.source].filter(Boolean).join(" · ")}</div>
+      <div className="deal-foot">
+        <span className="muted small">{d.lastContactOn ? `Last contact ${day(d.lastContactOn)}` : "No contact yet"}</span>
+        <span className="deal-pills">
+          {d.odds !== null && <Pill tone="indigo" dot={false}>{d.odds}% likely</Pill>}
+          {d.quietDays !== null && <Pill tone="amber" dot={false}>Quiet {d.quietDays} days</Pill>}
+          {d.ownerName && <Avatar name={d.ownerName} size={20} />}
+        </span>
+      </div>
+    </div>
+  );
+}
+
+/** The Forecast button's card: each open stage's deals, monthly value, fixed odds (decision 18) and what they add up to. */
+function ForecastCard({ p }: { p: Pipeline }) {
+  const rows = STAGES.filter((s) => s.id !== "won").map((s) => {
+    const col = p.deals.filter((d) => d.stage === s.id);
+    const cents = col.reduce((t, d) => t + d.monthlyCents, 0);
+    return { ...s, n: col.length, cents, odds: STAGE_ODDS[s.id as keyof typeof STAGE_ODDS], expected: (cents * STAGE_ODDS[s.id as keyof typeof STAGE_ODDS]) / 100 };
+  });
+  return (
+    <Card title="Forecast" subtitle="Open deals by stage. Odds are fixed estimates for each stage, not promises.">
+      <div className="table-scroll"><table>
+        <thead><tr><th>Stage</th><th className="num">Deals</th><th className="num">Monthly</th><th className="num">Odds</th><th className="num">Expected</th></tr></thead>
+        <tbody>
+          {rows.map((r) => <tr key={r.id}><td>{r.label}</td><td className="num">{r.n}</td><td className="num">{money(r.cents)}</td><td className="num">{r.odds}%</td><td className="num">{money(Math.round(r.expected))}</td></tr>)}
+          <tr><th>All open deals</th><th className="num">{p.forecast.openDeals}</th><th className="num">{money(p.forecast.monthlyCents)}</th><th className="num"></th><th className="num">{money(p.forecast.weightedCents)}</th></tr>
+        </tbody>
+      </table></div>
+    </Card>
+  );
+}
+
 export function PipelineScreen({ me, openFirst = null }: { me: Me; openFirst?: string | null }) {
   const { p, error, load } = useDeals();
   const [open, setOpen] = useState<string | null>(openFirst);
+  const [showForecast, setShowForecast] = useState(false);
   const f = p?.forecast;
+  const delta = f && f.avgDaysToClose !== null && f.avgDaysToClosePrev !== null ? f.avgDaysToClose - f.avgDaysToClosePrev : null;
   return (
-    <Shell me={me} title="Pipeline" intro="New customers for Taper. Odds are fixed estimates for each stage, not promises." p={p} error={error} load={load} open={open} setOpen={setOpen}>
+    <Shell me={me} title="Pipeline" intro="New customers for Taper." p={p} error={error} load={load} open={open} setOpen={setOpen} addLabel="Add deal"
+      extra={<button className="secondary" aria-pressed={showForecast} onClick={() => setShowForecast(!showForecast)}><Icon name="chart" size={16} /> Forecast</button>}>
       {p && f && (
         <>
-          <div className="row" style={{ gap: "1rem", flexWrap: "wrap" }}>
-            <div className="panel"><div className="muted small">Open deals</div><strong>{f.openDeals}</strong><div className="muted small">{money(f.monthlyCents)} a month</div></div>
-            <div className="panel"><div className="muted small">Expected new revenue</div><strong>{money(f.weightedCents)}</strong><div className="muted small">Weighted by odds, per month</div></div>
-            <div className="panel"><div className="muted small">Win rate</div><strong>{f.winRatePct === null ? "–" : `${f.winRatePct}%`}</strong><div className="muted small">{f.closedLast90} closed in the last 90 days</div></div>
-            <div className="panel"><div className="muted small">Average time to close</div><strong>{f.avgDaysToClose === null ? "–" : `${f.avgDaysToClose} days`}</strong><div className="muted small">Won in the last 90 days</div></div>
+          <div className="stat-grid">
+            <StatCard label="Open deals" value={f.openDeals} spark={{ values: f.history.openDeals, label: "Open deals, last eight weeks" }} note={`${money(f.monthlyCents)} a month`} />
+            <StatCard label="Expected new revenue" value={money(f.weightedCents)} spark={{ values: f.history.weightedCents, label: "Expected revenue, last eight weeks", colour: "#16A34A" }} note="Weighted by odds, per month" noteTone="indigo" />
+            <StatCard label="Win rate" value={f.winRatePct === null ? "–" : `${f.winRatePct}%`} note={f.closedLast90 ? `Last 90 days, ${f.closedLast90} closed` : "Last 90 days"} />
+            <StatCard label="Average time to close" value={f.avgDaysToClose === null ? "–" : `${f.avgDaysToClose} days`}
+              note={delta === null ? "Won in the last 90 days" : delta === 0 ? "Same as the 90 days before" : `${delta < 0 ? "Down" : "Up"} ${Math.abs(delta)} ${Math.abs(delta) === 1 ? "day" : "days"}`}
+              noteTone={delta === null || delta === 0 ? "gray" : delta < 0 ? "green" : "amber"} />
           </div>
+          {showForecast && <ForecastCard p={p} />}
           <Suggestions screen="pipeline" onOpen={setOpen} />
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(5, minmax(10rem, 1fr))", gap: ".75rem", overflowX: "auto" }}>
+          <div className="pipe-board">
             {STAGES.map((s) => {
               const col = p.deals.filter((d) => d.stage === s.id);
               return (
-                <div key={s.id} className="panel" style={{ minWidth: "10rem" }}>
-                  <h3 style={{ marginTop: 0 }}>{s.label} <span className="muted small">{col.length} · {money(col.reduce((t, d) => t + d.monthlyCents, 0))}</span></h3>
-                  {col.length === 0 && <p className="muted small">Nothing here yet</p>}
-                  {col.map((d) => (
-                    <div key={d.id} style={{ marginBottom: ".6rem" }}>
-                      <button className="link left deal-title" onClick={() => setOpen(d.id)}><strong>{d.company}</strong></button>
-                      <div className="small">{d.monthlyCents ? `${money(d.monthlyCents)}/mo` : "No price"}{d.odds !== null ? ` · ${d.odds}% likely` : ""}</div>
-                      <div className="muted small">{[d.plan, d.users ? `${d.users} users` : null, d.source].filter(Boolean).join(" · ")}</div>
-                      <div className="muted small">{d.lastContactOn ? `Last contact ${day(d.lastContactOn)}` : "No contact yet"}{d.quietDays !== null && <span className="badge note"> Quiet {d.quietDays} days</span>}</div>
-                    </div>
-                  ))}
-                </div>
+                <section key={s.id} className="pipe-col" aria-label={s.label}>
+                  <h2><span className="pipe-dot" style={{ background: STAGE_DOT[s.id] }} aria-hidden="true" />{s.label}<span className="muted small pipe-count">{col.length} · {money(col.reduce((t, d) => t + d.monthlyCents, 0))}</span></h2>
+                  {col.length === 0 && <p className="pipe-empty muted">Nothing here yet</p>}
+                  {col.map((d) => <DealCard key={d.id} d={d} onOpen={setOpen} />)}
+                </section>
               );
             })}
           </div>
+          <p className="muted small">Odds are fixed estimates for each stage, not promises. A deal with no contact for 7 days shows as quiet.</p>
           <Closed deals={p.deals} onOpen={setOpen} />
         </>
       )}
@@ -268,6 +318,8 @@ function ImportLeads({ onDone, onCancel }: { onDone: (msg: string) => void; onCa
   );
 }
 
+const scoreTone = (n: number | null) => (n === null ? "#cbd5e1" : n >= 70 ? "#16a34a" : n >= 40 ? "#d97706" : "#94a3b8");
+
 export function LeadsScreen({ me, startNew = false }: { me: Me; startNew?: boolean }) {
   const { p, error, load } = useDeals();
   const [open, setOpen] = useState<string | null>(null);
@@ -280,25 +332,29 @@ export function LeadsScreen({ me, startNew = false }: { me: Me; startNew?: boole
     all: () => true, new: (d) => d.createdAt >= weekAgo, hot: (d) => (d.score ?? 0) >= 70, unanswered: (d) => d.lastContactOn === null || d.quietDays !== null,
   };
   const shown = prospects.filter(test[filter]).sort((a, b) => (b.score ?? -1) - (a.score ?? -1));
+  const canEdit = me.can.includes("plan:edit");
   return (
-    <Shell me={me} title="Leads" intro="Prospects not yet won or lost. Scores are typed in by the team; hot is 70 or more, unanswered is no contact for a week." p={p} error={error} load={load} open={open} setOpen={setOpen} startNew={startNew}>
-      {me.can.includes("plan:edit") && !importing && <p><button className="link" onClick={() => { setNotice(""); setImporting(true); }}>Import leads from a CSV</button></p>}
+    <Shell me={me} title="Leads" intro={p ? `${prospects.filter(test.new).length} new this week.` : ""} p={p} error={error} load={load} open={open} setOpen={setOpen} startNew={startNew}
+      extra={canEdit && <button className="secondary" aria-pressed={importing} onClick={() => { setNotice(""); setImporting(!importing); }}><Icon name="download" size={16} /> Import</button>}>
       {importing && <ImportLeads key="import" onCancel={() => setImporting(false)} onDone={(m) => { setImporting(false); setNotice(m); void load(); }} />}
       {notice && <p role="status" className="notice">{notice}</p>}
-      <div className="tabs" role="tablist">
-        {FILTERS.map((x) => <button key={x.id} role="tab" aria-selected={filter === x.id} className={filter === x.id ? "tab on" : "tab"} onClick={() => setFilter(x.id)}>{x.label} {prospects.filter(test[x.id]).length}</button>)}
+      <div className="chips" role="tablist" aria-label="Show">
+        {FILTERS.map((x) => <button key={x.id} role="tab" aria-selected={filter === x.id} className={filter === x.id ? "fchip on" : "fchip"} onClick={() => setFilter(x.id)}>{x.label} {prospects.filter(test[x.id]).length}</button>)}
       </div>
       {shown.length === 0 ? <p className="muted">No leads here.</p> : (
-        <div className="table-scroll"><table>
-          <thead><tr><th>Company</th><th>Contact</th><th>Source</th><th>Industry</th><th>Score</th><th>Last activity</th><th>Why this score</th></tr></thead>
+        <div className="table-scroll"><table className="leads-table">
+          <thead><tr><th>Company</th><th>Contact</th><th>Source</th><th>Industry</th><th>Score</th><th>Last activity</th><th>Why this score</th><th aria-label="Actions"></th></tr></thead>
           <tbody>{shown.map((d) => (
             <tr key={d.id}>
-              <td><button className="link left" onClick={() => setOpen(d.id)}>{d.company}</button><div className="muted small">{LABEL[d.stage]}{d.users ? ` · ${d.users} users` : ""}</div></td>
+              <td><button className="link left" onClick={() => setOpen(d.id)}><strong>{d.company}</strong></button><div className="muted small">{LABEL[d.stage]}{d.users ? ` · ${d.users} users` : ""}</div></td>
               <td>{d.contactName ?? "–"}</td><td>{d.source ?? "–"}</td><td>{d.industry ?? "–"}</td>
-              <td><strong>{d.score ?? "–"}</strong></td><td>{d.lastContactOn ? day(d.lastContactOn) : "None"}</td><td className="muted small">{d.scoreNote ?? ""}</td>
+              <td>{d.score === null ? "–" : <span className="score"><span className="score-bar" aria-hidden="true"><span style={{ width: `${d.score}%`, background: scoreTone(d.score) }} /></span><strong>{d.score}</strong></span>}</td>
+              <td>{d.lastContactOn ? day(d.lastContactOn) : "None"}</td><td className="muted small">{d.scoreNote ?? ""}</td>
+              <td><button className="secondary" aria-label={`Contact ${d.company}`} onClick={() => setOpen(d.id)}>Contact</button></td>
             </tr>))}</tbody>
         </table></div>
       )}
+      <p className="muted small">Scores are typed in by the team. Odds follow the stage: lead 20%, demo 40%, trial 50%, proposal 70%. A deal with no contact for 7 days shows as quiet.</p>
     </Shell>
   );
 }

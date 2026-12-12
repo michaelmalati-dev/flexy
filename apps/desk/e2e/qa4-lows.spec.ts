@@ -85,7 +85,7 @@ for (const [label, size] of [["375×812", PHONE], ["812×375", LANDSCAPE]] as co
     test("L-16: details toggles are 40 px tall", async ({ page }) => {
       await signIn(page, "mike@taper.example");
       await open(page, "Leads");
-      await page.getByRole("button", { name: "Import leads from a CSV" }).click();
+      await page.getByRole("button", { name: "Import", exact: true }).click();
       const paste = page.locator("summary", { hasText: "Or paste the rows" });
       expect((await paste.boundingBox())!.height).toBeGreaterThanOrEqual(40);
       await open(page, "Backlog");

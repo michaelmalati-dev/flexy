@@ -1,0 +1,6 @@
+Horizontal overflow in px (scrollWidth minus viewport width; 0 or less is none)
+Pipeline 1280: 0
+Pipeline forecast 1280: 0
+Leads 1280: 0
+Pipeline 375: 0
+Leads 375: 0

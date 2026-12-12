@@ -879,3 +879,25 @@ td.grip { width: 1.4rem; color: var(--muted); cursor: grab; padding-right: 0; us
 .wcard .title { display: block; justify-self: start; text-align: left; padding: 0; }
 .epic-cell { min-width: 6.5rem; }
 .epic-tag { display: inline-block; max-width: 100%; white-space: normal; overflow-wrap: break-word; word-break: normal; }
+
+/* B4 slice 9: Pipeline and Leads */
+.stat-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr)); gap: 12px; margin-bottom: 12px; }
+.pipe-board { display: grid; grid-template-columns: repeat(5, minmax(172px, 1fr)); gap: 12px; align-items: start; overflow-x: auto; margin: 12px 0; padding-bottom: 4px; }
+.pipe-col { background: #f1f3f6; border-radius: 12px; padding: 10px; display: grid; gap: 8px; min-width: 0; }
+.pipe-col h2 { display: flex; align-items: center; gap: 8px; font-size: 14px; margin: 0 2px 2px; }
+.pipe-count { margin-left: auto; white-space: nowrap; font-weight: 400; }
+.pipe-dot { width: 8px; height: 8px; border-radius: 99px; flex: 0 0 auto; }
+.pipe-empty { border: 1px dashed var(--slate); border-radius: 10px; padding: 16px 8px; text-align: center; margin: 0; }
+.deal-card { background: #fff; border: 1px solid var(--line); border-radius: 10px; padding: 10px; display: grid; gap: 4px; min-width: 0; }
+.deal-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
+.deal-top .deal-title { font-weight: 600; min-width: 0; }
+.deal-amount { font-weight: 600; white-space: nowrap; font-size: .88rem; }
+.deal-foot { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 6px; }
+.deal-pills { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.score { display: inline-flex; align-items: center; gap: 8px; }
+.score-bar { width: 72px; height: 6px; border-radius: 99px; background: var(--track); display: inline-block; overflow: hidden; }
+.score-bar > span { display: block; height: 100%; border-radius: 99px; }
+.page-actions .secondary { display: inline-flex; align-items: center; gap: 6px; }
+.deal-top { flex-wrap: wrap; }
+.deal-top .deal-title { flex: 1 1 7rem; overflow-wrap: break-word; }
+@media (max-width: 600px) { .pipe-board { grid-template-columns: repeat(5, 230px); } }

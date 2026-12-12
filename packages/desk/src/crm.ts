@@ -38,6 +38,39 @@ export interface DealEvent { kind: "created" | "stage" | "contact"; fromStage: D
 export interface PipelineForecast {
   openDeals: number; monthlyCents: number; weightedCents: number;
   winRatePct: number | null; closedLast90: number; avgDaysToClose: number | null;
+  /** The same average for the 90 days before those (B4 slice 9, "Down 3 days"); null when either period has no won deal. */
+  avgDaysToClosePrev: number | null;
+  /** The last eight weeks, oldest first, for the two sparklines: open deals and their weighted monthly value at the end of each week. */
+  history: { openDeals: number[]; weightedCents: number[] };
+}
+
+/** A deal's stage changes, oldest first, for rebuilding what the pipeline looked like on an earlier day. */
+export interface StageStep { at: string; stage: DealStage }
+export interface HistoryDeal { createdAt: string; closedAt: string | null; monthlyCents: number; steps: StageStep[] }
+
+/**
+ * Open deals and weighted monthly value at the end of each of the last `weeks`
+ * weeks (the last point is today). A deal counts from the moment it was added
+ * until it was won or lost, at the odds of the stage it was in then. The monthly
+ * price is today's, since prices keep no history.
+ */
+export function pipelineHistory(deals: readonly HistoryDeal[], today: string, weeks = 8): { openDeals: number[]; weightedCents: number[] } {
+  const openDeals: number[] = [], weightedCents: number[] = [];
+  const endOf = (day: string) => new Date(`${day}T23:59:59.999Z`).getTime();
+  for (let w = weeks - 1; w >= 0; w--) {
+    const day = new Date(Date.parse(`${today}T00:00:00Z`) - w * 7 * 86_400_000).toISOString().slice(0, 10);
+    const t = endOf(day);
+    let n = 0, weighted = 0;
+    for (const d of deals) {
+      if (Date.parse(d.createdAt) > t || (d.closedAt !== null && Date.parse(d.closedAt) <= t)) continue;
+      const seen = d.steps.filter((x) => Date.parse(x.at) <= t).at(-1);
+      const stage = seen?.stage ?? "lead";
+      if (!(stage in STAGE_ODDS)) continue;
+      n++; weighted += (d.monthlyCents * STAGE_ODDS[stage as keyof typeof STAGE_ODDS]) / 100;
+    }
+    openDeals.push(n); weightedCents.push(Math.round(weighted));
+  }
+  return { openDeals, weightedCents };
 }
 export interface Pipeline { today: string; deals: Deal[]; forecast: PipelineForecast; team: { id: string; name: string }[] }
 
@@ -120,6 +153,16 @@ export class DeskCrm {
       const cutoff = new Date(this.now().getTime() - 90 * 86_400_000).toISOString();
       const closed = deals.filter((d) => d.closedAt && d.closedAt >= cutoff);
       const won = closed.filter((d) => d.stage === "won");
+      const prevCutoff = new Date(this.now().getTime() - 180 * 86_400_000).toISOString();
+      const prevWon = deals.filter((d) => d.stage === "won" && d.closedAt && d.closedAt >= prevCutoff && d.closedAt < cutoff);
+      const avg = (xs: Deal[]) => Math.round(xs.reduce((s, d) => s + daysBetween(d.createdAt.slice(0, 10), d.closedAt!.slice(0, 10)), 0) / xs.length);
+      const steps = new Map<string, StageStep[]>();
+      for (const e of (await c.query("select deal_id, to_stage, created_at from desk_deal_event where kind in ('created', 'stage') and to_stage is not null order by seq")).rows) {
+        const list = steps.get(e.deal_id as string) ?? [];
+        list.push({ at: iso(e.created_at), stage: e.to_stage as DealStage });
+        steps.set(e.deal_id as string, list);
+      }
+      const history = pipelineHistory(deals.map((d) => ({ createdAt: d.createdAt, closedAt: d.closedAt, monthlyCents: d.monthlyCents, steps: steps.get(d.id) ?? [] })), today);
       const team = (await c.query("select id, name from desk_user where kind = 'staff' and status = 'active' order by name")).rows.map((r) => ({ id: String(r.id), name: String(r.name) }));
       return {
         today, deals, team,
@@ -129,7 +172,9 @@ export class DeskCrm {
           weightedCents: Math.round(open.reduce((s, d) => s + (d.monthlyCents * d.odds!) / 100, 0)),
           winRatePct: closed.length ? Math.round((won.length / closed.length) * 100) : null,
           closedLast90: closed.length,
-          avgDaysToClose: won.length ? Math.round(won.reduce((s, d) => s + daysBetween(d.createdAt.slice(0, 10), d.closedAt!.slice(0, 10)), 0) / won.length) : null,
+          avgDaysToClose: won.length ? avg(won) : null,
+          avgDaysToClosePrev: won.length && prevWon.length ? avg(prevWon) : null,
+          history,
         },
       };
     }, true);

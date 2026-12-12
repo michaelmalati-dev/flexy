@@ -134,7 +134,7 @@ test.describe("at 1280 px", () => {
 async function checkPipeline(page: Page) {
   const title = page.getByRole("button", { name: new RegExp(`^${qa("pipeline")}`) }).first();
   await expect(title).toBeVisible();
-  const [button, column] = await title.evaluate((b) => [b.getBoundingClientRect().toJSON(), b.closest(".panel")!.getBoundingClientRect().toJSON()]);
+  const [button, column] = await title.evaluate((b) => [b.getBoundingClientRect().toJSON(), b.closest(".pipe-col")!.getBoundingClientRect().toJSON()]);
   expect(button.right).toBeLessThanOrEqual(column.right + 1);
   expect(await overflow(page)).toBeLessThanOrEqual(0);
 }
