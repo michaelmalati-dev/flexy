@@ -16,8 +16,8 @@ function when(iso: string | null): string {
   return iso ? new Date(iso).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) : "Never";
 }
 
-export function AccessScreen({ me, mode }: { me: Me; mode: AccessMode }) {
-  if (mode === "client") return <ClientAccessScreen me={me} />;
+export function AccessScreen({ me, mode, onGo }: { me: Me; mode: AccessMode; onGo?: (page: string) => void }) {
+  if (mode === "client") return <ClientAccessScreen me={me} {...(onGo ? { onPreview: () => onGo("client-view") } : {})} />;
   const title = mode === "staff" ? "Access" : "People";
   return (
     <>

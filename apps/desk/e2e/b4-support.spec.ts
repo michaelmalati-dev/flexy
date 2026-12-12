@@ -34,7 +34,7 @@ async function security(page: import("@playwright/test").Page) {
   await expect(page.getByRole("cell", { name: "Manage their company's logins" })).toBeVisible();
   await expect(page.getByRole("heading", { name: "Security rules" })).toBeVisible();
   await expect(page.getByLabel("Shortest password")).toBeVisible();
-  await expect(page.getByText("Preview the client view")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Preview the client view" })).toBeVisible();
 }
 
 async function outbox(page: import("@playwright/test").Page) {

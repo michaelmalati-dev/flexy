@@ -929,3 +929,86 @@ td.grip { width: 1.4rem; color: var(--muted); cursor: grab; padding-right: 0; us
 .rule-input { display: inline-flex; align-items: center; gap: 6px; flex: 0 0 auto; }
 .rule-input input { width: 5.5rem; min-width: 0; }
 .rules button[type=submit] { margin-top: 8px; align-self: flex-start; }
+
+/* B4 slice 11: the client's side. */
+.login .card { max-width: 400px; }
+.login .logo { justify-content: center; }
+.logo-sub { font-family: Inter, system-ui, sans-serif; font-weight: 400; font-size: 1rem; letter-spacing: 0; color: var(--ink); align-self: center; }
+.login h1 { margin: 0; }
+.login-sub { margin: .15rem 0 0; }
+.login-note { margin: 0; padding-top: .75rem; border-top: 1px solid var(--line); }
+.login-staff { text-align: center; margin: 1rem 0 0; }
+.login { display: flex; flex-direction: column; align-items: center; justify-content: center; }
+.portal { min-height: 100vh; background: var(--bg); }
+.portal.preview { min-height: 0; border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
+.portal-head { background: #0f172a; color: #fff; }
+.portal-bar { max-width: 1040px; margin: 0 auto; padding: 0 1rem; min-height: 60px; display: flex; align-items: center; gap: 1.25rem; flex-wrap: wrap; }
+.portal-logo { display: inline-flex; align-items: center; gap: .5rem; font-family: "Barlow Condensed", "Arial Narrow", sans-serif; font-weight: 700; font-size: 1.5rem; letter-spacing: .08em; }
+.portal-nav { display: flex; gap: .25rem; }
+.portal-nav button { background: none; border: 0; color: #cbd5e1; padding: .4rem .6rem; border-radius: 6px; font: inherit; font-size: .9rem; cursor: pointer; min-height: 36px; }
+.portal-nav button.on { color: #fff; background: rgba(255,255,255,.12); }
+.portal-who { margin-left: auto; display: flex; align-items: center; gap: .6rem; font-size: .9rem; }
+.portal-name { font-weight: 500; }
+.portal-co { color: #cbd5e1; }
+.portal-link { background: none; border: 0; color: #cbd5e1; font: inherit; font-size: .9rem; cursor: pointer; padding: .4rem .25rem; min-height: 36px; }
+.portal-link:hover, .portal-nav button:hover { color: #fff; }
+.portal-who-phone { display: none; margin-left: auto; font-size: .85rem; color: #cbd5e1; }
+.portal-main { max-width: 1040px; margin: 0 auto; padding: 1.5rem 1rem 3rem; }
+.preview .portal-main { padding-bottom: 1.5rem; }
+.portal-home { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 1.75rem; align-items: start; }
+.portal-requests h1 { font-size: 1.25rem; }
+.ask-card { background: #fff; border: 1px solid var(--line); border-radius: 12px; padding: 1.25rem; }
+.ask-card h2 { margin: 0 0 .75rem; font-size: 1.15rem; }
+.ask-card form { display: grid; gap: .8rem; }
+.ask-card textarea, .reply-box textarea { width: 100%; }
+.sent-note { margin: .75rem 0 0; font-size: .95rem; }
+.req-list { list-style: none; margin: 0 0 .75rem; padding: 0; display: grid; gap: .75rem; }
+.req-card { background: #fff; border: 1px solid var(--line); border-radius: 12px; padding: .9rem 1rem; }
+.req-top { display: flex; justify-content: space-between; gap: .75rem; align-items: flex-start; flex-wrap: wrap; }
+.req-title { background: none; border: 0; padding: 0; font: inherit; font-weight: 600; text-align: left; color: var(--ink); cursor: pointer; overflow-wrap: anywhere; }
+.req-title:hover { color: var(--link); }
+.req-hint { margin: .5rem 0 0; color: var(--muted); font-size: .9rem; }
+.req-steps { margin-top: .7rem; }
+.req-steps .stepper { display: grid; grid-template-columns: repeat(4, 1fr); text-align: center; gap: 0; }
+.req-steps .stepper .step { flex-direction: column; gap: 4px; font-size: .75rem; }
+.req-steps.big { background: #fff; border: 1px solid var(--line); border-radius: 12px; padding: .9rem 1rem; margin: 0 0 1.25rem; }
+.req-head { display: flex; justify-content: space-between; gap: .75rem; align-items: flex-start; flex-wrap: wrap; }
+.req-head h1 { margin: 0 0 1rem; font-size: 1.5rem; }
+.crumb { margin: 0 0 .25rem; color: var(--muted); font-size: .85rem; }
+.portal-ticket { display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 1.75rem; align-items: start; }
+.bubbles { list-style: none; margin: 0; padding: 0; display: grid; gap: .9rem; }
+.bubble { display: flex; gap: .75rem; align-items: flex-start; }
+.bubble-body { flex: 1 1 auto; min-width: 0; background: var(--indigo-soft); border: 1px solid var(--indigo-line); border-radius: 12px; padding: .7rem .9rem; }
+.bubble.team .bubble-body { background: #fff; border-color: var(--line); }
+.bubble-head { display: flex; justify-content: space-between; gap: .5rem; margin-bottom: .25rem; font-size: .9rem; }
+.bubble-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.reply-box { background: #fff; border: 1px solid var(--line); border-radius: 12px; padding: .9rem; display: grid; gap: .6rem; }
+.portal-details .facts { margin: 0; }
+.ask-fab { display: none; }
+.preview-bar { display: flex; gap: 1rem; align-items: end; flex-wrap: wrap; margin-bottom: 1rem; }
+.preview-bar p { margin: 0; }
+@media (max-width: 900px) {
+  .portal-home { grid-template-columns: minmax(0, 1fr); }
+  .portal-home .ask-card.ask { display: none; }
+  .portal-home .ask-card.ask.open { display: block; order: 2; }
+  .portal-requests { order: 1; }
+  .ask-fab { display: block; order: 3; width: 100%; padding: .85rem; font-size: 1rem; }
+  .portal-ticket { grid-template-columns: minmax(0, 1fr); }
+  .portal-who { margin-left: 0; gap: .25rem; }
+  .portal-who .avatar, .portal-name, .portal-co { display: none; }
+  .portal-who-phone { display: block; }
+  .portal-bar { min-height: 56px; gap: .75rem; }
+  .portal-nav { order: 3; }
+  .portal-who { order: 4; }
+  .req-steps .stepper { display: none; }
+  .req-steps.big .stepper { display: grid; }
+}
+.login h1 + .login-sub { margin: .15rem 0 0; }
+/* A long name or link wraps or is cut, never widens the page. */
+.portal-bar > *, .req-top > *, .req-head > *, .portal-who > * { min-width: 0; }
+.portal-name, .portal-co { max-width: 12rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.portal-who-phone { max-width: 55vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.req-top > div { flex: 1 1 12rem; overflow-wrap: anywhere; }
+.portal-details dd { overflow-wrap: anywhere; }
+.portal-main { overflow-wrap: anywhere; }
+@media (max-width: 900px) { .portal-bar { flex-wrap: wrap; } .portal-main { padding-left: .85rem; padding-right: .85rem; } }

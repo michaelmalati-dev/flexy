@@ -27,6 +27,7 @@ export const STAFF_NAV: NavGroup[] = [
     { id: "tickets", label: "Tickets", needs: "tickets:view_all", icon: "ticket", count: "tickets" },
     { id: "targets", label: "Targets", needs: "tickets:view_all", icon: "chart" },
     { id: "client-access", label: "Client access", needs: "access:manage", icon: "shield" },
+    { id: "client-view", label: "Client view", needs: "tickets:view_all", icon: "globe" },
   ] },
   { label: "Plan", items: [
     { id: "projects", label: "Projects", needs: "plan:view", icon: "folder" },
@@ -60,7 +61,7 @@ export const STAFF_NAV: NavGroup[] = [
 ];
 
 export const CLIENT_NAV: NavGroup[] = [
-  { label: "Support", items: [{ id: "my-tickets", label: "My tickets", needs: "portal:view_own", icon: "ticket" }] },
+  { label: "Support", items: [{ id: "my-tickets", label: "Your requests", needs: "portal:view_own", icon: "ticket" }] },
   { label: "Company", items: [{ id: "my-people", label: "People", needs: "portal:manage_users", icon: "people" }] },
 ];
 

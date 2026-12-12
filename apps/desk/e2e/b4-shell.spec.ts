@@ -3,7 +3,7 @@
 import { expect, test, type Page } from "@playwright/test";
 import { PHONE, accountButton, accountMenu, open, overflow, signIn } from "./helpers";
 
-const STAFF_SCREENS = ["Overview", "My tasks", "Board", "Backlog", "Pipeline", "Leads", "Customers", "Tickets", "Targets", "Client access",
+const STAFF_SCREENS = ["Overview", "My tasks", "Board", "Backlog", "Pipeline", "Leads", "Customers", "Tickets", "Targets", "Client access", "Client view",
   "Projects", "Schedule", "Workload", "Time", "Timesheets", "Time report", "Updates", "Ideas", "Roadmap", "Books", "Invoices",
   "Collections", "Bills", "Suppliers", "Expenses", "Statements", "Reports", "Access", "Settings", "Outbox"];
 
@@ -86,12 +86,13 @@ test.describe("at 1280 px", () => {
     await expect(page.getByRole("button", { name: "Sign in" })).toBeVisible();
   });
 
-  test("a client sees the support portal: no team counts, no + New", async ({ page }) => {
+  test("a client sees the support portal: no team menu, counts or + New", async ({ page }) => {
     await signIn(page, "jo@acme.example");
-    await expect(page.locator(".workspace-line")).toHaveText("Support portal");
+    await expect(page.locator("nav[aria-label=Main]")).toHaveCount(0);
     await expect(page.locator(".nav-count")).toHaveCount(0);
     await expect(page.getByRole("button", { name: "New", exact: true })).toHaveCount(0);
-    expect(await menuLabels(page)).toEqual(["My tickets", "People"]);
+    const links = await page.locator("nav[aria-label=Portal] button").allInnerTexts();
+    expect(links).toEqual(["Your requests", "People"]);
   });
 
   test("no screen is wider than the window", async ({ page }) => {

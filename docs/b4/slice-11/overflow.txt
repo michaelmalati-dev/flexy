@@ -1,0 +1,16 @@
+Horizontal overflow in px (scrollWidth minus viewport width; 0 or less is none)
+portal 1280: 0
+client-view 1280: 0
+client-view-request 1280: 0
+roles-security 1280: 0
+portal 375: 0
+portal-ask 375: 0
+request 375: 0
+people 375: 0
+client-view 375: 0
+client-view-request 375: 0
+roles-security 375: 0
+request 1280: 0
+people 1280: 0
+login 1280: 0
+login 375: 0

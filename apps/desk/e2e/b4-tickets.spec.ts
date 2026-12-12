@@ -101,8 +101,8 @@ test.describe("Help tickets at 1280 px", () => {
 
   test("a client still sees its own numbers, never HELP-n", async ({ page }) => {
     await signIn(page, "jo@acme.example");
-    await open(page, "My tickets");
-    await expect(page.getByRole("heading", { level: 1 })).toHaveText("My tickets");
+    await open(page, "Your requests");
+    await expect(page.getByRole("heading", { level: 1 })).toHaveText("Your requests");
     await expect(page.locator("main, .main")).not.toContainText("HELP-");
   });
 });

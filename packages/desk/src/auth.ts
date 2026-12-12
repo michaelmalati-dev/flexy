@@ -441,6 +441,15 @@ export class DeskAuth {
     if (outcome) throw outcome;
   }
 
+  /** The company a client login belongs to, for the portal's header (B4 slice 11); null for the team. */
+  async companyNameOf(user: Actor): Promise<string | null> {
+    if (user.kind !== "client" || !user.partyId) return null;
+    return appTransaction(this.pool, this.orgId, async (c) => {
+      const { rows } = await c.query("select name from party where id = $1", [user.partyId]);
+      return rows[0] ? String(rows[0].name) : null;
+    }, { readOnly: true });
+  }
+
   /**
    * The logins `by` may see: everyone for a person who manages access, the own
    * company's people for a client admin, and nobody for anyone else.

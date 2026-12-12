@@ -60,13 +60,13 @@ test("the Menu button stays on screen after scrolling down Overview", async ({ p
   expect(seen).toBe(true);
 });
 
-for (const screen of ["My tickets", "People"]) {
+for (const screen of ["Your requests", "People"]) {
   test(`a client with a long name: ${screen} fits a 375 px phone`, async ({ page }) => {
     await signIn(page, clientEmail);
     await open(page, screen);
     await page.waitForLoadState("networkidle");
     expect(await overflow(page)).toBeLessThanOrEqual(0);
-    const who = await page.locator(".who").boundingBox();
+    const who = await page.locator(".portal-who-phone").boundingBox();
     expect(who!.x + who!.width).toBeLessThanOrEqual(375);
   });
 }

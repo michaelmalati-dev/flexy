@@ -36,7 +36,9 @@ test.beforeAll(async ({ browser }) => {
 async function fits(page: Page, width: number, what: string) {
   await page.waitForLoadState("networkidle");
   expect(await overflow(page), `${what}: page wider than ${width}`).toBeLessThanOrEqual(0);
-  const out = (await accountButton(page).boundingBox())!;
+  // A client has Sign out in the portal header; the team has the account button.
+  const account = (await accountButton(page).count()) ? accountButton(page) : page.getByRole("button", { name: "Sign out" });
+  const out = (await account.boundingBox())!;
   expect(out.x + out.width, `${what}: account menu`).toBeLessThanOrEqual(width);
 }
 
@@ -74,13 +76,13 @@ for (const width of [1280, 1440]) {
       expect(box.x + box.width).toBeLessThanOrEqual(width);
     });
 
-    test("a client with a long name: My tickets, the ticket page and People fit", async ({ page }) => {
+    test("a client with a long name: Your requests, the ticket page and People fit", async ({ page }) => {
       await signIn(page, longClient);
-      for (const screen of ["My tickets", "People"]) {
+      for (const screen of ["Your requests", "People"]) {
         await open(page, screen);
         await fits(page, width, screen);
       }
-      await open(page, "My tickets");
+      await open(page, "Your requests");
       await page.getByRole("button", { name: /^https:\/\/portal\.acme/ }).first().click();
       await fits(page, width, "client ticket page");
     });

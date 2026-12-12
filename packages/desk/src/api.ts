@@ -135,7 +135,7 @@ export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServ
         if (typeof b.email !== "string" || typeof b.password !== "string") return json(400, { error: "BAD_REQUEST", message: "Email and password are required." });
         const s = await auth.signIn(b.email, b.password);
         const seconds = Math.max(1, Math.floor((s.expiresAt.getTime() - Date.now()) / 1000));
-        return json(200, { user: s.user, can: actionsOf(s.user), timeZone: deskTimeZone() }, { "set-cookie": setCookie(s.token, seconds) });
+        return json(200, { user: s.user, can: actionsOf(s.user), timeZone: deskTimeZone(), company: await auth.companyNameOf(s.user) }, { "set-cookie": setCookie(s.token, seconds) });
       }
       if (method === "POST" && req.path === "/api/sign-out") {
         const token = cookieOf(req.headers, COOKIE);
@@ -146,7 +146,7 @@ export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServ
         const token = cookieOf(req.headers, COOKIE);
         const user = token ? await auth.authenticate(token) : null;
         if (!user) return json(401, { error: "SIGNED_OUT", message: "Sign in to continue." });
-        return json(200, { user, can: actionsOf(user), timeZone: deskTimeZone() });
+        return json(200, { user, can: actionsOf(user), timeZone: deskTimeZone(), company: await auth.companyNameOf(user) });
       }
       // Everything below needs a signed-in login.
       const token = cookieOf(req.headers, COOKIE);
