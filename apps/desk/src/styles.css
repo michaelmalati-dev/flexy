@@ -827,3 +827,55 @@ td.nowrap { white-space: nowrap; }
 .collections-table td:nth-child(2), .collections-table .small-btn { white-space: nowrap; }
 /* On a phone these tables keep readable columns and scroll inside their card. */
 .expenses-table { min-width: 600px; } .invoices-table { min-width: 760px; } .collections-table { min-width: 600px; } .suppliers-table { min-width: 600px; }
+
+/* B4 slice 8: Board, Backlog, My tasks, Phone tasks */
+.sprint-card { margin-bottom: 12px; }
+.sprint-pace { display: flex; gap: 24px; align-items: flex-end; flex-wrap: wrap; }
+.sprint-bar { flex: 1 1 320px; min-width: 0; display: grid; gap: 4px; }
+.sprint-bar p { margin: 0; }
+.pace-wrap { position: relative; }
+.pace-mark { position: absolute; top: -3px; bottom: -3px; width: 2px; background: var(--ink); border-radius: 1px; transform: translateX(-1px); }
+.sprint-burn { display: grid; gap: 2px; justify-items: end; }
+.board-tools { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin: 4px 0 12px; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.fchip { font: inherit; font-size: 13px; background: #fff; border: 1px solid var(--slate); color: var(--ink-2); border-radius: 99px; padding: 4px 12px; cursor: pointer; }
+.fchip.on { background: var(--indigo-soft); border-color: var(--indigo-line); color: var(--indigo-ink); font-weight: 600; }
+.epic-tag { font-size: 11px; font-weight: 600; background: var(--indigo-soft); color: var(--indigo-ink); border-radius: 4px; padding: 1px 6px; max-width: 100%; overflow-wrap: anywhere; }
+.epic-tag.bug { background: #fee2e2; color: #7f1d1d; }
+.epic-group h2 { margin: 12px 0 6px; }
+.wcard { cursor: default; }
+.wcard[draggable="true"] { cursor: grab; }
+.side-overlay { place-items: stretch end; padding: 0; }
+.work-panel { background: #fff; width: min(440px, 100%); min-height: 100%; padding: 16px; border-left: 1px solid var(--line); overflow-y: auto; box-sizing: border-box; }
+.panel-title input { width: 100%; font-size: 1.05rem; font-weight: 600; }
+.panel-activity { margin: 0; }
+.panel-rows { display: grid; gap: 8px; }
+.panel-rows > label, .panel-row { display: grid; grid-template-columns: 110px minmax(0, 1fr); gap: 8px; align-items: center; font-size: .9rem; font-weight: 400; }
+.panel-rows > label > span:first-child, .panel-row > span:first-child { color: var(--muted); }
+.panel-assignee { display: flex; gap: 6px; align-items: center; min-width: 0; }
+.panel-assignee select { flex: 1; min-width: 0; }
+.panel-more { font-size: .8rem; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); margin: 8px 0 0; }
+.backlog-top { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr)); gap: 12px; margin-bottom: 12px; }
+.epic-list, .cap-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; }
+.epic-list li { display: grid; gap: 4px; }
+.cap-list li { display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto; gap: 4px 8px; align-items: center; }
+.cap-list li .bar-track { grid-column: 1 / -1; }
+.cap-name { overflow-wrap: anywhere; }
+.cap-num.over { color: #b45309; font-weight: 600; }
+.cap-edit { grid-column: 2 / -1; display: flex; gap: 6px; align-items: center; }
+.cap-edit input { width: 5rem; }
+td.grip { width: 1.4rem; color: var(--muted); cursor: grab; padding-right: 0; user-select: none; }
+.person { display: inline-flex; align-items: center; gap: 6px; }
+.ptask-list { list-style: none; margin: 0 0 8px; padding: 0; display: grid; gap: 8px; }
+.ptask { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 10px; align-items: center; background: #fff; border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; }
+.ptask:not(:has(.ptask-check)) { grid-template-columns: minmax(0, 1fr) auto; }
+.ptask-check input { width: 22px; height: 22px; }
+.ptask-body { display: grid; gap: 2px; min-width: 0; }
+.ptask-body .title { text-align: left; font-weight: 600; overflow-wrap: anywhere; }
+@media (max-width: 600px) { .work-panel { width: calc(100% - 12px); } .board-tools .grow { flex-basis: 100%; } }
+.ptask-body { justify-items: start; }
+.ptask-body .title { display: block; width: 100%; text-align: left; padding: 0; }
+.backlog-top + label select, label.small select { max-width: 18rem; }
+.wcard .title { display: block; justify-self: start; text-align: left; padding: 0; }
+.epic-cell { min-width: 6.5rem; }
+.epic-tag { display: inline-block; max-width: 100%; white-space: normal; overflow-wrap: break-word; word-break: normal; }

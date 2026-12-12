@@ -12,6 +12,8 @@ export { CLIENT_RATE_DEFAULT_CENTS, MAX_CLIENT_RATE_CENTS, clientRates, valueOf 
 export type { RateChange, RateInForce } from "./rates";
 export { CLIENT_MESSAGES_PER_WINDOW, CLIENT_TICKETS_PER_HOUR, CLIENT_WINDOW_MS, DeskTickets, PRIORITIES, STATUSES, TARGETS } from "./tickets";
 export type { ClientTicket, LinkedWork, Priority, StaffTicket, TicketCustomer, TargetRow, TicketDetail, TicketEvent, TicketFilter, TicketMessage, TicketStatus, Visibility } from "./tickets";
+export { DeskBoard, FORECAST_FROM_DAY, byRank, capacityRows, carryOver, epicsOf, expectedPoints, paceLine, planOf, readiness, sprintDay, sprintFacts, sprintLength } from "./board";
+export type { Backlog, BacklogRow, BacklogSprint, BoardItem, CapacityRow, Epic, ItemPlan, Readiness, SprintFacts } from "./board";
 export { DeskWork, WORK_KINDS, WORK_PRIORITIES, WORK_STATUSES } from "./work";
 export type { Sprint, WorkDetail, WorkEvent, WorkFilter, WorkItem, WorkKind, WorkPriority, WorkStatus } from "./work";
 export { DeskTime, INTERNAL_KINDS, REPORT_GROUPS, weekStartOf } from "./time";

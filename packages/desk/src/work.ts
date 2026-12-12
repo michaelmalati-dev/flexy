@@ -240,6 +240,44 @@ export class DeskWork {
     }, true);
   }
 
+  /**
+   * When each item last moved into the status it is in now (the day its card
+   * started waiting there), from the change history; an item with no such
+   * change in the history falls back to when it was last updated. For the
+   * Board's "Waiting N days" on a card in review (B4 slice 8).
+   */
+  async statusSince(by: DeskUser, ids: readonly string[]): Promise<Map<string, string>> {
+    this.view(by);
+    if (ids.length === 0) return new Map();
+    const list = ids.map((x) => id(x, "work item"));
+    return this.tx(async (c) => {
+      const { rows } = await c.query(
+        `select i.id, coalesce(
+                  (select max(e.created_at) from desk_work_event e where e.item_id = i.id and e.kind = 'status' and e.to_value = i.status),
+                  i.updated_at) as since
+           from desk_work_item i where i.id = any($1::uuid[])`, [list]);
+      return new Map(rows.map((r) => [r.id as string, iso(r.since)]));
+    }, true);
+  }
+
+  /** Hours logged against each item (whole entries, all people), for "N hours left" on My tasks. */
+  async loggedHours(by: DeskUser, ids: readonly string[]): Promise<Map<string, number>> {
+    this.view(by);
+    if (ids.length === 0) return new Map();
+    const list = ids.map((x) => id(x, "work item"));
+    return this.tx(async (c) => {
+      const { rows } = await c.query(
+        "select work_item_id, sum(minutes) as minutes from desk_time_entry where work_item_id = any($1::uuid[]) group by work_item_id", [list]);
+      return new Map(rows.map((r) => [r.work_item_id as string, Number(r.minutes) / 60]));
+    }, true);
+  }
+
+  /** The active team logins, by name, for assignee pickers and the capacity card. */
+  async team(by: DeskUser): Promise<{ id: string; name: string }[]> {
+    this.view(by);
+    return this.tx(async (c) => (await c.query("select id, name from desk_user where kind = 'staff' and status = 'active' order by lower(name)")).rows.map((r) => ({ id: r.id as string, name: r.name as string })), true);
+  }
+
   private order(): string {
     return "case i.priority when 'highest' then 0 when 'high' then 1 when 'medium' then 2 else 3 end, i.number";
   }

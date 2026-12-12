@@ -1,54 +1,110 @@
+// My tasks and Phone tasks (B4 slice 8). The same list two ways: a table at
+// desktop width (the mock's Item, What, Project, Status, Priority, Points) and
+// cards with a checkbox on a phone, split into "Due this week" and "Later". Due
+// days come from the project's schedule (decision 13); hours left are the
+// estimate less the time logged. Status changes happen in the item panel.
 import { useCallback, useEffect, useState } from "react";
-import { ApiError, work, type Me, type WorkItem } from "./api";
+import { Pill } from "./kit";
+import { useNarrow } from "./narrow";
 import { Suggestions } from "./Suggestions";
+import { NewItemDialog, ItemPanel } from "./WorkPanel";
+import { work, type ItemPlan, type Me, type WorkItem } from "./api";
+import { cap, day, inDays, message, pts, statusLabel, today } from "./work-common";
 
-const message = (e: unknown) => (e instanceof ApiError ? e.message : "Can't reach the server. Try again.");
-const PRIORITY: Record<string, number> = { highest: 0, high: 1, medium: 2, low: 3 };
-const WHAT: Record<string, string> = { in_progress: "In progress", review: "In review", todo: "To do" };
+type Task = WorkItem & ItemPlan;
+
+function duePill(due: string | null, now: string) {
+  if (!due) return null;
+  const tone = due < now ? "red" : due <= inDays(6) ? "indigo" : "gray";
+  return <Pill tone={tone} dot={false}>{due < now ? `Overdue, ${day(due)}` : due === now ? "Today" : day(due)}</Pill>;
+}
 
 export function MyTasksScreen({ me }: { me: Me }) {
-  const [items, setItems] = useState<WorkItem[] | null>(null);
-  const [error, setError] = useState("");
+  const narrow = useNarrow();
   const canEdit = me.can.includes("work:edit");
+  const [items, setItems] = useState<Task[] | null>(null);
+  const [error, setError] = useState("");
+  const [openId, setOpenId] = useState<string | null>(null);
+  const [adding, setAdding] = useState(false);
+  const [finishing, setFinishing] = useState<ReadonlySet<string>>(new Set());
 
   const load = useCallback(async () => {
-    try { setItems((await work.list("all")).filter((i) => i.assigneeId === me.user.id && i.status !== "done")); } catch (e) { setError(message(e)); setItems([]); }
-  }, [me.user.id]);
+    try { setItems(await work.mine()); setError(""); } catch (e) { setError(message(e)); setItems([]); }
+  }, []);
   useEffect(() => { void load(); }, [load]);
 
-  async function set(id: string, status: "in_progress" | "done" | "todo") {
+  async function finish(id: string) {
     setError("");
-    try { await work.update(id, { status }); await load(); } catch (e) { setError(message(e)); }
+    setFinishing((f) => new Set(f).add(id));
+    try { await work.update(id, { status: "done" }); await load(); } catch (e) { setError(message(e)); }
+    setFinishing((f) => { const n = new Set(f); n.delete(id); return n; });
   }
   if (items === null) return <p className="muted">Loading…</p>;
-  const sorted = [...items].sort((a, b) => (PRIORITY[a.priority] ?? 9) - (PRIORITY[b.priority] ?? 9) || a.number - b.number);
-  const groups = ["in_progress", "review", "todo"].map((s) => ({ s, rows: sorted.filter((i) => i.status === s) })).filter((g) => g.rows.length > 0);
+  const now = today();
+  const week = inDays(6);
+  const dueSoon = items.filter((i) => i.dueOn !== null && i.dueOn <= week);
+  const later = items.filter((i) => !(i.dueOn !== null && i.dueOn <= week));
+
+  const dialogs = (
+    <>
+      {adding && <NewItemDialog sprints={[]} assigneeId={me.user.id} onClose={() => setAdding(false)} onCreated={() => { setAdding(false); void load(); }} />}
+      {openId && <ItemPanel me={me} id={openId} onClose={() => setOpenId(null)} onChanged={() => void load()} />}
+    </>
+  );
+
+  if (narrow) {
+    const card = (i: Task) => (
+      <li key={i.id} className="ptask">
+        {canEdit && <label className="ptask-check"><span className="sr">Mark TD-{i.number} done</span><input type="checkbox" checked={finishing.has(i.id)} onChange={() => void finish(i.id)} /></label>}
+        <div className="ptask-body">
+          <button className="link title" onClick={() => setOpenId(i.id)}>{i.title}</button>
+          <span className="muted small">{[i.projectName ?? "No project", i.hoursLeft !== null ? `${i.hoursLeft} ${i.hoursLeft === 1 ? "hour" : "hours"} left` : null].filter(Boolean).join(", ")}</span>
+        </div>
+        {duePill(i.dueOn, now)}
+      </li>
+    );
+    return (
+      <>
+        <h1>My tasks</h1>
+        <p className="muted">{items.length === 0 ? "Nothing is assigned to you." : `${items.length} open, ${dueSoon.length} due this week`}</p>
+        {error && <p role="alert" className="error">{error}</p>}
+        <Suggestions screen="my-tasks" />
+        {dueSoon.length > 0 && <section aria-label="Due this week"><h2>Due this week</h2><ul className="ptask-list">{dueSoon.map(card)}</ul></section>}
+        {later.length > 0 && <section aria-label="Later"><h2>Later</h2><ul className="ptask-list">{later.map(card)}</ul></section>}
+        {dialogs}
+      </>
+    );
+  }
 
   return (
     <>
-      <h1>My tasks</h1>
-      <p className="muted">{items.length === 0 ? "Nothing is assigned to you." : `${items.length} open${items.some((i) => i.priority === "highest" || i.priority === "high") ? `, ${items.filter((i) => i.priority === "highest" || i.priority === "high").length} high priority` : ""}`}</p>
+      <div className="page-head">
+        <div className="page-head-text">
+          <h1>My tasks</h1>
+          <p className="page-sub">{items.length === 0 ? "Nothing is assigned to you." : `${items.length} open, ${dueSoon.length} due this week`}</p>
+        </div>
+        {canEdit && <div className="page-actions"><button className="primary" onClick={() => setAdding(true)}>New work item</button></div>}
+      </div>
       {error && <p role="alert" className="error">{error}</p>}
       <Suggestions screen="my-tasks" />
-      {groups.map((g) => (
-        <div key={g.s} className="panel">
-          <h2 className="h2" style={{ marginTop: 0 }}>{WHAT[g.s]}</h2>
-          {g.rows.map((i) => (
-            <div key={i.id} className="my-task">
-              <div>
-                <strong>TD-{i.number}</strong> {i.title}
-                <div className="muted small">{[i.priority, i.points ? `${i.points} points` : null, i.sprintName, i.ticketNumber ? `HELP-${i.ticketNumber}` : null].filter(Boolean).join(" · ")}</div>
-              </div>
-              {canEdit && (
-                <div className="row">
-                  {i.status === "todo" && <button className="secondary" onClick={() => set(i.id, "in_progress")}>Start</button>}
-                  <button className="primary" onClick={() => set(i.id, "done")}>Done</button>
-                </div>
-              )}
-            </div>
+      <div className="table-scroll"><table>
+        <thead><tr><th>Item</th><th>What</th><th>Project</th><th>Status</th><th>Priority</th><th>Points</th></tr></thead>
+        <tbody>
+          {items.map((i) => (
+            <tr key={i.id} className="my-task">
+              <td className="muted">TD-{i.number}</td>
+              <td><button className="link wtitle" onClick={() => setOpenId(i.id)}>{i.title}</button></td>
+              <td>{i.projectName ?? <span className="muted">–</span>}</td>
+              <td><span className={`wstatus ${i.status}`}>{statusLabel(i.status)}</span></td>
+              <td><span className={`prio ${i.priority}`}>{cap(i.priority)}</span></td>
+              <td>{pts(i.points)}</td>
+            </tr>
           ))}
-        </div>
-      ))}
+          {items.length === 0 && <tr><td colSpan={6} className="muted">Nothing is assigned to you.</td></tr>}
+        </tbody>
+      </table></div>
+      <p className="muted small">Only work assigned to you. Done items are not shown.</p>
+      {dialogs}
     </>
   );
 }

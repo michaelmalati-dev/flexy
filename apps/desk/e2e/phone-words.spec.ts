@@ -69,21 +69,21 @@ async function spilled(page: Page): Promise<string[]> {
 for (const [name, size] of [["375x812", PHONE], ["812x375", LANDSCAPE], ["568x320", { ...LANDSCAPE, viewport: { width: 568, height: 320 } }]] as const) {
   test.describe(`My tasks at ${name}`, () => {
     test.use(size);
-    test("keeps Start and Done on screen next to a long title (H-2)", async ({ page }) => {
+    test("keeps the checkbox and a long title on screen (H-2, B4 slice 8)", async ({ page }) => {
       await signIn(page, "sam@taper.example");
       await open(page, "My tasks");
-      const row = page.locator(".my-task", { hasText: qa("my_task") }).first();
-      await expect(row).toBeVisible();
+      // Up to 600 px the phone cards show; a landscape phone is wide enough for the table.
+      const card = page.locator(".ptask, .my-task", { hasText: qa("my_task") }).first();
+      await expect(card).toBeVisible();
       expect(await overflow(page)).toBeLessThanOrEqual(0);
-      for (const label of ["Start", "Done"]) {
-        const b = row.getByRole("button", { name: label });
-        if (!(await b.count())) continue;
-        await b.scrollIntoViewIfNeeded();
-        const box = (await b.boundingBox())!;
-        expect(box.x, label).toBeGreaterThanOrEqual(0);
-        expect(box.x + box.width, label).toBeLessThanOrEqual(size.viewport.width);
-        await expect.poll(() => tappable(page, b)).toBe(true);
-      }
+      const check = (await card.getByRole("checkbox").count()) ? card.getByRole("checkbox") : card.getByRole("button").first();
+      await check.scrollIntoViewIfNeeded();
+      const box = (await check.boundingBox())!;
+      expect(box.x).toBeGreaterThanOrEqual(0);
+      expect(box.x + box.width).toBeLessThanOrEqual(size.viewport.width);
+      await expect.poll(() => tappable(page, check)).toBe(true);
+      const title = (await card.getByRole("button").first().boundingBox())!;
+      expect(title.x + title.width).toBeLessThanOrEqual(size.viewport.width);
     });
   });
 }
