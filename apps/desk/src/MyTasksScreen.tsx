@@ -81,7 +81,7 @@ export function MyTasksScreen({ me }: { me: Me }) {
       <div className="page-head">
         <div className="page-head-text">
           <h1>My tasks</h1>
-          <p className="page-sub">{items.length === 0 ? "Nothing is assigned to you." : `${items.length} open, ${dueSoon.length} due this week`}</p>
+          <p className="page-sub">{items.length === 0 ? "Nothing is assigned to you." : "Your open work, in the order the board uses."}</p>
         </div>
         {canEdit && <div className="page-actions"><button className="primary" onClick={() => setAdding(true)}>New work item</button></div>}
       </div>

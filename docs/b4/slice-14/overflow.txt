@@ -1,0 +1,46 @@
+Sideways scroll (px), Dec 12 2026
+Access: 1280px=0, 375px=0
+Backlog: 1280px=0, 375px=0
+Bills: 1280px=0, 375px=0
+Board: 1280px=0, 375px=0
+Books: 1280px=0, 375px=0
+ClientAccess: 1280px=0, 375px=0
+ClientSecurity: 1280px=0, 375px=0
+ClientTicket: 1280px=0, 375px=0
+Collections: 1280px=0, 375px=0
+Customer: 1280px=0, 375px=0
+Customers: 1280px=0, 375px=0
+Decision: 1280px=0, 375px=0
+Expenses: 1280px=0, 375px=0
+Ideas: 1280px=0, 375px=0
+Invoices: 1280px=0, 375px=0
+Leads: 1280px=0, 375px=0
+Login: 1280px=0, 375px=0
+Main: 1280px=0, 375px=0
+MyTasks: 1280px=0, 375px=0
+NewInvoice: 1280px=0, 375px=0
+Outbox: 1280px=0, 375px=0
+PhoneApprove: 375px=0
+PhoneClient: 375px=0
+PhoneProjects: 375px=0
+PhoneTasks: 375px=0
+PhoneTimer: 375px=0
+Pipeline: 1280px=0, 375px=0
+Portal: 1280px=0, 375px=0
+Project: 1280px=0, 375px=0
+Projects: 1280px=0, 375px=0
+Reports: 1280px=0, 375px=0
+Roadmap: 1280px=0, 375px=0
+Schedule: 1280px=0, 375px=0
+Settings: 1280px=0, 375px=0
+Statements: 1280px=0, 375px=0
+Suppliers: 1280px=0, 375px=0
+Targets: 1280px=0, 375px=0
+Ticket: 1280px=0, 375px=0
+Tickets: 1280px=0, 375px=0
+Time: 1280px=0, 375px=0
+TimeApprove: 1280px=0, 375px=0
+TimeEntry: 1280px=0, 375px=0
+TimeReport: 1280px=0, 375px=0
+Update: 1280px=0, 375px=0
+Workload: 1280px=0, 375px=0

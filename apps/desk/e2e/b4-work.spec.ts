@@ -123,6 +123,7 @@ test.describe("at 1280 px", () => {
     await expect(page.getByRole("heading", { level: 1, name: "My tasks" })).toBeVisible();
     const heads = await page.locator("thead th").allInnerTexts();
     expect(heads).toEqual(["Item", "What", "Project", "Status", "Priority", "Points"]);
+    await expect(page.getByText("Your open work, in the order the board uses.")).toBeVisible();
     await expect(page.getByText("Only work assigned to you. Done items are not shown.")).toBeVisible();
     const title = qa("b8_mine");
     await page.getByRole("button", { name: "New work item" }).click();
@@ -133,6 +134,10 @@ test.describe("at 1280 px", () => {
     const row = page.locator(".my-task", { hasText: title });
     await expect(row).toBeVisible();
     await expect(row).toContainText("3 pts");
+    // Each item is one table row, its six cells side by side (B4 slice 14: an old list style stacked them).
+    const tops = await row.locator("td").evaluateAll((tds) => tds.map((td) => Math.round(td.getBoundingClientRect().top)));
+    expect(tops).toHaveLength(6);
+    expect(new Set(tops).size).toBe(1);
     expect(await overflow(page)).toBeLessThanOrEqual(0);
   });
 });
