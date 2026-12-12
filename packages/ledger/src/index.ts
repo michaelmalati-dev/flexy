@@ -12,6 +12,7 @@ export { checkInvariants, postingsWhileReopened, trialBalance, verifyAuditChains
 export type { ReopenWindow } from "./verify";
 export { CommandEngine, auditHash, engineAccountProblem, normalizeTaxComponents, requestHashInput } from "./commands";
 export { standingMileageRates } from "./mileage";
+export { changesControlFlag, controlFlagLocked, controlFlagLockedError } from "./control-flag";
 export { isStorableText } from "./text";
 export {
   BANK_DETAIL_TYPES, CLOSING_RATE_TYPES, MAX_PART_POSITIONS, MONETARY_DETAIL_TYPES, MONETARY_SUBLEDGERS, NON_MONETARY_DETAIL_TYPES, NON_MONETARY_SUBLEDGERS,

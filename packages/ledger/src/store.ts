@@ -169,6 +169,8 @@ export interface CommitPlan {
   commandKey?: { keyScope: string; key: string } | undefined;
   /** Targets whose audit entries the commit reads under the locks (auditOf), such as a party's for who recorded its numbers. */
   auditTargets?: readonly { targetType: string; targetId: Id }[] | undefined;
+  /** Accounts the commit asks about with accountInUse: those whose control flag a command changes (#119). */
+  accountUseIds?: readonly Id[] | undefined;
   /** Documents the commit moves, locked for the commit (invariant 12). */
   documentIds?: readonly Id[] | undefined;
   /** Open items the commit's lines name. */
@@ -218,6 +220,12 @@ export interface CommitTx extends LedgerSetup {
   /** The audit entries about a target, oldest first, as committed: answered for the plan's auditTargets. */
   auditOf(targetType: string, targetId: Id): readonly AuditEntry[];
   applySetup(change: SetupChange): void;
+  /**
+   * Whether an account has any posted line or any open item, as committed
+   * (#119, CLS-11). Answered for the plan's accountUseIds. Read under the
+   * organization's exclusive lock, no posting can add one meanwhile.
+   */
+  accountInUse(accountId: Id): boolean;
   documentState(id: Id): DocumentState | undefined;
   setDocumentState(state: DocumentState): void;
   /** Writes a document version row in this commit (see DocumentEvent.version). */

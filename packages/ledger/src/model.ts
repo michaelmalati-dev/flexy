@@ -952,7 +952,9 @@ export type PostingResult =
 // ---------------------------------------------------------------------------
 
 export type AccountChanges = Partial<Pick<Account,
-  "name" | "parentId" | "lockedFrom" | "activeTo" | "fixedCurrency" | "entityIds" | "dimensionRules" | "detailType" | "monetary">>;
+  "name" | "parentId" | "lockedFrom" | "activeTo" | "fixedCurrency" | "entityIds" | "dimensionRules" | "detailType" | "monetary"
+  /** Only while the account has no posted lines and no open items (CONTROL_FLAG_LOCKED, #119). */
+  | "controlSubledger">>;
 
 export type SetupCommand =
   | { type: "account.create"; account: Omit<Account, "version"> }
@@ -1080,7 +1082,7 @@ export interface AuditEntry {
 
 export type CommandErrorCode =
   | "PRINCIPAL_UNKNOWN" | "IDEMPOTENCY_CONFLICT" | "NOT_AUTHORIZED" | "AI_PROPOSE_ONLY"
-  | "CODE_IN_USE" | "ACCOUNT_UNKNOWN" | "ACCOUNT_EXISTS" | "ACCOUNT_INVALID" | "PARENT_UNKNOWN" | "PARENT_CYCLE"
+  | "CODE_IN_USE" | "ACCOUNT_UNKNOWN" | "ACCOUNT_EXISTS" | "ACCOUNT_INVALID" | "PARENT_UNKNOWN" | "PARENT_CYCLE" | "CONTROL_FLAG_LOCKED"
   | "CURRENCY_UNKNOWN" | "DIMENSION_UNKNOWN" | "DIMENSION_EXISTS" | "DIMENSION_VALUE_UNKNOWN"
   | "DIMENSION_VALUE_EXISTS" | "BALANCING_ACCOUNTS_MISSING" | "ENTITY_UNKNOWN" | "LAYER_UNKNOWN"
   | "PERIOD_NOT_FOUND" | "GL_CLOSES_LAST" | "MODULE_UNDER_CLOSED_GL" | "RATE_EXISTS" | "RATE_INVALID" | "TAX_CODE_UNKNOWN" | "TAX_COMPONENT_UNKNOWN" | "TAX_RATE_DATE" | "TAX_RATE_INVALID" | "TAX_CODE_INVALID"
