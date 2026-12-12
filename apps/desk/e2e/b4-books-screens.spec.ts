@@ -30,6 +30,7 @@ test.describe("Books screens at 1280 px", () => {
     await page.getByRole("button", { name: "See their invoices" }).click();
     await expect(page.getByLabel("Customer")).toHaveValue(/.+/);
     const rows = page.locator(".invoices-table tbody tr");
+    await expect(rows.first()).toContainText("Acme Corp"); // waits for the list to load (it raced in CI on PR #207)
     expect(await rows.count()).toBeGreaterThan(0);
     for (const r of await rows.all()) await expect(r).toContainText("Acme Corp");
   });

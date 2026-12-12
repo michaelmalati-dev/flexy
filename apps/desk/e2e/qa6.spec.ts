@@ -13,6 +13,7 @@ for (const [label, viewport] of [["1440×900", { width: 1440, height: 900 }], ["
     const before = (await (await page.request.get(`${base}/api/settings`)).json() as { closedThrough: string | null }).closedThrough;
     await open(page, "Settings");
     const pick = page.locator("#close-through");
+    await expect(pick.locator("option").nth(1)).toBeAttached(); // the months load with Settings
     const month = await pick.locator("option").evaluateAll((os) => (os as HTMLOptionElement[]).map((o) => o.value).find((v) => v !== ""));
     expect(month, "a month that can be closed").toBeTruthy();
     await pick.selectOption(month!);
