@@ -460,6 +460,8 @@ export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServ
       if (customers && method === "GET" && cm) return json(200, { customer: await customers.get(cm[1]!, user) });
       if (method === "GET" && req.path === "/api/access/users") return json(200, { users: await auth.listUsers(user) });
       if (method === "GET" && req.path === "/api/access/overview") return json(200, { overview: await auth.accessOverview(user) });
+      if (method === "GET" && req.path === "/api/access/changes") return json(200, { changes: await auth.accessChanges(user) });
+      if (method === "GET" && req.path === "/api/access/checks") return json(200, { checks: await auth.teamChecks(user) });
       if (method === "GET" && req.path === "/api/access/companies") return json(200, { companies: await auth.listCompanies(user) });
       if (method === "GET" && req.path === "/api/access/roles") {
         if (!can(user, "access:manage") && !can(user, "portal:manage_users")) return json(403, { error: "ROLE_NOT_ALLOWED", message: "You can't see roles." });

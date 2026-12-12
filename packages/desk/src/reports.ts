@@ -23,6 +23,17 @@ import { DeskAuthError } from "./auth";
 import { readSettings } from "./books";
 import { PRIORITIES, TARGETS } from "./tickets";
 import { can } from "./permissions";
+import { expectedPoints, sprintDay, sprintLength } from "./board";
+
+/** Weeks the sparklines run over, ending today. */
+export const SPARK_WEEKS = 8;
+/** The weeks the sparklines use: seven-day stretches ending today, oldest first. */
+export function sparkWeeks(today: string): { from: string; to: string }[] {
+  return Array.from({ length: SPARK_WEEKS }, (_, i) => {
+    const to = day(at(today) - (SPARK_WEEKS - 1 - i) * 7 * DAY_MS);
+    return { from: day(at(to) - 6 * DAY_MS), to };
+  });
+}
 
 const fail = (code: ConstructorParameters<typeof DeskAuthError>[0], message: string): never => { throw new DeskAuthError(code, message); };
 const DAY_MS = 86_400_000;
@@ -60,12 +71,20 @@ export interface Delivery {
   /** Median days an item finished in the window spent waiting in Review. */
   reviewDays: number | null; priorReviewDays: number | null;
   sprints: { id: string; name: string; status: "active" | "completed"; points: number; items: number }[];
-  burndown: { sprintName: string; startsOn: string; endsOn: string; totalPoints: number; days: { date: string; left: number; ideal: number }[] } | null;
+  burndown: {
+    sprintName: string; startsOn: string; endsOn: string; totalPoints: number; days: { date: string; left: number; ideal: number }[];
+    /** Points Taper expects done by the last day: the Board's plain pace (no percent sure); null before day 3. */
+    expected: number | null;
+  } | null;
+  /** Median cycle and review days for each of the last eight weeks, oldest first (B4 slice 13's sparklines); null for a week with nothing finished. */
+  weekly: { weekOf: string; cycleDays: number | null; reviewDays: number | null }[];
 }
 export interface Support {
   opened: number; priorOpened: number;
   solved: number; priorSolved: number;
   perWeek: { weekOf: string; opened: number; solved: number }[];
+  /** Tickets solved in each of the last eight weeks, oldest first (the sparkline on "Tickets solved per week"). */
+  solvedWeekly: { weekOf: string; solved: number }[];
   targets: { priority: string; replyHours: number; fixHours: number; tickets: number; replyMet: number; replyCounted: number; fixMet: number; fixCounted: number }[];
 }
 export interface MoneyRow { customerId: string | null; customerName: string; revenueCents: number; minutes: number; timeCostCents: number; marginCents: number }
@@ -109,7 +128,7 @@ export class DeskReports {
               coalesce((select json_agg(json_build_object('to', e.to_value, 'at', e.created_at) order by e.id)
                           from desk_work_event e where e.org_id = i.org_id and e.item_id = i.id and e.kind = 'status'), '[]') as changes
          from desk_work_item i
-        where i.status = 'done' and i.done_at >= $1::date and i.done_at < $2::date + 1`, [w.priorFrom, w.to]);
+        where i.status = 'done' and i.done_at >= $1::date and i.done_at < $2::date + 1`, [sparkWeeks(today)[0]!.from < w.priorFrom ? sparkWeeks(today)[0]!.from : w.priorFrom, w.to]);
     const inWindow = (d: Date, from: string, to: string) => { const x = localDay(d); return x >= from && x <= to; };
     const stats = (from: string, to: string) => {
       const items = done.filter((r) => inWindow(new Date(r.done_at as string), from, to));
@@ -124,6 +143,7 @@ export class DeskReports {
       return { items: items.length, points: items.reduce((t, r) => t + Number(r.points), 0), cycle: median(cycle), review: median(review) };
     };
     const now = stats(w.from, w.to), prior = stats(w.priorFrom, w.priorTo);
+    const weekly = sparkWeeks(today).map((x) => { const st = stats(x.from, x.to); return { weekOf: x.from, cycleDays: st.cycle, reviewDays: st.review }; });
 
     const { rows: sprints } = await c.query(
       `select s.id, s.name, s.status, s.starts_on::text as starts_on, s.ends_on::text as ends_on,
@@ -145,20 +165,22 @@ export class DeskReports {
         const left = total - items.filter((r) => r.done_at && localDay(new Date(r.done_at as string)) <= day(d)).reduce((t, r) => t + Number(r.points), 0);
         list.push({ date: day(d), left, ideal: Math.round((total * (1 - (d - start) / DAY_MS / span)) * 10) / 10 });
       }
-      burndown = { sprintName: String(active.name), startsOn: String(active.starts_on), endsOn: String(active.ends_on), totalPoints: total, days: list };
+      const doneNow = total - (list[list.length - 1]?.left ?? total);
+      const expected = expectedPoints(total, doneNow, sprintDay(String(active.starts_on), String(active.ends_on), today), sprintLength(String(active.starts_on), String(active.ends_on)));
+      burndown = { sprintName: String(active.name), startsOn: String(active.starts_on), endsOn: String(active.ends_on), totalPoints: total, days: list, expected };
     }
     return {
       itemsDone: now.items, priorItemsDone: prior.items, pointsDone: now.points, priorPointsDone: prior.points,
       cycleDays: now.cycle, priorCycleDays: prior.cycle, reviewDays: now.review, priorReviewDays: prior.review,
       sprints: sprints.reverse().map((s) => ({ id: String(s.id), name: String(s.name), status: s.status as "active" | "completed", points: Number(s.points), items: Number(s.items) })),
-      burndown,
+      burndown, weekly,
     };
   }
 
   private async support(c: SqlClient, w: Window, nowMs: number): Promise<Support> {
     const { rows } = await c.query(
       `select priority, created_at, resolved_at, first_response_at, reply_due_at, fix_due_at from desk_ticket
-        where created_at >= $1::date or resolved_at >= $1::date`, [w.priorFrom]);
+        where created_at >= $1::date or resolved_at >= $1::date`, [sparkWeeks(localDay(nowMs))[0]!.from < w.priorFrom ? sparkWeeks(localDay(nowMs))[0]!.from : w.priorFrom]);
     const ms = (v: unknown) => (v == null ? null : new Date(v as string).getTime());
     const between = (v: number | null, from: string, to: string) => { if (v === null) return false; const x = localDay(v); return x >= from && x <= to; };
     const count = (k: "created_at" | "resolved_at", from: string, to: string) => rows.filter((r) => between(ms(r[k]), from, to)).length;
@@ -185,6 +207,7 @@ export class DeskReports {
       opened: opened.length, priorOpened: count("created_at", w.priorFrom, w.priorTo),
       solved: count("resolved_at", w.from, w.to), priorSolved: count("resolved_at", w.priorFrom, w.priorTo),
       perWeek: weeks, targets,
+      solvedWeekly: sparkWeeks(localDay(nowMs)).map((x) => ({ weekOf: x.from, solved: count("resolved_at", x.from, x.to) })),
     };
   }
 

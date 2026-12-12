@@ -3,7 +3,8 @@
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { DATABASE_URL, newOrg, scratchDatabase, type Org, type ScratchDatabase } from "../../db/test/support";
-import { DeskAuth, DeskAuthError, roleMatrix, type DeskUser } from "../src";
+import { appTransaction } from "@flexy/db";
+import { DeskAuth, DeskAuthError, createApi, roleMatrix, type DeskUser } from "../src";
 
 const PW = "correct horse battery";
 
@@ -134,5 +135,63 @@ describe.skipIf(!DATABASE_URL)("Taper Desk access management", () => {
     const m = roleMatrix();
     expect(m.map((r) => r.role)).toEqual(["owner", "partner", "member", "viewer", "client_admin", "client_user", "client_viewer"]);
     expect(m.find((r) => r.role === "client_user")!.actions).not.toContain("tickets:internal_notes");
+  });
+
+  it("lists recent changes to team logins (B4 slice 13): made, role changed, turned off and on, new password; never client logins", async () => {
+    const extra = await auth.createUser({ email: "lee@taper.example", name: "Lee", role: "viewer", password: PW }, owner);
+    await auth.setRole(extra.id, "member", owner, owner.id);
+    await auth.setStatus(extra.id, "disabled", owner, owner.id);
+    await auth.setStatus(extra.id, "disabled", owner, owner.id); // a retry lists nothing more
+    await auth.setStatus(extra.id, "active", owner, owner.id);
+    await auth.resetPassword(extra.id, "another long password", owner, owner.id);
+    await auth.setRole(ann.id, "client_viewer", jo, jo.id); // a client login: not listed
+    const mine = (await auth.accessChanges(owner, 50)).filter((c) => c.userId === extra.id);
+    expect(mine.map((c) => c.event)).toEqual(["password_set", "enabled", "disabled", "role", "created"]);
+    expect(mine.find((c) => c.event === "role")).toMatchObject({ fromRole: "viewer", toRole: "member", byName: "Mike", userName: "Lee" });
+    expect(mine.find((c) => c.event === "created")).toMatchObject({ toRole: "viewer", byId: owner.id });
+    const all = await auth.accessChanges(owner, 50);
+    expect(all.some((c) => c.userId === ann.id || c.userId === jo.id)).toBe(false);
+    // The first owner was made by setup, with nobody signed in.
+    expect(all.find((c) => c.userId === owner.id && c.event === "created")).toMatchObject({ byId: null, byName: null });
+    expect(await code(auth.accessChanges(member))).toBe("ROLE_NOT_ALLOWED");
+    expect(await code(auth.accessChanges(jo))).toBe("ROLE_NOT_ALLOWED");
+  });
+
+  it("keeps the change list append-only, team-only and out of client sessions in the database", async () => {
+    const run = (sql: string, args: unknown[], scope: string | null = "staff") => appTransaction(db.pool, org.orgId, async (c) => {
+      if (scope) await c.query("select set_config('app.desk_scope', $1, true)", [scope]);
+      return c.query(sql, args);
+    }).then(() => "ok", (e: Error) => e.message);
+    expect(await run("update desk_access_change set event = 'enabled'", [])).toContain("permission denied");
+    expect(await run("delete from desk_access_change", [])).toContain("permission denied");
+    expect(await run("insert into desk_access_change (org_id, user_id, event) values ($1, $2, 'disabled')", [org.orgId, jo.id])).toContain("DESK_SCOPE");
+    expect(await run("insert into desk_access_change (org_id, user_id, event) values ($1, $2, 'role')", [org.orgId, member.id])).toContain("check");
+    expect(await run("insert into desk_access_change (org_id, user_id, event) values ($1, $2, 'disabled')", [org.orgId, member.id], acme)).toContain("row-level security");
+    const seen = (scope: string | null) => appTransaction(db.pool, org.orgId, async (c) => {
+      if (scope) await c.query("select set_config('app.desk_scope', $1, true)", [scope]);
+      return Number((await c.query("select count(*) as n from desk_access_change")).rows[0]!.n);
+    }, { readOnly: true });
+    expect(await seen("staff")).toBeGreaterThan(0);
+    expect(await seen(null)).toBe(0);
+    expect(await seen(acme)).toBe(0);
+  });
+
+  it("runs the separation-of-duties checks for people who manage access, and serves both lists", async () => {
+    const checks = await auth.teamChecks(owner);
+    expect(checks.map((c) => [c.kind, c.found])).toEqual([["bills", 0], ["expenses", 0], ["timesheets", 0], ["ideas", 0]]);
+    expect(checks[0]!.label).toBe("Nobody approved their own bill in the last 90 days");
+    expect(await code(auth.teamChecks(member))).toBe("ROLE_NOT_ALLOWED");
+    expect(await code(auth.teamChecks(jo))).toBe("ROLE_NOT_ALLOWED");
+    const api = createApi(auth, { secureCookies: false }, {});
+    const h = { host: "x", "content-type": "application/json" };
+    const si = await api({ method: "POST", path: "/api/sign-in", headers: h, body: { email: "mike@taper.example", password: PW } });
+    const hc = { ...h, cookie: String(si.headers["set-cookie"]).split(";")[0]! };
+    const ch = await api({ method: "GET", path: "/api/access/changes", headers: hc, body: undefined });
+    expect(ch.status).toBe(200);
+    expect((ch.body as { changes: unknown[] }).changes.length).toBeGreaterThan(0);
+    expect((await api({ method: "GET", path: "/api/access/checks", headers: hc, body: undefined })).status).toBe(200);
+    const sm = await api({ method: "POST", path: "/api/sign-in", headers: h, body: { email: "jo@acme.example", password: PW } });
+    const hs = { ...h, cookie: String(sm.headers["set-cookie"]).split(";")[0]! };
+    expect((await api({ method: "GET", path: "/api/access/checks", headers: hs, body: undefined })).status).toBe(403);
   });
 });
