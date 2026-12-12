@@ -175,7 +175,7 @@ export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServ
         const q = req.query ?? {};
         if (method === "GET" && req.path === "/api/tickets") {
           const view = q.view === "done" || q.view === "all" ? q.view : "open";
-          return json(200, { tickets: await tickets.list(user, { view, ...(q.company ? { partyId: q.company } : {}), mine: q.mine === "1" }) });
+          return json(200, { tickets: await tickets.list(user, { view, ...(q.company ? { partyId: q.company } : {}), mine: q.mine === "1", clientOrder: q.order === "client" }) });
         }
         if (method === "POST" && req.path === "/api/tickets") {
           return json(201, { ticket: await tickets.create(user, { id: body.id, partyId: body.partyId, subject: body.subject, priority: body.priority, body: body.body }) });
@@ -516,6 +516,10 @@ export function createApi(auth: DeskAuth, options: ApiOptions, services: ApiServ
       }
       // The database refused a value (a NUL character, text too long, a day it can't hold, a failed check): the request was bad, not the server (QA M12).
       const sqlState = (e as { code?: unknown } | null)?.code;
+      // The database's lock on a submitted week (QA round 6, R6-02): a conflict, as the code reports it.
+      if (sqlState === "P0001" && String((e as Error).message).startsWith("TIMESHEET_LOCKED")) {
+        return json(409, { error: "TIMESHEET_LOCKED", message: "That week is submitted or approved. It takes no changes." });
+      }
       if (typeof sqlState === "string" && (sqlState.startsWith("22") || sqlState === "23514")) {
         return json(400, { error: "BAD_INPUT", message: "Some of that can't be saved. Check for unusual characters, impossible dates or very long text." });
       }

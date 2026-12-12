@@ -92,6 +92,8 @@ export function SettingsScreen() {
   function closeBooks(e: FormEvent) {
     e.preventDefault();
     if (!closeTo) return;
+    // Closing is asked first, as reopening is (QA round 6, open question 2): it locks every month through that day.
+    if (!window.confirm(`Close the books through ${day(closeTo)}? Nothing dated on or before it can be added, changed, paid, voided or undone until the month is reopened, and only you can reopen it.`)) return;
     void run(() => api.closeBooks(closeTo), `The books are closed through ${day(closeTo)}. Nothing dated on or before it can change now.`).then((ok) => { if (ok) setCloseTo(""); });
   }
 

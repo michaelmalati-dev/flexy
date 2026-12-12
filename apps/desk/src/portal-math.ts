@@ -72,3 +72,8 @@ export function messageTime(iso: string, now: number): string {
 
 /** The person's first name and company for the header: "Dana, Acme Supply". */
 export const headerName = (name: string, company: string): string => `${name.split(/\s+/)[0] ?? name}, ${company}`;
+
+/** A team ticket as the client's portal shows it (staff Client view, QA round 6, R6-12): the company's own number and the client's last update, never the team's. */
+export function asClientSees<T extends { number: number; clientNumber?: number; updatedAt: string; clientUpdatedAt?: string }>(t: T): T {
+  return { ...t, number: t.clientNumber ?? t.number, updatedAt: t.clientUpdatedAt ?? t.updatedAt };
+}

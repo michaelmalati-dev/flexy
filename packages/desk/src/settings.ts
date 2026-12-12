@@ -184,6 +184,12 @@ export class DeskSettings {
     if (!/^\d{1,3}(\.\d{1,4})?$/.test(perMile) || Number(perMile) <= 0 || Number(perMile) > 10) fail("BAD_INPUT", "The rate is dollars a mile, above zero and at most $10, such as 0.70.");
     const from = dayIn(input.from);
     const books = await this.tx((c) => readSettings(c), true) ?? fail("NOT_CONFIGURED", "The books aren't set up yet.");
+    // Nothing dated in a closed month can be added (decision 38; QA round 6, R6-03): a rate starting
+    // there would reprice that month's mileage.
+    const periods = await this.tx((c) => this.periods(c, books!.entityId), true);
+    if (periods.some((p) => p.status === "closed" && p.start <= from && from <= p.end)) {
+      fail("DOCUMENT_STATE", "That date falls in a month whose books are closed. Start the rate after the closed months, or reopen the month first.");
+    }
     await ensurePerson(this.link!, by);
     const r = await this.link!.commands.execute({
       key: `desk-mileage-rate-${input.id as string}`, principalId: by.id,

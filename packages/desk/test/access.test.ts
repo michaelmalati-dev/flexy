@@ -166,12 +166,15 @@ describe.skipIf(!DATABASE_URL)("Taper Desk access management", () => {
     expect(await run("delete from desk_access_change", [])).toContain("permission denied");
     expect(await run("insert into desk_access_change (org_id, user_id, event) values ($1, $2, 'disabled')", [org.orgId, jo.id])).toContain("DESK_SCOPE");
     expect(await run("insert into desk_access_change (org_id, user_id, event) values ($1, $2, 'role')", [org.orgId, member.id])).toContain("check");
-    expect(await run("insert into desk_access_change (org_id, user_id, event) values ($1, $2, 'disabled')", [org.orgId, member.id], acme)).toContain("row-level security");
-    const seen = (scope: string | null) => appTransaction(db.pool, org.orgId, async (c) => {
+    expect(await run("insert into desk_access_change (org_id, user_id, event) values ($1, $2, 'disabled')", [org.orgId, member.id], acme)).toMatch(/row-level security|DESK_SCOPE/); // since 0081 a client scope can't even see the team login
+    // Read as an active owner only (migration 0081, QA round 6 open question 1).
+    const seen = (scope: string | null, as: string = owner.id) => appTransaction(db.pool, org.orgId, async (c) => {
       if (scope) await c.query("select set_config('app.desk_scope', $1, true)", [scope]);
+      await c.query("select set_config('app.desk_user', $1, true)", [as]);
       return Number((await c.query("select count(*) as n from desk_access_change")).rows[0]!.n);
     }, { readOnly: true });
     expect(await seen("staff")).toBeGreaterThan(0);
+    expect(await seen("staff", member.id)).toBe(0);
     expect(await seen(null)).toBe(0);
     expect(await seen(acme)).toBe(0);
   });

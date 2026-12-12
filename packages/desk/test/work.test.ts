@@ -178,7 +178,7 @@ describe.skipIf(!DATABASE_URL)("Taper Desk work", () => {
         expect(await asScope(scope, (q) => q("select 1 from desk_work_event"))).toHaveLength(0);
       }
       expect(await code(asScope(acme, (q) => q(
-        "insert into desk_work_item (id, org_id, number, title, created_by) values ($1, $2, 9000, 'x', $3)", [randomUUID(), org.orgId, sam.id])))).toMatch(/row-level security/);
+        "insert into desk_work_item (id, org_id, number, title, created_by) values ($1, $2, 9000, 'x', $3)", [randomUUID(), org.orgId, sam.id])))).toMatch(/DESK_SCOPE|row-level security/);
     });
 
     it("refuses a client login creating work or being assigned it, and keeps one active sprint and the history append-only", async () => {

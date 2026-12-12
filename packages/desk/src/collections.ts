@@ -244,6 +244,8 @@ export class DeskCollections {
       ticketNumber = input.ticketNumber as number;
     }
     await this.core.tx(async (c) => {
+      // One hold or release at a time per invoice (QA round 6, R6-14), as logStep does: the second sees the first.
+      await c.query("select pg_advisory_xact_lock(hashtextextended($1, 0))", [`desk-collections:${this.core.orgId}:${uuidOf(invoiceId, "invoice")}`]);
       const row = await this.invoice(c, await this.core.settings(c), invoiceId);
       if (ticketNumber !== null) {
         const t = await c.query("select party_id from desk_ticket where org_id = $1 and number = $2", [this.core.orgId, ticketNumber]);
@@ -263,6 +265,8 @@ export class DeskCollections {
     this.core.need(by, "books:draft", "work collections");
     const id = uuidOf(input.id, "request");
     await this.core.tx(async (c) => {
+      // One hold or release at a time per invoice (QA round 6, R6-14), as logStep does: the second sees the first.
+      await c.query("select pg_advisory_xact_lock(hashtextextended($1, 0))", [`desk-collections:${this.core.orgId}:${uuidOf(invoiceId, "invoice")}`]);
       const row = await this.invoice(c, await this.core.settings(c), invoiceId);
       if (!row.hold) {
         const { rows } = await c.query("select 1 from desk_collection_event where id = $1", [id]);

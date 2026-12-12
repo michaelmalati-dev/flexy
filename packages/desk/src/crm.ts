@@ -359,15 +359,20 @@ export class DeskCrm {
       return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-${((parseInt(h.slice(16, 18), 16) & 0x3f) | 0x80).toString(16)}${h.slice(18, 20)}-${h.slice(20, 32)}`;
     };
     return this.tx(async (c) => {
+      // One import at a time (QA round 6, R6-11): a retry racing the first try waits for it, then
+      // finds every row it added. The duplicate-company check below sees other imports' rows too.
+      await c.query("select pg_advisory_xact_lock(hashtext('desk_deal_import:' || $1::text))", [this.orgId]);
       const open = new Map((await c.query("select id, lower(company) as company from desk_deal where stage not in ('won', 'lost')")).rows.map((r) => [String(r.company), String(r.id)]));
+      // Rows this import already added on an earlier try, whatever stage they have reached since (won and lost included).
+      const done = new Set((await c.query("select id from desk_deal where id = any($1::uuid[])", [parsed.map((_, i) => rowId(i))])).rows.map((r) => String(r.id)));
       const skipped: { row: number; company: string; reason: string }[] = [];
       let added = 0;
       const now = this.now();
       for (const [i, p] of parsed.entries()) {
         const did = rowId(i);
+        if (done.has(did)) continue; // this import added it on an earlier try
         const key = p!.v.company.toLowerCase();
         const have = open.get(key);
-        if (have === did) continue; // this import added it on an earlier try
         if (have) { skipped.push({ row: i + 1, company: p!.v.company, reason: "already in the pipeline" }); continue; }
         const v = p!.v;
         await c.query(

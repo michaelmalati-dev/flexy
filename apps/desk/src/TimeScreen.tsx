@@ -12,6 +12,7 @@ import {
 } from "./api";
 import { costRatesText, hoursText, rateAt, rateText, valueOf, wholeMoney } from "./clientRate";
 import { download } from "./csv";
+import { timeReportCsvRows } from "./export-rows";
 import { Icon } from "./icons";
 import { Avatar, Card, PageHead, Pill, ProgressBar, StatCard, SuggestionCard, type Tone } from "./kit";
 import { gridRows, hoursFigure, pctOf, whereWent, type GridRow } from "./time-grid";
@@ -655,11 +656,8 @@ export function TimeReportScreen({ me, go }: { me?: Me; go?: Go }) {
 
   function exportCsv() {
     if (!r) return;
-    const head = groupBy === "person" ? ["Person", "Logged (h)", "Product (h)", "Other (h)", "Over weekly hours (h)", "Weeks not submitted"] : [GROUPS.find((g) => g.id === groupBy)!.label.replace("By ", "").replace(/^./, (c) => c.toUpperCase()), "Logged (h)", "Approved (h)", "Cost", "Entries"];
-    const rows = groupBy === "person"
-      ? r.people.map((p) => [p.name, hoursFigure(p.minutes), hoursFigure(p.productMinutes), hoursFigure(p.otherMinutes), hoursFigure(p.overMinutes), p.missingWeeks])
-      : r.rows.map((x) => [x.label, hoursFigure(x.minutes), hoursFigure(x.approvedMinutes), (x.costMinor / 100).toFixed(2), x.entries]);
-    download(`time-report-${from}-to-${to}.csv`, [head, ...rows]);
+    const label = GROUPS.find((g) => g.id === groupBy)!.label.replace("By ", "").replace(/^./, (c) => c.toUpperCase());
+    download(`time-report-${from}-to-${to}.csv`, timeReportCsvRows(label, r, groupBy === "person"));
   }
 
   return (
